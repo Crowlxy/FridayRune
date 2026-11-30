@@ -5,6 +5,7 @@ use friday_core::models::{FridayWindowKind, HudNotice};
 use rune::{Color, Cx, El, KeyEvent, TextStyle, Tx, col, el, row, spacer, text, text_input};
 
 use super::surface_window;
+use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::FridayUiState;
@@ -39,9 +40,14 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
         .gap(2.0)
         .padding(3.0)
         .radius(10.0)
-        .fill(t.control_surface)
-        .border(1.0, t.card_stroke)
         .no_window_drag()
+        .child(glass_layer(
+            "notes-toolbar-glass",
+            Glass::Regular,
+            10.0,
+            t,
+            0.0,
+        ))
         .child(glyph_button(
             "note-new",
             glyphs::ADD,
@@ -154,8 +160,13 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
             .gap(2.0)
             .padding(3.0)
             .radius(10.0)
-            .fill(t.control_surface)
-            .border(1.0, t.card_stroke);
+            .child(glass_layer(
+                "notes-format-bar-glass",
+                Glass::Regular,
+                10.0,
+                t,
+                0.0,
+            ));
         for (id, label, snippet) in FORMATS {
             let style = match id {
                 "bold" => TextStyle::new(13.0, 700.0).lh(16.0),

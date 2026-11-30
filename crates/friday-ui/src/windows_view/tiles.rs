@@ -8,6 +8,7 @@ use rune::{
 };
 
 use super::surface_window;
+use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::palette::rows::render_icon_sized;
 use crate::state::FridayUiState;
@@ -124,23 +125,33 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         .min_w(0.0);
     for (i, tab) in s.backend.tile_tabs.iter().enumerate() {
         let on = i == s.active_tile_tab;
+        let mut tab_el = row()
+            .key(format!("tile-tab-{i}"))
+            .role("tab")
+            .label(tab.name.as_str())
+            .checked(on)
+            .focusable(true)
+            .h(30.0)
+            .pl(12.0)
+            .pr(4.0)
+            .gap(6.0)
+            .center_y()
+            .radius(8.0)
+            .hover(t.row_hover)
+            .no_window_drag()
+            .on_press(move |s: &mut FridayUiState| s.select_tile_tab(i));
+        // The active tab is a REGULAR glass lens; inactive tabs stay flat.
+        if on {
+            tab_el = tab_el.child(glass_layer(
+                "tile-tab-active-glass",
+                Glass::Regular,
+                8.0,
+                t,
+                0.02,
+            ));
+        }
         tabs = tabs.child(
-            row()
-                .key(format!("tile-tab-{i}"))
-                .role("tab")
-                .label(tab.name.as_str())
-                .checked(on)
-                .focusable(true)
-                .h(30.0)
-                .pl(12.0)
-                .pr(4.0)
-                .gap(6.0)
-                .center_y()
-                .radius(8.0)
-                .fill(if on { t.selection } else { Color::TRANSPARENT })
-                .hover(t.row_hover)
-                .no_window_drag()
-                .on_press(move |s: &mut FridayUiState| s.select_tile_tab(i))
+            tab_el
                 .child(
                     text(tab.name.as_str())
                         .truncate()
@@ -183,8 +194,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         .gap(2.0)
         .padding(2.0)
         .radius(8.0)
-        .fill(t.control_surface)
-        .border(1.0, t.card_stroke);
+        .child(glass_layer("tile-size-glass", Glass::Regular, 8.0, t, 0.0));
     for sz in [TileSize::Small, TileSize::Standard, TileSize::Large] {
         let on = sz == size;
         sizes = sizes.child(
@@ -202,6 +212,11 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
                 .center()
                 .no_window_drag()
                 .on_press(move |s: &mut FridayUiState| s.set_tile_size(sz))
+                .child(if on {
+                    glass_layer("tile-size-active-glass", Glass::Clear, 6.0, t, 0.04)
+                } else {
+                    el()
+                })
                 .child(text(sz.label()).font(typo::row_subtitle()).color(if on {
                     t.text_primary
                 } else {

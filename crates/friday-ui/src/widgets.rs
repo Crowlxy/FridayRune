@@ -202,9 +202,6 @@ pub fn combo(
         .child(glyph(crate::glyphs::CHEVRON_DOWN, 12.0, t.text_secondary))
 }
 
-/// In-window blur radius (points) behind elevated popovers, menus, Quick Look and dialogs.
-pub const POPOVER_BLUR: f32 = 18.0;
-
 /// Upper bound for the Acrylic scrim alpha: at `alpha >= 1.0` Rune drops the material entirely.
 const MAX_SCRIM_ALPHA: f32 = 0.96;
 
@@ -256,32 +253,32 @@ pub fn window_surface(base: El, s: &FridayUiState, t: &FridayTheme) -> El {
     }
 }
 
-/// Frosted surface for elevated popovers / menus / dialogs: in-window blur + high-opacity scrim +
-/// crisp 1px border, so the rows underneath never distract.
-pub fn popover_surface(base: El, t: &FridayTheme) -> El {
-    base.backdrop_blur(POPOVER_BLUR)
-        .fill(t.popover_scrim)
-        .border(1.0, t.popover_border)
+/// Opaque colour of the window surface (the Acrylic tint or the matte fill), for veils that
+/// imitate a fade over the surface without isolating a layer.
+pub fn surface_color(s: &FridayUiState, t: &FridayTheme) -> Color {
+    match s.backend.settings.surface_material {
+        SurfaceMaterial::Acrylic => t.acrylic_tint.alpha(1.0),
+        SurfaceMaterial::Opaque => t.surface_solid.alpha(1.0),
+    }
 }
 
-/// Elevated popover shell (Ctrl+K actions, left menu, type filter): 14px outer radius with a 5px
-/// inset, so rows built by callers use the concentric 9px radius.
+/// Elevated popover shell (Ctrl+K actions, left menu, type filter, notes switcher): THICK Liquid
+/// Glass over the live palette rows (refraction, blur, razor rim and the shader's own coloured
+/// drop shadow), 14px outer radius with a 5px inset so rows built by callers use the concentric
+/// 9px radius. The wrapper stays unclipped so the glass shadow can spill past its edge.
 pub fn popover_shell(key: &str, width: f32, t: &FridayTheme, content: El) -> El {
-    popover_surface(
+    crate::glass::glass_surface(
         el().key(key.to_owned())
             .role("menu")
             .w(width)
-            .radius(dim::RADIUS_POPOVER)
-            .clip_rounded(dim::RADIUS_POPOVER),
+            .no_window_drag(),
+        format!("{key}-glass"),
+        crate::glass::Glass::Thick,
+        dim::RADIUS_POPOVER,
         t,
+        0.0,
+        col().w_full().child(content),
     )
-    .shadow(
-        12.0,
-        28.0,
-        Color::BLACK.alpha(if t.dark { 0.40 } else { 0.16 }),
-    )
-    .no_window_drag()
-    .child(col().w_full().child(content))
 }
 
 /// Checkerboard backing for colors with alpha (6px cells, DESIGN §6 clipboard color swatch).

@@ -527,9 +527,25 @@ fn acrylic_scrim_densifies_without_live_blur() {
     assert!((root_alpha(&ui) - 1.0).abs() < 1e-4);
 }
 
+/// Glass slots (by mark) whose rect sits inside the element keyed `key`.
+fn glass_marks_inside(ui: &Ui, key: &str) -> Vec<u32> {
+    let r = ui.rect(key);
+    ui.rt
+        .effect_slots()
+        .filter(|slot| {
+            let g = slot.rect;
+            g[0] >= r[0] - 0.5
+                && g[1] >= r[1] - 0.5
+                && g[0] + g[2] <= r[0] + r[2] + 0.5
+                && g[1] + g[3] <= r[1] + r[3] + 0.5
+        })
+        .map(|slot| slot.mark)
+        .collect()
+}
+
 #[test]
-fn popovers_use_frosted_backdrop_blur() {
-    use crate::widgets::POPOVER_BLUR;
+fn popovers_and_dialogs_are_thick_liquid_glass() {
+    use friday_ui_glass::MARK_GLASS_THICK;
     let mut ui = Ui::new();
     ui.with(|s| {
         s.set_query("見積");
@@ -538,15 +554,97 @@ fn popovers_use_frosted_backdrop_blur() {
         s.open_popover();
     });
     ui.settle();
-    assert_eq!(ui.backdrop_blur("action-popover"), POPOVER_BLUR);
+    assert!(ui.has("action-popover-glass"));
+    assert!(glass_marks_inside(&ui, "action-popover").contains(&MARK_GLASS_THICK));
+    // The glass replaces the old frosted scrim: nothing blurs or fills under it.
+    assert_eq!(ui.backdrop_blur("action-popover"), 0.0);
 
     ui.with(|s| {
         s.popover_open = false;
         s.toggle_left_menu();
     });
     ui.settle();
-    assert_eq!(ui.backdrop_blur("left-menu"), POPOVER_BLUR);
+    assert!(glass_marks_inside(&ui, "left-menu").contains(&MARK_GLASS_THICK));
     assert!(ui.has("left-menu-surface"));
+
+    ui.with(|s| {
+        s.left_menu_open = false;
+        s.push_mode(PaletteMode::FileSearch);
+        s.toggle_filter_menu();
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "filter-dropdown").contains(&MARK_GLASS_THICK));
+
+    ui.with(|s| {
+        s.filter_menu_open = false;
+        s.selected = 3;
+        s.refresh_preview();
+        s.quick_look_open = true;
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "quick-look").contains(&MARK_GLASS_THICK));
+
+    ui.with(|s| {
+        s.quick_look_open = false;
+        s.confirm_dialog = Some(friday_core::models::ConfirmDialog {
+            title: "削除しますか？".into(),
+            message: "元に戻せません。".into(),
+            confirm_label: "削除".into(),
+            cancel_label: "キャンセル".into(),
+            destructive: true,
+            pending_action_id: "delete".into(),
+            pending_target_id: friday_core::models::ItemId::from("x"),
+        });
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "confirm-dialog").contains(&MARK_GLASS_THICK));
+}
+
+#[test]
+fn cards_pills_and_toolbars_are_regular_glass() {
+    use friday_ui_glass::{MARK_GLASS_CLEAR, MARK_GLASS_REGULAR};
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.set_query("1980*1.1");
+        s.refresh_results();
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "calc-card").contains(&MARK_GLASS_REGULAR));
+    assert!(glass_marks_inside(&ui, "quick-ai").contains(&MARK_GLASS_REGULAR));
+
+    ui.with(|s| {
+        s.set_query("#1F4E79");
+        s.refresh_results();
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "color-card").contains(&MARK_GLASS_REGULAR));
+
+    ui.with(|s| {
+        s.hud = Some(friday_core::models::HudNotice {
+            message: "コピーしました".into(),
+            is_error: false,
+        })
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "hud-toast").contains(&MARK_GLASS_REGULAR));
+
+    ui.with(|s| {
+        s.hud = None;
+        s.open_window(FridayWindowKind::Notes);
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "notes-toolbar").contains(&MARK_GLASS_REGULAR));
+
+    ui.with(|s| s.open_window(FridayWindowKind::TileLauncher));
+    ui.settle();
+    let active = ui.state().active_tile_tab;
+    assert!(glass_marks_inside(&ui, &format!("tile-tab-{active}")).contains(&MARK_GLASS_REGULAR));
+    let size = glass_marks_inside(&ui, "tile-size");
+    assert!(size.contains(&MARK_GLASS_REGULAR));
+    assert!(
+        size.contains(&MARK_GLASS_CLEAR),
+        "active size segment lens: {size:?}"
+    );
 }
 
 #[test]
@@ -878,4 +976,263 @@ fn conditional_window_surfaces_render() {
     assert!(!ui.state().tile_search_open);
     ui.with(|s| s.tile_hovered_slot = Some(0));
     assert!(ui.has("tiles-lockup"));
+}
+
+fn palette_root_h(ui: &Ui) -> f32 {
+    ui.rect("palette-root")[3]
+}
+
+/// One poll-driven animation frame at frame-clock `now`, as `friday-app`'s `on_poll` runs it.
+/// A poll's commit is unprompted, which Rune applies as an instant one (layout lands at once).
+fn anim_frame(ui: &mut Ui, now: f64) -> f32 {
+    ui.rt.update(|s, tx| {
+        s.step_animations(now, tx);
+        tx.instant();
+    });
+    ui.frame();
+    palette_root_h(ui)
+}
+
+#[test]
+fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
+    use crate::tokens::dim;
+    let mut ui = Ui::new();
+    ui.with(|s| s.backend.settings.window_mode = WindowMode::Compact);
+    ui.settle();
+    // Un-stepped views (headless scenes) render the target directly.
+    assert_eq!(palette_root_h(&ui), dim::PANEL_COMPACT_HEIGHT);
+
+    // First live frame seeds the spring from what is on screen; at rest it asks for nothing.
+    assert_eq!(anim_frame(&mut ui, 10.0), dim::PANEL_COMPACT_HEIGHT);
+    assert!(ui.state().expansion_spring.is_settled());
+
+    // Typing a character (an instant commit in Rune) expands through the spring.
+    ui.with(|s| {
+        s.query.replace_text("見".to_owned());
+        s.refresh_results();
+    });
+    assert!(!ui.state().is_compact());
+    // Idle time since the last motion is never integrated: the clock restarts on this frame.
+    assert_eq!(anim_frame(&mut ui, 12.0), dim::PANEL_COMPACT_HEIGHT);
+    let mid = anim_frame(&mut ui, 12.08);
+    assert!(
+        mid > dim::PANEL_COMPACT_HEIGHT + 1.0 && mid < dim::PANEL_HEIGHT - 1.0,
+        "intermediate height at 80 ms, got {mid}"
+    );
+    assert!(ui.has("palette-body-clip"), "body mounts while opening");
+    let mut now = 12.08;
+    while now < 12.8 {
+        now += 1.0 / 60.0;
+        anim_frame(&mut ui, now);
+    }
+    assert_eq!(palette_root_h(&ui), dim::PANEL_HEIGHT);
+    assert!(ui.state().expansion_spring.is_settled());
+    assert!(!ui.has("palette-body-veil"), "veil lifts once open");
+
+    // Clearing the query collapses back with a slight undershoot below 64, then settles.
+    ui.with(|s| {
+        s.query.replace_text(String::new());
+        s.refresh_results();
+    });
+    assert!(ui.state().is_compact());
+    let mut min_raw = f32::MAX;
+    let mut seen_mid = false;
+    now = 20.0;
+    anim_frame(&mut ui, now);
+    while now < 20.8 {
+        now += 1.0 / 60.0;
+        let h = anim_frame(&mut ui, now);
+        min_raw = min_raw.min(ui.state().expansion_spring.value);
+        seen_mid |= h > 100.0 && h < 400.0 && ui.has("palette-footer");
+    }
+    assert!(seen_mid, "body and footer stay mounted while collapsing");
+    assert!(
+        min_raw < dim::PANEL_COMPACT_HEIGHT - 1.0,
+        "undershoot, got {min_raw}"
+    );
+    assert_eq!(palette_root_h(&ui), dim::PANEL_COMPACT_HEIGHT);
+    assert!(!ui.has("palette-footer"));
+    assert!(ui.state().expansion_spring.is_settled());
+}
+
+#[test]
+fn reduced_motion_lands_the_palette_height_at_once() {
+    use crate::tokens::dim;
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.backend.settings.reduced_motion = true;
+        s.backend.settings.window_mode = WindowMode::Compact;
+    });
+    anim_frame(&mut ui, 1.0);
+    ui.with(|s| {
+        s.query.replace_text("a".to_owned());
+        s.refresh_results();
+    });
+    assert_eq!(anim_frame(&mut ui, 1.01), dim::PANEL_HEIGHT);
+    assert!(ui.state().expansion_spring.is_settled());
+}
+
+#[test]
+fn down_and_escape_drive_the_spring_both_ways() {
+    use crate::tokens::dim;
+    let mut ui = Ui::new();
+    ui.with(|s| s.backend.settings.window_mode = WindowMode::Compact);
+    anim_frame(&mut ui, 1.0);
+    ui.key(Key::Down);
+    assert!(!ui.state().is_compact());
+    anim_frame(&mut ui, 2.0);
+    let opening = anim_frame(&mut ui, 2.08);
+    assert!(opening > dim::PANEL_COMPACT_HEIGHT && opening < dim::PANEL_HEIGHT);
+    for i in 1..=60 {
+        anim_frame(&mut ui, 2.08 + f64::from(i) / 60.0);
+    }
+    assert_eq!(palette_root_h(&ui), dim::PANEL_HEIGHT);
+
+    ui.key(Key::Escape);
+    assert!(
+        ui.state().is_compact(),
+        "Esc collapses the manual expansion"
+    );
+    anim_frame(&mut ui, 4.0);
+    let closing = anim_frame(&mut ui, 4.08);
+    assert!(closing > dim::PANEL_COMPACT_HEIGHT && closing < dim::PANEL_HEIGHT);
+}
+
+#[test]
+fn surface_label_is_plain_acrylic_everywhere() {
+    use friday_core::settings::SurfaceMaterial;
+    // Built from parts so this file never matches itself.
+    let forbidden = concat!("アクリル", "＋", "ぼかし");
+    let sources: [(&str, &str); 23] = [
+        ("lib.rs", include_str!("lib.rs")),
+        ("glass.rs", include_str!("glass.rs")),
+        ("glyphs.rs", include_str!("glyphs.rs")),
+        ("keycap.rs", include_str!("keycap.rs")),
+        ("keys.rs", include_str!("keys.rs")),
+        ("motion.rs", include_str!("motion.rs")),
+        ("state.rs", include_str!("state.rs")),
+        ("tests.rs", include_str!("tests.rs")),
+        ("tokens.rs", include_str!("tokens.rs")),
+        ("widgets.rs", include_str!("widgets.rs")),
+        ("palette/mod.rs", include_str!("palette/mod.rs")),
+        ("palette/modes.rs", include_str!("palette/modes.rs")),
+        ("palette/overlays.rs", include_str!("palette/overlays.rs")),
+        ("palette/rows.rs", include_str!("palette/rows.rs")),
+        ("palette/split.rs", include_str!("palette/split.rs")),
+        (
+            "settings_view/catalog.rs",
+            include_str!("settings_view/catalog.rs"),
+        ),
+        (
+            "settings_view/controls.rs",
+            include_str!("settings_view/controls.rs"),
+        ),
+        ("settings_view/mod.rs", include_str!("settings_view/mod.rs")),
+        (
+            "settings_view/pages.rs",
+            include_str!("settings_view/pages.rs"),
+        ),
+        ("windows_view/mod.rs", include_str!("windows_view/mod.rs")),
+        (
+            "windows_view/notes.rs",
+            include_str!("windows_view/notes.rs"),
+        ),
+        (
+            "windows_view/switcher.rs",
+            include_str!("windows_view/switcher.rs"),
+        ),
+        (
+            "windows_view/tiles.rs",
+            include_str!("windows_view/tiles.rs"),
+        ),
+    ];
+    for (name, src) in sources {
+        assert!(!src.contains(forbidden), "{name} still says {forbidden}");
+    }
+    assert_eq!(SurfaceMaterial::Acrylic.label(), "アクリル");
+
+    // Left menu status and the HUD read the plain label too.
+    let mut ui = Ui::new();
+    ui.with(|s| s.toggle_left_menu());
+    ui.settle();
+    assert!(
+        ui.rt
+            .elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("アクリル") && !e.exiting),
+        "left menu shows the plain アクリル status"
+    );
+    ui.with(|s| {
+        s.left_menu_open = false;
+        s.toggle_surface_material();
+        s.toggle_surface_material();
+    });
+    assert_eq!(
+        ui.state().hud.as_ref().map(|h| h.message.as_str()),
+        Some("背景: アクリル")
+    );
+}
+
+#[test]
+fn switching_windows_never_replays_the_palette_spring() {
+    use crate::tokens::dim;
+    let mut ui = Ui::new();
+    ui.with(|s| s.backend.settings.window_mode = WindowMode::Compact);
+    anim_frame(&mut ui, 1.0);
+    ui.with(|s| s.open_window(FridayWindowKind::Settings));
+    for i in 0..5 {
+        let now = 2.0 + f64::from(i) / 60.0;
+        ui.rt.update(|s, tx| {
+            s.step_animations(now, tx);
+            tx.instant();
+        });
+        ui.frame();
+    }
+    assert!(ui.state().expansion_spring.is_settled());
+    // The key handler and the same-frame follow-up poll commit together, as in the live app.
+    ui.rt.update(|s, tx| {
+        s.open_window(FridayWindowKind::Palette);
+        s.step_animations(3.0, tx);
+    });
+    ui.frame();
+    assert!(ui.state().is_compact());
+    assert_eq!(palette_root_h(&ui), dim::PANEL_COMPACT_HEIGHT);
+    assert_eq!(anim_frame(&mut ui, 3.02), dim::PANEL_COMPACT_HEIGHT);
+    assert!(ui.state().expansion_spring.is_settled());
+}
+
+#[test]
+fn glass_popovers_enter_without_an_isolating_fade() {
+    let opacity = |ui: &Ui, key: &str| {
+        let e = ui
+            .rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("no element keyed {key}"));
+        (e.opacity, e.layer_opacity)
+    };
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.set_query("見積");
+        s.selected = 1;
+        s.refresh_results();
+    });
+    ui.settle();
+    // Ctrl+K is an input-caused (animated) commit: check the very first frame.
+    ui.ctrl('k');
+    assert!(ui.state().popover_open);
+    assert_eq!(opacity(&ui, "action-popover"), (1.0, 1.0));
+
+    ui.key(Key::Escape);
+    ui.settle();
+    ui.with(|s| {
+        s.push_mode(PaletteMode::FileSearch);
+        s.selected = 3;
+        s.refresh_preview();
+    });
+    ui.settle();
+    ui.ctrl('y');
+    assert!(ui.state().quick_look_open);
+    assert_eq!(opacity(&ui, "quick-look"), (1.0, 1.0));
 }

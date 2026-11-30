@@ -32,3 +32,17 @@
   2. パレット外枠（`750×475` / `750×64`、角丸 10 + continuous corners、64px ヘッダー、40px フッター、1px ライン）はそのまま維持し、内部に白/黒アルファランプ・`ScrollFade(16)`・ヘッダー右 `AI に聞く [Tab]`・同心角丸ポップオーバーを適用。
   3. 43 MB の埋込 CJK フォント（`FridaySansUI` 4 ウェイト）を撤去して Windows ネイティブ DirectWrite（`Segoe UI Variable` / `Yu Gothic UI`）を利用し、埋込は軽量アイコン/等幅/ブランドフォント（0.49 MB）のみに削減。`tooling` を opt-in feature 化し、リリースビルドに `lto = "thin"` / `strip = "symbols"` を適用。
   - **実測効果**: exe `100.25 MB → 21.76 MB (-78.3%)`、起動 4 秒 CPU `2.406s → 0.500s (4.8×)`、初フレーム `2,340ms → 68〜101ms (~25×)`、Working Set `138.42 MB → 109.40 MB (-29 MB)`、静止時 CPU `0.0%`。
+
+## DEC-0006: GATE 1 v3 — Windows 11 ネイティブ「アクリル」外窓 + `rust-glass` 準拠 UI 内半透明 Glass + 連続ばね展開
+- **日付**: 2026-12-01
+- **背景**: GATE 1 v2 確認にてユーザーから以下 5 点の追加指示を受領：
+  1. 背景材質ラベルを「アクリル＋ぼかし」ではなくシンプルに **「アクリル」** に統一。
+  2. パレット外枠 UI は維持しつつ、UI 内部（ポップオーバー・カード・ピル・Quick Look・確認ダイアログ・HUD・Notes ツールバー・Tiles タブ/サイズバー）に **`MasterKPG/rust-glass` と同等以上の半透明 GPU Glass** を採用。
+  3. コンパクト（64px）から文字入力・`↓` で拡張（475px）へ移る際のばねアニメーションが効いていなかった不具合を確実に動作させる。
+  4. UI 仕上げは Claude Opus（`claude-opus-5-5`, Effort: `high`）へ委任。
+  5. 検索インデックス等の実機能統合後（Phase 3〜4）に旧 Friday と実数値ベンチマーク比較を行い、徹底的な高速化・最適化を行う。
+- **決定**:
+  1. **新規軽量クレート `crates/friday-ui-glass/`** を構築（DXGI キャプチャなし・第 2 GPU デバイスなし・CPU リードバックなし）。Rune の `Renderer::draw_with_backdrop`（`El::effect(MARK_GLASS_*).effect_backdrop(true)`）＋ 6 段テントフィルタ・ミップピラミッド上で `MasterKPG/rust-glass` の光学モデル（`REGULAR` / `THICK` / `CLEAR`）を **知覚 sRGB 空間 1:1** で実装。
+  2. `sd_squircle` の内部法線を 45° 対角線上で C1 滑らか補間し、コーナーの斜め折れ筋を完全除去。さらに `blend: None` による自前合成で Windows 11 アクリル上の透過アルファを保持しつつ未ぼかし背景の二重映りをゼロ化。隔離レイヤー内の入れ子 Glass（Quick Look 内 `閉じる Esc` 等）でもフルウィンドウ座標 UV 参照によりピクセル正確な背景合成を実現。
+  3. Rune の `text_input` がキー入力時に `Tx::instant()` を設定して宣言的ばねを抑止する挙動に対し、`crates/friday-ui/src/motion.rs` に dt 非依存の解析解 `DampedSpring`（period `0.4s`, `ζ = 0.8`）を実装し、`AppSpec::poll` (`step_animations`) 駆動で文字入力・Backspace・`↓`・`Esc` の全経路で滑らかな 64↔475px ばね動作と停止後ゼロ負荷を両立。
+  4. **実測サイズ維持**: リリース exe は **`21.81 MB`**（v2 比わずか +0.05 MB、初期比 -78.2%）。`UiGlassCompositor` のエンコード負荷は `+0.18 ms/frame`（デバッグ実測）。

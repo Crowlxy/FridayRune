@@ -15,6 +15,7 @@ use friday_core::settings::{DarkPalette, LightPalette, SurfaceMaterial, ThemeMod
 use friday_ui::state::SettingsCategory;
 use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, root_view};
+use friday_ui_glass::UiGlassCompositor;
 use rune::{App, AppSpec, FontSmoothing, KeyEvent, Mods, Tx, WindowHandle, WindowOptions};
 
 // Lightweight custom fonts only (~0.49 MB total); CJK UI text uses Windows DirectWrite system fonts.
@@ -53,12 +54,13 @@ fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.handle_key(ev, tx)
 }
 
-fn on_poll(s: &mut FridayUiState, _now: f64, _tx: &mut Tx) -> bool {
+fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
+    let animated = s.step_animations(now, tx);
     let Some(bridge) = WINDOW_BRIDGE.get() else {
-        return false;
+        return animated;
     };
     if bridge.headless {
-        return false;
+        return animated;
     }
     // Resize native window automatically when switching between Palette / Settings / Notes / Tiles / Switcher.
     if let Ok(mut last_kind) = bridge.last_window_kind.lock()
@@ -71,7 +73,7 @@ fn on_poll(s: &mut FridayUiState, _now: f64, _tx: &mut Tx) -> bool {
             handle.resize(desired_window_size(s.active_window));
         }
     }
-    false
+    animated
 }
 
 fn on_visibility(s: &mut FridayUiState, visible: bool, _tx: &mut Tx) {
@@ -240,6 +242,7 @@ fn main() {
     let app = App::new(spec)
         .window_options(options)
         .font_smoothing(FontSmoothing::DirectWrite)
+        .compositor(UiGlassCompositor::new())
         .on_window(move |handle| {
             if let Some(bridge) = WINDOW_BRIDGE.get()
                 && let Ok(mut win) = bridge.window.lock()

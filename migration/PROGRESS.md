@@ -36,4 +36,18 @@
   - パレット外枠 UI は維持したまま、白/黒アルファランプ、`ScrollFade(16)`、`AI に聞く [Tab]`、同心角丸 `backdrop_blur(18)` ポップオーバー、設定「背景マテリアル」調整を実装。
   - 43 MB 埋込 CJK フォントを DirectWrite システムフォントへ切替え、`tooling` feature 分離＋thin LTO＋strip により、リリース exe `21.76 MB`（-78%）、起動 CPU `0.500s`（約 5 倍高速化）、Working Set `109.40 MB`（-29 MB）、静止時 CPU `0.0%` を達成。
   - 全検証通過：`cargo fmt --all -- --check` 0、`cargo clippy --workspace --tests -- -D warnings` 0、`cargo test --workspace` **31/31 合格**（`friday-core` 9 / `friday-ui` 22）、14 シーン PNG 目視確認合格、Windows 11 実機起動＆計測完了。
-- **現在の状態**: **GATE 1 v2 承認待ち（Phase 3 以降には未着手）**。
+- **現在の状態**: GATE 1 v2 フィードバック受領 → GATE 1 v3 へ反映。
+
+## 2026-12-01 — Phase 2 改訂版 v3（GATE 1 v3：UI 内 `rust-glass` 品質 Glass + コンパクト実ばね + 「アクリル」表記統一）
+- **担当**: Claude Opus (`claude-opus-5-5`, Effort: `high`, `P2-UI-OPUS-01`)、Gemini 4 Neon（Lead・`friday-ui-glass` 光学シェーダー設計＆sRGB/法線/入れ子UV/透過合成仕上げ・検証）
+- **成果**:
+  - **UI 内半透明 GPU Glass (`friday-ui-glass`)**: `MasterKPG/rust-glass` 準拠の 3 プリセット（`REGULAR` / `THICK` / `CLEAR`）を Rune `EffectSite::backdrop` 上に実装。知覚 sRGB 光学演算・C1 連続内部法線（45° シーム 0）・極細 1px 指向性スペキュラリム・色付きドロップシャドウ・Windows 11 アクリル上の透過アルファ保持・隔離レイヤー内入れ子 Glass の UV 整合を完了し、`.refs/rust-glass/preview/*.jpg` と目視比較して同等以上の品質を確認。
+  - **Opus による UI 全面適用 (`P2-UI-OPUS-01`)**:
+    - `THICK`: Ctrl+K 操作メニュー、左下メニュー、種別フィルタ、引数候補、Quick Look、確認ダイアログ、Notes スイッチャー。
+    - `REGULAR`: 計算・単位カード、色カード、`AI に聞く [Tab]` チップ、HUD トースト、Notes 浮動ピルバー＆書式バー、分割プレビューステージ、Tiles アクティブタブ＆サイズバー。
+    - `CLEAR`: Quick Look `閉じる Esc` ピル、Tiles アクティブサイズボタン。
+    - 設定ウィンドウは引き続き不透明・ガラス不使用を維持。
+  - **コンパクト ↔ 拡張 ばね修正 (`motion.rs`)**: `text_input` の `Tx::instant()` に抑止されない解析解 `DampedSpring`（period `0.4s`, `ζ = 0.8`）＋ `body_reveal` スライド＋ベールを実装し、文字入力・Backspace・`↓`・`Esc` の全遷移と Reduce Motion 即時着地をユニットテストで保証。
+  - **表記統一**: 「アクリル＋ぼかし」を全コード・設定 UI・テストから撤去し、すべて **「アクリル」** に統一（該当残存 0 件）。
+  - **全検証通過**: `cargo fmt --all -- --check` 0、`cargo clippy --workspace --tests -- -D warnings` 0、`cargo test --workspace` **43/43 合格**（`friday-core` 9 / `friday-ui-glass` 2 / `friday-ui` 32）、軽量リリース exe **`21.81 MB`**、全 15 シーン Headless PNG 目視確認合格、Windows 11 実機スモーク確認済み。
+- **現在の状態**: **GATE 1 v3 承認待ち（Phase 3 以降には未着手）**。

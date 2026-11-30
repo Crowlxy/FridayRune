@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/friday-core",
+    "crates/friday-ui-glass",
     "crates/friday-ui",
     "crates/friday-app",
 ]
@@ -15,6 +16,7 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 friday-core = { path = "crates/friday-core" }
+friday-ui-glass = { path = "crates/friday-ui-glass" }
 friday-ui = { path = "crates/friday-ui" }
 
 # Rune native UI framework — pinned to verified commit (DEC-0003)
@@ -26,8 +28,10 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd
 rune-motion = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1" }
 
 # Shared external crates
+bytemuck = { version = "1.25", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+wgpu = { version = "~30.0.1", default-features = false }
 
 # Required Rune workspace patches (Cargo does not inherit [patch.crates-io] from git dependencies)
 [patch.crates-io]

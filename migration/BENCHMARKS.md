@@ -31,3 +31,23 @@
 | 初フレーム描画（Headless） | 2,340 ms | **68〜101 ms** | **約 25 倍高速化** |
 
 > 注：表示中の Working Set 約 109 MB の大半（約 85〜95 MB）は DX12 ユーザーモードドライバ（NVIDIA `nvwgf2umx.dll`）＋ DirectComposition スワップチェーンの常駐領域です。Phase 3 のトレイ常駐・非表示化実装時に `K32EmptyWorkingSet`（および Rune の非表示時 GPU キャッシュ解放）を組み合わせることで、現行 Friday のアイドル時 Working Set（18.5 MB）と同等水準まで削減可能です。
+
+### Phase 2 改訂版 v3（GATE 1 v3 — Windows 11 ネイティブ「アクリル」外窓 + UI 内 `rust-glass` GPU Glass + 実ばね、`target\release\friday.exe` 実測、2026-12-01）
+| 指標 | GATE 1 v2 | GATE 1 v3（UI 内 Glass 追加後） | 備考 |
+|---|---|---|---|
+| リリース実行ファイルサイズ | 21.76 MB | **21.81 MB** | `+0.05 MB` のみ（初期 100.25 MB 比 **-78.2%**） |
+| 起動 1.8 秒時点 Working Set | 109.40 MB (4s) | **115.66 MB**（定常 124.2 MB） | `friday-ui-glass` ミップピラミッド 1 枚分（~6 MB） |
+| Headless 120 フレーム CPU (debug) | — | **p50 4.90 ms / p95 5.49 ms**（16.67ms 超過 0/119） | `animating frames 0`, `at-rest frames 119` |
+| UI 内 Glass エンコード加算負荷 | — | **`+0.18 ms/frame`**（debug `RUNE_FRAME_LOG` 実測） | `encode 0.28ms → 0.46ms`（Release ではサブ 0.1ms） |
+| 自動テスト件数 | 31 件 | **43 件全合格** | `friday-core` 9 / `friday-ui-glass` 2 / `friday-ui` 32 |
+
+> **実機プロファイリング所見（Phase 3 最適化対象）**：`RUNE_FRAME_LOG` 計測にて、起動直後（0〜2 秒）は完全にアイドル（`animating: false`, 0 フレーム）だが、起動 2.08 秒後に Rune Windows 側の `video_layers.opaque_due`（`any_host.rs:437`）が 1 回発火した後、可視・透明ウィンドウ状態で `animating: true` になり続ける現象（`UiGlassCompositor`・`quick-ai-glass` の有無によらず発生）を確認した。Phase 3 のトレイ常駐・非表示化および Win32 ウィンドウライフサイクル統合時に、非表示時の完全休止＋`K32EmptyWorkingSet` とあわせて根本解消する。
+
+### Phase 3〜4 統合後に実施する旧 Friday vs 新 Friday 実数値ベンチマーク計画
+GATE 1 承認後、実検索インデックス（`friday_search` rlib）・SQLite クリップボード・Win32 シェルを統合した段階で、現行 C# Friday と新 Rust+Rune Friday を同一マシン・同一データセット（85 万〜375 万件ファイルインデックス）で以下の実測比較を実施し、徹底的に最適化する：
+1. **起動・初回表示レイテンシ**（`WM_HOTKEY` → 可視 HWND / 初フレーム描画）
+2. **2 回目以降トグル表示レイテンシ**（中央値 / P95 — 現行 `6.74ms / 9.67ms` を大幅更新目標）
+3. **検索レイテンシ**（1 文字入力〜結果描画完了：日本語・英語・ワイルドカード・プレフィックス、P50 / P95 / P99）
+4. **インデックス読込・更新スループット**（FSN2 ロード、USN / SMB 差分更新）
+5. **メモリフットプリント**（待機中・表示中・大量結果スクロール時の Working Set / Private Memory）
+6. **アイドル時 CPU / GPU 使用率**（完全 0.0% 維持）

@@ -8,9 +8,7 @@ pub mod rows;
 pub mod split;
 
 use friday_core::models::{PaletteMode, SearchStatus};
-use rune::{
-    Color, Cx, El, KeyEvent, Spring, TextStyle, Tx, col, el, row, spacer, text, text_input,
-};
+use rune::{Color, Cx, El, KeyEvent, TextStyle, Tx, col, el, row, spacer, text, text_input};
 
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
@@ -23,45 +21,45 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
     cx.zoom(s.interface_scale());
     let compact = s.is_compact();
 
+    // Damped expansion spring (Friday PaletteExpansion: period 0.4 s, ζ 0.8) stepped from the
+    // app's poll (`FridayUiState::step_animations`), so typed (instant) commits still animate.
+    let raw_h = s.current_palette_height();
+    let height = raw_h.clamp(58.0, dim::PANEL_HEIGHT);
+    s.last_drawn_height.set(Some(height));
+    // Body and footer stay mounted (clipped by the root) while the spring moves through them,
+    // so collapsing plays out instead of vanishing on the first frame.
+    let show_body = height > dim::PANEL_COMPACT_HEIGHT + 4.0;
+    let span = dim::PANEL_HEIGHT - dim::PANEL_COMPACT_HEIGHT;
+    let progress = ((raw_h - dim::PANEL_COMPACT_HEIGHT) / span).max(0.0);
+
     let mut shell = col()
         .key("palette-shell")
         .w_full()
         .h_full()
-        .radius(dim::RADIUS_WINDOW)
-        .clip_rounded(dim::RADIUS_WINDOW)
-        .continuous_corners()
-        .border(1.0, t.panel_border)
         .child(header_bar(s, t));
-    if !compact {
+    if show_body {
         shell = shell
             .child(hairline(t))
-            .child(body_area(s, t))
+            .child(body_reveal(s, t, progress))
             .child(hairline(t))
             .child(footer_bar(s, t));
     }
 
-    // Damped expansion spring: Friday's PaletteExpansion (period 0.4 s, damping 0.8).
-    let expand = Spring::from_response(0.4, 0.8);
     // Windows 11 Acrylic (or opaque matte) surface on the animated root, so the material follows
-    // the 64 ↔ 475 expansion; the 1px border stays on the shell with matching continuous corners.
+    // the 64 ↔ 475 spring; the 1px border and continuous corners ride on the same rect.
     let mut root = crate::widgets::window_surface(
         el().key("palette-root")
             .role("dialog")
             .label("Friday パレット")
             .w_full()
+            .h(height)
             .radius(dim::RADIUS_WINDOW)
-            .clip_rounded(dim::RADIUS_WINDOW),
+            .clip_rounded(dim::RADIUS_WINDOW)
+            .border(1.0, t.panel_border),
         s,
         t,
     )
-    .animate_layout()
-    .motion(expand)
     .child(shell);
-    root = if compact {
-        root.h(dim::PANEL_COMPACT_HEIGHT)
-    } else {
-        root.h_full()
-    };
 
     if !compact {
         if s.quick_look_open {
@@ -86,10 +84,47 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
         root = root.child(overlays::confirm_dialog_overlay(dlg, t));
     }
     if let Some(hud) = &s.hud {
-        root = root.child(overlays::hud_toast(hud, compact, t));
+        root = root.child(overlays::hud_toast(hud, !show_body, t));
     }
     // The window root is stretched to the surface, so the animated 64 ↔ 475 height lives one level down.
     col().key("palette-frame").w_full().h_full().child(root)
+}
+
+/// Body during the expansion spring: laid out at its full expanded height and clipped by a
+/// wrapper that grows with the root, so rows never reflow mid-flight. The content travels a few
+/// points with the spring (including its slight overshoot) and a veil in the surface colour
+/// lifts as it opens — a fade without an isolated layer, so glass cards inside keep sampling the
+/// real palette behind them.
+fn body_reveal(s: &FridayUiState, t: &FridayTheme, progress: f32) -> El {
+    const TRAVEL: f32 = 18.0;
+    let body_h = dim::PANEL_HEIGHT - dim::HEADER_HEIGHT - dim::FOOTER_HEIGHT - 2.0;
+    let travel = -(1.0 - progress) * TRAVEL;
+    let mut inner = col()
+        .key("palette-body-travel")
+        .w_full()
+        .h(body_h)
+        .min_h(body_h)
+        .child(body_area(s, t));
+    if travel.abs() > 0.05 {
+        inner = inner.offset(0.0, travel);
+    }
+    let mut wrap = col()
+        .key("palette-body-clip")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .child(inner);
+    let veil = (1.0 - progress.min(1.0)).clamp(0.0, 1.0);
+    if veil > 0.004 {
+        let ease = veil * veil * (3.0 - 2.0 * veil);
+        wrap = wrap.child(
+            el().key("palette-body-veil")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(crate::widgets::surface_color(s, t).alpha(ease)),
+        );
+    }
+    wrap
 }
 
 /// Approximate rendered width of `s` at the 20px search font (CJK ≈ 1em, ASCII ≈ 0.55em).
@@ -205,7 +240,14 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                     .hover(t.row_hover)
                     .no_window_drag()
                     .on_press(|s: &mut FridayUiState| s.ask_ai_from_launcher())
-                    .child(glyph(glyphs::AI, 16.0, t.text_tertiary))
+                    .child(crate::glass::glass_layer(
+                        "quick-ai-glass",
+                        crate::glass::Glass::Regular,
+                        dim::RADIUS_ROW,
+                        t,
+                        0.0,
+                    ))
+                    .child(glyph(glyphs::AI, 16.0, t.text_secondary))
                     .child(
                         text("AI に聞く")
                             .font(typo::row_subtitle())

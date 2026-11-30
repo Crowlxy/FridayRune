@@ -3,9 +3,11 @@
 
 #![forbid(unsafe_code)]
 
+pub mod glass;
 pub mod glyphs;
 pub mod keycap;
 pub mod keys;
+pub mod motion;
 pub mod palette;
 pub mod settings_view;
 pub mod state;

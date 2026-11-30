@@ -7,6 +7,7 @@ use friday_core::models::{
 use rune::tok::motion;
 use rune::{Color, El, ScrollFade, ScrollSpec, Span, TextStyle, col, el, rich, row, spacer, text};
 
+use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap, keycap_row};
 use crate::state::{FridayUiState, SettingsCategory};
@@ -431,6 +432,17 @@ pub fn image_thumb(size: f32) -> El {
         .child(chart)
 }
 
+/// REGULAR glass behind a calculator / color card; the selected card lifts with a brighter face.
+fn card_glass(key: &str, selected: bool, t: &FridayTheme) -> El {
+    glass_layer(
+        key,
+        Glass::Regular,
+        dim::RADIUS_CARD,
+        t,
+        if selected { 0.03 } else { 0.0 },
+    )
+}
+
 /// Calculator / unit conversion card (式 → 答え, DESIGN §6 / ADR-0069 / ADR-0118).
 pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
     let side = |value: &str, b: &str, emphasize: bool| {
@@ -462,13 +474,13 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
         .label(format!("{} = {}", card.expression, card.answer))
         .checked(selected)
         .w_full()
-        .mb(2.0)
+        .mt(2.0)
+        .mb(6.0)
         .radius(dim::RADIUS_CARD)
-        .fill(if selected { t.selection } else { t.card_fill })
-        .border(1.0, t.card_stroke)
         .hover(t.row_hover)
         .on_press(|s: &mut FridayUiState| s.select(0))
         .on_double_press(|s: &mut FridayUiState| s.activate_selected())
+        .child(card_glass("calc-card-glass", selected, t))
         .child(
             row()
                 .w_full()
@@ -518,18 +530,18 @@ pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
         .label(format!("色 {}", card.hex))
         .checked(selected)
         .w_full()
-        .mb(2.0)
+        .mt(2.0)
+        .mb(6.0)
         .padding(12.0)
         .gap(14.0)
         .radius(dim::RADIUS_CARD)
-        .fill(if selected { t.selection } else { t.card_fill })
-        .border(1.0, t.card_stroke)
         .hover(t.row_hover)
         .on_press(move |s: &mut FridayUiState| {
             let i = idx_self(s);
             s.select(i);
         })
         .on_double_press(|s: &mut FridayUiState| s.activate_selected())
+        .child(card_glass("color-card-glass", selected, t))
         .child(color_swatch(card.rgba, 64.0, 84.0, dim::RADIUS_THUMB, t))
         .child(
             col()

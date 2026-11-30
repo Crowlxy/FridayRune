@@ -3,6 +3,7 @@
 //!
 //! Keyboard routing lives in `crate::keys`; this file owns data and the operations views call.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use friday_core::calculator::{CalcCard, ColorCard, try_evaluate_calc, try_parse_color};
@@ -18,6 +19,9 @@ use friday_core::services::{
 };
 use friday_core::settings::{SurfaceMaterial, ThemeMode};
 use rune::{KeyEvent, TextEdit, Tx};
+
+use crate::motion::DampedSpring;
+use crate::tokens::dim;
 
 /// Settings tab enum matching `SettingsCatalog.cs` (all 21 categories across 4 sections).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -159,6 +163,18 @@ pub struct FridayUiState {
     // Native window state reported by `friday-app`
     pub window_visible: bool,
     pub ctrl_held: bool,
+
+    // Compact (64px) ↔ Expanded (475px) palette spring, stepped by `step_animations`.
+    pub expansion_spring: DampedSpring,
+    /// Frame clock of the previous animated step (`None` while nothing is moving).
+    pub last_frame_time: Option<f64>,
+    /// `false` until the first `step_animations`: un-stepped (headless `--scene`, unit-test)
+    /// views render the target height directly.
+    pub has_animated_frame: bool,
+    /// Palette height the view drew last, so the first live step springs from what is on screen.
+    pub last_drawn_height: Cell<Option<f32>>,
+    /// Window the spring last stepped for: a window switch lands the height at once.
+    pub spring_window: FridayWindowKind,
 }
 
 impl Default for FridayUiState {
@@ -252,6 +268,11 @@ impl FridayUiState {
             preview: empty_preview(),
             window_visible: true,
             ctrl_held: false,
+            expansion_spring: DampedSpring::palette_expansion(dim::PANEL_HEIGHT),
+            last_frame_time: None,
+            has_animated_frame: false,
+            last_drawn_height: Cell::new(None),
+            spring_window: FridayWindowKind::Palette,
         };
         s.refresh_results();
         s
@@ -272,6 +293,89 @@ impl FridayUiState {
                 self.query.is_composing(),
                 self.manually_expanded,
             )
+    }
+
+    /// Height the palette is heading to: 64 when collapsed to the Compact bar, 475 otherwise.
+    pub fn target_palette_height(&self) -> f32 {
+        if self.is_compact() {
+            dim::PANEL_COMPACT_HEIGHT
+        } else {
+            dim::PANEL_HEIGHT
+        }
+    }
+
+    /// Spring position of the palette height (may overshoot slightly past either end).
+    /// Before the first animated frame it is simply the target, so static scenes render settled.
+    pub fn current_palette_height(&self) -> f32 {
+        if self.has_animated_frame {
+            self.expansion_spring.value
+        } else {
+            self.target_palette_height()
+        }
+    }
+
+    /// Advances the expansion spring to frame time `now` (seconds). Returns `true` while it moves.
+    ///
+    /// The first call seeds the spring from what the view last drew (or the target). A change of
+    /// target after a quiet period restarts the frame clock so idle time is never integrated.
+    /// Reduce Motion lands the height at once.
+    pub fn step_expansion(&mut self, now: f64) -> bool {
+        let target = self.target_palette_height();
+        if !self.has_animated_frame {
+            self.has_animated_frame = true;
+            let start = self.last_drawn_height.get().unwrap_or(target);
+            self.expansion_spring.snap_to(start);
+        }
+        // Only the palette animates its height; leaving it or coming back (Settings, Notes, Tiles,
+        // Switcher) lands at once while the native window resizes.
+        let switched = self.spring_window != self.active_window;
+        self.spring_window = self.active_window;
+        if self.backend.settings.reduced_motion
+            || switched
+            || self.active_window != FridayWindowKind::Palette
+        {
+            let moved = self.expansion_spring.value != target;
+            self.expansion_spring.snap_to(target);
+            self.last_frame_time = None;
+            return moved;
+        }
+        if self.expansion_spring.target != target {
+            if self.expansion_spring.is_settled() {
+                // Starting from rest: count time from this frame, not from the last motion.
+                self.last_frame_time = Some(now);
+            }
+            self.expansion_spring.set_target(target);
+        }
+        if self.expansion_spring.is_settled() {
+            self.last_frame_time = None;
+            return false;
+        }
+        let dt = self
+            .last_frame_time
+            .map_or(0.0, |last| (now - last).clamp(0.0, 0.05)) as f32;
+        self.last_frame_time = Some(now);
+        let moving = self.expansion_spring.step(dt);
+        if !moving {
+            self.last_frame_time = None;
+        }
+        // A step that landed this frame still changed the drawn height.
+        true
+    }
+
+    /// Per-frame animation hook called from the app's `poll`. Keeps asking for the next frame
+    /// while the palette spring moves, then stops (no idle wakes).
+    pub fn step_animations(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let at_rest = self.has_animated_frame
+            && self.expansion_spring.is_settled()
+            && self.expansion_spring.target == self.target_palette_height();
+        if at_rest {
+            return false;
+        }
+        let changed = self.step_expansion(now);
+        if !self.expansion_spring.is_settled() {
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        changed
     }
 
     /// Interface size multiplier (`InterfaceSize::scale`) applied to the palette only (DESIGN §6).
@@ -1069,6 +1173,12 @@ impl FridayUiState {
     /// Delegates to the keyboard router (kept here so `friday-app` keeps calling the same method).
     pub fn handle_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         crate::keys::handle_key(self, ev, tx)
+    }
+}
+
+impl friday_ui_glass::GlassStateProvider for FridayUiState {
+    fn ui_glass_dark(&self, system_dark: bool) -> bool {
+        self.backend.settings.is_dark(system_dark)
     }
 }
 

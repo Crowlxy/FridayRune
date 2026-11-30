@@ -141,7 +141,7 @@ impl SurfaceMaterial {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Acrylic => "アクリル＋ぼかし",
+            Self::Acrylic => "アクリル",
             Self::Opaque => "不透明",
         }
     }

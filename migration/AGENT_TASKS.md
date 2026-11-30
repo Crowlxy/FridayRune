@@ -13,4 +13,7 @@
 | `P2-UI-02` | Phase 2 改訂 | Claude Code | `claude-sonnet-5-5` | `high` | Tinycast 風フル刷新（ユーザー指示「パレット外枠 UI は今のまま」により即キャンセル） | **キャンセル** |
 | `P2-UI-03` | Phase 2 改訂 | Claude Code | `claude-sonnet-5-5` | `high` | パレット外枠維持＋Windows 11 ネイティブ Acrylic / 不透明切替＋Tinycast 参考の内部 UI 洗練（`ScrollFade` / `Quick AI` / 同心ポップオーバー / アルファランプ）＋テスト 22 件 | **完了** |
 | `P2-SLIM-01` | Phase 2 改訂 | Gemini 4 Neon | `gemini-4-neon` | `high` | 43MB 埋込 CJK フォント撤去（DirectWrite 化）、`friday-glass` 撤去、`windows-system-material` 有効化、thin LTO/strip、RAM・exe 再計測、全 14 シーン目視確認 | **完了** |
-| `GATE-1-v2` | GATE 1 | ユーザー確認 | — | — | Windows 11 Acrylic・軽量化・内部 UI 洗練の実機確認＆Phase 3 進行承認待ち | **承認待ち** |
+| `GATE-1-v2` | GATE 1 | ユーザー確認 | — | — | Windows 11 Acrylic・軽量化・内部 UI 洗練の実機確認 → 追加要望 5 点受領 | **改訂反映済** |
+| `P2-GLASS-02` | Phase 2 v3 | Gemini 4 Neon | `gemini-4-neon` | `high` | 軽量 UI 内 GPU Glass (`friday-ui-glass`) 新規作成（知覚 sRGB・C1 滑らか法線・透過アルファ保持・隔離レイヤー UV 修正）＋ラベル「アクリル」統一＋`draws_own=false` 最適化 | **完了** |
+| `P2-UI-OPUS-01` | Phase 2 v3 | Claude Opus | `claude-opus-5-5` | `high` | UI 全要素への `rust-glass` 準拠 Glass 適用（THICK/REGULAR/CLEAR）＋解析解 `DampedSpring` によるコンパクト 64↔475px 実ばね実装＋テスト 32 件＋11 シーン検証 | **完了** |
+| `GATE-1-v3` | GATE 1 | ユーザー確認 | — | — | 「アクリル」外窓＋UI 内 `rust-glass` 品質 Glass＋コンパクトばねの実機確認＆Phase 3 進行承認待ち | **承認待ち** |

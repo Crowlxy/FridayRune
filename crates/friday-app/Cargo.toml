@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 friday-core = { workspace = true }
+friday-ui-glass = { workspace = true }
 friday-ui = { workspace = true }
 rune = { workspace = true }
 

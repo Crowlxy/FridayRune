@@ -371,7 +371,7 @@ fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
     let st = &s.backend.settings;
     let surface = match st.surface_material {
         SurfaceMaterial::Acrylic => format!(
-            "背景: Windows 11 ネイティブ アクリル＋ぼかし (HostBackdropBrush) ・ 濃さ {:.0}% ・ 輝度 {:.0}%",
+            "背景: Windows 11 ネイティブ アクリル (HostBackdropBrush) ・ 濃さ {:.0}% ・ 輝度 {:.0}%",
             st.acrylic_opacity, st.acrylic_luminosity
         ),
         SurfaceMaterial::Opaque => "背景: 不透明（ぼかしなし）".to_owned(),

@@ -10,6 +10,7 @@ use rune::{
 };
 
 use super::rows::{self, ListRow, empty_row, list_row, render_icon, section_header};
+use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{FridayUiState, clipboard_icon};
@@ -401,14 +402,26 @@ fn template_variables(template: &str) -> Vec<String> {
     out
 }
 
-fn stage_card(t: &FridayTheme) -> El {
-    el().key("preview-stage")
+/// Stage frame behind image / chart previews: REGULAR glass in the split preview pane. Inside
+/// Quick Look (`large`) the THICK sheet already is the glass, so the stage stays flat there.
+fn stage_card(t: &FridayTheme, large: bool) -> El {
+    let stage = el()
+        .key("preview-stage")
         .w_full()
         .aspect_ratio(16.0 / 9.0)
         .radius(dim::RADIUS_CARD)
-        .fill(t.card_fill)
-        .border(1.0, t.card_stroke)
-        .center()
+        .center();
+    if large {
+        stage
+    } else {
+        stage.child(glass_layer(
+            "preview-stage-glass",
+            Glass::Regular,
+            dim::RADIUS_CARD,
+            t,
+            0.0,
+        ))
+    }
 }
 
 fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, large: bool) -> El {
@@ -443,15 +456,24 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                 .min_h(if large { 240.0 } else { 150.0 })
                 .padding(12.0)
                 .radius(dim::RADIUS_CARD)
-                .fill(t.card_fill)
-                .border(1.0, t.card_stroke)
+                .child(if large {
+                    el()
+                } else {
+                    glass_layer(
+                        "preview-text-glass",
+                        Glass::Regular,
+                        dim::RADIUS_CARD,
+                        t,
+                        0.0,
+                    )
+                })
                 .child(body)
         }
         PreviewContent::ImageMock {
             caption,
             accent_bars,
             ..
-        } => stage_card(t)
+        } => stage_card(t, large)
             .padding(12.0)
             .child(chart_image(caption, accent_bars, large)),
         PreviewContent::Color {
@@ -551,7 +573,7 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             }
             list
         }
-        PreviewContent::MissingFile { message } => stage_card(t).child(
+        PreviewContent::MissingFile { message } => stage_card(t, large).child(
             col()
                 .gap(8.0)
                 .center()
@@ -562,7 +584,7 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                         .color(t.text_tertiary),
                 ),
         ),
-        PreviewContent::Loading => stage_card(t).fill(t.skeleton_stage),
+        PreviewContent::Loading => stage_card(t, true).fill(t.skeleton_stage),
         PreviewContent::None => {
             let label = if s.mode == PaletteMode::Clipboard
                 && s.clipboard_filter != ClipboardTypeFilter::All
@@ -571,7 +593,7 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             } else {
                 "プレビューはありません"
             };
-            stage_card(t).child(
+            stage_card(t, large).child(
                 text(label)
                     .font(typo::row_subtitle())
                     .color(t.text_tertiary),
