@@ -1,0 +1,12 @@
+# Target & build outputs
+/target/
+**/target/
+
+# Reference OSS clones (not tracked in Friday Rune repo)
+/.refs/
+
+# Verification scratch / temporary captures (keep committed docs/screenshots)
+/tmp/
+
+# Existing placeholder file in workspace root (never touch)
+新規 テキスト ドキュメント.txt

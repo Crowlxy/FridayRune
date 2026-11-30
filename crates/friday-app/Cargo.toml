@@ -1,0 +1,19 @@
+[package]
+name = "friday-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "friday"
+path = "src/main.rs"
+
+[dependencies]
+friday-core = { workspace = true }
+friday-glass = { workspace = true }
+friday-ui = { workspace = true }
+rune = { workspace = true }
+
+[lints]
+workspace = true

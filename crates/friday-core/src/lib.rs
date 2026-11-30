@@ -1,0 +1,13 @@
+//! Friday Core — pure Rust domain models, state machines, calculator/color parser,
+//! typed backend service contracts, and deterministic Phase 2 mock backend.
+//!
+//! Strictly independent of Rune UI and Win32 APIs.
+
+#![forbid(unsafe_code)]
+
+pub mod calculator;
+pub mod mock;
+pub mod models;
+pub mod navigation;
+pub mod services;
+pub mod settings;
