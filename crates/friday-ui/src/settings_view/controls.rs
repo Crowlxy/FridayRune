@@ -1,23 +1,20 @@
 //! Settings cards, rows (`SettingsCard` / `SettingsRow` 14×11), feature heads (30×30 tile), and every
 //! control: toggles, combos, Shortcut Recorder, WindowModePicker, InterfaceSizePicker, theme /
-//! palette pickers, Liquid Glass steppers and the live BackdropStatus badge.
+//! palette pickers, and the 背景マテリアル controls (Acrylic / Opaque segments + Acrylic steppers).
 
 use friday_core::models::HudNotice;
 use friday_core::settings::{
-    DarkPalette, InterfaceSize, LightPalette, LiquidGlassQuality, ThemeMode, WindowMode,
+    DarkPalette, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
 };
-use friday_glass::BackdropStatus;
 use rune::{Color, El, Span, TextStyle, col, el, rich, row, spacer, text};
 
 use super::catalog::{self, Control, Custom, RowSpec};
 use super::sidebar_tile;
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
-use crate::state::{FridayUiState, GlassParam, SettingsCategory};
+use crate::state::{AcrylicParam, FridayUiState, SettingsCategory};
 use crate::tokens::{FridayTheme, dim, fixed, typo, window_mode_hues};
-use crate::widgets::{
-    badge, caption, combo, glyph, segment, text_button, tinted_badge, toggle_switch,
-};
+use crate::widgets::{badge, caption, combo, glyph, segment, text_button, toggle_switch};
 
 /// Renders every catalog row of `cat`, grouped into section cards. A feature head (first row with
 /// no section and a real toggle) leads; while it is off, the other sections dim to 50 % (DESIGN §7).
@@ -306,51 +303,30 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             r
         }
         Custom::Palettes => palette_picker(s, key, t),
-        Custom::GlassQuality => {
+        Custom::SurfaceMaterial => {
             let mut r = row()
                 .key(key.to_owned())
                 .role("radiogroup")
-                .label("Liquid Glass の品質")
+                .label("背景スタイル")
                 .gap(6.0);
-            let opts = [
-                (LiquidGlassQuality::High, "高 (8波長分散)"),
-                (LiquidGlassQuality::Balanced, "バランス (RGB)"),
-                (LiquidGlassQuality::Reduced, "軽量"),
-            ];
-            for (q, label) in opts {
-                let content = text(label).font(typo::subtitle()).color(t.text_primary);
+            for m in SurfaceMaterial::ALL {
+                let content = text(m.label())
+                    .font(typo::row_subtitle())
+                    .color(t.text_primary);
                 r = r.child(segment(
-                    format!("{key}-{q:?}"),
+                    format!("{key}-{m:?}"),
                     content,
-                    q.label(),
-                    st.glass_quality == q,
+                    m.label(),
+                    st.surface_material == m,
                     t,
                     move |s: &mut FridayUiState| {
-                        s.backend.settings.glass_quality = q;
+                        s.backend.settings.surface_material = m;
                     },
                 ));
             }
             r
         }
-        Custom::Glass(p) => glass_stepper(s, key, p, t),
-        Custom::BackdropStatus => {
-            let (label, color) = match &s.backdrop_status {
-                BackdropStatus::LiveDesktopCapture { monitor_name } => (
-                    format!("ライブ取り込み中 ・ {monitor_name}"),
-                    fixed::SUCCESS,
-                ),
-                BackdropStatus::Paused => ("一時停止中".to_owned(), t.text_secondary),
-                BackdropStatus::ProceduralFallback { reason } => {
-                    (format!("代替の背景 ・ {reason}"), fixed::WARNING)
-                }
-            };
-            row()
-                .key(key.to_owned())
-                .role("status")
-                .label(label.as_str())
-                .max_w(260.0)
-                .child(tinted_badge(&label, color))
-        }
+        Custom::Acrylic(p) => acrylic_stepper(s, key, p, t),
         Custom::PopToRoot => {
             let cur = catalog::POP_TO_ROOT
                 .iter()
@@ -735,14 +711,16 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
         )
 }
 
-/// `−` [value bar] `+` stepper for Liquid Glass density / refraction / dispersion (0…100, step 5).
-fn glass_stepper(s: &FridayUiState, key: &str, p: GlassParam, t: &FridayTheme) -> El {
+/// `−` [value bar] `+` stepper for アクリルの濃さ (20…90 %) / 輝度バランス (40…100 %), step 5.
+/// Dimmed while the opaque surface is selected (the values only affect Acrylic).
+fn acrylic_stepper(s: &FridayUiState, key: &str, p: AcrylicParam, t: &FridayTheme) -> El {
     let st = &s.backend.settings;
     let v = match p {
-        GlassParam::Density => st.glass_density,
-        GlassParam::Refraction => st.glass_refraction,
-        GlassParam::Dispersion => st.glass_dispersion,
+        AcrylicParam::Opacity => st.acrylic_opacity,
+        AcrylicParam::Luminosity => st.acrylic_luminosity,
     };
+    let (lo, hi) = p.range();
+    let active = st.surface_material == SurfaceMaterial::Acrylic;
     let step_btn = |suffix: &str, g: &str, delta: f32| {
         el().key(format!("{key}-{suffix}"))
             .role("button")
@@ -756,20 +734,21 @@ fn glass_stepper(s: &FridayUiState, key: &str, p: GlassParam, t: &FridayTheme) -
             .fill(t.control_surface)
             .hover(t.row_hover)
             .center()
-            .on_press(move |s: &mut FridayUiState| s.step_glass(p, delta))
+            .on_press(move |s: &mut FridayUiState| s.step_acrylic(p, delta))
             .child(
                 text(g)
                     .font(TextStyle::new(15.0, 500.0).lh(17.0))
                     .color(t.text_primary),
             )
     };
-    let frac = (v / 100.0).clamp(0.0, 1.0);
+    let frac = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
     row()
         .key(key.to_owned())
         .role("slider")
-        .label(format!("{v:.0}"))
+        .label(format!("{v:.0}%"))
         .gap(8.0)
         .center_y()
+        .opacity(if active { 1.0 } else { 0.5 })
         .child(step_btn("minus", "−", -5.0))
         .child(
             el().w(120.0)
@@ -785,8 +764,8 @@ fn glass_stepper(s: &FridayUiState, key: &str, p: GlassParam, t: &FridayTheme) -
         )
         .child(step_btn("plus", "+", 5.0))
         .child(
-            text(format!("{v:.0}"))
-                .w(28.0)
+            text(format!("{v:.0}%"))
+                .w(36.0)
                 .font(typo::row_subtitle())
                 .color(t.text_secondary),
         )

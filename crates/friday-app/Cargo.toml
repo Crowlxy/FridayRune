@@ -3,7 +3,12 @@ name = "friday-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-publish.workspace = true
+publish = false
+
+[features]
+default = []
+# Enable Rune headless CLI tooling (`--snap`, `--tree`, `--script`, `--scene`) in release builds.
+tooling = ["rune/tooling", "rune/segmenter-dictionaries"]
 
 [[bin]]
 name = "friday"
@@ -11,7 +16,6 @@ path = "src/main.rs"
 
 [dependencies]
 friday-core = { workspace = true }
-friday-glass = { workspace = true }
 friday-ui = { workspace = true }
 rune = { workspace = true }
 

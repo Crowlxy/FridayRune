@@ -1,4 +1,4 @@
-//! Settings window (DESIGN §7): OPAQUE `surface_solid` (ADR-0104 — no Liquid Glass), 48px draggable
+//! Settings window (DESIGN §7): always OPAQUE `surface_solid` (ADR-0104 — no Acrylic / behind-window blur), 48px draggable
 //! titlebar with Back / Forward history, 236px sidebar (search + 4 sections × 21 categories with
 //! colored tiles and 「準備中」 badges), and data-driven pages from [`catalog`].
 

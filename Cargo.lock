@@ -964,7 +964,6 @@ name = "friday-app"
 version = "0.1.0"
 dependencies = [
  "friday-core",
- "friday-glass",
  "friday-ui",
  "rune",
 ]
@@ -978,22 +977,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "friday-glass"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "friday-core",
- "rune",
- "wgpu",
- "windows",
-]
-
-[[package]]
 name = "friday-ui"
 version = "0.1.0"
 dependencies = [
  "friday-core",
- "friday-glass",
  "rune",
  "rune-motion",
 ]

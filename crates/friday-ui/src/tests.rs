@@ -2,11 +2,11 @@
 //! through the same `handle_key` entry point `friday-app` uses, plus pointer clicks on keyed elements.
 
 use friday_core::models::{FridayWindowKind, PaletteMode};
-use friday_core::settings::{DarkPalette, ThemeMode};
+use friday_core::settings::{DarkPalette, SurfaceMaterial, ThemeMode, WindowMode};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 use crate::settings_view::catalog::{self, SearchHit};
-use crate::state::{GlassParam, SettingsCategory};
+use crate::state::{AcrylicParam, SettingsCategory};
 use crate::{FridayUiState, root_view};
 
 struct Ui {
@@ -83,6 +83,19 @@ impl Ui {
             .iter()
             .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with(prefix)) && !e.exiting)
             .count()
+    }
+
+    fn backdrop_blur(&self, key: &str) -> f32 {
+        self.rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.backdrop_blur)
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+    }
+
+    fn material_count(&self) -> usize {
+        self.rt.system_materials().len()
     }
 
     fn rect(&self, key: &str) -> [f32; 4] {
@@ -205,7 +218,7 @@ fn secondary_windows_render_their_chrome() {
         "notes-toolbar",
         "note-editor",
         "notes-footer",
-        "notes-root-glass",
+        "notes-root",
     ] {
         assert!(ui.has(k), "notes: {k}");
     }
@@ -399,9 +412,164 @@ fn left_menu_click_opens_windows_and_toggles() {
 
     ui.with(|s| s.open_window(FridayWindowKind::Palette));
     ui.with(|s| s.toggle_left_menu());
-    let glass = ui.state().backend.settings.liquid_glass_enabled;
-    ui.click("left-menu-glass");
-    assert_ne!(ui.state().backend.settings.liquid_glass_enabled, glass);
+    assert_eq!(
+        ui.state().backend.settings.surface_material,
+        SurfaceMaterial::Acrylic
+    );
+    ui.click("left-menu-surface");
+    assert_eq!(
+        ui.state().backend.settings.surface_material,
+        SurfaceMaterial::Opaque
+    );
+    assert!(ui.state().hud.is_some(), "toggle confirms with a HUD");
+    ui.with(|s| s.toggle_left_menu());
+    ui.click("left-menu-surface");
+    assert_eq!(
+        ui.state().backend.settings.surface_material,
+        SurfaceMaterial::Acrylic
+    );
+}
+
+// ── Surfaces: Windows 11 Acrylic vs Opaque, frosted popovers ─────────────────
+
+#[test]
+fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
+    let mut ui = Ui::new();
+    for window in [
+        FridayWindowKind::Palette,
+        FridayWindowKind::Notes,
+        FridayWindowKind::TileLauncher,
+        FridayWindowKind::WindowSwitcher,
+    ] {
+        ui.with(|s| {
+            s.open_window(window);
+            s.backend.settings.surface_material = SurfaceMaterial::Acrylic;
+        });
+        ui.settle();
+        assert_eq!(
+            ui.material_count(),
+            1,
+            "{window:?}: Acrylic requests one native system material"
+        );
+        ui.with(|s| s.backend.settings.surface_material = SurfaceMaterial::Opaque);
+        ui.settle();
+        assert_eq!(
+            ui.material_count(),
+            0,
+            "{window:?}: Opaque draws the solid surface without a material"
+        );
+    }
+
+    // Settings is always opaque, whatever the palette uses.
+    ui.with(|s| {
+        s.backend.settings.surface_material = SurfaceMaterial::Acrylic;
+        s.open_window(FridayWindowKind::Settings);
+    });
+    ui.settle();
+    assert_eq!(
+        ui.material_count(),
+        0,
+        "Settings never blurs behind the window"
+    );
+
+    // Compact mode keeps the Acrylic surface on the 64px bar.
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::Palette);
+        s.backend.settings.window_mode = WindowMode::Compact;
+        s.query.clear();
+        s.manually_expanded = false;
+        s.refresh_results();
+    });
+    ui.settle();
+    assert_eq!(ui.material_count(), 1);
+}
+
+#[test]
+fn acrylic_scrim_stays_translucent_and_calibrated() {
+    use crate::widgets::acrylic_scrim_alpha;
+    assert!((acrylic_scrim_alpha(52.0, true) - 0.62).abs() < 0.01);
+    assert!((acrylic_scrim_alpha(52.0, false) - 0.74).abs() < 0.01);
+    for o in [0.0, 20.0, 52.0, 90.0, 100.0, 500.0] {
+        for dark in [true, false] {
+            assert!(
+                acrylic_scrim_alpha(o, dark) < 1.0,
+                "alpha >= 1.0 would silently drop the material"
+            );
+        }
+    }
+}
+
+#[test]
+fn acrylic_scrim_densifies_without_live_blur() {
+    let root_alpha = |ui: &Ui| {
+        ui.rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("palette-root"))
+            .map(|e| e.fill.a)
+            .expect("palette-root")
+    };
+    // Headless: no OS blur behind the window → dense matte fallback.
+    let mut ui = Ui::new();
+    ui.settle();
+    assert!((root_alpha(&ui) - 0.94).abs() < 0.01, "{}", root_alpha(&ui));
+
+    // Eligible Windows 11 surface → calibrated translucent scrim over the live Acrylic.
+    ui.rt
+        .set_window_backdrop_supported(rune::WindowBackdrop::Acrylic, true);
+    ui.with(|s| s.refresh_results());
+    ui.settle();
+    assert!((root_alpha(&ui) - 0.62).abs() < 0.01, "{}", root_alpha(&ui));
+
+    // Opaque is fully solid either way.
+    ui.with(|s| s.backend.settings.surface_material = SurfaceMaterial::Opaque);
+    ui.settle();
+    assert!((root_alpha(&ui) - 1.0).abs() < 1e-4);
+}
+
+#[test]
+fn popovers_use_frosted_backdrop_blur() {
+    use crate::widgets::POPOVER_BLUR;
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.set_query("見積");
+        s.selected = 1;
+        s.refresh_results();
+        s.open_popover();
+    });
+    ui.settle();
+    assert_eq!(ui.backdrop_blur("action-popover"), POPOVER_BLUR);
+
+    ui.with(|s| {
+        s.popover_open = false;
+        s.toggle_left_menu();
+    });
+    ui.settle();
+    assert_eq!(ui.backdrop_blur("left-menu"), POPOVER_BLUR);
+    assert!(ui.has("left-menu-surface"));
+}
+
+#[test]
+fn quick_ai_pill_and_tab_open_ai() {
+    let mut ui = Ui::new();
+    assert!(
+        ui.has("quick-ai"),
+        "Launcher header shows the Quick AI pill"
+    );
+    ui.click("quick-ai");
+    assert_eq!(ui.state().mode, PaletteMode::Ai);
+    assert!(!ui.has("quick-ai"), "pill is Launcher-only");
+
+    let mut ui = Ui::new();
+    let before = ui.state().backend.ai_turns.len();
+    ui.with(|s| s.set_query("今日の予定"));
+    assert!(ui.key(Key::Tab));
+    assert_eq!(ui.state().mode, PaletteMode::Ai);
+    assert_eq!(
+        ui.state().backend.ai_turns.len(),
+        before + 1,
+        "typed text is sent to AI"
+    );
 }
 
 // ── Settings ─────────────────────────────────────────────────────────────────
@@ -448,7 +616,7 @@ fn settings_search_finds_all_21_categories() {
             .any(|h| matches!(h, SearchHit::Category(SettingsCategory::Commands)))
     );
     assert!(
-        catalog::search("ｌｉｑｕｉｄ").iter().any(|h| matches!(
+        catalog::search("ｗｉｎｄｏｗｓ").iter().any(|h| matches!(
             h,
             SearchHit::Row {
                 cat: SettingsCategory::General,
@@ -472,7 +640,7 @@ fn settings_search_finds_all_21_categories() {
 }
 
 #[test]
-fn theme_palette_and_glass_controls() {
+fn theme_palette_and_surface_material_controls() {
     let mut ui = Ui::new();
     ui.with(|s| s.open_window(FridayWindowKind::Settings));
     assert_eq!(ui.state().settings_tab, SettingsCategory::General);
@@ -495,16 +663,61 @@ fn theme_palette_and_glass_controls() {
         DarkPalette::Midnight
     );
 
-    let d = ui.state().backend.settings.glass_density;
-    ui.with(|s| s.step_glass(GlassParam::Density, 5.0));
-    assert!((ui.state().backend.settings.glass_density - (d + 5.0).min(100.0)).abs() < 0.01);
-    ui.with(|s| s.step_glass(GlassParam::Refraction, -1000.0));
-    assert_eq!(ui.state().backend.settings.glass_refraction, 0.0, "clamped");
+    // 背景マテリアル: segments mutate `surface_material`, steppers clamp to their ranges.
+    assert!(catalog::search("アクリル").iter().any(|h| matches!(
+        h,
+        SearchHit::Row {
+            cat: SettingsCategory::General,
+            ..
+        }
+    )));
+    let keys_ending = |ui: &Ui, suffix: &str| -> Vec<String> {
+        ui.rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.key.clone())
+            .filter(|k| k.ends_with(suffix))
+            .collect()
+    };
+    let opaque = keys_ending(&ui, "-Opaque");
+    assert_eq!(opaque.len(), 1, "one 不透明 segment: {opaque:?}");
+    ui.click(&opaque[0]);
+    assert_eq!(
+        ui.state().backend.settings.surface_material,
+        SurfaceMaterial::Opaque
+    );
+    let acrylic = keys_ending(&ui, "-Acrylic");
+    assert_eq!(acrylic.len(), 1, "one アクリル segment: {acrylic:?}");
+    ui.click(&acrylic[0]);
+    assert_eq!(
+        ui.state().backend.settings.surface_material,
+        SurfaceMaterial::Acrylic
+    );
 
-    ui.with(|s| s.open_window(FridayWindowKind::Palette));
-    assert!(
-        ui.has("liquid-glass-surface"),
-        "palette keeps its desktop glass layer"
+    // Two steppers on 一般: アクリルの濃さ first, 輝度バランス second.
+    let plus = keys_ending(&ui, "-plus");
+    let minus = keys_ending(&ui, "-minus");
+    assert_eq!((plus.len(), minus.len()), (2, 2), "{plus:?} {minus:?}");
+    let o = ui.state().backend.settings.acrylic_opacity;
+    ui.click(&plus[0]);
+    assert!((ui.state().backend.settings.acrylic_opacity - (o + 5.0)).abs() < 0.01);
+    ui.with(|s| s.step_acrylic(AcrylicParam::Opacity, 1000.0));
+    assert_eq!(ui.state().backend.settings.acrylic_opacity, 90.0, "max 90%");
+    ui.with(|s| s.step_acrylic(AcrylicParam::Opacity, -1000.0));
+    assert_eq!(ui.state().backend.settings.acrylic_opacity, 20.0, "min 20%");
+    ui.click(&minus[1]);
+    assert!((ui.state().backend.settings.acrylic_luminosity - 77.0).abs() < 0.01);
+    ui.with(|s| s.step_acrylic(AcrylicParam::Luminosity, -1000.0));
+    assert_eq!(
+        ui.state().backend.settings.acrylic_luminosity,
+        40.0,
+        "min 40%"
+    );
+    ui.with(|s| s.step_acrylic(AcrylicParam::Luminosity, 1000.0));
+    assert_eq!(
+        ui.state().backend.settings.acrylic_luminosity,
+        100.0,
+        "max 100%"
     );
 }
 

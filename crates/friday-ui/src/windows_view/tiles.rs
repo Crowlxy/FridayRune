@@ -7,7 +7,7 @@ use rune::{
     Color, Cx, El, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 
-use super::glass_window;
+use super::surface_window;
 use crate::glyphs;
 use crate::palette::rows::render_icon_sized;
 use crate::state::FridayUiState;
@@ -27,7 +27,7 @@ pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
     } else {
         content = content.child(grid(s, t));
     }
-    let mut root = glass_window("tiles-root", "タイルランチャー", t, content);
+    let mut root = surface_window("tiles-root", "タイルランチャー", s, t, content);
     if let Some(h) = &s.hud {
         root = root.child(crate::palette::overlays::hud_toast(h, false, t));
     }

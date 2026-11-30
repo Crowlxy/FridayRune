@@ -2,7 +2,6 @@
 resolver = "3"
 members = [
     "crates/friday-core",
-    "crates/friday-glass",
     "crates/friday-ui",
     "crates/friday-app",
 ]
@@ -16,23 +15,19 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 friday-core = { path = "crates/friday-core" }
-friday-glass = { path = "crates/friday-glass" }
 friday-ui = { path = "crates/friday-ui" }
 
 # Rune native UI framework — pinned to verified commit (DEC-0003)
-# Permissive features only (omits Linux-only hunspell/dbus/wayland-csd-title and Apple-only metal/ogg)
-# Includes `segmenter-dictionaries` for full Japanese/CJK word & line segmentation without icu.dll gaps.
-rune = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1", default-features = false, features = ["accessibility", "embedded-fonts", "png", "segmenter-dictionaries", "svg", "tooling"] }
+# Lean Windows-native configuration:
+# - Uses Windows 11 native Acrylic (`windows-system-material`: HostBackdropBrush + CompositionEffectBrush)
+# - Uses Windows native DirectWrite system fonts & native `icu.dll` (omits 43MB CJK TTFs & 3MB extra dicts)
+# - `tooling` is opt-in via `friday-app/tooling` feature so release builds stay lean
+rune = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1", default-features = false, features = ["accessibility", "png", "svg", "windows-system-material"] }
 rune-motion = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1" }
 
-# Shared external crates (aligned with Rune rev 5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1)
-bytemuck = { version = "1.25", features = ["derive"] }
+# Shared external crates
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-wgpu = { version = "~30.0.1", default-features = false }
-windows = "0.62"
-windows-core = "0.62"
-windows-sys = "0.61"
 
 # Required Rune workspace patches (Cargo does not inherit [patch.crates-io] from git dependencies)
 [patch.crates-io]
@@ -45,25 +40,14 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1" }
 
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
-
-[profile.test]
-opt-level = 2
-
-[profile.test.package."*"]
-opt-level = 2
-
 [profile.release]
-codegen-units = 16
-incremental = true
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = 3
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-unused_must_use = "deny"
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "deny"

@@ -22,3 +22,13 @@
   - **再利用する同梱アセット**: `FridaySansUI` (SIL OFL 1.1)、`FridayMono` (SIL OFL 1.1)、`FridaySymbols-{12,16,20,24,32}.ttf` (MIT, Fluent System Icons)、`Assets/Ai/*.svg` (MIT, LobeHub)、開発者自身のブランド素材（`app.ico`, `lockup-h-*@2x.png`, `Assets/Motion/*.json`, `FridayCut.ttf` — 同一プロジェクト移行として権利者確認済み・Notice に明記）。
   - **移行対象外**: `artifacts/claunch-help/`（他社素材）、参考実装のコード・資産（AGPL-3.0 につき不使用）。
   - **オンボーディング**: 元リポジトリ作業ツリーで改修途中（未コミット）のため、Phase 2 では現行仕様（4段構成）のプレビュー対応に留め、GATE 1 でユーザーに確定方針を確認する。
+
+
+## DEC-0005: GATE 1 ユーザー承認に基づく背景材質転換（Liquid Glass → Windows 11 ネイティブ Acrylic＋ぼかし / 不透明）および大幅軽量化
+- **日付**: 2026-12-01
+- **背景**: GATE 1 実機確認にてユーザーから「Liquid Glass は不採用」「非透過は良いので Windows はアクリル＋ぼかし」「メモリ使用量を下げたい」「パレット外枠 UI は維持しつつ内部 UI/UX は Tinycast を参考」との明示的指示を受領。
+- **決定**:
+  1. 自作 Liquid Glass WGSL コンポジタおよび DXGI Desktop Duplication（`crates/friday-glass`）を廃止し、Rune 組み込みの **`windows-system-material`（Windows 11 `Windows.UI.Composition` `HostBackdropBrush` + Acrylic）** および **不透明（`SurfaceMaterial::Opaque`）** の 2 系統へ切替。ポップオーバー・ダイアログ類は Rune ネイティブ `El::backdrop_blur(18)` を使用。
+  2. パレット外枠（`750×475` / `750×64`、角丸 10 + continuous corners、64px ヘッダー、40px フッター、1px ライン）はそのまま維持し、内部に白/黒アルファランプ・`ScrollFade(16)`・ヘッダー右 `AI に聞く [Tab]`・同心角丸ポップオーバーを適用。
+  3. 43 MB の埋込 CJK フォント（`FridaySansUI` 4 ウェイト）を撤去して Windows ネイティブ DirectWrite（`Segoe UI Variable` / `Yu Gothic UI`）を利用し、埋込は軽量アイコン/等幅/ブランドフォント（0.49 MB）のみに削減。`tooling` を opt-in feature 化し、リリースビルドに `lto = "thin"` / `strip = "symbols"` を適用。
+  - **実測効果**: exe `100.25 MB → 21.76 MB (-78.3%)`、起動 4 秒 CPU `2.406s → 0.500s (4.8×)`、初フレーム `2,340ms → 68〜101ms (~25×)`、Working Set `138.42 MB → 109.40 MB (-29 MB)`、静止時 CPU `0.0%`。

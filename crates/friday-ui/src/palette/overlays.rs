@@ -1,13 +1,12 @@
 //! Palette overlays: Ctrl+K action popover, left 2-line menu, type filter dropdown, argument
-//! choices, Quick Look (Ctrl+Y), confirmation dialog, and HUD toast. Elevated surfaces use
-//! `MARK_POPOVER_GLASS` so rows behind never distract (ADR-0143).
+//! choices, Quick Look (Ctrl+Y), confirmation dialog, and HUD toast. Elevated surfaces use an
+//! in-window `backdrop_blur` + high-opacity frosted scrim so rows behind never distract (ADR-0143).
 
 use friday_core::models::{
     ClipboardTypeFilter, ConfirmDialog, FileTypeFilter, FridayWindowKind, HudNotice, PaletteMode,
 };
 use friday_core::settings::{ThemeMode, WindowMode};
-use friday_glass::MARK_POPOVER_GLASS;
-use rune::{Color, El, ScrollSpec, TextStyle, col, effect, el, row, spacer, text};
+use rune::{Color, El, ScrollFade, ScrollSpec, TextStyle, col, el, row, spacer, text};
 
 use super::rows::render_icon;
 use super::split::preview_pane;
@@ -15,7 +14,7 @@ use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap, keycap_row};
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, fixed, typo};
-use crate::widgets::{glyph, hairline, popover_glass};
+use crate::widgets::{glyph, hairline, popover_shell, popover_surface};
 
 /// Left menu entries (ids). Labels that show current state are computed in [`left_menu`].
 pub const LEFT_MENU_ITEMS: [&str; 7] = [
@@ -25,7 +24,7 @@ pub const LEFT_MENU_ITEMS: [&str; 7] = [
     "switcher",
     "theme",
     "window-mode",
-    "glass",
+    "surface",
 ];
 
 pub fn run_left_menu_item(s: &mut FridayUiState, idx: usize) {
@@ -37,19 +36,7 @@ pub fn run_left_menu_item(s: &mut FridayUiState, idx: usize) {
         Some("switcher") => s.open_window(FridayWindowKind::WindowSwitcher),
         Some("theme") => s.toggle_theme(),
         Some("window-mode") => s.toggle_window_mode(),
-        Some("glass") => {
-            let st = &mut s.backend.settings;
-            st.liquid_glass_enabled = !st.liquid_glass_enabled;
-            s.hud = Some(HudNotice {
-                message: if st.liquid_glass_enabled {
-                    "Liquid Glass をオンにしました"
-                } else {
-                    "Liquid Glass をオフにしました"
-                }
-                .into(),
-                is_error: false,
-            });
-        }
+        Some("surface") => s.toggle_surface_material(),
         _ => {}
     }
 }
@@ -83,7 +70,7 @@ fn menu_row(
         .px(10.0)
         .gap(10.0)
         .center_y()
-        .radius(dim::RADIUS_ROW)
+        .radius(dim::RADIUS_POPOVER_ROW)
         .fill(if r.selected {
             t.selection
         } else {
@@ -145,18 +132,11 @@ pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
         ),
         (
             glyphs::FORMATTING,
-            "Liquid Glass",
-            status_text(
-                if st.liquid_glass_enabled {
-                    "オン"
-                } else {
-                    "オフ"
-                },
-                t,
-            ),
+            "背景",
+            status_text(st.surface_material.label(), t),
         ),
     ];
-    let mut items = col().w_full().padding(6.0).gap(1.0);
+    let mut items = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
     for (i, (g, label, trailing)) in entries.into_iter().enumerate() {
         if i == 4 {
             items = items.child(el().w_full().h(1.0).my(4.0).fill(t.separator));
@@ -174,7 +154,7 @@ pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
             move |s: &mut FridayUiState| run_left_menu_item(s, i),
         ));
     }
-    popover_glass("left-menu", 280.0, t, items).pin(
+    popover_shell("left-menu", 280.0, t, items).pin(
         Some(8.0),
         None,
         None,
@@ -212,7 +192,7 @@ pub fn filter_dropdown(s: &FridayUiState, t: &FridayTheme) -> El {
         (_, 4) => glyphs::COLOR,
         _ => glyphs::FILE,
     };
-    let mut items = col().w_full().padding(6.0).gap(1.0);
+    let mut items = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
     for (i, (label, current)) in options.into_iter().enumerate() {
         let trailing = if current {
             glyph(glyphs::SUCCESS, 16.0, t.text_secondary)
@@ -232,7 +212,7 @@ pub fn filter_dropdown(s: &FridayUiState, t: &FridayTheme) -> El {
             move |s: &mut FridayUiState| s.apply_filter_index(i),
         ));
     }
-    popover_glass("filter-dropdown", width, t, items).pin(
+    popover_shell("filter-dropdown", width, t, items).pin(
         None,
         Some(dim::HEADER_HEIGHT - 6.0),
         Some(12.0),
@@ -301,15 +281,20 @@ pub fn arg_choices(s: &FridayUiState, i: usize, t: &FridayTheme) -> El {
                 ),
         );
     }
-    el().pin(Some(left), Some(dim::HEADER_HEIGHT - 12.0), None, None)
-        .radius(dim::RADIUS_CARD)
-        .clip_rounded(dim::RADIUS_CARD)
-        .fill(t.menu_surface)
-        .border(1.0, t.card_stroke)
-        .shadow(8.0, 20.0, Color::BLACK.alpha(0.3))
-        .max_h(180.0)
-        .scroll(ScrollSpec::default())
-        .child(list)
+    popover_surface(
+        el().pin(Some(left), Some(dim::HEADER_HEIGHT - 12.0), None, None)
+            .radius(dim::RADIUS_CARD)
+            .clip_rounded(dim::RADIUS_CARD),
+        t,
+    )
+    .shadow(
+        8.0,
+        20.0,
+        Color::BLACK.alpha(if t.dark { 0.3 } else { 0.14 }),
+    )
+    .max_h(180.0)
+    .scroll(ScrollSpec::default())
+    .child(list)
 }
 
 pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -349,10 +334,11 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut items = col()
         .key("popover-actions")
         .w_full()
-        .padding(6.0)
+        .padding(dim::POPOVER_INSET)
         .gap(1.0)
         .max_h(260.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .scroll_fade(ScrollFade::strength(12.0));
     if actions.is_empty() {
         items = items.child(
             row()
@@ -432,7 +418,7 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
         .child(items)
         .child(hairline(t))
         .child(filter);
-    popover_glass("action-popover", width, t, content).pin(
+    popover_shell("action-popover", width, t, content).pin(
         None,
         None,
         Some(8.0),
@@ -442,68 +428,67 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
 
 pub fn quick_look(s: &FridayUiState, t: &FridayTheme) -> El {
     let title = s.preview.title.clone();
-    el().key("quick-look")
-        .role("dialog")
-        .label(format!("大きく表示: {title}"))
-        .pin(
-            Some(8.0),
-            Some(dim::HEADER_HEIGHT + 1.0 + 8.0),
-            Some(8.0),
-            Some(dim::FOOTER_HEIGHT + 1.0 + 8.0),
-        )
-        .radius(dim::RADIUS_MENU)
-        .clip_rounded(dim::RADIUS_MENU)
-        .border(1.0, t.card_stroke)
-        .shadow(12.0, 30.0, Color::BLACK.alpha(0.36))
-        .child(
-            effect(MARK_POPOVER_GLASS)
-                .key("quick-look-glass")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(dim::RADIUS_MENU),
-        )
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .fill(t.menu_surface.alpha(0.82))
-                .child(preview_pane(&s.preview, s, t, true))
-                .child(hairline(t))
-                .child(
-                    row()
-                        .w_full()
-                        .h(40.0)
-                        .px(14.0)
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(title)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .font(typo::row_title_bold())
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            row()
-                                .key("quick-look-close")
-                                .role("button")
-                                .label("閉じる")
-                                .h(28.0)
-                                .px(8.0)
-                                .gap(6.0)
-                                .center_y()
-                                .radius(dim::RADIUS_ROW)
-                                .hover(t.row_hover)
-                                .on_press(|s: &mut FridayUiState| s.quick_look_open = false)
-                                .child(
-                                    text("閉じる")
-                                        .font(typo::row_subtitle())
-                                        .color(t.text_secondary),
-                                )
-                                .child(keycap("Esc", KeycapKind::Standard, t)),
-                        ),
-                ),
-        )
+    popover_surface(
+        el().key("quick-look")
+            .role("dialog")
+            .label(format!("大きく表示: {title}"))
+            .pin(
+                Some(8.0),
+                Some(dim::HEADER_HEIGHT + 1.0 + 8.0),
+                Some(8.0),
+                Some(dim::FOOTER_HEIGHT + 1.0 + 8.0),
+            )
+            .radius(dim::RADIUS_POPOVER)
+            .clip_rounded(dim::RADIUS_POPOVER),
+        t,
+    )
+    .shadow(
+        12.0,
+        30.0,
+        Color::BLACK.alpha(if t.dark { 0.36 } else { 0.16 }),
+    )
+    .child(
+        col()
+            .w_full()
+            .h_full()
+            .child(preview_pane(&s.preview, s, t, true))
+            .child(hairline(t))
+            .child(
+                row()
+                    .w_full()
+                    .h(40.0)
+                    .px(14.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(title)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(typo::row_title_bold())
+                            .color(t.text_primary),
+                    )
+                    .child(
+                        row()
+                            .key("quick-look-close")
+                            .role("button")
+                            .label("閉じる")
+                            .h(28.0)
+                            .px(8.0)
+                            .gap(6.0)
+                            .center_y()
+                            .radius(dim::RADIUS_ROW)
+                            .hover(t.row_hover)
+                            .on_press(|s: &mut FridayUiState| s.quick_look_open = false)
+                            .child(
+                                text("閉じる")
+                                    .font(typo::row_subtitle())
+                                    .color(t.text_secondary),
+                            )
+                            .child(keycap("Esc", KeycapKind::Standard, t)),
+                    ),
+            ),
+    )
 }
 
 pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
@@ -539,111 +524,111 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
     el().key("confirm-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .radius(dim::RADIUS_WINDOW)
+        .continuous_corners()
         .fill(t.dialog_dimming)
         .center()
         .child(
-            el().key("confirm-dialog")
-                .role("alertdialog")
-                .label(&dlg.title)
-                .w(340.0)
-                .radius(dim::RADIUS_DIALOG)
-                .clip_rounded(dim::RADIUS_DIALOG)
-                .border(1.0, t.card_stroke)
-                .shadow(10.0, 28.0, Color::BLACK.alpha(0.42))
-                .child(
-                    effect(MARK_POPOVER_GLASS)
-                        .key("confirm-glass")
-                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                        .radius(dim::RADIUS_DIALOG),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .padding(20.0)
-                        .gap(14.0)
-                        .fill(t.dialog_surface.alpha(0.9))
-                        .child(
-                            row()
-                                .gap(10.0)
-                                .center_y()
-                                .child(glyph(
-                                    if dlg.destructive {
-                                        glyphs::DANGER
-                                    } else {
-                                        glyphs::INFO
-                                    },
-                                    24.0,
-                                    if dlg.destructive {
-                                        fixed::DESTRUCTIVE
-                                    } else {
-                                        t.text_secondary
-                                    },
-                                ))
-                                .child(
-                                    text(dlg.title.as_str())
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .font(typo::row_title_bold())
-                                        .color(t.text_primary),
-                                ),
-                        )
-                        .child(
-                            text(dlg.message.as_str())
-                                .w_full()
-                                .font(typo::row_subtitle())
-                                .color(t.text_secondary),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .child(
-                                    // Cancel is the default button for destructive confirmations (ADR-0071).
-                                    button(
-                                        "dlg-cancel",
-                                        &dlg.cancel_label,
-                                        t.control_surface,
-                                        t.text_primary,
-                                        t.outline,
-                                    )
-                                    .hover(t.row_hover)
-                                    .on_press(|s: &mut FridayUiState| s.confirm_dialog = None),
+            popover_surface(
+                el().key("confirm-dialog")
+                    .role("alertdialog")
+                    .label(&dlg.title)
+                    .w(340.0)
+                    .radius(dim::RADIUS_POPOVER)
+                    .clip_rounded(dim::RADIUS_POPOVER),
+                t,
+            )
+            .shadow(
+                10.0,
+                28.0,
+                Color::BLACK.alpha(if t.dark { 0.42 } else { 0.18 }),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .padding(20.0)
+                    .gap(14.0)
+                    .child(
+                        row()
+                            .gap(10.0)
+                            .center_y()
+                            .child(glyph(
+                                if dlg.destructive {
+                                    glyphs::DANGER
+                                } else {
+                                    glyphs::INFO
+                                },
+                                24.0,
+                                if dlg.destructive {
+                                    fixed::DESTRUCTIVE
+                                } else {
+                                    t.text_secondary
+                                },
+                            ))
+                            .child(
+                                text(dlg.title.as_str())
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .font(typo::row_title_bold())
+                                    .color(t.text_primary),
+                            ),
+                    )
+                    .child(
+                        text(dlg.message.as_str())
+                            .w_full()
+                            .font(typo::row_subtitle())
+                            .color(t.text_secondary),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .child(
+                                // Cancel is the default button for destructive confirmations (ADR-0071).
+                                button(
+                                    "dlg-cancel",
+                                    &dlg.cancel_label,
+                                    t.control_surface,
+                                    t.text_primary,
+                                    t.outline,
                                 )
-                                .child(
-                                    button(
-                                        "dlg-confirm",
-                                        &dlg.confirm_label,
-                                        primary_fill,
-                                        primary_fg,
-                                        Color::TRANSPARENT,
-                                    )
-                                    .on_press(
-                                        move |s: &mut FridayUiState| {
-                                            s.run_action(&act_id, &target_id, true)
-                                        },
-                                    ),
-                                ),
-                        )
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .child(spacer())
-                                .child(keycap("Esc", KeycapKind::Hint, t))
-                                .child(
-                                    text("キャンセル")
-                                        .font(typo::preview_info())
-                                        .color(t.text_tertiary),
+                                .hover(t.row_hover)
+                                .on_press(|s: &mut FridayUiState| s.confirm_dialog = None),
+                            )
+                            .child(
+                                button(
+                                    "dlg-confirm",
+                                    &dlg.confirm_label,
+                                    primary_fill,
+                                    primary_fg,
+                                    Color::TRANSPARENT,
                                 )
-                                .child(keycap("↵", KeycapKind::Hint, t))
-                                .child(
-                                    text(dlg.confirm_label.as_str())
-                                        .font(typo::preview_info())
-                                        .color(t.text_tertiary),
+                                .on_press(
+                                    move |s: &mut FridayUiState| {
+                                        s.run_action(&act_id, &target_id, true)
+                                    },
                                 ),
-                        ),
-                ),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(spacer())
+                            .child(keycap("Esc", KeycapKind::Hint, t))
+                            .child(
+                                text("キャンセル")
+                                    .font(typo::preview_info())
+                                    .color(t.text_tertiary),
+                            )
+                            .child(keycap("↵", KeycapKind::Hint, t))
+                            .child(
+                                text(dlg.confirm_label.as_str())
+                                    .font(typo::preview_info())
+                                    .color(t.text_tertiary),
+                            ),
+                    ),
+            ),
         )
 }
 
@@ -677,9 +662,14 @@ pub fn hud_toast(hud: &HudNotice, compact: bool, t: &FridayTheme) -> El {
                 .gap(8.0)
                 .center_y()
                 .radius(dim::RADIUS_HUD)
-                .fill(t.menu_surface)
-                .border(1.0, t.card_stroke)
-                .shadow(8.0, 20.0, Color::BLACK.alpha(0.32))
+                .backdrop_blur(crate::widgets::POPOVER_BLUR)
+                .fill(t.popover_scrim)
+                .border(1.0, t.popover_border)
+                .shadow(
+                    8.0,
+                    20.0,
+                    Color::BLACK.alpha(if t.dark { 0.32 } else { 0.14 }),
+                )
                 .on_press(|s: &mut FridayUiState| s.hud = None)
                 .child(glyph(icon, 16.0, color))
                 .child(

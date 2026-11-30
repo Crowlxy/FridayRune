@@ -2,7 +2,7 @@
 //! `WindowCommandIcon` vector grid (ウィンドウ管理), AI provider list, and the About lockup.
 
 use friday_core::models::{HudNotice, TileTone};
-use friday_glass::BackdropStatus;
+use friday_core::settings::SurfaceMaterial;
 use rune::{
     Color, El, LineCap, Path, ScrollSpec, Shape, TextStyle, canvas, col, el, row, spacer, text,
 };
@@ -369,18 +369,12 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
 
 fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
     let st = &s.backend.settings;
-    let glass = if !st.liquid_glass_enabled {
-        "Liquid Glass: オフ（不透明な下地）".to_owned()
-    } else {
-        match &s.backdrop_status {
-            BackdropStatus::LiveDesktopCapture { monitor_name } => {
-                format!("Liquid Glass: 背面リアルタイム屈折（{monitor_name}）")
-            }
-            BackdropStatus::Paused => "Liquid Glass: 取り込み一時停止中".to_owned(),
-            BackdropStatus::ProceduralFallback { reason } => {
-                format!("Liquid Glass: 代替の背景（{reason}）")
-            }
-        }
+    let surface = match st.surface_material {
+        SurfaceMaterial::Acrylic => format!(
+            "背景: Windows 11 ネイティブ アクリル＋ぼかし (HostBackdropBrush) ・ 濃さ {:.0}% ・ 輝度 {:.0}%",
+            st.acrylic_opacity, st.acrylic_luminosity
+        ),
+        SurfaceMaterial::Opaque => "背景: 不透明（ぼかしなし）".to_owned(),
     };
     card("about-header", t).child(
         row()
@@ -405,12 +399,12 @@ fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
                     .gap(4.0)
                     .child(text("Friday").font(typo::brand(22.0)).color(t.text_primary))
                     .child(
-                        text("0.1.0 ・ Native Rust + Rune (wgpu)")
+                        text("0.1.0 ・ Native Rust + Rune (wgpu) ・ DirectWrite システムフォント")
                             .font(typo::subtitle())
                             .color(t.text_secondary),
                     )
                     .child(
-                        text(glass)
+                        text(surface)
                             .w_full()
                             .font(typo::subtitle())
                             .color(t.text_tertiary),

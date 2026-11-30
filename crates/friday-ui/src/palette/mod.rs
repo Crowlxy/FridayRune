@@ -8,9 +8,8 @@ pub mod rows;
 pub mod split;
 
 use friday_core::models::{PaletteMode, SearchStatus};
-use friday_glass::MARK_DESKTOP_GLASS;
 use rune::{
-    Color, Cx, El, KeyEvent, Spring, TextStyle, Tx, col, effect, el, row, spacer, text, text_input,
+    Color, Cx, El, KeyEvent, Spring, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
 
 use crate::glyphs;
@@ -30,7 +29,8 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
         .h_full()
         .radius(dim::RADIUS_WINDOW)
         .clip_rounded(dim::RADIUS_WINDOW)
-        .border(1.0, t.window_border)
+        .continuous_corners()
+        .border(1.0, t.panel_border)
         .child(header_bar(s, t));
     if !compact {
         shell = shell
@@ -42,22 +42,21 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
 
     // Damped expansion spring: Friday's PaletteExpansion (period 0.4 s, damping 0.8).
     let expand = Spring::from_response(0.4, 0.8);
-    let mut root = el()
-        .key("palette-root")
-        .role("dialog")
-        .label("Friday パレット")
-        .w_full()
-        .radius(dim::RADIUS_WINDOW)
-        .clip_rounded(dim::RADIUS_WINDOW)
-        .animate_layout()
-        .motion(expand)
-        .child(
-            effect(MARK_DESKTOP_GLASS)
-                .key("liquid-glass-surface")
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(dim::RADIUS_WINDOW),
-        )
-        .child(shell);
+    // Windows 11 Acrylic (or opaque matte) surface on the animated root, so the material follows
+    // the 64 ↔ 475 expansion; the 1px border stays on the shell with matching continuous corners.
+    let mut root = crate::widgets::window_surface(
+        el().key("palette-root")
+            .role("dialog")
+            .label("Friday パレット")
+            .w_full()
+            .radius(dim::RADIUS_WINDOW)
+            .clip_rounded(dim::RADIUS_WINDOW),
+        s,
+        t,
+    )
+    .animate_layout()
+    .motion(expand)
+    .child(shell);
     root = if compact {
         root.h(dim::PANEL_COMPACT_HEIGHT)
     } else {
@@ -189,6 +188,32 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     }
 
     match s.mode {
+        // Understated Quick AI affordance: hands the typed text to AI (Tab does the same).
+        PaletteMode::Launcher if !has_args => {
+            bar = bar.child(
+                row()
+                    .key("quick-ai")
+                    .role("button")
+                    .label("AI に聞く")
+                    .focusable(true)
+                    .h(28.0)
+                    .pl(8.0)
+                    .pr(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(dim::RADIUS_ROW)
+                    .hover(t.row_hover)
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| s.ask_ai_from_launcher())
+                    .child(glyph(glyphs::AI, 16.0, t.text_tertiary))
+                    .child(
+                        text("AI に聞く")
+                            .font(typo::row_subtitle())
+                            .color(t.text_secondary),
+                    )
+                    .child(keycap("Tab", KeycapKind::Standard, t)),
+            );
+        }
         PaletteMode::FileSearch | PaletteMode::Clipboard => {
             let label = if s.mode == PaletteMode::FileSearch {
                 s.file_filter.label()

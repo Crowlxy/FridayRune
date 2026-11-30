@@ -6,7 +6,7 @@ use friday_core::models::TileTone;
 use friday_core::settings::FridaySettings;
 
 use crate::glyphs;
-use crate::state::{GlassParam, SettingsCategory};
+use crate::state::{AcrylicParam, SettingsCategory};
 
 pub type BoolField = fn(&mut FridaySettings) -> &mut bool;
 
@@ -27,9 +27,8 @@ pub enum Custom {
     InterfaceSize,
     Theme,
     Palettes,
-    GlassQuality,
-    Glass(GlassParam),
-    BackdropStatus,
+    SurfaceMaterial,
+    Acrylic(AcrylicParam),
     PopToRoot,
     AiModel,
     ApiKey,
@@ -132,7 +131,7 @@ pub fn info(cat: SettingsCategory) -> CategoryInfo {
             TileTone::Slate,
             true,
             "ランチャーのショートカット、起動と更新、Esc キーの動作、テーマと配色。",
-            "基本 general テーマ 外観 liquid glass",
+            "基本 general テーマ 外観 背景 マテリアル アクリル acrylic ぼかし 不透明",
         ),
         Permissions => (
             "権限",
@@ -770,7 +769,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
     }
 }
 
-static GENERAL: [RowSpec; 18] = [
+static GENERAL: [RowSpec; 14] = [
     r(
         "ショートカット",
         "Friday を開く",
@@ -821,46 +820,22 @@ static GENERAL: [RowSpec; 18] = [
         Control::Bool(field!(reduced_motion)),
     ),
     r(
-        "Liquid Glass",
-        "Liquid Glass を使う",
-        "ガラスの屈折と分散で背景を透かします。",
-        Control::Bool(field!(liquid_glass_enabled)),
+        "背景マテリアル",
+        "背景スタイル",
+        "アクリルは背面をぼかして透かします。",
+        Control::Custom(Custom::SurfaceMaterial),
     ),
     r(
-        "Liquid Glass",
-        "背面リアルタイム屈折",
-        "ウィンドウの後ろのデスクトップを取り込んで屈折させます。",
-        Control::Bool(field!(desktop_refraction_enabled)),
+        "背景マテリアル",
+        "アクリルの濃さ",
+        "高いほど文字が読みやすくなります。",
+        Control::Custom(Custom::Acrylic(AcrylicParam::Opacity)),
     ),
     r(
-        "Liquid Glass",
-        "品質",
-        "",
-        Control::Custom(Custom::GlassQuality),
-    ),
-    r(
-        "Liquid Glass",
-        "濃さ",
-        "",
-        Control::Custom(Custom::Glass(GlassParam::Density)),
-    ),
-    r(
-        "Liquid Glass",
-        "屈折",
-        "",
-        Control::Custom(Custom::Glass(GlassParam::Refraction)),
-    ),
-    r(
-        "Liquid Glass",
-        "分散",
-        "",
-        Control::Custom(Custom::Glass(GlassParam::Dispersion)),
-    ),
-    r(
-        "Liquid Glass",
-        "背景の取り込み",
-        "",
-        Control::Custom(Custom::BackdropStatus),
+        "背景マテリアル",
+        "輝度バランス",
+        "背面の明るさの残し方",
+        Control::Custom(Custom::Acrylic(AcrylicParam::Luminosity)),
     ),
     r(
         "Esc キー",
@@ -886,7 +861,7 @@ static ABOUT: [RowSpec; 5] = [
     r(
         "Friday",
         "UI フレームワーク",
-        "Rune 5cbe0f9 ・ wgpu",
+        "Rune 5cbe0f9 ・ wgpu ・ Windows 11 ネイティブ アクリル (HostBackdropBrush)",
         Control::Value("Rune"),
     ),
     r(
@@ -903,8 +878,8 @@ static ABOUT: [RowSpec; 5] = [
     ),
     r(
         "ライセンス",
-        "同梱のフォント",
-        "Friday Sans UI (OFL) ・ Friday Mono (OFL) ・ Fluent System Icons (MIT)",
+        "フォント",
+        "UI 文字は DirectWrite のシステムフォント (Segoe UI Variable Text / Yu Gothic UI) ・ 同梱: Friday Mono (OFL) ・ Fluent System Icons (MIT)",
         Control::Value("OFL / MIT"),
     ),
 ];

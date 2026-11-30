@@ -4,12 +4,12 @@
 use friday_core::models::{FridayWindowKind, HudNotice};
 use rune::{Color, Cx, El, KeyEvent, TextStyle, Tx, col, el, row, spacer, text, text_input};
 
-use super::glass_window;
+use super::surface_window;
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, typo};
-use crate::widgets::{glyph, glyph_button, hairline, popover_glass};
+use crate::widgets::{glyph, glyph_button, hairline, popover_shell};
 
 const FORMATS: [(&str, &str, &str); 7] = [
     ("h1", "H1", "# "),
@@ -249,7 +249,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
             ),
     );
 
-    let mut root = glass_window("notes-root", "Notes", t, content);
+    let mut root = surface_window("notes-root", "Notes", s, t, content);
     if s.note_find_open {
         root = root.child(find_bar(s, t));
     }
@@ -314,7 +314,7 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
 }
 
 fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
-    let mut list = col().w_full().padding(6.0).gap(1.0);
+    let mut list = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
     for (i, n) in s.backend.notes.iter().enumerate() {
         let on = i == s.active_note_idx;
         list = list.child(
@@ -328,7 +328,7 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
                 .px(10.0)
                 .gap(10.0)
                 .center_y()
-                .radius(dim::RADIUS_ROW)
+                .radius(dim::RADIUS_POPOVER_ROW)
                 .fill(if on { t.selection } else { Color::TRANSPARENT })
                 .hover(t.row_hover)
                 .on_press(move |s: &mut FridayUiState| s.switch_note(i))
@@ -348,5 +348,5 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
                 ),
         );
     }
-    popover_glass("note-switcher", 280.0, t, list).pin(None, Some(52.0), Some(12.0), None)
+    popover_shell("note-switcher", 280.0, t, list).pin(None, Some(52.0), Some(12.0), None)
 }

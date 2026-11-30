@@ -27,3 +27,13 @@
     - サブウィンドウ（Notes 編集窓・書式バー・`Ctrl+F`、Tile Launcher・`#D4645C` 赤画鋲・タブ・サイズ切替、Window Switcher・3px ニュートラル枠）。
   - 全検証通過：`cargo fmt --all -- --check` 0、`cargo clippy --workspace --tests -- -D warnings` 0、`cargo test --workspace` **32/32 合格**、`cargo build --release --bin friday` 0、全 23 シーン Headless PNG 目視確認合格、Windows 実機起動・アイドル CPU 0.0% 確認済み。
 - **現在の状態**: **GATE 1 承認待ち（Phase 3 以降には未着手）**。
+
+
+## 2026-12-01 — Phase 2 改訂版（GATE 1 v2：Windows 11 ネイティブ Acrylic + 軽量化 + 内部 UI 洗練）
+- **担当**: Gemini 4 Neon（Lead・メモリ/ビルド軽量化・実測）、Claude Code (`claude-sonnet-5-5`, Effort: `high`, `P2-UI-03`)
+- **成果**:
+  - `DEC-0005` に基づき `friday-glass` を撤去し、Rune `windows-system-material`（Windows 11 ネイティブ Acrylic＋ぼかし）と不透明（`SurfaceMaterial::Opaque`）の 2 系統へ切替。
+  - パレット外枠 UI は維持したまま、白/黒アルファランプ、`ScrollFade(16)`、`AI に聞く [Tab]`、同心角丸 `backdrop_blur(18)` ポップオーバー、設定「背景マテリアル」調整を実装。
+  - 43 MB 埋込 CJK フォントを DirectWrite システムフォントへ切替え、`tooling` feature 分離＋thin LTO＋strip により、リリース exe `21.76 MB`（-78%）、起動 CPU `0.500s`（約 5 倍高速化）、Working Set `109.40 MB`（-29 MB）、静止時 CPU `0.0%` を達成。
+  - 全検証通過：`cargo fmt --all -- --check` 0、`cargo clippy --workspace --tests -- -D warnings` 0、`cargo test --workspace` **31/31 合格**（`friday-core` 9 / `friday-ui` 22）、14 シーン PNG 目視確認合格、Windows 11 実機起動＆計測完了。
+- **現在の状態**: **GATE 1 v2 承認待ち（Phase 3 以降には未着手）**。

@@ -5,7 +5,7 @@ use friday_core::models::{
     FridayWindowKind, IconHint, MatchRange, SearchItem, SearchStatus, TileTone,
 };
 use rune::tok::motion;
-use rune::{Color, El, ScrollSpec, Span, TextStyle, col, el, rich, row, spacer, text};
+use rune::{Color, El, ScrollFade, ScrollSpec, Span, TextStyle, col, el, rich, row, spacer, text};
 
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap, keycap_row};
@@ -23,6 +23,8 @@ pub fn list_container(key: &str) -> El {
         .px(8.0)
         .pb(6.0)
         .scroll(ScrollSpec::default())
+        // Rows dissolve into the header / footer hairlines instead of clipping hard.
+        .scroll_fade(ScrollFade::strength(16.0))
 }
 
 pub fn launcher_list(s: &FridayUiState, t: &FridayTheme) -> El {

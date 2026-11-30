@@ -38,9 +38,14 @@ pub mod dim {
     pub const RADIUS_THUMB: f32 = 6.0;
     pub const RADIUS_HUD: f32 = 16.0;
     pub const RADIUS_KEYCAP: f32 = 3.5;
+    /// Elevated popover / left menu: outer radius, inset, and concentric row radius (14 − 5 = 9).
+    pub const RADIUS_POPOVER: f32 = 14.0;
+    pub const POPOVER_INSET: f32 = 5.0;
+    pub const RADIUS_POPOVER_ROW: f32 = RADIUS_POPOVER - POPOVER_INSET;
 }
 
-/// Friday typography helpers bound to embedded `Friday Sans UI`, `Friday Mono`, `Friday Symbols`, and `Friday Cut`.
+/// Friday typography helpers. UI text resolves to Windows DirectWrite system fonts
+/// (`Segoe UI Variable Text` / `Yu Gothic UI`); `Friday Mono`, `Friday Symbols`, `Friday Cut` stay embedded.
 pub mod typo {
     use super::*;
 
@@ -255,6 +260,17 @@ pub struct FridayTheme {
     pub content_match: Color,
     pub content_active_match: Color,
     pub window_border: Color,
+    /// Subtle 1px edge of the translucent / opaque window surface (same stop as `window_border`).
+    pub panel_border: Color,
+    /// Base color of the Acrylic scrim and material tint (calm near-black / near-white per palette).
+    pub acrylic_tint: Color,
+    /// High-opacity frosted scrim for elevated popovers, menus, Quick Look and dialogs.
+    pub popover_scrim: Color,
+    /// Crisp 1px edge of elevated popovers.
+    pub popover_border: Color,
+    /// Whether the OS can draw the behind-window Acrylic blur right now (set by `root_view` from
+    /// `Cx`); `false` in headless renders or with Transparency effects off.
+    pub acrylic_live: bool,
 }
 
 impl FridayTheme {
@@ -267,6 +283,7 @@ impl FridayTheme {
                 preview_bg,
                 neutral_accent,
                 on_neutral,
+                acrylic_tint,
             ) = match dark_palette {
                 DarkPalette::Default => (
                     hex(0x202020),
@@ -275,6 +292,7 @@ impl FridayTheme {
                     hex(0x1F1F1F),
                     hex(0x949494),
                     hex(0x1C1C1C),
+                    hex(0x141418),
                 ),
                 DarkPalette::Midnight => (
                     hex(0x101C30),
@@ -283,6 +301,7 @@ impl FridayTheme {
                     hex(0x101B2E),
                     hex(0x8B98AF),
                     hex(0x101C30),
+                    hex(0x0E1828),
                 ),
                 DarkPalette::Forest => (
                     hex(0x11211A),
@@ -291,6 +310,7 @@ impl FridayTheme {
                     hex(0x11201A),
                     hex(0x86A090),
                     hex(0x11211A),
+                    hex(0x0F1C16),
                 ),
                 DarkPalette::Plum => (
                     hex(0x241530),
@@ -299,6 +319,7 @@ impl FridayTheme {
                     hex(0x21132B),
                     hex(0xA590AE),
                     hex(0x241530),
+                    hex(0x1C1126),
                 ),
             };
             Self {
@@ -308,13 +329,14 @@ impl FridayTheme {
                 dialog_surface,
                 dialog_dimming: rgba(0, 0, 0, 0.42),
                 preview_bg,
-                text_primary: Color::WHITE.alpha(0.92),
+                // Clean white-alpha ink ramp: 0.94 / 0.62 / 0.40, selected pill 0.09, hover 0.05.
+                text_primary: Color::WHITE.alpha(0.94),
                 text_secondary: Color::WHITE.alpha(0.62),
-                text_tertiary: Color::WHITE.alpha(0.46), // Slight boost over glass for AA resilience
+                text_tertiary: Color::WHITE.alpha(0.40),
                 text_match: Color::WHITE,
                 text_match_rest: Color::WHITE.alpha(0.68),
-                selection: Color::WHITE.alpha(0.11),
-                row_hover: Color::WHITE.alpha(0.06),
+                selection: Color::WHITE.alpha(0.09),
+                row_hover: Color::WHITE.alpha(0.05),
                 separator: Color::WHITE.alpha(0.11),
                 control_surface: Color::WHITE.alpha(0.10),
                 outline: Color::WHITE.alpha(0.20),
@@ -328,47 +350,54 @@ impl FridayTheme {
                 content_match: rgba(0x3B, 0x82, 0xF6, 0.40),
                 content_active_match: rgba(0x3B, 0x82, 0xF6, 0.80),
                 window_border: Color::WHITE.alpha(0.16),
+                panel_border: Color::WHITE.alpha(0.16),
+                acrylic_tint,
+                popover_scrim: rgba(28, 28, 32, 0.90),
+                popover_border: Color::WHITE.alpha(0.14),
+                acrylic_live: false,
             }
         } else {
-            let (surface_solid, menu_surface, dialog_surface, preview_bg, neutral_accent, sel, hov) =
-                match light_palette {
-                    LightPalette::Default => (
-                        hex(0xF3F3F3),
-                        rgba(0xF4, 0xF4, 0xF4, 0.94),
-                        rgba(0xF2, 0xF2, 0xF2, 0.93),
-                        hex(0xF9F9F9),
-                        hex(0x767676),
-                        Color::BLACK.alpha(0.14),
-                        Color::BLACK.alpha(0.075),
-                    ),
-                    LightPalette::Mist => (
-                        hex(0xEBF1F8),
-                        rgba(0xEA, 0xF1, 0xFA, 0.95),
-                        rgba(0xEA, 0xF1, 0xF9, 0.93),
-                        hex(0xF4F8FC),
-                        hex(0x6A7B8F),
-                        Color::BLACK.alpha(0.09),
-                        Color::BLACK.alpha(0.045),
-                    ),
-                    LightPalette::Sage => (
-                        hex(0xEAF3EA),
-                        rgba(0xEA, 0xF4, 0xEB, 0.95),
-                        rgba(0xEA, 0xF4, 0xEA, 0.93),
-                        hex(0xF4F9F4),
-                        hex(0x667E6B),
-                        Color::BLACK.alpha(0.09),
-                        Color::BLACK.alpha(0.045),
-                    ),
-                    LightPalette::Lavender => (
-                        hex(0xF0EDF8),
-                        rgba(0xF0, 0xEC, 0xFA, 0.95),
-                        rgba(0xEF, 0xEB, 0xF8, 0.93),
-                        hex(0xF8F6FC),
-                        hex(0x7A7396),
-                        Color::BLACK.alpha(0.09),
-                        Color::BLACK.alpha(0.045),
-                    ),
-                };
+            let (
+                surface_solid,
+                menu_surface,
+                dialog_surface,
+                preview_bg,
+                neutral_accent,
+                acrylic_tint,
+            ) = match light_palette {
+                LightPalette::Default => (
+                    hex(0xF3F3F3),
+                    rgba(0xF4, 0xF4, 0xF4, 0.94),
+                    rgba(0xF2, 0xF2, 0xF2, 0.93),
+                    hex(0xF9F9F9),
+                    hex(0x767676),
+                    hex(0xF8F8FC),
+                ),
+                LightPalette::Mist => (
+                    hex(0xEBF1F8),
+                    rgba(0xEA, 0xF1, 0xFA, 0.95),
+                    rgba(0xEA, 0xF1, 0xF9, 0.93),
+                    hex(0xF4F8FC),
+                    hex(0x6A7B8F),
+                    hex(0xF2F6FB),
+                ),
+                LightPalette::Sage => (
+                    hex(0xEAF3EA),
+                    rgba(0xEA, 0xF4, 0xEB, 0.95),
+                    rgba(0xEA, 0xF4, 0xEA, 0.93),
+                    hex(0xF4F9F4),
+                    hex(0x667E6B),
+                    hex(0xF2F8F2),
+                ),
+                LightPalette::Lavender => (
+                    hex(0xF0EDF8),
+                    rgba(0xF0, 0xEC, 0xFA, 0.95),
+                    rgba(0xEF, 0xEB, 0xF8, 0.93),
+                    hex(0xF8F6FC),
+                    hex(0x7A7396),
+                    hex(0xF6F3FC),
+                ),
+            };
             Self {
                 dark: false,
                 surface_solid,
@@ -376,13 +405,14 @@ impl FridayTheme {
                 dialog_surface,
                 dialog_dimming: rgba(0, 0, 0, 0.34),
                 preview_bg,
+                // Matched black-alpha ink ramp: 0.94 / 0.62 / 0.44 (tertiary +0.04 for contrast on light), pill 0.08, hover 0.045.
                 text_primary: Color::BLACK.alpha(0.94),
-                text_secondary: Color::BLACK.alpha(0.68),
-                text_tertiary: Color::BLACK.alpha(0.52),
+                text_secondary: Color::BLACK.alpha(0.62),
+                text_tertiary: Color::BLACK.alpha(0.44),
                 text_match: Color::BLACK,
                 text_match_rest: Color::BLACK.alpha(0.74),
-                selection: sel,
-                row_hover: hov,
+                selection: Color::BLACK.alpha(0.08),
+                row_hover: Color::BLACK.alpha(0.045),
                 separator: Color::BLACK.alpha(0.12),
                 control_surface: Color::BLACK.alpha(0.08),
                 outline: Color::BLACK.alpha(0.18),
@@ -396,6 +426,11 @@ impl FridayTheme {
                 content_match: rgba(0x3B, 0x82, 0xF6, 0.30),
                 content_active_match: rgba(0x3B, 0x82, 0xF6, 0.60),
                 window_border: Color::BLACK.alpha(0.14),
+                panel_border: Color::BLACK.alpha(0.14),
+                acrylic_tint,
+                popover_scrim: rgba(250, 250, 252, 0.94),
+                popover_border: Color::BLACK.alpha(0.12),
+                acrylic_live: false,
             }
         }
     }

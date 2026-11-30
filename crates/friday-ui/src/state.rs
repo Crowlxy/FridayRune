@@ -1,5 +1,5 @@
 //! Complete interactive UI state for Friday (`FridayUiState`), connecting Rune's view/input
-//! pipeline to `friday-core` services and `friday-glass`'s `GlassStateProvider`.
+//! pipeline to `friday-core` services.
 //!
 //! Keyboard routing lives in `crate::keys`; this file owns data and the operations views call.
 
@@ -16,10 +16,7 @@ use friday_core::navigation::is_compact_collapsed;
 use friday_core::services::{
     ActionResult, ActionService, PreviewService, SearchService, WorkspaceService,
 };
-use friday_core::settings::ThemeMode;
-use friday_glass::backdrop::{BackdropStatus, ScreenRect};
-use friday_glass::compositor::GlassStateProvider;
-use friday_glass::params::GlassRenderConfig;
+use friday_core::settings::{SurfaceMaterial, ThemeMode};
 use rune::{KeyEvent, TextEdit, Tx};
 
 /// Settings tab enum matching `SettingsCatalog.cs` (all 21 categories across 4 sections).
@@ -159,10 +156,8 @@ pub struct FridayUiState {
     pub task_items: Vec<TaskEntry>,
     pub preview: PreviewData,
 
-    // Diagnostics & native window placement
-    pub backdrop_status: BackdropStatus,
+    // Native window state reported by `friday-app`
     pub window_visible: bool,
-    pub window_rect: Option<ScreenRect>,
     pub ctrl_held: bool,
 }
 
@@ -255,9 +250,7 @@ impl FridayUiState {
             snippet_items: Vec::new(),
             task_items: Vec::new(),
             preview: empty_preview(),
-            backdrop_status: BackdropStatus::Paused,
             window_visible: true,
-            window_rect: None,
             ctrl_held: false,
         };
         s.refresh_results();
@@ -734,6 +727,28 @@ impl FridayUiState {
         self.manually_expanded = false;
     }
 
+    /// Flips the translucent windows between Windows 11 Acrylic + blur and the opaque matte surface.
+    pub fn toggle_surface_material(&mut self) {
+        let st = &mut self.backend.settings;
+        st.surface_material = match st.surface_material {
+            SurfaceMaterial::Acrylic => SurfaceMaterial::Opaque,
+            SurfaceMaterial::Opaque => SurfaceMaterial::Acrylic,
+        };
+        self.hud = Some(HudNotice {
+            message: format!("背景: {}", st.surface_material.label()),
+            is_error: false,
+        });
+    }
+
+    /// Quick AI (Launcher header pill / Tab): opens AI and sends the typed text, if any.
+    pub fn ask_ai_from_launcher(&mut self) {
+        let carry = self.query.text.trim().to_owned();
+        self.push_mode(PaletteMode::Ai);
+        if !carry.is_empty() {
+            self.backend.ask_ai(&carry);
+        }
+    }
+
     pub fn paste_clipboard_index(&mut self, idx: usize) {
         if let Some(id) = self.clipboard_items.get(idx).map(|c| c.id.clone()) {
             self.selected = idx;
@@ -921,15 +936,15 @@ impl FridayUiState {
         self.mock_choices.get(id).copied().unwrap_or(default)
     }
 
-    /// Steps a Liquid Glass parameter (`0..=100`) by `delta`, clamped.
-    pub fn step_glass(&mut self, which: GlassParam, delta: f32) {
+    /// Steps an Acrylic parameter by `delta`, clamped to its range (濃さ 20…90 / 輝度 40…100).
+    pub fn step_acrylic(&mut self, which: AcrylicParam, delta: f32) {
+        let (lo, hi) = which.range();
         let st = &mut self.backend.settings;
         let v = match which {
-            GlassParam::Density => &mut st.glass_density,
-            GlassParam::Refraction => &mut st.glass_refraction,
-            GlassParam::Dispersion => &mut st.glass_dispersion,
+            AcrylicParam::Opacity => &mut st.acrylic_opacity,
+            AcrylicParam::Luminosity => &mut st.acrylic_luminosity,
         };
-        *v = (*v + delta).clamp(0.0, 100.0);
+        *v = (*v + delta).clamp(lo, hi);
     }
 
     // ── Notes ─────────────────────────────────────────────────────────────────
@@ -1057,12 +1072,23 @@ impl FridayUiState {
     }
 }
 
-/// Liquid Glass slider parameters in Settings › 一般.
+/// Acrylic stepper parameters in Settings › 一般 › 背景マテリアル.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlassParam {
-    Density,
-    Refraction,
-    Dispersion,
+pub enum AcrylicParam {
+    /// `acrylic_opacity` — scrim / tint strength (アクリルの濃さ).
+    Opacity,
+    /// `acrylic_luminosity` — Windows 11 Acrylic luminosity blend (輝度バランス).
+    Luminosity,
+}
+
+impl AcrylicParam {
+    /// Inclusive range the stepper clamps to.
+    pub const fn range(self) -> (f32, f32) {
+        match self {
+            Self::Opacity => (20.0, 90.0),
+            Self::Luminosity => (40.0, 100.0),
+        }
+    }
 }
 
 pub fn clipboard_icon(c: &ClipboardEntry) -> IconHint {
@@ -1089,38 +1115,4 @@ pub fn clipboard_icon(c: &ClipboardEntry) -> IconHint {
 fn is_subsequence(needle: &str, hay: &str) -> bool {
     let mut it = hay.chars();
     needle.chars().all(|c| it.any(|h| h == c))
-}
-
-impl GlassStateProvider for FridayUiState {
-    fn glass_config(
-        &self,
-        system_dark: bool,
-        now: f64,
-        pointer_px: Option<[f32; 2]>,
-    ) -> GlassRenderConfig {
-        let mut cfg = GlassRenderConfig::from_settings(
-            &self.backend.settings,
-            system_dark,
-            self.window_visible,
-            now as f32,
-            pointer_px,
-        );
-        // Settings window is intentionally opaque per Friday DESIGN.md / ADR-0104
-        if self.active_window == FridayWindowKind::Settings {
-            cfg.enabled = false;
-        }
-        cfg
-    }
-
-    fn window_backdrop_sync(&self) -> Option<(ScreenRect, bool, bool)> {
-        let rect = self.window_rect?;
-        let desktop_enabled = self.active_window != FridayWindowKind::Settings
-            && self.backend.settings.liquid_glass_enabled
-            && self.backend.settings.desktop_refraction_enabled;
-        Some((rect, self.window_visible, desktop_enabled))
-    }
-
-    fn on_backdrop_status(&mut self, status: BackdropStatus) {
-        self.backdrop_status = status;
-    }
 }

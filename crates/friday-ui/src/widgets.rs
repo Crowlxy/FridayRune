@@ -1,8 +1,8 @@
-//! Shared Friday components: toggle switch, glyph buttons, badges, popover glass shell,
-//! checkerboard alpha backing, and hairlines (DESIGN §2–§7).
+//! Shared Friday components: toggle switch, glyph buttons, badges, window / popover surfaces
+//! (Windows 11 Acrylic or opaque), checkerboard alpha backing, and hairlines (DESIGN §2–§7).
 
-use friday_glass::MARK_POPOVER_GLASS;
-use rune::{Color, El, Shape, canvas, col, effect, el, row, text};
+use friday_core::settings::SurfaceMaterial;
+use rune::{Color, El, MaterialParams, Shape, SystemMaterial, canvas, col, el, row, text};
 
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, fixed, hex, typo};
@@ -202,32 +202,86 @@ pub fn combo(
         .child(glyph(crate::glyphs::CHEVRON_DOWN, 12.0, t.text_secondary))
 }
 
-/// Elevated popover shell with `MARK_POPOVER_GLASS` (higher-opacity frosted glass, ADR-0143).
-pub fn popover_glass(key: &str, width: f32, t: &FridayTheme, content: El) -> El {
-    el().key(key.to_owned())
-        .role("menu")
-        .w(width)
-        .radius(dim::RADIUS_MENU)
-        .clip_rounded(dim::RADIUS_MENU)
-        .border(1.0, t.card_stroke)
-        .shadow(
-            12.0,
-            28.0,
-            Color::BLACK.alpha(if t.dark { 0.40 } else { 0.18 }),
-        )
-        .no_window_drag()
-        .child(
-            effect(MARK_POPOVER_GLASS)
-                .key(format!("{key}-backdrop"))
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radius(dim::RADIUS_MENU),
-        )
-        .child(
-            col()
-                .w_full()
-                .fill(t.menu_surface.alpha(0.78))
-                .child(content),
-        )
+/// In-window blur radius (points) behind elevated popovers, menus, Quick Look and dialogs.
+pub const POPOVER_BLUR: f32 = 18.0;
+
+/// Upper bound for the Acrylic scrim alpha: at `alpha >= 1.0` Rune drops the material entirely.
+const MAX_SCRIM_ALPHA: f32 = 0.96;
+
+/// Scrim alpha over the live Acrylic blur, calibrated from `acrylic_opacity` (0…100).
+/// Default 52 → 0.62 (dark) / 0.74 (light): calm and legible over bright and dark wallpapers.
+pub fn acrylic_scrim_alpha(opacity: f32, dark: bool) -> f32 {
+    let o = (opacity / 100.0).clamp(0.0, 1.0);
+    let a = if dark {
+        0.30 + 0.62 * o
+    } else {
+        0.45 + 0.56 * o
+    };
+    a.min(MAX_SCRIM_ALPHA)
+}
+
+/// Scrim alpha when no live blur sits under it (headless renders, Transparency effects off,
+/// unsupported surfaces): dense enough to read as a calm matte panel, still `< 1.0`.
+const FALLBACK_SCRIM_ALPHA: f32 = 0.94;
+
+/// Window surface for translucent Friday windows (Palette / Notes / Tiles / Switcher).
+///
+/// - `Acrylic`: Windows 11 native Acrylic (`SystemMaterial::Popover`, HostBackdropBrush) tinted with
+///   the palette's `acrylic_tint`, plus a translucent scrim (`alpha < 1.0`). Where the OS cannot
+///   draw the blur (`FridayTheme::acrylic_live == false`) the scrim densifies to stay legible.
+/// - `Opaque`: `surface_solid` at `alpha == 1.0` — no behind-window blur is requested.
+///
+/// Both keep the 1px `panel_border` and continuous corners.
+pub fn window_surface(base: El, s: &FridayUiState, t: &FridayTheme) -> El {
+    let st = &s.backend.settings;
+    let base = base.continuous_corners();
+    match st.surface_material {
+        SurfaceMaterial::Acrylic => {
+            let o = (st.acrylic_opacity / 100.0).clamp(0.0, 1.0);
+            let lum = (st.acrylic_luminosity / 100.0).clamp(0.0, 1.0);
+            let mut alpha = acrylic_scrim_alpha(st.acrylic_opacity, t.dark);
+            if !t.acrylic_live {
+                alpha = alpha.max(FALLBACK_SCRIM_ALPHA);
+            }
+            base.fill(t.acrylic_tint.alpha(alpha)).system_material_with(
+                SystemMaterial::Popover,
+                MaterialParams::new()
+                    .tint(t.acrylic_tint)
+                    .tint_opacity(o)
+                    .luminosity_opacity(lum)
+                    .saturation(1.1),
+            )
+        }
+        SurfaceMaterial::Opaque => base.fill(t.surface_solid),
+    }
+}
+
+/// Frosted surface for elevated popovers / menus / dialogs: in-window blur + high-opacity scrim +
+/// crisp 1px border, so the rows underneath never distract.
+pub fn popover_surface(base: El, t: &FridayTheme) -> El {
+    base.backdrop_blur(POPOVER_BLUR)
+        .fill(t.popover_scrim)
+        .border(1.0, t.popover_border)
+}
+
+/// Elevated popover shell (Ctrl+K actions, left menu, type filter): 14px outer radius with a 5px
+/// inset, so rows built by callers use the concentric 9px radius.
+pub fn popover_shell(key: &str, width: f32, t: &FridayTheme, content: El) -> El {
+    popover_surface(
+        el().key(key.to_owned())
+            .role("menu")
+            .w(width)
+            .radius(dim::RADIUS_POPOVER)
+            .clip_rounded(dim::RADIUS_POPOVER),
+        t,
+    )
+    .shadow(
+        12.0,
+        28.0,
+        Color::BLACK.alpha(if t.dark { 0.40 } else { 0.16 }),
+    )
+    .no_window_drag()
+    .child(col().w_full().child(content))
 }
 
 /// Checkerboard backing for colors with alpha (6px cells, DESIGN §6 clipboard color swatch).

@@ -1,5 +1,5 @@
 //! Settings model, 8 theme palettes (Light/Dark x 4), window mode, interface size,
-//! and Liquid Glass configuration.
+//! and Windows Acrylic / Opaque surface material configuration.
 
 use serde::{Deserialize, Serialize};
 
@@ -128,19 +128,21 @@ impl InterfaceSize {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum LiquidGlassQuality {
+pub enum SurfaceMaterial {
+    /// Windows 11 native Acrylic + HostBackdrop blur with subtle dark/light scrim.
     #[default]
-    High,
-    Balanced,
-    Reduced,
+    Acrylic,
+    /// Clean opaque matte surface (no behind-window blur).
+    Opaque,
 }
 
-impl LiquidGlassQuality {
+impl SurfaceMaterial {
+    pub const ALL: [Self; 2] = [Self::Acrylic, Self::Opaque];
+
     pub fn label(self) -> &'static str {
         match self {
-            Self::High => "高画質（8波長色収差・4×ベベルAA）",
-            Self::Balanced => "標準（RGB色収差・ピラミッドぼかし）",
-            Self::Reduced => "軽量（低負荷フロスト）",
+            Self::Acrylic => "アクリル＋ぼかし",
+            Self::Opaque => "不透明",
         }
     }
 }
@@ -152,12 +154,11 @@ pub struct FridaySettings {
     pub light_palette: LightPalette,
     pub window_mode: WindowMode,
     pub interface_size: InterfaceSize,
-    pub liquid_glass_enabled: bool,
-    pub desktop_refraction_enabled: bool,
-    pub glass_density: f32,    // 0..=100, default 50
-    pub glass_refraction: f32, // 0..=100, default 65
-    pub glass_dispersion: f32, // 0..=100, default 55
-    pub glass_quality: LiquidGlassQuality,
+    pub surface_material: SurfaceMaterial,
+    /// Scrim & tint opacity for Acrylic backdrop (`0..=100`, default `52`).
+    pub acrylic_opacity: f32,
+    /// Luminosity opacity for Windows 11 Acrylic (`0..=100`, default `82`).
+    pub acrylic_luminosity: f32,
     pub palette_hotkey: String,
     pub file_search_hotkey: String,
     pub clipboard_hotkey: String,
@@ -191,12 +192,9 @@ impl Default for FridaySettings {
             light_palette: LightPalette::Default,
             window_mode: WindowMode::Expanded,
             interface_size: InterfaceSize::Standard,
-            liquid_glass_enabled: true,
-            desktop_refraction_enabled: true,
-            glass_density: 50.0,
-            glass_refraction: 65.0,
-            glass_dispersion: 55.0,
-            glass_quality: LiquidGlassQuality::High,
+            surface_material: SurfaceMaterial::Acrylic,
+            acrylic_opacity: 52.0,
+            acrylic_luminosity: 82.0,
             palette_hotkey: "Alt+Space".to_owned(),
             file_search_hotkey: String::new(),
             clipboard_hotkey: String::new(),

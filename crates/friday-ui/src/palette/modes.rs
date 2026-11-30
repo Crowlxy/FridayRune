@@ -1,7 +1,7 @@
 //! Tasks mode (checkbox rows) and AI / AI Actions mode (full-width Q&A, Markdown 18/16/14, ADR-0080/0081).
 
 use friday_core::models::{AiTurnStatus, HudNotice, PaletteMode};
-use rune::{Color, El, ScrollSpec, Span, col, el, rich, row, spacer, text};
+use rune::{Color, El, ScrollFade, ScrollSpec, Span, col, el, rich, row, spacer, text};
 
 use super::rows::{empty_row, list_container, section_header};
 use crate::glyphs;
@@ -248,7 +248,8 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
         .px(20.0)
         .py(14.0)
         .gap(22.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .scroll_fade(ScrollFade::strength(16.0));
 
     if s.backend.ai_turns.is_empty() {
         pane = pane.child(empty_row(

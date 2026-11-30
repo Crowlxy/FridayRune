@@ -5,7 +5,7 @@
 use friday_core::models::{FridayWindowKind, HudNotice, SwitcherWindowItem};
 use rune::{Color, Cx, El, col, el, row, spacer, text};
 
-use super::glass_window;
+use super::surface_window;
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::keys::SWITCHER_COLUMNS;
@@ -107,7 +107,7 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
         .child(grid)
         .child(hairline(t))
         .child(footer);
-    let mut root = glass_window("switcher-root", "ウィンドウスイッチャー", t, content);
+    let mut root = surface_window("switcher-root", "ウィンドウスイッチャー", s, t, content);
     if let Some(h) = &s.hud {
         root = root.child(crate::palette::overlays::hud_toast(h, false, t));
     }

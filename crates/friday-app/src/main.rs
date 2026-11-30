@@ -1,32 +1,23 @@
 //! Friday Native Rust + Rune application entry point.
 //!
-//! Supports both real Windows desktop launch (frameless transparent Liquid Glass window with
-//! `WDA_EXCLUDEFROMCAPTURE` + Desktop-aware backdrop refraction) and deterministic headless
-//! verification (`--snap`, `--tree`, `--script`, `--scene`, `--theme`, `--scale`).
+//! Lean Windows-native architecture:
+//! - Uses Windows 11 native Acrylic + HostBackdrop blur (`windows-system-material`) and clean Opaque mode
+//! - Uses Windows native DirectWrite system fonts (`Segoe UI Variable`, `Yu Gothic UI`) so the binary
+//!   embeds only lightweight icon/mono/brand fonts (< 0.5 MB instead of 43 MB of CJK TTFs)
+//! - Zero custom GPU compositor, zero DXGI capture thread, zero idle polling (0.0% idle CPU)
 
 #![forbid(unsafe_code)]
 
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 use friday_core::models::{FridayWindowKind, PaletteMode};
-use friday_core::settings::{DarkPalette, LightPalette, ThemeMode, WindowMode};
-use friday_glass::{DesktopBackdropManager, LiquidGlassCompositor, ScreenRect};
+use friday_core::settings::{DarkPalette, LightPalette, SurfaceMaterial, ThemeMode, WindowMode};
 use friday_ui::state::SettingsCategory;
 use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, root_view};
-use rune::{
-    App, AppSpec, FontSmoothing, KeyEvent, Mods, Tx, WindowHandle, WindowOptions, WindowPlacement,
-};
+use rune::{App, AppSpec, FontSmoothing, KeyEvent, Mods, Tx, WindowHandle, WindowOptions};
 
-const FONT_UI_REGULAR: &[u8] =
-    include_bytes!("../../../assets/fonts/FridaySansUI/FridaySansUI-Regular.ttf");
-const FONT_UI_MEDIUM: &[u8] =
-    include_bytes!("../../../assets/fonts/FridaySansUI/FridaySansUI-Medium.ttf");
-const FONT_UI_SEMIBOLD: &[u8] =
-    include_bytes!("../../../assets/fonts/FridaySansUI/FridaySansUI-SemiBold.ttf");
-const FONT_UI_BOLD: &[u8] =
-    include_bytes!("../../../assets/fonts/FridaySansUI/FridaySansUI-Bold.ttf");
+// Lightweight custom fonts only (~0.49 MB total); CJK UI text uses Windows DirectWrite system fonts.
 const FONT_MONO: &[u8] = include_bytes!("../../../assets/fonts/FridayMono/FridayMono-Regular.ttf");
 const FONT_CUT: &[u8] = include_bytes!("../../../assets/fonts/FridayCut.ttf");
 const FONT_SYM_12: &[u8] =
@@ -40,25 +31,13 @@ const FONT_SYM_24: &[u8] =
 const FONT_SYM_32: &[u8] =
     include_bytes!("../../../assets/fonts/FridaySymbols/FridaySymbols-32.ttf");
 
-struct LiveHostBridge {
+struct LiveWindowBridge {
     headless: bool,
-    backdrop: DesktopBackdropManager,
     window: Mutex<Option<WindowHandle>>,
     last_window_kind: Mutex<Option<FridayWindowKind>>,
-    last_backdrop_rev: Mutex<u64>,
-    logged_diag: Mutex<bool>,
 }
 
-static LIVE_BRIDGE: OnceLock<LiveHostBridge> = OnceLock::new();
-
-fn placement_to_rect(p: &WindowPlacement) -> ScreenRect {
-    ScreenRect {
-        x: p.content_position.0,
-        y: p.content_position.1,
-        width: p.content_size.0.max(1),
-        height: p.content_size.1.max(1),
-    }
-}
+static WINDOW_BRIDGE: OnceLock<LiveWindowBridge> = OnceLock::new();
 
 fn desired_window_size(kind: FridayWindowKind) -> (f32, f32) {
     match kind {
@@ -74,15 +53,14 @@ fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.handle_key(ev, tx)
 }
 
-fn on_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
-    let Some(bridge) = LIVE_BRIDGE.get() else {
+fn on_poll(s: &mut FridayUiState, _now: f64, _tx: &mut Tx) -> bool {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
         return false;
     };
     if bridge.headless {
         return false;
     }
-
-    // 1. Resize native window automatically when switching between Palette / Settings / Notes / Tiles / Switcher
+    // Resize native window automatically when switching between Palette / Settings / Notes / Tiles / Switcher.
     if let Ok(mut last_kind) = bridge.last_window_kind.lock()
         && *last_kind != Some(s.active_window)
     {
@@ -93,40 +71,7 @@ fn on_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
             handle.resize(desired_window_size(s.active_window));
         }
     }
-
-    // 2. Emit one concise live diagnostic line when FRIDAY_LIVE_DIAGNOSTICS=1 is set
-    if std::env::var_os("FRIDAY_LIVE_DIAGNOSTICS").is_some()
-        && let Ok(mut logged) = bridge.logged_diag.lock()
-        && !*logged
-        && !matches!(s.backdrop_status, friday_glass::BackdropStatus::Paused)
-    {
-        *logged = true;
-        eprintln!(
-            "[friday-live] status={:?} rect={:?}",
-            s.backdrop_status, s.window_rect
-        );
-    }
-
-    // 3. Gentle 30 Hz live desktop damage check ONLY while visible with Desktop Refraction enabled.
-    //    Returns `false` when the desktop behind Friday is static so Rune renders 0 frames at rest!
-    let live_refraction = s.window_visible
-        && s.active_window != FridayWindowKind::Settings
-        && s.backend.settings.liquid_glass_enabled
-        && s.backend.settings.desktop_refraction_enabled;
-    if live_refraction {
-        tx.wake_after(Duration::from_millis(33));
-        if let Ok(mut rev) = bridge.last_backdrop_rev.lock() {
-            return bridge.backdrop.poll_if_changed(&mut rev);
-        }
-    }
     false
-}
-
-fn on_placement(s: &mut FridayUiState, p: WindowPlacement, _tx: &mut Tx) -> bool {
-    let next = placement_to_rect(&p);
-    let changed = s.window_rect != Some(next);
-    s.window_rect = Some(next);
-    changed
 }
 
 fn on_visibility(s: &mut FridayUiState, visible: bool, _tx: &mut Tx) {
@@ -139,23 +84,14 @@ fn on_modifiers(s: &mut FridayUiState, mods: Mods, _tx: &mut Tx) {
 
 fn main() {
     let headless = rune::is_headless();
-    let backdrop = DesktopBackdropManager::new(headless);
-    let backdrop_for_win = backdrop.clone_handle();
-    let _ = LIVE_BRIDGE.set(LiveHostBridge {
+    let _ = WINDOW_BRIDGE.set(LiveWindowBridge {
         headless,
-        backdrop: backdrop.clone_handle(),
         window: Mutex::new(None),
         last_window_kind: Mutex::new(Some(FridayWindowKind::Palette)),
-        last_backdrop_rev: Mutex::new(0),
-        logged_diag: Mutex::new(false),
     });
 
     let spec = AppSpec::<FridayUiState> {
         fonts: &[
-            FONT_UI_REGULAR,
-            FONT_UI_MEDIUM,
-            FONT_UI_SEMIBOLD,
-            FONT_UI_BOLD,
             FONT_MONO,
             FONT_CUT,
             FONT_SYM_12,
@@ -164,11 +100,20 @@ fn main() {
             FONT_SYM_24,
             FONT_SYM_32,
         ],
-        families: ("Friday Sans UI", "Friday Mono, Friday Sans UI"),
+        families: (
+            "Segoe UI Variable Text, Segoe UI Variable, Yu Gothic UI, Meiryo UI, Segoe UI",
+            "Friday Mono, Yu Gothic UI, Meiryo UI",
+        ),
         poll: Some(on_poll),
         on_key: Some(on_key),
         scenes: &[
             ("launcher-query", |s| {
+                s.set_query("見積");
+                s.selected = 1;
+                s.refresh_results();
+            }),
+            ("launcher-opaque", |s| {
+                s.backend.settings.surface_material = SurfaceMaterial::Opaque;
                 s.set_query("見積");
                 s.selected = 1;
                 s.refresh_results();
@@ -294,22 +239,14 @@ fn main() {
 
     let app = App::new(spec)
         .window_options(options)
-        // Crucial for Desktop-aware Liquid Glass: exclude Friday's own HWND from screen capture
-        // via SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) so it never recursively mirrors itself.
-        .exclude_from_capture(true)
         .font_smoothing(FontSmoothing::DirectWrite)
-        .compositor(LiquidGlassCompositor::new(backdrop))
         .on_window(move |handle| {
-            if let Some(p) = handle.placement() {
-                backdrop_for_win.sync_window(placement_to_rect(&p), true, true);
-            }
-            if let Some(bridge) = LIVE_BRIDGE.get()
+            if let Some(bridge) = WINDOW_BRIDGE.get()
                 && let Ok(mut win) = bridge.window.lock()
             {
                 *win = Some(handle.clone());
             }
         })
-        .on_placement(on_placement)
         .on_visibility(on_visibility)
         .on_modifiers(on_modifiers);
 

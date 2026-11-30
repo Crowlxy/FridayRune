@@ -251,6 +251,12 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
+    // Quick AI (Launcher header pill): Tab hands the typed text to AI. Arguments use Tab above.
+    if ev.key == Key::Tab && !ev.mods.shift && !ev.mods.ctrl && s.mode == PaletteMode::Launcher {
+        s.ask_ai_from_launcher();
+        return true;
+    }
+
     // Tasks: Space toggles the selected checkbox while the query is empty.
     if s.mode == PaletteMode::Tasks && s.query.text.is_empty() && plain_text(ev) == Some(" ") {
         s.toggle_task_at(s.selected);

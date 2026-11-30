@@ -5,7 +5,9 @@ use friday_core::models::{
     ClipboardTypeFilter, IconHint, ItemKind, MatchRange, PaletteMode, PreviewContent, PreviewData,
     SearchStatus,
 };
-use rune::{Color, El, LoopSpec, ScrollSpec, Span, TextStyle, col, el, rich, row, spacer, text};
+use rune::{
+    Color, El, LoopSpec, ScrollFade, ScrollSpec, Span, TextStyle, col, el, rich, row, spacer, text,
+};
 
 use super::rows::{self, ListRow, empty_row, list_row, render_icon, section_header};
 use crate::glyphs;
@@ -32,7 +34,8 @@ pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
         .min_h(0.0)
         .px(8.0)
         .pb(6.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .scroll_fade(ScrollFade::strength(16.0));
 
     match s.mode {
         PaletteMode::FileSearch if loading => left = skeleton_list(left, t),
