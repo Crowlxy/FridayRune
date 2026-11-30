@@ -12,7 +12,9 @@ use crate::models::{
     SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry, TileSize, TileSlot, TileTab,
     TileTone,
 };
-use crate::services::{ActionResult, ActionService, PreviewService, SearchService, WorkspaceService};
+use crate::services::{
+    ActionResult, ActionService, PreviewService, SearchService, WorkspaceService,
+};
 use crate::settings::FridaySettings;
 
 /// Complete in-memory mock backend for Phase 2 UI verification and GATE 1 evaluation.
@@ -47,7 +49,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://files".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F3AF}', tone: Some(TileTone::Teal) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F3AF}',
+                    tone: Some(TileTone::Teal),
+                },
                 pinned: true,
                 primary_action_label: "ファイル検索を開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -62,7 +67,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://clipboard".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F2CA}', tone: Some(TileTone::Orange) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F2CA}',
+                    tone: Some(TileTone::Orange),
+                },
                 pinned: true,
                 primary_action_label: "クリップボード履歴を開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -77,7 +85,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://snippets".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F2F0}', tone: Some(TileTone::Green) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F2F0}',
+                    tone: Some(TileTone::Green),
+                },
                 pinned: false,
                 primary_action_label: "スニペットを開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -92,7 +103,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://notes".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F56C}', tone: Some(TileTone::Amber) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F56C}',
+                    tone: Some(TileTone::Amber),
+                },
                 pinned: false,
                 primary_action_label: "Notes を開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -107,7 +121,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://tiles".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F134}', tone: Some(TileTone::Blue) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F134}',
+                    tone: Some(TileTone::Blue),
+                },
                 pinned: false,
                 primary_action_label: "タイルランチャーを開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -122,7 +139,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://tasks".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{EC92}', tone: Some(TileTone::Amber) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{EC92}',
+                    tone: Some(TileTone::Amber),
+                },
                 pinned: false,
                 primary_action_label: "タスクを開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -137,7 +157,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://switcher".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F18E}', tone: Some(TileTone::Teal) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F18E}',
+                    tone: Some(TileTone::Teal),
+                },
                 pinned: false,
                 primary_action_label: "切り替え窓を開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -152,7 +175,10 @@ impl MockBackend {
                 location: None,
                 target_path: "friday://ai".to_owned(),
                 section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{EB34}', tone: Some(TileTone::Purple) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{EB34}',
+                    tone: Some(TileTone::Purple),
+                },
                 pinned: false,
                 primary_action_label: "AI を開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -242,7 +268,10 @@ impl MockBackend {
                 location: None,
                 target_path: "https://portal.example.com/search?q={query}".to_owned(),
                 section: "検索結果".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F4E3}', tone: Some(TileTone::Slate) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F4E5}',
+                    tone: Some(TileTone::Slate),
+                },
                 pinned: false,
                 primary_action_label: "Quicklink を開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -260,9 +289,14 @@ impl MockBackend {
                 kind: ItemKind::Application,
                 title: "Visual Studio Code".to_owned(),
                 location: None,
-                target_path: "C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe".to_owned(),
+                target_path:
+                    "C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"
+                        .to_owned(),
                 section: "アプリ".to_owned(),
-                icon: IconHint::AppBadge { monogram: "VS".to_owned(), tone: TileTone::Blue },
+                icon: IconHint::AppBadge {
+                    monogram: "VS".to_owned(),
+                    tone: TileTone::Blue,
+                },
                 pinned: false,
                 primary_action_label: "アプリを開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -277,7 +311,10 @@ impl MockBackend {
                 location: None,
                 target_path: "wt.exe".to_owned(),
                 section: "アプリ".to_owned(),
-                icon: IconHint::AppBadge { monogram: ">_".to_owned(), tone: TileTone::Ink },
+                icon: IconHint::AppBadge {
+                    monogram: ">_".to_owned(),
+                    tone: TileTone::Ink,
+                },
                 pinned: false,
                 primary_action_label: "アプリを開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -292,7 +329,10 @@ impl MockBackend {
                 location: None,
                 target_path: "cargo build --release".to_owned(),
                 section: "Commands".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{EE6F}', tone: Some(TileTone::Ink) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{EE6F}',
+                    tone: Some(TileTone::Ink),
+                },
                 pinned: false,
                 primary_action_label: "Command を実行".to_owned(),
                 match_ranges: Vec::new(),
@@ -307,7 +347,10 @@ impl MockBackend {
                 location: None,
                 target_path: "ms-settings:display".to_owned(),
                 section: "Windows 設定".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{F6AA}', tone: Some(TileTone::Slate) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F6AA}',
+                    tone: Some(TileTone::Slate),
+                },
                 pinned: false,
                 primary_action_label: "設定を開く".to_owned(),
                 match_ranges: Vec::new(),
@@ -337,7 +380,10 @@ impl MockBackend {
                 location: None,
                 target_path: "system:lock".to_owned(),
                 section: "システム操作".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{E619}', tone: Some(TileTone::Red) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{E619}',
+                    tone: Some(TileTone::Red),
+                },
                 pinned: false,
                 primary_action_label: "実行".to_owned(),
                 match_ranges: Vec::new(),
@@ -352,7 +398,10 @@ impl MockBackend {
                 location: None,
                 target_path: "system:restart".to_owned(),
                 section: "システム操作".to_owned(),
-                icon: IconHint::Glyph { codepoint: '\u{E619}', tone: Some(TileTone::Red) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{E619}',
+                    tone: Some(TileTone::Red),
+                },
                 pinned: false,
                 primary_action_label: "再起動…".to_owned(),
                 match_ranges: Vec::new(),
@@ -644,19 +693,71 @@ impl MockBackend {
                 rows: 3,
                 size: TileSize::Standard,
                 slots: vec![
-                    Some(TileSlot { name: "営業部".into(), path: "W:\\営業部".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "売上".into(), path: "W:\\営業部\\売上".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "見積".into(), path: "W:\\営業部\\見積".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "経理".into(), path: "W:\\経理".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "経費精算".into(), path: "W:\\経理\\経費精算".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "人事".into(), path: "W:\\人事".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "総務".into(), path: "W:\\総務".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "規程".into(), path: "W:\\総務\\規程".into(), icon: IconHint::Folder }),
-                    Some(TileSlot { name: "社内ポータル".into(), path: "https://portal.example.com".into(), icon: IconHint::Browser }),
-                    Some(TileSlot { name: "勤怠システム".into(), path: "https://time.example.com".into(), icon: IconHint::Browser }),
-                    Some(TileSlot { name: "経費精算システム".into(), path: "https://expense.example.com".into(), icon: IconHint::Browser }),
-                    Some(TileSlot { name: "就業規則".into(), path: "W:\\総務\\就業規則.pdf".into(), icon: IconHint::FileExt("pdf".into()) }),
-                    Some(TileSlot { name: "売上推移".into(), path: "W:\\営業部\\売上\\売上推移_2026年度.png".into(), icon: IconHint::FileExt("png".into()) }),
+                    Some(TileSlot {
+                        name: "営業部".into(),
+                        path: "W:\\営業部".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "売上".into(),
+                        path: "W:\\営業部\\売上".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "見積".into(),
+                        path: "W:\\営業部\\見積".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "経理".into(),
+                        path: "W:\\経理".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "経費精算".into(),
+                        path: "W:\\経理\\経費精算".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "人事".into(),
+                        path: "W:\\人事".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "総務".into(),
+                        path: "W:\\総務".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "規程".into(),
+                        path: "W:\\総務\\規程".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    Some(TileSlot {
+                        name: "社内ポータル".into(),
+                        path: "https://portal.example.com".into(),
+                        icon: IconHint::Browser,
+                    }),
+                    Some(TileSlot {
+                        name: "勤怠システム".into(),
+                        path: "https://time.example.com".into(),
+                        icon: IconHint::Browser,
+                    }),
+                    Some(TileSlot {
+                        name: "経費精算システム".into(),
+                        path: "https://expense.example.com".into(),
+                        icon: IconHint::Browser,
+                    }),
+                    Some(TileSlot {
+                        name: "就業規則".into(),
+                        path: "W:\\総務\\就業規則.pdf".into(),
+                        icon: IconHint::FileExt("pdf".into()),
+                    }),
+                    Some(TileSlot {
+                        name: "売上推移".into(),
+                        path: "W:\\営業部\\売上\\売上推移_2026年度.png".into(),
+                        icon: IconHint::FileExt("png".into()),
+                    }),
                     None,
                     None,
                 ],
@@ -668,20 +769,84 @@ impl MockBackend {
                 rows: 3,
                 size: TileSize::Standard,
                 slots: vec![
-                    Some(TileSlot { name: "VS Code".into(), path: "Code.exe".into(), icon: IconHint::AppBadge { monogram: "VS".into(), tone: TileTone::Blue } }),
-                    Some(TileSlot { name: "Terminal".into(), path: "wt.exe".into(), icon: IconHint::AppBadge { monogram: ">_".into(), tone: TileTone::Ink } }),
-                    Some(TileSlot { name: "Friday Rune".into(), path: "C:\\Users\\hru00\\Desktop\\Project\\fridayrune".into(), icon: IconHint::Folder }),
-                    None, None, None, None, None, None, None, None, None, None, None, None,
+                    Some(TileSlot {
+                        name: "VS Code".into(),
+                        path: "Code.exe".into(),
+                        icon: IconHint::AppBadge {
+                            monogram: "VS".into(),
+                            tone: TileTone::Blue,
+                        },
+                    }),
+                    Some(TileSlot {
+                        name: "Terminal".into(),
+                        path: "wt.exe".into(),
+                        icon: IconHint::AppBadge {
+                            monogram: ">_".into(),
+                            tone: TileTone::Ink,
+                        },
+                    }),
+                    Some(TileSlot {
+                        name: "Friday Rune".into(),
+                        path: "C:\\Users\\hru00\\Desktop\\Project\\fridayrune".into(),
+                        icon: IconHint::Folder,
+                    }),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
                 ],
             },
         ];
 
         let switcher_windows = vec![
-            SwitcherWindowItem { id: "w1".into(), title: "fridayrune — Visual Studio Code".into(), app_name: "VS Code".into(), tone: TileTone::Blue, aspect_ratio: 160, badge_key: "1".into() },
-            SwitcherWindowItem { id: "w2".into(), title: "PowerShell — cargo run".into(), app_name: "Windows Terminal".into(), tone: TileTone::Ink, aspect_ratio: 150, badge_key: "2".into() },
-            SwitcherWindowItem { id: "w3".into(), title: "社内ポータル — Microsoft Edge".into(), app_name: "Microsoft Edge".into(), tone: TileTone::Teal, aspect_ratio: 165, badge_key: "3".into() },
-            SwitcherWindowItem { id: "w4".into(), title: "営業定例 10/6 — Friday Notes".into(), app_name: "Friday Notes".into(), tone: TileTone::Amber, aspect_ratio: 140, badge_key: "4".into() },
-            SwitcherWindowItem { id: "w5".into(), title: "W:\\営業部\\見積 — エクスプローラー".into(), app_name: "エクスプローラー".into(), tone: TileTone::Orange, aspect_ratio: 155, badge_key: "5".into() },
+            SwitcherWindowItem {
+                id: "w1".into(),
+                title: "fridayrune — Visual Studio Code".into(),
+                app_name: "VS Code".into(),
+                tone: TileTone::Blue,
+                aspect_ratio: 160,
+                badge_key: "1".into(),
+            },
+            SwitcherWindowItem {
+                id: "w2".into(),
+                title: "PowerShell — cargo run".into(),
+                app_name: "Windows Terminal".into(),
+                tone: TileTone::Ink,
+                aspect_ratio: 150,
+                badge_key: "2".into(),
+            },
+            SwitcherWindowItem {
+                id: "w3".into(),
+                title: "社内ポータル — Microsoft Edge".into(),
+                app_name: "Microsoft Edge".into(),
+                tone: TileTone::Teal,
+                aspect_ratio: 165,
+                badge_key: "3".into(),
+            },
+            SwitcherWindowItem {
+                id: "w4".into(),
+                title: "営業定例 10/6 — Friday Notes".into(),
+                app_name: "Friday Notes".into(),
+                tone: TileTone::Amber,
+                aspect_ratio: 140,
+                badge_key: "4".into(),
+            },
+            SwitcherWindowItem {
+                id: "w5".into(),
+                title: "W:\\営業部\\見積 — エクスプローラー".into(),
+                app_name: "エクスプローラー".into(),
+                tone: TileTone::Orange,
+                aspect_ratio: 155,
+                badge_key: "5".into(),
+            },
         ];
 
         let ai_turns = vec![AiTurn {
@@ -716,8 +881,14 @@ impl MockBackend {
         let lower_q = q.to_lowercase();
         if let Some(pos) = lower_title.find(&lower_q) {
             // Map byte positions conservatively (safe when ASCII/CJK casing preserves byte length).
-            if pos + lower_q.len() <= title.len() && title.is_char_boundary(pos) && title.is_char_boundary(pos + lower_q.len()) {
-                return Some(vec![MatchRange { start: pos, end: pos + lower_q.len() }]);
+            if pos + lower_q.len() <= title.len()
+                && title.is_char_boundary(pos)
+                && title.is_char_boundary(pos + lower_q.len())
+            {
+                return Some(vec![MatchRange {
+                    start: pos,
+                    end: pos + lower_q.len(),
+                }]);
             }
             return Some(Vec::new());
         }
@@ -727,7 +898,10 @@ impl MockBackend {
         for (byte_idx, ch) in title.char_indices() {
             let low = ch.to_lowercase().next().unwrap_or(ch);
             if q_chars.peek() == Some(&low) {
-                ranges.push(MatchRange { start: byte_idx, end: byte_idx + ch.len_utf8() });
+                ranges.push(MatchRange {
+                    start: byte_idx,
+                    end: byte_idx + ch.len_utf8(),
+                });
                 q_chars.next();
             }
         }
@@ -766,7 +940,10 @@ impl MockBackend {
                 location: None,
                 target_path: format!("friday://files?q={q}"),
                 section: format!("「{q}」を次で使う"),
-                icon: IconHint::Glyph { codepoint: '\u{F3AF}', tone: Some(TileTone::Teal) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F3AF}',
+                    tone: Some(TileTone::Teal),
+                },
                 pinned: false,
                 primary_action_label: "ファイル検索へ".to_owned(),
                 match_ranges: Vec::new(),
@@ -781,7 +958,10 @@ impl MockBackend {
                 location: None,
                 target_path: format!("friday://ai?q={q}"),
                 section: format!("「{q}」を次で使う"),
-                icon: IconHint::Glyph { codepoint: '\u{EB34}', tone: Some(TileTone::Purple) },
+                icon: IconHint::Glyph {
+                    codepoint: '\u{EB34}',
+                    tone: Some(TileTone::Purple),
+                },
                 pinned: false,
                 primary_action_label: "AI に送信".to_owned(),
                 match_ranges: Vec::new(),
@@ -841,9 +1021,9 @@ impl SearchService for MockBackend {
             total_count: items.len(),
             items,
             fallbacks,
-            status_notice: self
-                .simulate_share_disconnected
-                .then(|| "共有フォルダ W:\\営業部 に接続できません（キャッシュ結果を表示中）".to_owned()),
+            status_notice: self.simulate_share_disconnected.then(|| {
+                "共有フォルダ W:\\営業部 に接続できません（キャッシュ結果を表示中）".to_owned()
+            }),
         }
     }
 
@@ -871,8 +1051,12 @@ impl SearchService for MockBackend {
             let kind_ok = match filter {
                 FileTypeFilter::All => true,
                 FileTypeFilter::Folder => src.kind == ItemKind::Folder,
-                FileTypeFilter::Image => matches!(&src.icon, IconHint::FileExt(e) if e == "png" || e == "jpg"),
-                FileTypeFilter::Document => matches!(&src.icon, IconHint::FileExt(e) if e == "md" || e == "xlsx" || e == "pdf"),
+                FileTypeFilter::Image => {
+                    matches!(&src.icon, IconHint::FileExt(e) if e == "png" || e == "jpg")
+                }
+                FileTypeFilter::Document => {
+                    matches!(&src.icon, IconHint::FileExt(e) if e == "md" || e == "xlsx" || e == "pdf")
+                }
                 FileTypeFilter::Audio | FileTypeFilter::Video => false,
             };
             if !kind_ok {
@@ -906,7 +1090,11 @@ impl SearchService for MockBackend {
         self.clipboard
             .iter()
             .filter(|e| filter == ClipboardTypeFilter::All || e.kind == filter)
-            .filter(|e| q.is_empty() || e.title.to_lowercase().contains(&q) || e.full_text.to_lowercase().contains(&q))
+            .filter(|e| {
+                q.is_empty()
+                    || e.title.to_lowercase().contains(&q)
+                    || e.full_text.to_lowercase().contains(&q)
+            })
             .cloned()
             .collect()
     }
@@ -918,7 +1106,9 @@ impl SearchService for MockBackend {
             .filter(|s| {
                 q.is_empty()
                     || s.name.to_lowercase().contains(&q)
-                    || s.keyword.as_deref().is_some_and(|k| k.to_lowercase().contains(&q))
+                    || s.keyword
+                        .as_deref()
+                        .is_some_and(|k| k.to_lowercase().contains(&q))
                     || s.template.to_lowercase().contains(&q)
             })
             .cloned()
@@ -930,7 +1120,11 @@ impl SearchService for MockBackend {
         self.tasks
             .iter()
             .filter(|t| show_completed || !t.completed)
-            .filter(|t| q.is_empty() || t.text.to_lowercase().contains(&q) || t.note_title.to_lowercase().contains(&q))
+            .filter(|t| {
+                q.is_empty()
+                    || t.text.to_lowercase().contains(&q)
+                    || t.note_title.to_lowercase().contains(&q)
+            })
             .cloned()
             .collect()
     }
@@ -949,11 +1143,31 @@ impl PreviewService for MockBackend {
         let content = match &item.icon {
             IconHint::Folder => PreviewContent::Folder {
                 items: vec![
-                    FolderChildPreview { name: "見積依頼メモ.md".into(), is_dir: false, ext: "md".into() },
-                    FolderChildPreview { name: "見積書テンプレート.xlsx".into(), is_dir: false, ext: "xlsx".into() },
-                    FolderChildPreview { name: "見積書_A社_2026-10.xlsx".into(), is_dir: false, ext: "xlsx".into() },
-                    FolderChildPreview { name: "見積書_B社_2026-10.xlsx".into(), is_dir: false, ext: "xlsx".into() },
-                    FolderChildPreview { name: "旧版アーカイブ".into(), is_dir: true, ext: String::new() },
+                    FolderChildPreview {
+                        name: "見積依頼メモ.md".into(),
+                        is_dir: false,
+                        ext: "md".into(),
+                    },
+                    FolderChildPreview {
+                        name: "見積書テンプレート.xlsx".into(),
+                        is_dir: false,
+                        ext: "xlsx".into(),
+                    },
+                    FolderChildPreview {
+                        name: "見積書_A社_2026-10.xlsx".into(),
+                        is_dir: false,
+                        ext: "xlsx".into(),
+                    },
+                    FolderChildPreview {
+                        name: "見積書_B社_2026-10.xlsx".into(),
+                        is_dir: false,
+                        ext: "xlsx".into(),
+                    },
+                    FolderChildPreview {
+                        name: "旧版アーカイブ".into(),
+                        is_dir: true,
+                        ext: String::new(),
+                    },
                 ],
                 remaining_count: 12,
             },
@@ -970,7 +1184,10 @@ impl PreviewService for MockBackend {
                     let mut start = 0;
                     while let Some(pos) = text[start..].find(q) {
                         let abs = start + pos;
-                        matches.push(MatchRange { start: abs, end: abs + q.len() });
+                        matches.push(MatchRange {
+                            start: abs,
+                            end: abs + q.len(),
+                        });
                         start = abs + q.len();
                     }
                 }
@@ -992,21 +1209,46 @@ impl PreviewService for MockBackend {
             title: item.title.clone(),
             content,
             info: vec![
-                InfoRow { label: "名前".into(), value: item.title.clone() },
-                InfoRow { label: "場所".into(), value: item.location.clone().unwrap_or_else(|| "W:\\営業部".into()) },
-                InfoRow { label: "種類".into(), value: kind_desc.into() },
-                InfoRow { label: "サイズ".into(), value: if matches!(&item.icon, IconHint::Folder) { "17 項目".into() } else { "13 KB".into() } },
-                InfoRow { label: "更新日時".into(), value: "2026/10/19 14:22".into() },
+                InfoRow {
+                    label: "名前".into(),
+                    value: item.title.clone(),
+                },
+                InfoRow {
+                    label: "場所".into(),
+                    value: item.location.clone().unwrap_or_else(|| "W:\\営業部".into()),
+                },
+                InfoRow {
+                    label: "種類".into(),
+                    value: kind_desc.into(),
+                },
+                InfoRow {
+                    label: "サイズ".into(),
+                    value: if matches!(&item.icon, IconHint::Folder) {
+                        "17 項目".into()
+                    } else {
+                        "13 KB".into()
+                    },
+                },
+                InfoRow {
+                    label: "更新日時".into(),
+                    value: "2026/10/19 14:22".into(),
+                },
             ],
         }
     }
 
     fn preview_clipboard(&self, id: &ItemId) -> PreviewData {
         let Some(entry) = self.clipboard.iter().find(|c| &c.id == id) else {
-            return PreviewData { title: String::new(), content: PreviewContent::None, info: Vec::new() };
+            return PreviewData {
+                title: String::new(),
+                content: PreviewContent::None,
+                info: Vec::new(),
+            };
         };
         let content = if entry.file_missing {
-            PreviewContent::MissingFile { message: "ファイルが移動または削除されています".into() }
+            PreviewContent::MissingFile {
+                message: "ファイルが移動または削除されています".into(),
+            }
         } else if let Some(rgba) = entry.color_rgba {
             let [r, g, b, _] = rgba;
             PreviewContent::Color {
@@ -1030,14 +1272,29 @@ impl PreviewService for MockBackend {
             }
         };
         let mut info = vec![
-            InfoRow { label: "コピー元".into(), value: entry.source_app.clone() },
-            InfoRow { label: "種類".into(), value: entry.kind.label().into() },
+            InfoRow {
+                label: "コピー元".into(),
+                value: entry.source_app.clone(),
+            },
+            InfoRow {
+                label: "種類".into(),
+                value: entry.kind.label().into(),
+            },
         ];
         if let Some(dim) = &entry.dimensions {
-            info.push(InfoRow { label: "大きさ".into(), value: dim.clone() });
+            info.push(InfoRow {
+                label: "大きさ".into(),
+                value: dim.clone(),
+            });
         }
-        info.push(InfoRow { label: "サイズ".into(), value: entry.size_label.clone() });
-        info.push(InfoRow { label: "コピーした日時".into(), value: entry.timestamp_label.clone() });
+        info.push(InfoRow {
+            label: "サイズ".into(),
+            value: entry.size_label.clone(),
+        });
+        info.push(InfoRow {
+            label: "コピーした日時".into(),
+            value: entry.timestamp_label.clone(),
+        });
         PreviewData {
             title: entry.title.clone(),
             content,
@@ -1047,15 +1304,31 @@ impl PreviewService for MockBackend {
 
     fn preview_snippet(&self, id: &ItemId) -> PreviewData {
         let Some(s) = self.snippets.iter().find(|s| &s.id == id) else {
-            return PreviewData { title: String::new(), content: PreviewContent::None, info: Vec::new() };
+            return PreviewData {
+                title: String::new(),
+                content: PreviewContent::None,
+                info: Vec::new(),
+            };
         };
         let mut info = vec![
-            InfoRow { label: "名前".into(), value: s.name.clone() },
-            InfoRow { label: "キーワード".into(), value: s.keyword.clone().unwrap_or_else(|| "なし".into()) },
-            InfoRow { label: "文字数".into(), value: s.template.chars().count().to_string() },
+            InfoRow {
+                label: "名前".into(),
+                value: s.name.clone(),
+            },
+            InfoRow {
+                label: "キーワード".into(),
+                value: s.keyword.clone().unwrap_or_else(|| "なし".into()),
+            },
+            InfoRow {
+                label: "文字数".into(),
+                value: s.template.chars().count().to_string(),
+            },
         ];
         if s.shared {
-            info.push(InfoRow { label: "種別".into(), value: "共有スニペット".into() });
+            info.push(InfoRow {
+                label: "種別".into(),
+                value: "共有スニペット".into(),
+            });
         }
         PreviewData {
             title: s.name.clone(),
@@ -1073,26 +1346,143 @@ impl ActionService for MockBackend {
     fn actions_for(&self, mode: PaletteMode, id: &ItemId) -> Vec<ActionEntry> {
         match mode {
             PaletteMode::Clipboard => vec![
-                ActionEntry { id: "paste".into(), label: "アクティブなアプリに貼り付け".into(), glyph: '\u{F2D6}', shortcut: vec!["↵".into()], destructive: false, requires_confirm: false, separator_before: false },
-                ActionEntry { id: "paste_plain".into(), label: "プレーンテキストで貼り付け".into(), glyph: '\u{E36A}', shortcut: vec!["Ctrl".into(), "Shift".into(), "↵".into()], destructive: false, requires_confirm: false, separator_before: false },
-                ActionEntry { id: "pin".into(), label: "ピン留めを切り替え".into(), glyph: '\u{F602}', shortcut: vec!["Ctrl".into(), ".".into()], destructive: false, requires_confirm: false, separator_before: true },
-                ActionEntry { id: "delete_clip".into(), label: "履歴から削除".into(), glyph: '\u{F34D}', shortcut: vec!["Ctrl".into(), "Del".into()], destructive: true, requires_confirm: true, separator_before: true },
+                ActionEntry {
+                    id: "paste".into(),
+                    label: "アクティブなアプリに貼り付け".into(),
+                    glyph: '\u{F2D6}',
+                    shortcut: vec!["↵".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "paste_plain".into(),
+                    label: "プレーンテキストで貼り付け".into(),
+                    glyph: '\u{E36A}',
+                    shortcut: vec!["Ctrl".into(), "Shift".into(), "↵".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "pin".into(),
+                    label: "ピン留めを切り替え".into(),
+                    glyph: '\u{F602}',
+                    shortcut: vec!["Ctrl".into(), ".".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: true,
+                },
+                ActionEntry {
+                    id: "delete_clip".into(),
+                    label: "履歴から削除".into(),
+                    glyph: '\u{F34D}',
+                    shortcut: vec!["Ctrl".into(), "Del".into()],
+                    destructive: true,
+                    requires_confirm: true,
+                    separator_before: true,
+                },
             ],
             PaletteMode::Snippets => vec![
-                ActionEntry { id: "paste_snippet".into(), label: "スニペットを貼り付け".into(), glyph: '\u{F2D6}', shortcut: vec!["↵".into()], destructive: false, requires_confirm: false, separator_before: false },
-                ActionEntry { id: "copy_snippet".into(), label: "テンプレートをコピー".into(), glyph: '\u{F32C}', shortcut: vec!["Ctrl".into(), "Shift".into(), "C".into()], destructive: false, requires_confirm: false, separator_before: false },
-                ActionEntry { id: "edit_snippet".into(), label: "スニペットを編集".into(), glyph: '\u{F3DE}', shortcut: vec!["Ctrl".into(), "E".into()], destructive: false, requires_confirm: false, separator_before: true },
+                ActionEntry {
+                    id: "paste_snippet".into(),
+                    label: "スニペットを貼り付け".into(),
+                    glyph: '\u{F2D6}',
+                    shortcut: vec!["↵".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "copy_snippet".into(),
+                    label: "テンプレートをコピー".into(),
+                    glyph: '\u{F32C}',
+                    shortcut: vec!["Ctrl".into(), "Shift".into(), "C".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "edit_snippet".into(),
+                    label: "スニペットを編集".into(),
+                    glyph: '\u{F3DE}',
+                    shortcut: vec!["Ctrl".into(), "E".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: true,
+                },
             ],
             _ => {
                 let is_danger = id.0 == "sys:restart";
                 vec![
-                    ActionEntry { id: "open".into(), label: if is_danger { "PC を再起動" } else { "ファイルを開く" }.into(), glyph: '\u{F583}', shortcut: vec!["↵".into()], destructive: is_danger, requires_confirm: is_danger, separator_before: false },
-                    ActionEntry { id: "reveal".into(), label: "エクスプローラーで表示".into(), glyph: '\u{F419}', shortcut: vec!["Ctrl".into(), "↵".into()], destructive: false, requires_confirm: false, separator_before: false },
-                    ActionEntry { id: "copy_path".into(), label: "パスをコピー".into(), glyph: '\u{F32C}', shortcut: vec!["Ctrl".into(), "Shift".into(), "C".into()], destructive: false, requires_confirm: false, separator_before: true },
-                    ActionEntry { id: "copy_name".into(), label: "名前をコピー".into(), glyph: '\u{F32C}', shortcut: vec![], destructive: false, requires_confirm: false, separator_before: false },
-                    ActionEntry { id: "favorite".into(), label: "お気に入りに追加".into(), glyph: '\u{F656}', shortcut: vec!["Ctrl".into(), "Shift".into(), "F".into()], destructive: false, requires_confirm: false, separator_before: true },
-                    ActionEntry { id: "quicklook".into(), label: "大きく表示".into(), glyph: '\u{E5F3}', shortcut: vec!["Ctrl".into(), "Y".into()], destructive: false, requires_confirm: false, separator_before: false },
-                    ActionEntry { id: "trash".into(), label: "ゴミ箱へ移動".into(), glyph: '\u{F34D}', shortcut: vec!["Ctrl".into(), "Del".into()], destructive: true, requires_confirm: true, separator_before: true },
+                    ActionEntry {
+                        id: "open".into(),
+                        label: if is_danger {
+                            "PC を再起動"
+                        } else {
+                            "ファイルを開く"
+                        }
+                        .into(),
+                        glyph: '\u{F583}',
+                        shortcut: vec!["↵".into()],
+                        destructive: is_danger,
+                        requires_confirm: is_danger,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "reveal".into(),
+                        label: "エクスプローラーで表示".into(),
+                        glyph: '\u{F419}',
+                        shortcut: vec!["Ctrl".into(), "↵".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "copy_path".into(),
+                        label: "パスをコピー".into(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec!["Ctrl".into(), "Shift".into(), "C".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                    ActionEntry {
+                        id: "copy_name".into(),
+                        label: "名前をコピー".into(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "favorite".into(),
+                        label: "お気に入りに追加".into(),
+                        glyph: '\u{F710}',
+                        shortcut: vec!["Ctrl".into(), "Shift".into(), "F".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                    ActionEntry {
+                        id: "quicklook".into(),
+                        label: "大きく表示".into(),
+                        glyph: '\u{E5F3}',
+                        shortcut: vec!["Ctrl".into(), "Y".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "trash".into(),
+                        label: "ゴミ箱へ移動".into(),
+                        glyph: '\u{F34D}',
+                        shortcut: vec!["Ctrl".into(), "Del".into()],
+                        destructive: true,
+                        requires_confirm: true,
+                        separator_before: true,
+                    },
                 ]
             }
         }
@@ -1102,7 +1492,10 @@ impl ActionService for MockBackend {
         if matches!(action_id, "trash" | "delete_clip") && !confirmed {
             return ActionResult::NeedsConfirmation {
                 title: "削除の確認".to_owned(),
-                message: format!("対象 ({}) を削除しますか？（モック動作のため実ファイルは削除されません）", target.0),
+                message: format!(
+                    "対象 ({}) を削除しますか？（モック動作のため実ファイルは削除されません）",
+                    target.0
+                ),
                 confirm_label: "削除".to_owned(),
                 destructive: true,
             };
@@ -1110,7 +1503,9 @@ impl ActionService for MockBackend {
         if action_id == "open" && target.0 == "sys:restart" && !confirmed {
             return ActionResult::NeedsConfirmation {
                 title: "PC を再起動しますか？".to_owned(),
-                message: "作業中のデータは保存してください。（モック動作のため実際には再起動しません）".to_owned(),
+                message:
+                    "作業中のデータは保存してください。（モック動作のため実際には再起動しません）"
+                        .to_owned(),
                 confirm_label: "再起動".to_owned(),
                 destructive: true,
             };
@@ -1119,26 +1514,46 @@ impl ActionService for MockBackend {
             "pin" => {
                 let pinned = self.toggle_pin_clipboard(target);
                 ActionResult::Success {
-                    notice: if pinned { "ピン留めしました" } else { "ピン留めを外しました" }.to_owned(),
+                    notice: if pinned {
+                        "ピン留めしました"
+                    } else {
+                        "ピン留めを外しました"
+                    }
+                    .to_owned(),
                 }
             }
             "favorite" => {
                 let fav = self.toggle_favorite_item(target);
                 ActionResult::Success {
-                    notice: if fav { "お気に入りに追加しました" } else { "お気に入りから外しました" }.to_owned(),
+                    notice: if fav {
+                        "お気に入りに追加しました"
+                    } else {
+                        "お気に入りから外しました"
+                    }
+                    .to_owned(),
                 }
             }
-            "copy_path" => ActionResult::Success { notice: "パスをコピーしました（モック）".to_owned() },
-            "copy_name" => ActionResult::Success { notice: "名前をコピーしました（モック）".to_owned() },
-            "paste" | "paste_plain" | "paste_snippet" => {
-                ActionResult::Success { notice: "元のアプリへ貼り付けました（モック）".to_owned() }
-            }
+            "copy_path" => ActionResult::Success {
+                notice: "パスをコピーしました（モック）".to_owned(),
+            },
+            "copy_name" => ActionResult::Success {
+                notice: "名前をコピーしました（モック）".to_owned(),
+            },
+            "paste" | "paste_plain" | "paste_snippet" => ActionResult::Success {
+                notice: "元のアプリへ貼り付けました（モック）".to_owned(),
+            },
             "delete_clip" => {
                 self.clipboard.retain(|c| &c.id != target);
-                ActionResult::Success { notice: "履歴から削除しました（モック）".to_owned() }
+                ActionResult::Success {
+                    notice: "履歴から削除しました（モック）".to_owned(),
+                }
             }
-            "trash" => ActionResult::Success { notice: "ゴミ箱へ移動しました（モック）".to_owned() },
-            _ => ActionResult::Success { notice: format!("操作を実行しました: {action_id}（モック）") },
+            "trash" => ActionResult::Success {
+                notice: "ゴミ箱へ移動しました（モック）".to_owned(),
+            },
+            _ => ActionResult::Success {
+                notice: format!("操作を実行しました: {action_id}（モック）"),
+            },
         }
     }
 }
@@ -1194,7 +1609,12 @@ impl WorkspaceService for MockBackend {
     fn toggle_pin_clipboard(&mut self, id: &ItemId) -> bool {
         if let Some(item) = self.clipboard.iter_mut().find(|c| &c.id == id) {
             item.pinned = !item.pinned;
-            item.date_group = if item.pinned { "ピン留め" } else { "今日" }.to_owned();
+            item.date_group = if item.pinned {
+                "ピン留め"
+            } else {
+                "今日"
+            }
+            .to_owned();
             return item.pinned;
         }
         false
@@ -1236,7 +1656,13 @@ mod tests {
         let mut mock = MockBackend::new();
         let target = ItemId::from("file:mitsumori_memo");
         let first = mock.execute("trash", &target, false);
-        assert!(matches!(first, ActionResult::NeedsConfirmation { destructive: true, .. }));
+        assert!(matches!(
+            first,
+            ActionResult::NeedsConfirmation {
+                destructive: true,
+                ..
+            }
+        ));
         let second = mock.execute("trash", &target, true);
         assert!(matches!(second, ActionResult::Success { .. }));
     }

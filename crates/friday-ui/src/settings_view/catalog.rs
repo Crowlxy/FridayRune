@@ -1,0 +1,998 @@
+//! Settings catalog (`Ui/SettingsCatalog.cs` parity): 4 sections × 21 categories with tone, glyph,
+//! availability and summary, plus every row's title / subtitle / control. Pages render from these
+//! tables and the sidebar search indexes the same tables, so every row is searchable by construction.
+
+use friday_core::models::TileTone;
+use friday_core::settings::FridaySettings;
+
+use crate::glyphs;
+use crate::state::{GlassParam, SettingsCategory};
+
+pub type BoolField = fn(&mut FridaySettings) -> &mut bool;
+
+macro_rules! field {
+    ($f:ident) => {{
+        fn get(s: &mut FridaySettings) -> &mut bool {
+            &mut s.$f
+        }
+        get as BoolField
+    }};
+}
+
+/// Bespoke controls rendered by `controls::custom_control`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Custom {
+    Hotkey,
+    WindowMode,
+    InterfaceSize,
+    Theme,
+    Palettes,
+    GlassQuality,
+    Glass(GlassParam),
+    BackdropStatus,
+    PopToRoot,
+    AiModel,
+    ApiKey,
+}
+
+pub enum Control {
+    /// Real `FridaySettings` boolean.
+    Bool(BoolField),
+    /// Mock toggle (Phase 3+ backend) keyed by id, with its default.
+    Mock(&'static str, bool),
+    /// Mock choice keyed by id: options and default index.
+    Choice(&'static str, &'static [&'static str], usize),
+    /// Read-only value.
+    Value(&'static str),
+    /// Mock action button (shows a HUD).
+    Button(&'static str),
+    Custom(Custom),
+}
+
+pub struct RowSpec {
+    /// Section header inside the page ("" = the feature head without a header).
+    pub section: &'static str,
+    pub title: &'static str,
+    pub subtitle: &'static str,
+    pub control: Control,
+}
+
+const fn r(
+    section: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    control: Control,
+) -> RowSpec {
+    RowSpec {
+        section,
+        title,
+        subtitle,
+        control,
+    }
+}
+
+pub struct CategoryInfo {
+    pub title: &'static str,
+    pub glyph: &'static str,
+    pub tone: TileTone,
+    pub available: bool,
+    pub summary: &'static str,
+    /// Extra search words (other names people use for the category).
+    pub aliases: &'static str,
+}
+
+pub const GROUPS: [(&str, &[SettingsCategory]); 4] = {
+    use SettingsCategory::*;
+    [
+        ("一般", &[General, Permissions]),
+        (
+            "ランチャー",
+            &[
+                Applications,
+                WindowsSettings,
+                SystemActions,
+                Commands,
+                Quicklinks,
+                Fallbacks,
+            ],
+        ),
+        (
+            "機能",
+            &[
+                TileLauncher,
+                Clipboard,
+                Snippets,
+                FileSearch,
+                WindowManagement,
+                Navigation,
+                Notes,
+                Calculator,
+                Ai,
+                Extensions,
+            ],
+        ),
+        ("詳細", &[SharedDefinitions, Backup, About]),
+    ]
+};
+
+pub fn group_of(cat: SettingsCategory) -> &'static str {
+    GROUPS
+        .iter()
+        .find(|(_, cats)| cats.contains(&cat))
+        .map(|(g, _)| *g)
+        .unwrap_or("")
+}
+
+pub fn info(cat: SettingsCategory) -> CategoryInfo {
+    use SettingsCategory::*;
+    let (title, glyph, tone, available, summary, aliases) = match cat {
+        General => (
+            "一般",
+            glyphs::OPTIONS,
+            TileTone::Slate,
+            true,
+            "ランチャーのショートカット、起動と更新、Esc キーの動作、テーマと配色。",
+            "基本 general テーマ 外観 liquid glass",
+        ),
+        Permissions => (
+            "権限",
+            glyphs::PERMISSION,
+            TileTone::Purple,
+            false,
+            "Extension ごとに、クリップボードやファイルなどへのアクセスを許可します。Extension は既定で無効で、有効にするときに確認します。",
+            "permissions",
+        ),
+        Applications => (
+            "アプリ",
+            glyphs::APPLICATION,
+            TileTone::Blue,
+            true,
+            "ランチャーで検索できるアプリの一覧。非表示や別名を設定します。",
+            "applications アプリケーション",
+        ),
+        WindowsSettings => (
+            "Windows 設定",
+            glyphs::SETTINGS,
+            TileTone::Slate,
+            true,
+            "Bluetooth やディスプレイなど、Windows の設定ページをランチャーから開きます。",
+            "windows settings",
+        ),
+        SystemActions => (
+            "システム操作",
+            glyphs::SYSTEM_ACTION,
+            TileTone::Red,
+            true,
+            "ロック、スリープ、サインアウト、再起動、シャットダウン、ごみ箱をランチャーから実行します。",
+            "システムアクション system actions",
+        ),
+        Commands => (
+            "Commands",
+            glyphs::COMMAND,
+            TileTone::Ink,
+            true,
+            "アプリを引数や作業フォルダ付きで登録し、ランチャーから実行します。",
+            "コマンド commands",
+        ),
+        Quicklinks => (
+            "Quicklinks",
+            glyphs::QUICKLINK,
+            TileTone::Teal,
+            true,
+            "ファイル、フォルダ、URL に名前を付けて、ランチャーから開きます。",
+            "クイックリンク quicklinks",
+        ),
+        Fallbacks => (
+            "検索アクション",
+            glyphs::FALLBACK,
+            TileTone::Orange,
+            true,
+            "検索結果の下に出す、Web 検索などの行き先。項目と順序、検索エンジン、ブラウザを設定します。",
+            "フォールバック fallbacks",
+        ),
+        TileLauncher => (
+            "タイルランチャー",
+            glyphs::APPLICATION,
+            TileTone::Blue,
+            true,
+            "アプリ・ファイル・フォルダ・Web サイトを決まったマスに登録して開きます。",
+            "tile launcher タイル",
+        ),
+        Clipboard => (
+            "クリップボード履歴",
+            glyphs::CLIPBOARD,
+            TileTone::Orange,
+            true,
+            "コピーしたテキストや画像の履歴。保存期間、除外するアプリなどを設定します。",
+            "clipboard",
+        ),
+        Snippets => (
+            "スニペット",
+            glyphs::SNIPPET,
+            TileTone::Green,
+            true,
+            "定型文を登録して挿入します。日付などの差し込みやキーワード展開に対応します。",
+            "snippets 定型文",
+        ),
+        FileSearch => (
+            "ファイル検索",
+            glyphs::FILE_SEARCH,
+            TileTone::Blue,
+            true,
+            "インデックス、ファイル検索のショートカット、検索するフォルダ。",
+            "file search",
+        ),
+        WindowManagement => (
+            "ウィンドウ管理",
+            glyphs::WINDOW_MGMT,
+            TileTone::Blue,
+            true,
+            "ウィンドウを画面の半分や中央などに配置します。間隔、繰り返し、ショートカットを設定します。",
+            "window management 配置",
+        ),
+        Navigation => (
+            "ナビゲーション",
+            glyphs::NAVIGATION,
+            TileTone::Teal,
+            true,
+            "開いているウィンドウをサムネイルで見ながら切り替えます。",
+            "navigation ウィンドウ切り替え スイッチャー",
+        ),
+        Notes => (
+            "Notes",
+            glyphs::NOTE,
+            TileTone::Amber,
+            true,
+            "Markdown 形式のノートとタスク。保存先のフォルダ、表示、ショートカットを設定します。",
+            "ノート メモ notes",
+        ),
+        Calculator => (
+            "計算機",
+            glyphs::CALCULATOR,
+            TileTone::Ink,
+            true,
+            "単位換算と、計算結果の桁区切り。",
+            "電卓 calculator",
+        ),
+        Ai => (
+            "AI",
+            glyphs::AI,
+            TileTone::Purple,
+            true,
+            "AI の有効化、Claude・Codex・この PC の Ollama の状態とモデル、既定のモデル、AI Actions のショートカット。",
+            "ai claude chatgpt ollama",
+        ),
+        Extensions => (
+            "Extension",
+            glyphs::EXTENSION,
+            TileTone::Green,
+            false,
+            "社内で配布された Extension をインストールして使用します。アクセスの許可は「権限」で設定します。",
+            "拡張 extensions",
+        ),
+        SharedDefinitions => (
+            "共有定義",
+            glyphs::SHARED,
+            TileTone::Teal,
+            true,
+            "共有フォルダの定義ファイルから、Commands とスニペットを読み込みます。",
+            "shared definitions",
+        ),
+        Backup => (
+            "バックアップ",
+            glyphs::BACKUP,
+            TileTone::Green,
+            true,
+            "設定、Quicklinks、Commands、スニペット、ノートを 1 つのファイルに書き出し、別の PC で読み込みます。",
+            "backup 書き出し 読み込み",
+        ),
+        About => (
+            "情報",
+            glyphs::INFO,
+            TileTone::Slate,
+            true,
+            "バージョン、更新の確認、変更履歴、設定ファイルとログの場所、アンインストール。",
+            "about バージョン version",
+        ),
+    };
+    CategoryInfo {
+        title,
+        glyph,
+        tone,
+        available,
+        summary,
+        aliases,
+    }
+}
+
+pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
+    use Control::*;
+    use SettingsCategory as C;
+    match cat {
+        C::General => &GENERAL,
+        C::Permissions | C::Extensions => &[],
+        C::Applications => {
+            const {
+                &[
+                    r(
+                        "",
+                        "アプリを検索に表示する",
+                        "インストールされているアプリをランチャーで探せるようにします。",
+                        Mock("apps.enabled", true),
+                    ),
+                    r(
+                        "一覧",
+                        "Visual Studio Code",
+                        "別名: code",
+                        Mock("apps.vscode", true),
+                    ),
+                    r(
+                        "一覧",
+                        "Windows Terminal",
+                        "別名: wt",
+                        Mock("apps.terminal", true),
+                    ),
+                    r(
+                        "一覧",
+                        "Microsoft Excel",
+                        "別名: なし",
+                        Mock("apps.excel", true),
+                    ),
+                    r("一覧", "電卓", "別名: calc", Mock("apps.calc", false)),
+                    r(
+                        "一覧",
+                        "アプリを再読み込み…",
+                        "",
+                        Button("アプリ一覧を読み込み直しました（モック）"),
+                    ),
+                ]
+            }
+        }
+        C::WindowsSettings => {
+            const {
+                &[
+                    r(
+                        "",
+                        "Windows 設定を有効にする",
+                        "Bluetooth やディスプレイなどの設定ページを検索に出します。",
+                        Bool(field!(windows_settings_enabled)),
+                    ),
+                    r(
+                        "表示",
+                        "空の検索で「Windows 設定」の区画を表示する",
+                        "",
+                        Mock("ws.section", true),
+                    ),
+                ]
+            }
+        }
+        C::SystemActions => {
+            const {
+                &[
+                    r(
+                        "",
+                        "システム操作を有効にする",
+                        "ロック、スリープ、再起動などを検索に出します。",
+                        Bool(field!(system_actions_enabled)),
+                    ),
+                    r(
+                        "確認",
+                        "実行前に確認する",
+                        "サインアウト・再起動・シャットダウンの前に確認します。",
+                        Bool(field!(system_actions_confirm)),
+                    ),
+                ]
+            }
+        }
+        C::Commands => {
+            const {
+                &[
+                    r(
+                        "登録済み",
+                        "Cargo Release Build",
+                        "cargo build --release ・ C:\\dev\\fridayrune",
+                        Button("Command を編集します（モック）"),
+                    ),
+                    r(
+                        "登録済み",
+                        "ログを開く",
+                        "notepad %LOCALAPPDATA%\\Friday\\logs",
+                        Button("Command を編集します（モック）"),
+                    ),
+                    r(
+                        "登録済み",
+                        "Command を追加…",
+                        "",
+                        Button("Command の追加ダイアログ（Phase 3）"),
+                    ),
+                ]
+            }
+        }
+        C::Quicklinks => {
+            const {
+                &[
+                    r(
+                        "登録済み",
+                        "社内ポータルで検索",
+                        "https://portal.example.com/search?q={引数}",
+                        Button("Quicklink を編集します（モック）"),
+                    ),
+                    r(
+                        "登録済み",
+                        "営業部フォルダ",
+                        "W:\\営業部",
+                        Button("Quicklink を編集します（モック）"),
+                    ),
+                    r(
+                        "登録済み",
+                        "Quicklink を追加…",
+                        "",
+                        Button("Quicklink の追加ダイアログ（Phase 3）"),
+                    ),
+                ]
+            }
+        }
+        C::Fallbacks => {
+            const {
+                &[
+                    r(
+                        "項目と順序",
+                        "Google で検索",
+                        "Web 検索",
+                        Mock("fb.google", true),
+                    ),
+                    r(
+                        "項目と順序",
+                        "ファイルを検索",
+                        "ファイル検索",
+                        Mock("fb.files", true),
+                    ),
+                    r("項目と順序", "AI に聞く", "AI", Mock("fb.ai", true)),
+                    r(
+                        "Web 検索",
+                        "検索エンジン",
+                        "",
+                        Choice("fb.engine", &["Google", "Bing", "DuckDuckGo"], 0),
+                    ),
+                    r(
+                        "Web 検索",
+                        "ブラウザ",
+                        "",
+                        Choice(
+                            "fb.browser",
+                            &["既定のブラウザ", "Microsoft Edge", "Google Chrome"],
+                            0,
+                        ),
+                    ),
+                ]
+            }
+        }
+        C::TileLauncher => {
+            const {
+                &[
+                    r(
+                        "",
+                        "タイルランチャーを有効にする",
+                        "決まったマスにアプリやファイルを登録して開きます。",
+                        Bool(field!(tile_launcher_enabled)),
+                    ),
+                    r(
+                        "開き方",
+                        "Ctrl を 2 回押して開く",
+                        "",
+                        Bool(field!(tile_double_ctrl)),
+                    ),
+                    r(
+                        "開き方",
+                        "マウスが窓から出たら隠す",
+                        "画鋲で留めると隠れなくなります。",
+                        Bool(field!(tile_auto_hide)),
+                    ),
+                    r(
+                        "マス",
+                        "新しいタブのマスの大きさ",
+                        "",
+                        Choice("tile.size", &["小", "標準", "大"], 1),
+                    ),
+                ]
+            }
+        }
+        C::Clipboard => {
+            const {
+                &[
+                    r(
+                        "",
+                        "クリップボード履歴を有効にする",
+                        "コピーしたテキストや画像を記録します。",
+                        Bool(field!(clipboard_enabled)),
+                    ),
+                    r("", "ランチャーに表示", "", Mock("clip.launcher", true)),
+                    r(
+                        "保存",
+                        "保存期間",
+                        "",
+                        Choice(
+                            "clip.keep",
+                            &["1 日", "7 日", "30 日", "90 日", "無期限"],
+                            2,
+                        ),
+                    ),
+                    r("保存", "画像を保存する", "", Mock("clip.images", true)),
+                    r(
+                        "除外",
+                        "パスワード管理アプリを除外する",
+                        "KeePass・1Password などのコピーを記録しません。",
+                        Mock("clip.exclude_pw", true),
+                    ),
+                    r(
+                        "除外",
+                        "除外するアプリを追加…",
+                        "",
+                        Button("除外アプリの選択（Phase 3）"),
+                    ),
+                ]
+            }
+        }
+        C::Snippets => {
+            const {
+                &[
+                    r(
+                        "",
+                        "スニペットを有効にする",
+                        "定型文を登録して挿入します。",
+                        Bool(field!(snippets_enabled)),
+                    ),
+                    r("", "ランチャーに表示", "", Mock("snip.launcher", true)),
+                    r(
+                        "展開",
+                        "キーワードで展開する",
+                        "入力中のキーワードを定型文に置き換えます。",
+                        Mock("snip.expand", true),
+                    ),
+                    r(
+                        "ライブラリ",
+                        "スニペットを追加…",
+                        "",
+                        Button("スニペットの追加ダイアログ（Phase 3）"),
+                    ),
+                ]
+            }
+        }
+        C::FileSearch => {
+            const {
+                &[
+                    r(
+                        "インデックス",
+                        "インデックスの状態",
+                        "12,480 件 ・ 最終更新 10:42（モック）",
+                        Value("最新"),
+                    ),
+                    r(
+                        "インデックス",
+                        "今すぐ再走査する",
+                        "",
+                        Button("再走査を開始しました（モック）"),
+                    ),
+                    r(
+                        "検索するフォルダ",
+                        "W:\\営業部",
+                        "共有フォルダ",
+                        Mock("fs.share", true),
+                    ),
+                    r(
+                        "検索するフォルダ",
+                        "ドキュメント",
+                        "C:\\Users\\…\\Documents",
+                        Mock("fs.docs", true),
+                    ),
+                    r(
+                        "検索するフォルダ",
+                        "フォルダを追加…",
+                        "",
+                        Button("フォルダの選択（Phase 3）"),
+                    ),
+                    r(
+                        "本文検索",
+                        "本文を検索する（content:）",
+                        "Office 文書・PDF・テキストの本文を検索します。",
+                        Mock("fs.content", true),
+                    ),
+                ]
+            }
+        }
+        C::WindowManagement => {
+            const {
+                &[
+                    r(
+                        "",
+                        "ウィンドウ管理を有効にする",
+                        "ウィンドウを画面の半分や中央などに配置します。",
+                        Bool(field!(window_management_enabled)),
+                    ),
+                    r("", "ランチャーに表示", "", Mock("wm.launcher", true)),
+                    r(
+                        "配置",
+                        "ウィンドウの間隔",
+                        "",
+                        Choice("wm.gap", &["なし", "4 px", "8 px", "16 px"], 2),
+                    ),
+                    r(
+                        "配置",
+                        "同じ操作の繰り返しで幅を切り替える",
+                        "1/2 → 1/3 → 2/3 の順に変えます。",
+                        Mock("wm.cycle", true),
+                    ),
+                ]
+            }
+        }
+        C::Navigation => {
+            const {
+                &[
+                    r(
+                        "",
+                        "ナビゲーションを有効にする",
+                        "開いているウィンドウをサムネイルで見ながら切り替えます。",
+                        Bool(field!(navigation_enabled)),
+                    ),
+                    r("ショートカット", "ウィンドウ切り替え", "", Value("Alt+Tab")),
+                    r(
+                        "表示",
+                        "最小化したウィンドウを含める",
+                        "",
+                        Mock("nav.minimized", true),
+                    ),
+                ]
+            }
+        }
+        C::Notes => {
+            const {
+                &[
+                    r(
+                        "",
+                        "Notes を有効にする",
+                        "Markdown 形式のノートとタスクを使います。",
+                        Bool(field!(notes_enabled)),
+                    ),
+                    r("", "ランチャーに表示", "", Mock("notes.launcher", true)),
+                    r(
+                        "保存先",
+                        "ノートのフォルダ",
+                        "%USERPROFILE%\\Documents\\Friday Notes",
+                        Button("フォルダの選択（Phase 3）"),
+                    ),
+                    r(
+                        "表示",
+                        "書式バーを表示する",
+                        "",
+                        Mock("notes.toolbar", false),
+                    ),
+                    r(
+                        "表示",
+                        "完了したタスクを一覧に表示する",
+                        "",
+                        Mock("notes.done", true),
+                    ),
+                ]
+            }
+        }
+        C::Calculator => {
+            const {
+                &[
+                    r(
+                        "計算",
+                        "単位換算を使う",
+                        "「10 km to mi」のように単位を換算します。",
+                        Bool(field!(calculator_units)),
+                    ),
+                    r(
+                        "計算",
+                        "答えに桁区切りを付ける",
+                        "",
+                        Bool(field!(calculator_grouping)),
+                    ),
+                ]
+            }
+        }
+        C::Ai => {
+            const {
+                &[
+                    r(
+                        "",
+                        "AI を有効にする",
+                        "ランチャーから AI に質問します。",
+                        Bool(field!(ai_enabled)),
+                    ),
+                    r("", "ランチャーに表示", "", Mock("ai.launcher", true)),
+                    r(
+                        "モデル",
+                        "既定のモデル",
+                        "",
+                        Control::Custom(self::Custom::AiModel),
+                    ),
+                    r(
+                        "モデル",
+                        "API キー",
+                        "",
+                        Control::Custom(self::Custom::ApiKey),
+                    ),
+                    r(
+                        "AI Actions",
+                        "AI Actions のショートカット",
+                        "",
+                        Value("Ctrl+Shift+Space"),
+                    ),
+                ]
+            }
+        }
+        C::SharedDefinitions => {
+            const {
+                &[
+                    r(
+                        "",
+                        "共有定義を有効にする",
+                        "共有フォルダの定義ファイルから読み込みます。",
+                        Bool(field!(shared_definitions_enabled)),
+                    ),
+                    r(
+                        "定義ファイル",
+                        "定義ファイルの場所",
+                        "W:\\共有\\friday\\definitions.json",
+                        Button("フォルダの選択（Phase 3）"),
+                    ),
+                    r(
+                        "定義ファイル",
+                        "最終読み込み",
+                        "Commands 4 件・スニペット 12 件（モック）",
+                        Value("10:30"),
+                    ),
+                ]
+            }
+        }
+        C::Backup => {
+            const {
+                &[
+                    r(
+                        "書き出し",
+                        "設定を書き出す…",
+                        "設定、Quicklinks、Commands、スニペット、ノートを 1 つのファイルにまとめます。",
+                        Button("書き出しました（モック）"),
+                    ),
+                    r(
+                        "読み込み",
+                        "ファイルから読み込む…",
+                        "",
+                        Button("読み込みダイアログ（Phase 3）"),
+                    ),
+                ]
+            }
+        }
+        C::About => &ABOUT,
+    }
+}
+
+static GENERAL: [RowSpec; 18] = [
+    r(
+        "ショートカット",
+        "Friday を開く",
+        "",
+        Control::Custom(Custom::Hotkey),
+    ),
+    r(
+        "起動",
+        "Windows の起動時に開始する",
+        "",
+        Control::Bool(field!(start_with_windows)),
+    ),
+    r(
+        "起動",
+        "最初の画面に戻す",
+        "パレットを閉じてからの時間",
+        Control::Custom(Custom::PopToRoot),
+    ),
+    r(
+        "外観",
+        "ウィンドウモード",
+        "コンパクトは入力するまで検索欄だけを表示します。",
+        Control::Custom(Custom::WindowMode),
+    ),
+    r(
+        "外観",
+        "インターフェイスの大きさ",
+        "パレットの文字と行の大きさ",
+        Control::Custom(Custom::InterfaceSize),
+    ),
+    r("外観", "テーマ", "", Control::Custom(Custom::Theme)),
+    r(
+        "外観",
+        "配色",
+        "ライトとダークのそれぞれで選べます。",
+        Control::Custom(Custom::Palettes),
+    ),
+    r(
+        "外観",
+        "パレットをドラッグで移動する",
+        "",
+        Control::Bool(field!(palette_draggable)),
+    ),
+    r(
+        "外観",
+        "動きを減らす",
+        "",
+        Control::Bool(field!(reduced_motion)),
+    ),
+    r(
+        "Liquid Glass",
+        "Liquid Glass を使う",
+        "ガラスの屈折と分散で背景を透かします。",
+        Control::Bool(field!(liquid_glass_enabled)),
+    ),
+    r(
+        "Liquid Glass",
+        "背面リアルタイム屈折",
+        "ウィンドウの後ろのデスクトップを取り込んで屈折させます。",
+        Control::Bool(field!(desktop_refraction_enabled)),
+    ),
+    r(
+        "Liquid Glass",
+        "品質",
+        "",
+        Control::Custom(Custom::GlassQuality),
+    ),
+    r(
+        "Liquid Glass",
+        "濃さ",
+        "",
+        Control::Custom(Custom::Glass(GlassParam::Density)),
+    ),
+    r(
+        "Liquid Glass",
+        "屈折",
+        "",
+        Control::Custom(Custom::Glass(GlassParam::Refraction)),
+    ),
+    r(
+        "Liquid Glass",
+        "分散",
+        "",
+        Control::Custom(Custom::Glass(GlassParam::Dispersion)),
+    ),
+    r(
+        "Liquid Glass",
+        "背景の取り込み",
+        "",
+        Control::Custom(Custom::BackdropStatus),
+    ),
+    r(
+        "Esc キー",
+        "Esc で検索語を消してから閉じる",
+        "",
+        Control::Mock("general.esc_clear", true),
+    ),
+    r(
+        "更新",
+        "更新を自動で確認する",
+        "",
+        Control::Mock("general.update", true),
+    ),
+];
+
+static ABOUT: [RowSpec; 5] = [
+    r(
+        "Friday",
+        "バージョン",
+        "Friday Native (Rust + Rune)",
+        Control::Value("0.1.0"),
+    ),
+    r(
+        "Friday",
+        "UI フレームワーク",
+        "Rune 5cbe0f9 ・ wgpu",
+        Control::Value("Rune"),
+    ),
+    r(
+        "Friday",
+        "更新を確認する",
+        "",
+        Control::Button("最新の版です（モック）"),
+    ),
+    r(
+        "場所",
+        "設定ファイル",
+        "%APPDATA%\\Friday\\settings.json",
+        Control::Button("フォルダを開きます（モック）"),
+    ),
+    r(
+        "ライセンス",
+        "同梱のフォント",
+        "Friday Sans UI (OFL) ・ Friday Mono (OFL) ・ Fluent System Icons (MIT)",
+        Control::Value("OFL / MIT"),
+    ),
+];
+
+/// Seconds options for 「最初の画面に戻す」 and their values.
+pub const POP_TO_ROOT: [(&str, u32); 6] = [
+    ("すぐに", 0),
+    ("5 秒後", 5),
+    ("15 秒後", 15),
+    ("30 秒後", 30),
+    ("60 秒後", 60),
+    ("90 秒後", 90),
+];
+
+// ── Search ──────────────────────────────────────────────────────────────────
+
+/// Case / width / kana folding (大小・全角半角・かな を区別しない — ADR-0147).
+pub fn normalize(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let u = c as u32;
+            let c = match u {
+                0xFF01..=0xFF5E => char::from_u32(u - 0xFEE0).unwrap_or(c),
+                0x3000 => ' ',
+                0x30A1..=0x30F6 => char::from_u32(u - 0x60).unwrap_or(c),
+                _ => c,
+            };
+            c.to_lowercase().next().unwrap_or(c)
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SearchHit {
+    Category(SettingsCategory),
+    Row {
+        cat: SettingsCategory,
+        title: &'static str,
+        section: &'static str,
+    },
+}
+
+/// Categories first (title / aliases, then summary), then rows: title hits → section/category hits →
+/// subtitle hits, at most 30 (DESIGN §7).
+pub fn search(query: &str) -> Vec<SearchHit> {
+    let q = normalize(query);
+    let terms: Vec<&str> = q.split_whitespace().collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+    let all = |hay: &str| terms.iter().all(|t| hay.contains(t));
+    // Categories: title / alias hits rank above summary-only hits (「クリップ」 → クリップボード履歴 before 権限).
+    let mut out = Vec::new();
+    let mut by_summary = Vec::new();
+    for cat in SettingsCategory::ALL {
+        let i = info(cat);
+        if all(&normalize(&format!("{} {}", i.title, i.aliases))) {
+            out.push(SearchHit::Category(cat));
+        } else if all(&normalize(i.summary)) {
+            by_summary.push(SearchHit::Category(cat));
+        }
+    }
+    out.append(&mut by_summary);
+    let mut tiers: [Vec<SearchHit>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for cat in SettingsCategory::ALL {
+        let i = info(cat);
+        for row in rows(cat) {
+            let hit = SearchHit::Row {
+                cat,
+                title: row.title,
+                section: row.section,
+            };
+            let title = normalize(row.title);
+            let ctx = normalize(&format!(
+                "{} {} {} {}",
+                row.title, row.section, i.title, i.aliases
+            ));
+            let full = normalize(&format!("{ctx} {}", row.subtitle));
+            if all(&title) {
+                tiers[0].push(hit);
+            } else if all(&ctx) {
+                tiers[1].push(hit);
+            } else if all(&full) {
+                tiers[2].push(hit);
+            }
+        }
+    }
+    out.extend(tiers.into_iter().flatten());
+    out.truncate(30);
+    out
+}

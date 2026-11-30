@@ -2,18 +2,26 @@
 //! implementations (Phase 3-5) and deterministic Phase 2 mocks (`crate::mock`).
 
 use crate::models::{
-    ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, ItemId,
-    NoteDocument, PaletteMode, PreviewData, SearchPage, SnippetEntry, SwitcherWindowItem,
-    TaskEntry, TileTab,
+    ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, ItemId, NoteDocument,
+    PaletteMode, PreviewData, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
 };
 use crate::settings::FridaySettings;
 
 /// Result of executing an action through `ActionService`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionResult {
-    Success { notice: String },
-    NeedsConfirmation { title: String, message: String, confirm_label: String, destructive: bool },
-    Error { message: String },
+    Success {
+        notice: String,
+    },
+    NeedsConfirmation {
+        title: String,
+        message: String,
+        confirm_label: String,
+        destructive: bool,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// Search & query contract (generation-fenced so stale results never overwrite newer input).

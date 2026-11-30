@@ -158,10 +158,34 @@ mod tests {
 
     #[test]
     fn compact_mode_stays_collapsed_during_ime_or_empty_root() {
-        assert!(is_compact_collapsed(WindowMode::Compact, PaletteMode::Launcher, true, false, false));
-        assert!(!is_compact_collapsed(WindowMode::Compact, PaletteMode::Launcher, false, false, false));
-        assert!(!is_compact_collapsed(WindowMode::Compact, PaletteMode::Launcher, true, false, true));
-        assert!(!is_compact_collapsed(WindowMode::Expanded, PaletteMode::Launcher, true, false, false));
+        assert!(is_compact_collapsed(
+            WindowMode::Compact,
+            PaletteMode::Launcher,
+            true,
+            false,
+            false
+        ));
+        assert!(!is_compact_collapsed(
+            WindowMode::Compact,
+            PaletteMode::Launcher,
+            false,
+            false,
+            false
+        ));
+        assert!(!is_compact_collapsed(
+            WindowMode::Compact,
+            PaletteMode::Launcher,
+            true,
+            false,
+            true
+        ));
+        assert!(!is_compact_collapsed(
+            WindowMode::Expanded,
+            PaletteMode::Launcher,
+            true,
+            false,
+            false
+        ));
     }
 
     #[test]

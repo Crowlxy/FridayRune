@@ -154,9 +154,9 @@ pub struct FridaySettings {
     pub interface_size: InterfaceSize,
     pub liquid_glass_enabled: bool,
     pub desktop_refraction_enabled: bool,
-    pub glass_density: f32,      // 0..=100, default 50
-    pub glass_refraction: f32,   // 0..=100, default 65
-    pub glass_dispersion: f32,   // 0..=100, default 55
+    pub glass_density: f32,    // 0..=100, default 50
+    pub glass_refraction: f32, // 0..=100, default 65
+    pub glass_dispersion: f32, // 0..=100, default 55
     pub glass_quality: LiquidGlassQuality,
     pub palette_hotkey: String,
     pub file_search_hotkey: String,

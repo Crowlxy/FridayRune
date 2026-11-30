@@ -33,7 +33,7 @@ impl PaletteMode {
             Self::Clipboard => "クリップボードの履歴を検索…",
             Self::Snippets => "スニペットを検索…",
             Self::Tasks => "タスクを検索…",
-            Self::Ai => "追いの質問を入力…",
+            Self::Ai => "追加の質問を入力…",
         }
     }
 
@@ -127,10 +127,16 @@ impl ItemKind {
 /// Visual icon hint for an item row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IconHint {
-    Glyph { codepoint: char, tone: Option<TileTone> },
+    Glyph {
+        codepoint: char,
+        tone: Option<TileTone>,
+    },
     Folder,
     FileExt(String),
-    AppBadge { monogram: String, tone: TileTone },
+    AppBadge {
+        monogram: String,
+        tone: TileTone,
+    },
     Browser,
     ColorSwatch(u32),
     ImageThumb,

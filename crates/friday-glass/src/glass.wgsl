@@ -10,14 +10,15 @@
 // - 4x rotated-grid supersampling along the refractive bevel rim
 
 struct Uniforms {
-    rect: vec4<f32>,      // x, y, w, h in device px
-    viewport: vec4<f32>,  // vp_w, vp_h, scale, corner_radius_px
+    rect: vec4<f32>,      // x, y, w, h in window device px
+    viewport: vec4<f32>,  // window_w, window_h, scale, corner_radius_px
     optics: vec4<f32>,    // thickness_px, bevel_px, ior, dispersion
     material: vec4<f32>,  // frost, density, dark_mode, srgb_blend
     tint: vec4<f32>,      // tint_r, tint_g, tint_b, rim_strength
     solid: vec4<f32>,     // solid_r, solid_g, solid_b, glass_enabled
     interact: vec4<f32>,  // pointer_x, pointer_y, pointer_active, quality (0=High,1=Bal,2=Red)
     extra: vec4<f32>,     // pyramid_levels, opacity, time, is_popover
+    origin: vec4<f32>,    // pass_origin_x, pass_origin_y, 0, 0 (window device px)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -317,7 +318,7 @@ fn shade_glass_sample(p: vec2<f32>) -> vec4<f32> {
 
 @fragment
 fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let p = pos.xy;
+    let p = pos.xy + u.origin.xy;
     let d = glass_sdf(p);
     let bevel = max(u.optics.y, 1.0);
     if (d > 1.5) {

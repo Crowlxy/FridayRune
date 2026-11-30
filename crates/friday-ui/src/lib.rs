@@ -5,11 +5,16 @@
 
 pub mod glyphs;
 pub mod keycap;
+pub mod keys;
 pub mod palette;
 pub mod settings_view;
 pub mod state;
 pub mod tokens;
+pub mod widgets;
 pub mod windows_view;
+
+#[cfg(test)]
+mod tests;
 
 pub use state::FridayUiState;
 

@@ -26,6 +26,19 @@
 | 大規模共有フォルダ無変更差分 P50 | 5.70 ms | 375万件規模（最適化前 57 ms） |
 
 ## 移行版（Rust + Rune）測定結果
-- **Phase 1 PoC**: （検証完了後に追記）
-- **Phase 2 UI（GATE 1 提出時）**: （実機起動・CPU/GPU/RAM/VRAM/フレーム時間を実測後に追記）
-- **Phase 6 最適化**: （同一データセットでの比較結果を追記）
+
+### Phase 2（GATE 1 時点・`target\release\friday.exe` 実測、2026-11-30）
+計測環境：Windows 11 x86_64 / NVIDIA GeForce GTX 1660 (Driver `32.0.16.1742`, DX12) / `rustc 1.99.0` (`x86_64-pc-windows-gnu`)
+
+| 指標 | Phase 2 実測値 | 備考 |
+|---|---|---|
+| 実行ファイルサイズ | 100.25 MB（95.61 MiB） | 全11種フォント埋込（約43MB）＋ `tooling`（ヘッドレス検証機能）＋ `segmenter-dictionaries` 含む未 strip バイナリ。Phase 6 の本番ビルドで `tooling` 除外＋strip＋LTO により大幅削減予定 |
+| GPU (DX12) 初期化（Headless） | 252 〜 292 ms（中央値 ~273 ms） | 1回のみ（プロセス起動時） |
+| 起動直後 Working Set（実機ウィンドウ） | 138.42 MB | 実機 Windows 11 起動4秒後 |
+| 静止時 Working Set（実機ウィンドウ） | 124.85 MB | 起動7秒後（`EmptyWorkingSet` 未適用） |
+| 静止時 Private Memory（実機ウィンドウ） | 150.27 MB | 11種埋込フォント＋ICU4X辞書＋DX12 GPUリソース込 |
+| 静止時 CPU 使用率（3秒間差分） | **0.000 秒（0.0%）** | 静止デスクトップ時は再描画 0 フレーム |
+| 起動〜4秒累計 CPU 時間 | 2.406 秒 | 起動時フォント解析・DX12 パイプライン初期化含む |
+| 描画インスタンス数（ランチャー検索） | 205 インスタンス / 86 レイアウトノード / 175 グリフ | 60fps 予算（16.67ms）超過 0 フレーム（初回フレーム除く） |
+
+> 注：Phase 2 時点では単体テスト用の `tooling`・全11種フォント・`segmenter-dictionaries` を同梱し、Phase 6 のメモリ最適化（`EmptyWorkingSet`、フォント遅延読込、リリース時 `tooling` 除外、LTO/strip）は未適用です。またヘッドレス初フレーム計測（~2.2s）は毎プロセス起動時の埋込フォント読込＋シェーダー初回コンパイル＋PNG 書き出しを含む値です。

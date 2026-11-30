@@ -1,0 +1,439 @@
+//! Main Palette (DESIGN §6): 64px header band + hairline, list/split body, hairline + 40px footer band,
+//! Compact 64px bar (ADR-0105) with a damped-spring expansion (period 0.4 s, ζ 0.8 — ADR-0190),
+//! and every overlay (Ctrl+K popover, left menu, type filter, Quick Look, dialog, HUD).
+
+pub mod modes;
+pub mod overlays;
+pub mod rows;
+pub mod split;
+
+use friday_core::models::{PaletteMode, SearchStatus};
+use friday_glass::MARK_DESKTOP_GLASS;
+use rune::{
+    Color, Cx, El, KeyEvent, Spring, TextStyle, Tx, col, effect, el, row, spacer, text, text_input,
+};
+
+use crate::glyphs;
+use crate::keycap::{KeycapKind, keycap};
+use crate::state::FridayUiState;
+use crate::tokens::{FridayTheme, dim, fixed, typo};
+use crate::widgets::{glyph, hairline};
+
+pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> El {
+    // Interface size (標準 / 1.1× / 1.2×) zooms the whole palette like Friday's `ScaleTransform`.
+    cx.zoom(s.interface_scale());
+    let compact = s.is_compact();
+
+    let mut shell = col()
+        .key("palette-shell")
+        .w_full()
+        .h_full()
+        .radius(dim::RADIUS_WINDOW)
+        .clip_rounded(dim::RADIUS_WINDOW)
+        .border(1.0, t.window_border)
+        .child(header_bar(s, t));
+    if !compact {
+        shell = shell
+            .child(hairline(t))
+            .child(body_area(s, t))
+            .child(hairline(t))
+            .child(footer_bar(s, t));
+    }
+
+    // Damped expansion spring: Friday's PaletteExpansion (period 0.4 s, damping 0.8).
+    let expand = Spring::from_response(0.4, 0.8);
+    let mut root = el()
+        .key("palette-root")
+        .role("dialog")
+        .label("Friday パレット")
+        .w_full()
+        .radius(dim::RADIUS_WINDOW)
+        .clip_rounded(dim::RADIUS_WINDOW)
+        .animate_layout()
+        .motion(expand)
+        .child(
+            effect(MARK_DESKTOP_GLASS)
+                .key("liquid-glass-surface")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radius(dim::RADIUS_WINDOW),
+        )
+        .child(shell);
+    root = if compact {
+        root.h(dim::PANEL_COMPACT_HEIGHT)
+    } else {
+        root.h_full()
+    };
+
+    if !compact {
+        if s.quick_look_open {
+            root = root.child(overlays::quick_look(s, t));
+        }
+        if s.left_menu_open {
+            root = root.child(overlays::left_menu(s, t));
+        }
+        if s.filter_menu_open {
+            root = root.child(overlays::filter_dropdown(s, t));
+        }
+        if let Some(i) = s.focused_arg
+            && s.active_arg_choices.get(i).is_some_and(|c| !c.is_empty())
+        {
+            root = root.child(overlays::arg_choices(s, i, t));
+        }
+        if s.popover_open {
+            root = root.child(overlays::action_popover(s, t));
+        }
+    }
+    if let Some(dlg) = &s.confirm_dialog {
+        root = root.child(overlays::confirm_dialog_overlay(dlg, t));
+    }
+    if let Some(hud) = &s.hud {
+        root = root.child(overlays::hud_toast(hud, compact, t));
+    }
+    // The window root is stretched to the surface, so the animated 64 ↔ 475 height lives one level down.
+    col().key("palette-frame").w_full().h_full().child(root)
+}
+
+/// Approximate rendered width of `s` at the 20px search font (CJK ≈ 1em, ASCII ≈ 0.55em).
+pub(crate) fn text_width(s: &str, px: f32) -> f32 {
+    s.chars()
+        .map(|c| if c.is_ascii() { px * 0.56 } else { px })
+        .sum()
+}
+
+/// Width of an inline argument field: title length (full-width = 2) × 7 + 34, clamped 72…160 (ADR-0018).
+pub(crate) fn arg_field_width(name: &str) -> f32 {
+    let units: usize = name.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+    (units as f32 * 7.0 + 34.0).clamp(72.0, 160.0)
+}
+
+fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
+    let icon_glyph = match s.mode {
+        PaletteMode::Ai => glyphs::AI,
+        _ => glyphs::SEARCH,
+    };
+    let has_args = !s.active_args.is_empty();
+    let placeholder = match (&s.folder_drilldown, s.mode) {
+        (Some(folder), PaletteMode::FileSearch) => format!("「{folder}」の中を絞り込む…"),
+        _ => s.mode.placeholder().to_owned(),
+    };
+    let mut field = text_input(&s.query, typo::search())
+        .key("search-input")
+        .label("検索")
+        .single_line()
+        .color(t.text_primary)
+        .placeholder(placeholder, t.text_tertiary)
+        .on_edit(|s: &mut FridayUiState| &mut s.query)
+        .on_input_change(|s: &mut FridayUiState, _| {
+            s.selected = 0;
+            s.popover_open = false;
+            s.refresh_results();
+        })
+        .on_focus_change(|s: &mut FridayUiState, focused: bool, _: &mut Tx| {
+            if focused {
+                s.focused_arg = None;
+            }
+        })
+        .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
+        .on_submit(|s: &mut FridayUiState, _| s.activate_selected());
+    // With arguments the field shrinks to the typed text so the chips sit right after it.
+    field = if has_args {
+        let w = text_width(&s.query.text, 20.0).max(24.0) + 6.0;
+        field.w(w)
+    } else {
+        field.grow(1.0).min_w(0.0)
+    };
+
+    let mut bar = row()
+        .key("palette-header")
+        .w_full()
+        .h(dim::HEADER_HEIGHT)
+        .px(18.0)
+        .gap(12.0)
+        .center_y()
+        .window_drag()
+        .child(glyph(icon_glyph, 24.0, t.text_secondary));
+
+    if let (Some(folder), PaletteMode::FileSearch) = (&s.folder_drilldown, s.mode) {
+        bar = bar.child(
+            row()
+                .key("folder-breadcrumb")
+                .role("button")
+                .label(format!("{folder} から戻る"))
+                .h(26.0)
+                .px(8.0)
+                .gap(4.0)
+                .center_y()
+                .radius(dim::RADIUS_ROW)
+                .fill(t.control_surface)
+                .hover(t.row_hover)
+                .no_window_drag()
+                .on_press(|s: &mut FridayUiState| s.leave_folder())
+                .child(glyph(glyphs::BACK, 12.0, t.text_secondary))
+                .child(
+                    text(folder.as_str())
+                        .font(typo::row_subtitle())
+                        .color(t.text_primary),
+                ),
+        );
+    }
+    bar = bar.child(field);
+
+    if has_args {
+        if let Some((_, icon)) = s.selected_title() {
+            bar = bar.child(rows::render_icon_sized(&icon, 26.0, t));
+        }
+        for (i, (name, edit)) in s.active_args.iter().enumerate() {
+            bar = bar.child(arg_field(s, i, name, edit.text.is_empty(), t));
+        }
+        bar = bar.child(spacer().window_drag());
+    }
+
+    match s.mode {
+        PaletteMode::FileSearch | PaletteMode::Clipboard => {
+            let label = if s.mode == PaletteMode::FileSearch {
+                s.file_filter.label()
+            } else {
+                s.clipboard_filter.label()
+            };
+            bar = bar.child(
+                row()
+                    .key("filter-button")
+                    .role("button")
+                    .label(format!("種類: {label}"))
+                    .focusable(true)
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(dim::RADIUS_ROW)
+                    .fill(if s.filter_menu_open {
+                        t.selection
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover(t.row_hover)
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| s.toggle_filter_menu())
+                    .child(glyph(glyphs::ALL_TYPES, 16.0, t.text_secondary))
+                    .child(text(label).font(typo::row_subtitle()).color(t.text_primary))
+                    .child(glyph(glyphs::CHEVRON_DOWN, 12.0, t.text_secondary)),
+            );
+        }
+        PaletteMode::Tasks => {
+            let label = if s.show_completed_tasks {
+                "完了を隠す"
+            } else {
+                "完了を表示"
+            };
+            bar = bar.child(
+                row()
+                    .key("tasks-completed-toggle")
+                    .role("button")
+                    .label(label)
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(dim::RADIUS_ROW)
+                    .hover(t.row_hover)
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| s.toggle_show_completed())
+                    .child(
+                        text(label)
+                            .font(typo::row_subtitle())
+                            .color(t.text_secondary),
+                    )
+                    .child(keycap("Ctrl", KeycapKind::Standard, t))
+                    .child(keycap("D", KeycapKind::Standard, t)),
+            );
+        }
+        _ => {}
+    }
+    bar
+}
+
+fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayTheme) -> El {
+    let focused = s.focused_arg == Some(i);
+    let has_choices = s.active_arg_choices.get(i).is_some_and(|c| !c.is_empty());
+    let invalid = s.args_attempted && empty;
+    let border = if focused {
+        t.neutral_accent
+    } else if invalid {
+        fixed::DESTRUCTIVE.alpha(0.55)
+    } else {
+        t.card_stroke
+    };
+    let w = arg_field_width(name) + if has_choices { 18.0 } else { 0.0 };
+    let edit = s
+        .active_args
+        .get(i)
+        .map(|(_, e)| e)
+        .unwrap_or(&s.scratch_edit);
+    let input = text_input(edit, TextStyle::new(14.0, 400.0).lh(18.0))
+        .key(format!("arg-input-{i}"))
+        .label(format!("引数: {name}"))
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .color(t.text_primary)
+        .placeholder(name, t.text_tertiary)
+        .on_edit(
+            move |s: &mut FridayUiState| match s.active_args.get_mut(i) {
+                Some(a) => &mut a.1,
+                None => &mut s.scratch_edit,
+            },
+        )
+        .on_focus_change(move |s: &mut FridayUiState, f: bool, _: &mut Tx| {
+            if f {
+                s.focused_arg = Some(i);
+            }
+        })
+        .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
+        .on_submit(|s: &mut FridayUiState, _| s.activate_selected());
+    let mut chip = row()
+        .key(format!("arg-chip-{i}"))
+        .w(w)
+        .h(26.0)
+        .px(10.0)
+        .gap(4.0)
+        .center_y()
+        .radius(10.0)
+        .fill(if focused { t.selection } else { t.card_fill })
+        .border(1.0, border)
+        .hover(t.row_hover)
+        .no_window_drag()
+        .child(input);
+    if has_choices {
+        chip = chip.child(glyph(glyphs::CHEVRON_DOWN, 12.0, t.text_secondary));
+    }
+    chip
+}
+
+fn body_area(s: &FridayUiState, t: &FridayTheme) -> El {
+    let body = match s.mode {
+        PaletteMode::Launcher => rows::launcher_list(s, t),
+        PaletteMode::FileSearch | PaletteMode::Clipboard | PaletteMode::Snippets => {
+            split::split_body(s, t)
+        }
+        PaletteMode::Tasks => modes::tasks_list(s, t),
+        PaletteMode::Ai => modes::ai_pane(s, t),
+    };
+    let mut wrap = col().key("palette-body").w_full().grow(1.0).min_h(0.0);
+    if s.mode == PaletteMode::Launcher
+        && s.search_page.status == SearchStatus::ShareDisconnected
+        && let Some(notice) = &s.search_page.status_notice
+    {
+        wrap = wrap.child(
+            el().w_full()
+                .px(8.0)
+                .pt(8.0)
+                .child(crate::widgets::warning_strip("share-warning", notice, t)),
+        );
+    }
+    wrap.child(body)
+}
+
+fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
+    let mut bar = row()
+        .key("palette-footer")
+        .w_full()
+        .h(dim::FOOTER_HEIGHT)
+        .px(12.0)
+        .gap(4.0)
+        .center_y()
+        .window_drag()
+        .child(
+            // Friday 2-line menu on the bottom-left (`MenuCircle`).
+            col()
+                .key("footer-menu-btn")
+                .role("button")
+                .label("メニュー")
+                .focusable(true)
+                .size(28.0, 28.0)
+                .radius(dim::RADIUS_ROW)
+                .justify_center()
+                .items_start()
+                .pl(7.5)
+                .gap(3.0)
+                .fill(if s.left_menu_open {
+                    t.selection
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.row_hover)
+                .no_window_drag()
+                .on_press(|s: &mut FridayUiState| s.toggle_left_menu())
+                .child(el().size(13.0, 1.6).radius(1.0).fill(t.text_secondary))
+                .child(el().size(8.0, 1.6).radius(1.0).fill(t.text_secondary)),
+        );
+    if s.mode != PaletteMode::Launcher {
+        bar = bar.child(
+            text(s.mode.title())
+                .font(typo::subtitle())
+                .color(t.text_tertiary)
+                .ml(4.0),
+        );
+    }
+    bar = bar.child(spacer());
+
+    if let Some(primary) = s.primary_action_label() {
+        bar = bar
+            .child(
+                row()
+                    .key("footer-primary")
+                    .role("button")
+                    .label(&primary)
+                    .focusable(true)
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(dim::RADIUS_ROW)
+                    .hover(t.row_hover)
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| s.activate_selected())
+                    .child(
+                        text(primary)
+                            .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                            .color(t.text_primary),
+                    )
+                    .child(keycap("↵", KeycapKind::Standard, t)),
+            )
+            .child(el().w(1.0).h(16.0).mx(4.0).fill(t.outline));
+    }
+
+    bar.child(
+        row()
+            .key("footer-actions")
+            .role("button")
+            .label("アクション")
+            .focusable(true)
+            .h(28.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .radius(dim::RADIUS_ROW)
+            .fill(if s.popover_open {
+                t.selection
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(t.row_hover)
+            .no_window_drag()
+            .on_press(|s: &mut FridayUiState| {
+                if s.popover_open {
+                    s.popover_open = false;
+                } else {
+                    s.open_popover();
+                }
+            })
+            .child(
+                text("アクション")
+                    .font(typo::row_subtitle())
+                    .color(t.text_secondary)
+                    .mr(2.0),
+            )
+            .child(keycap("Ctrl", KeycapKind::Standard, t))
+            .child(keycap("K", KeycapKind::Standard, t)),
+    )
+}

@@ -4,7 +4,9 @@ use friday_core::settings::LiquidGlassQuality;
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 
-use crate::backdrop::{BackdropStatus, DesktopBackdropManager, ScreenRect, generate_procedural_backdrop};
+use crate::backdrop::{
+    BackdropStatus, DesktopBackdropManager, ScreenRect, generate_procedural_backdrop,
+};
 use crate::params::{GlassRenderConfig, GlassUniforms};
 
 /// `El::effect(MARK_DESKTOP_GLASS)` tag for the main window's desktop-aware Liquid Glass surface.
@@ -13,11 +15,18 @@ pub const MARK_DESKTOP_GLASS: u32 = 0xF101;
 pub const MARK_POPOVER_GLASS: u32 = 0xF102;
 
 const PYRAMID_MIPS: u32 = 5;
+const MAX_GLASS_SLOTS: usize = 16;
+const UNIFORM_STRIDE: u32 = 256;
 const SHADER_WGSL: &str = include_str!("glass.wgsl");
 
 /// Trait implemented by app state `S` so `LiquidGlassCompositor` stays decoupled from UI internals.
 pub trait GlassStateProvider {
-    fn glass_config(&self, system_dark: bool, now: f64, pointer_px: Option<[f32; 2]>) -> GlassRenderConfig;
+    fn glass_config(
+        &self,
+        system_dark: bool,
+        now: f64,
+        pointer_px: Option<[f32; 2]>,
+    ) -> GlassRenderConfig;
 
     /// Optional live window placement `(physical_rect, visible, desktop_capture_enabled)`.
     fn window_backdrop_sync(&self) -> Option<(ScreenRect, bool, bool)> {
@@ -38,8 +47,8 @@ struct GpuResources {
     down_pipe: wgpu::RenderPipeline,
     glass_bgl: wgpu::BindGroupLayout,
     glass_pipe: wgpu::RenderPipeline,
+    glass_pipe_f16: wgpu::RenderPipeline,
     uniform_buf: wgpu::Buffer,
-    popover_uniform_buf: wgpu::Buffer,
     backdrop_tex: wgpu::Texture,
     backdrop_view: wgpu::TextureView,
     pyramid_tex: wgpu::Texture,
@@ -47,7 +56,6 @@ struct GpuResources {
     pyramid_mip_views: Vec<wgpu::TextureView>,
     down_bgs: Vec<wgpu::BindGroup>,
     glass_bg: wgpu::BindGroup,
-    popover_bg: wgpu::BindGroup,
     uploaded_dark: Option<bool>,
     uploaded_revision: Option<u64>,
 }
@@ -138,8 +146,10 @@ impl GpuResources {
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(
+                            size_of::<GlassUniforms>() as u64
+                        ),
                     },
                     count: None,
                 },
@@ -178,48 +188,51 @@ impl GpuResources {
             immediate_size: 0,
         });
 
-        let glass_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("friday-glass-pipe"),
-            layout: Some(&glass_pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_fullscreen"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_glass"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_glass_pipe = |target_format: wgpu::TextureFormat, label: &'static str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&glass_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_fullscreen"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_glass"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let glass_pipe = make_glass_pipe(format, "friday-glass-pipe");
+        let glass_pipe_f16 =
+            make_glass_pipe(wgpu::TextureFormat::Rgba16Float, "friday-glass-pipe-f16");
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("friday-glass-uniform"),
-            size: size_of::<GlassUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let popover_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("friday-glass-popover-uniform"),
-            size: size_of::<GlassUniforms>() as u64,
+            label: Some("friday-glass-uniform-ring"),
+            size: (MAX_GLASS_SLOTS as u64) * u64::from(UNIFORM_STRIDE),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         let backdrop_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("friday-glass-backdrop"),
-            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -234,7 +247,11 @@ impl GpuResources {
         let max_mips = ((pw.max(ph) as f32).log2().floor() as u32 + 1).clamp(1, PYRAMID_MIPS);
         let pyramid_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("friday-glass-pyramid"),
-            size: wgpu::Extent3d { width: pw, height: ph, depth_or_array_layers: 1 },
+            size: wgpu::Extent3d {
+                width: pw,
+                height: ph,
+                depth_or_array_layers: 1,
+            },
             mip_level_count: max_mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
@@ -255,31 +272,53 @@ impl GpuResources {
 
         let mut down_bgs = Vec::with_capacity(max_mips as usize);
         for mip in 0..max_mips as usize {
-            let src_view = if mip == 0 { &backdrop_view } else { &pyramid_mip_views[mip - 1] };
+            let src_view = if mip == 0 {
+                &backdrop_view
+            } else {
+                &pyramid_mip_views[mip - 1]
+            };
             down_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("friday-glass-down-bg"),
                 layout: &down_bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src_view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(src_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
                 ],
             }));
         }
 
-        let make_glass_bg = |buf: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("friday-glass-bg"),
-                layout: &glass_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&backdrop_view) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&pyramid_full_view) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
-                ],
-            })
-        };
-        let glass_bg = make_glass_bg(&uniform_buf);
-        let popover_bg = make_glass_bg(&popover_uniform_buf);
+        let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("friday-glass-bg"),
+            layout: &glass_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &uniform_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(size_of::<GlassUniforms>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&backdrop_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&pyramid_full_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
 
         Self {
             device_key,
@@ -290,8 +329,8 @@ impl GpuResources {
             down_pipe,
             glass_bgl,
             glass_pipe,
+            glass_pipe_f16,
             uniform_buf,
-            popover_uniform_buf,
             backdrop_tex,
             backdrop_view,
             pyramid_tex,
@@ -299,7 +338,6 @@ impl GpuResources {
             pyramid_mip_views,
             down_bgs,
             glass_bg,
-            popover_bg,
             uploaded_dark: None,
             uploaded_revision: None,
         }
@@ -324,7 +362,11 @@ impl GpuResources {
                 bytes_per_row: Some(w * 4),
                 rows_per_image: Some(h),
             },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
         );
     }
 
@@ -379,13 +421,8 @@ impl GpuResources {
             10.0 + 16.0 * cfg.density
         };
         GlassUniforms {
-            rect: [
-                site.instance.rect[0] - site.origin[0],
-                site.instance.rect[1] - site.origin[1],
-                site.instance.rect[2],
-                site.instance.rect[3],
-            ],
-            viewport: [site.size[0] as f32, site.size[1] as f32, scale, radius_px],
+            rect: site.instance.rect,
+            viewport: [self.size.0 as f32, self.size.1 as f32, scale, radius_px],
             optics: [thickness_px, bevel_px, ior, dispersion],
             material: [
                 frost,
@@ -412,6 +449,7 @@ impl GpuResources {
                 cfg.time,
                 if is_popover { 1.0 } else { 0.0 },
             ],
+            origin: [site.origin[0], site.origin[1], 0.0, 0.0],
         }
     }
 }
@@ -424,7 +462,10 @@ pub struct LiquidGlassCompositor {
 
 impl LiquidGlassCompositor {
     pub fn new(backdrop: DesktopBackdropManager) -> Self {
-        Self { backdrop, gpu: None }
+        Self {
+            backdrop,
+            gpu: None,
+        }
     }
 }
 
@@ -435,9 +476,10 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for LiquidGlassCompositor {
 
     fn render(&mut self, f: &mut Frame<'_, S>) {
         let device_key = f.device_key();
-        let needs_rebuild = self.gpu.as_ref().is_none_or(|g| {
-            g.device_key != device_key || g.format != f.format || g.size != f.size
-        });
+        let needs_rebuild = self
+            .gpu
+            .as_ref()
+            .is_none_or(|g| g.device_key != device_key || g.format != f.format || g.size != f.size);
         if needs_rebuild {
             self.gpu = None;
             self.gpu = Some(GpuResources::new(f.device, device_key, f.format, f.size));
@@ -448,8 +490,9 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for LiquidGlassCompositor {
         if let Some((rect, visible, desktop_enabled)) = f.rt.state.window_backdrop_sync() {
             self.backdrop.sync_window(rect, visible, desktop_enabled);
         }
-        let cfg = f.rt.state.glass_config(f.rt.env.system_dark, f.rt.t, pointer_px);
-        f.rt.state.on_backdrop_status(self.backdrop.status());
+        let cfg =
+            f.rt.state
+                .glass_config(f.rt.env.system_dark, f.rt.t, pointer_px);
 
         let gpu = self.gpu.as_mut().expect("gpu initialized");
         let w = gpu.size.0.max(2);
@@ -468,7 +511,7 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for LiquidGlassCompositor {
                     gpu.uploaded_dark = None;
                     backdrop_dirty = true;
                 }
-            } else if gpu.uploaded_dark != Some(cfg.dark) {
+            } else if gpu.uploaded_revision.is_none() && gpu.uploaded_dark != Some(cfg.dark) {
                 let proc_rgba = generate_procedural_backdrop(w, h, cfg.dark);
                 gpu.upload_rgba(f.queue, &proc_rgba);
                 gpu.uploaded_dark = Some(cfg.dark);
@@ -482,71 +525,53 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for LiquidGlassCompositor {
             gpu.uploaded_revision = None;
             backdrop_dirty = true;
         }
+        f.rt.state.on_backdrop_status(self.backdrop.status());
 
         // 2. Rebuild 13-tap Jimenez blur pyramid when backdrop changed
         if backdrop_dirty && cfg.enabled {
             gpu.build_pyramid(f.encoder);
         }
 
-        // 3. Prepare uniform buffers for any visible glass slots ahead of pass encoding
-        let srgb = f.srgb_blend();
-        let vp_size = [f.size.0, f.size.1];
-        if let Some(slot) = f.rt.effect_slot(MARK_DESKTOP_GLASS) {
-            let fake_site = EffectSite {
-                index: slot.index,
-                instance: slot.instance,
-                mark: slot.mark,
-                data: slot.data,
-                scale: slot.scale,
-                opacity: slot.opacity,
-                format: f.format,
-                origin: [0.0, 0.0],
-                size: vp_size,
-                in_layer: false,
-                srgb_blend: srgb,
-                backdrop: None,
-                fade_stops: f.rt.fade_stops(),
-            };
-            let u = gpu.build_uniforms(&cfg, &fake_site, false);
-            f.queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&u));
-        }
-        if let Some(slot) = f.rt.effect_slot(MARK_POPOVER_GLASS) {
-            let fake_site = EffectSite {
-                index: slot.index,
-                instance: slot.instance,
-                mark: slot.mark,
-                data: slot.data,
-                scale: slot.scale,
-                opacity: slot.opacity,
-                format: f.format,
-                origin: [0.0, 0.0],
-                size: vp_size,
-                in_layer: false,
-                srgb_blend: srgb,
-                backdrop: None,
-                fade_stops: f.rt.fade_stops(),
-            };
-            let u = gpu.build_uniforms(&cfg, &fake_site, true);
-            f.queue.write_buffer(&gpu.popover_uniform_buf, 0, bytemuck::bytes_of(&u));
-        }
-
-        // 4. Encode Rune UI + Liquid Glass effect slots in exact painter order
+        // 3. Encode Rune UI + Liquid Glass effect slots in exact painter order.
+        //    Each glass slot receives its own 256-byte-aligned uniform slice (handling main pass
+        //    AND isolated `Rgba16Float` popover/modal layers with exact `site.origin` & `site.format`).
         let clear = f.rt.clear_color();
         f.ui.set_fade_stops(f.rt.fade_stops());
-        f.ui.prepare(f.device, f.queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
-        let glass_pipe = &gpu.glass_pipe;
-        let glass_bg = &gpu.glass_bg;
-        let popover_bg = &gpu.popover_bg;
+        f.ui.prepare(
+            f.device,
+            f.queue,
+            &mut f.rt.text.atlas,
+            &f.rt.instances,
+            f.size,
+        );
+        let gpu_ref: &GpuResources = gpu;
+        let queue = f.queue;
+        let mut next_slot = 0usize;
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
-            if site.mark == MARK_DESKTOP_GLASS {
-                pass.set_pipeline(glass_pipe);
-                pass.set_bind_group(0, glass_bg, &[]);
-                pass.draw(0..3, 0..1);
-            } else if site.mark == MARK_POPOVER_GLASS {
-                pass.set_pipeline(glass_pipe);
-                pass.set_bind_group(0, popover_bg, &[]);
-                pass.draw(0..3, 0..1);
+            let is_popover = match site.mark {
+                MARK_DESKTOP_GLASS => false,
+                MARK_POPOVER_GLASS => true,
+                _ => return,
+            };
+            if next_slot >= MAX_GLASS_SLOTS {
+                return;
             }
+            let offset = (next_slot as u32) * UNIFORM_STRIDE;
+            next_slot += 1;
+            let u = gpu_ref.build_uniforms(&cfg, site, is_popover);
+            queue.write_buffer(
+                &gpu_ref.uniform_buf,
+                u64::from(offset),
+                bytemuck::bytes_of(&u),
+            );
+            let pipe = if site.format == wgpu::TextureFormat::Rgba16Float {
+                &gpu_ref.glass_pipe_f16
+            } else {
+                &gpu_ref.glass_pipe
+            };
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, &gpu_ref.glass_bg, &[offset]);
+            pass.draw(0..3, 0..1);
         });
     }
 }

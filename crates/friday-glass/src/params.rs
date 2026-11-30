@@ -98,4 +98,6 @@ pub struct GlassUniforms {
     pub interact: [f32; 4],
     /// `[pyramid_levels, opacity, time, is_popover (0/1)]`.
     pub extra: [f32; 4],
+    /// `[pass_origin_x, pass_origin_y, 0.0, 0.0]` in window device pixels (non-zero inside isolated layers).
+    pub origin: [f32; 4],
 }

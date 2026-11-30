@@ -92,13 +92,45 @@ pub mod typo {
     pub fn tile_name() -> TextStyle {
         TextStyle::new(11.0, 500.0).lh(14.0)
     }
+    pub fn row_trailing() -> TextStyle {
+        TextStyle::new(13.0, 400.0).lh(17.0)
+    }
+    pub fn settings_row_title() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(19.0)
+    }
+    pub fn settings_feature_title() -> TextStyle {
+        TextStyle::new(14.0, 600.0).lh(19.0)
+    }
+    /// AI answer Markdown headings (DESIGN §6: 18 / 16 / 14 bold).
+    pub fn md_heading(level: usize) -> TextStyle {
+        match level {
+            1 => TextStyle::new(18.0, 700.0).lh(25.0),
+            2 => TextStyle::new(16.0, 700.0).lh(22.0),
+            _ => TextStyle::new(14.0, 700.0).lh(20.0),
+        }
+    }
+    pub fn ai_answer() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(21.0)
+    }
+    pub fn ai_question() -> TextStyle {
+        TextStyle::new(13.0, 400.0).lh(19.0)
+    }
+    pub fn mono13() -> TextStyle {
+        TextStyle::new(13.0, 400.0).family(Family::Mono).lh(19.0)
+    }
+    /// `Friday Cut` brand face — ASCII only (DESIGN §8).
+    pub fn brand(px: f32) -> TextStyle {
+        TextStyle::new(px, 400.0)
+            .family(Family::Named("Friday Cut"))
+            .lh(px + 4.0)
+    }
     pub fn glyph(px: f32) -> TextStyle {
         let fam = match px as u32 {
-            0..=12 => "Friday Symbols 12",
-            13..=16 => "Friday Symbols 16",
-            17..=20 => "Friday Symbols 20",
-            21..=24 => "Friday Symbols 24",
-            _ => "Friday Symbols 32",
+            0..=12 => "Friday Symbols 12, Friday Symbols 16, Friday Symbols 24",
+            13..=16 => "Friday Symbols 16, Friday Symbols 24, Friday Symbols 20",
+            17..=20 => "Friday Symbols 20, Friday Symbols 24, Friday Symbols 16",
+            21..=24 => "Friday Symbols 24, Friday Symbols 20, Friday Symbols 16",
+            _ => "Friday Symbols 32, Friday Symbols 24",
         };
         TextStyle::new(px, 400.0).family(Family::Named(fam)).lh(px)
     }
@@ -124,24 +156,59 @@ pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> Color {
 }
 
 pub fn hex(v: u32) -> Color {
-    rgba(((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8, 1.0)
+    rgba(
+        ((v >> 16) & 0xFF) as u8,
+        ((v >> 8) & 0xFF) as u8,
+        (v & 0xFF) as u8,
+        1.0,
+    )
 }
 
 /// Fixed semantic colors (theme-invariant per `DESIGN.md`, linear sRGB).
 pub mod fixed {
     use super::*;
     // #3B82F6
-    pub const PRIMARY_ACTION: Color = Color { r: 0.043735, g: 0.223228, b: 0.921582, a: 1.0 };
+    pub const PRIMARY_ACTION: Color = Color {
+        r: 0.043735,
+        g: 0.223228,
+        b: 0.921582,
+        a: 1.0,
+    };
     // #FF453A
-    pub const DESTRUCTIVE: Color = Color { r: 1.0, g: 0.059511, b: 0.042311, a: 1.0 };
+    pub const DESTRUCTIVE: Color = Color {
+        r: 1.0,
+        g: 0.059511,
+        b: 0.042311,
+        a: 1.0,
+    };
     // #30D158
-    pub const SUCCESS: Color = Color { r: 0.029557, g: 0.637597, b: 0.097587, a: 1.0 };
+    pub const SUCCESS: Color = Color {
+        r: 0.029557,
+        g: 0.637597,
+        b: 0.097587,
+        a: 1.0,
+    };
     // #FF9F0A
-    pub const WARNING: Color = Color { r: 1.0, g: 0.346704, b: 0.003035, a: 1.0 };
+    pub const WARNING: Color = Color {
+        r: 1.0,
+        g: 0.346704,
+        b: 0.003035,
+        a: 1.0,
+    };
     // #D4645C
-    pub const PIN_RED: Color = Color { r: 0.658375, g: 0.127438, b: 0.107023, a: 1.0 };
+    pub const PIN_RED: Color = Color {
+        r: 0.658375,
+        g: 0.127438,
+        b: 0.107023,
+        a: 1.0,
+    };
     // #F5C242
-    pub const FOLDER_YELLOW: Color = Color { r: 0.913099, g: 0.539480, b: 0.054480, a: 1.0 };
+    pub const FOLDER_YELLOW: Color = Color {
+        r: 0.913099,
+        g: 0.539480,
+        b: 0.054480,
+        a: 1.0,
+    };
     pub const TILE_GLYPH: Color = Color::WHITE;
 }
 
@@ -193,13 +260,47 @@ pub struct FridayTheme {
 impl FridayTheme {
     pub fn resolve(dark: bool, dark_palette: DarkPalette, light_palette: LightPalette) -> Self {
         if dark {
-            let (surface_solid, menu_surface, dialog_surface, preview_bg, neutral_accent, on_neutral) =
-                match dark_palette {
-                    DarkPalette::Default => (hex(0x202020), rgba(0x22, 0x22, 0x24, 0.94), rgba(0x1E, 0x1E, 0x1E, 0.92), hex(0x1F1F1F), hex(0x949494), hex(0x1C1C1C)),
-                    DarkPalette::Midnight => (hex(0x101C30), rgba(0x12, 0x1E, 0x33, 0.95), rgba(0x11, 0x1E, 0x34, 0.92), hex(0x101B2E), hex(0x8B98AF), hex(0x101C30)),
-                    DarkPalette::Forest => (hex(0x11211A), rgba(0x13, 0x24, 0x1C, 0.95), rgba(0x12, 0x24, 0x1C, 0.92), hex(0x11201A), hex(0x86A090), hex(0x11211A)),
-                    DarkPalette::Plum => (hex(0x241530), rgba(0x28, 0x17, 0x36, 0.95), rgba(0x22, 0x13, 0x30, 0.92), hex(0x21132B), hex(0xA590AE), hex(0x241530)),
-                };
+            let (
+                surface_solid,
+                menu_surface,
+                dialog_surface,
+                preview_bg,
+                neutral_accent,
+                on_neutral,
+            ) = match dark_palette {
+                DarkPalette::Default => (
+                    hex(0x202020),
+                    rgba(0x22, 0x22, 0x24, 0.94),
+                    rgba(0x1E, 0x1E, 0x1E, 0.92),
+                    hex(0x1F1F1F),
+                    hex(0x949494),
+                    hex(0x1C1C1C),
+                ),
+                DarkPalette::Midnight => (
+                    hex(0x101C30),
+                    rgba(0x12, 0x1E, 0x33, 0.95),
+                    rgba(0x11, 0x1E, 0x34, 0.92),
+                    hex(0x101B2E),
+                    hex(0x8B98AF),
+                    hex(0x101C30),
+                ),
+                DarkPalette::Forest => (
+                    hex(0x11211A),
+                    rgba(0x13, 0x24, 0x1C, 0.95),
+                    rgba(0x12, 0x24, 0x1C, 0.92),
+                    hex(0x11201A),
+                    hex(0x86A090),
+                    hex(0x11211A),
+                ),
+                DarkPalette::Plum => (
+                    hex(0x241530),
+                    rgba(0x28, 0x17, 0x36, 0.95),
+                    rgba(0x22, 0x13, 0x30, 0.92),
+                    hex(0x21132B),
+                    hex(0xA590AE),
+                    hex(0x241530),
+                ),
+            };
             Self {
                 dark: true,
                 surface_solid,
@@ -231,10 +332,42 @@ impl FridayTheme {
         } else {
             let (surface_solid, menu_surface, dialog_surface, preview_bg, neutral_accent, sel, hov) =
                 match light_palette {
-                    LightPalette::Default => (hex(0xF3F3F3), rgba(0xF4, 0xF4, 0xF4, 0.94), rgba(0xF2, 0xF2, 0xF2, 0.93), hex(0xF9F9F9), hex(0x767676), Color::BLACK.alpha(0.14), Color::BLACK.alpha(0.075)),
-                    LightPalette::Mist => (hex(0xEBF1F8), rgba(0xEA, 0xF1, 0xFA, 0.95), rgba(0xEA, 0xF1, 0xF9, 0.93), hex(0xF4F8FC), hex(0x6A7B8F), Color::BLACK.alpha(0.09), Color::BLACK.alpha(0.045)),
-                    LightPalette::Sage => (hex(0xEAF3EA), rgba(0xEA, 0xF4, 0xEB, 0.95), rgba(0xEA, 0xF4, 0xEA, 0.93), hex(0xF4F9F4), hex(0x667E6B), Color::BLACK.alpha(0.09), Color::BLACK.alpha(0.045)),
-                    LightPalette::Lavender => (hex(0xF0EDF8), rgba(0xF0, 0xEC, 0xFA, 0.95), rgba(0xEF, 0xEB, 0xF8, 0.93), hex(0xF8F6FC), hex(0x7A7396), Color::BLACK.alpha(0.09), Color::BLACK.alpha(0.045)),
+                    LightPalette::Default => (
+                        hex(0xF3F3F3),
+                        rgba(0xF4, 0xF4, 0xF4, 0.94),
+                        rgba(0xF2, 0xF2, 0xF2, 0.93),
+                        hex(0xF9F9F9),
+                        hex(0x767676),
+                        Color::BLACK.alpha(0.14),
+                        Color::BLACK.alpha(0.075),
+                    ),
+                    LightPalette::Mist => (
+                        hex(0xEBF1F8),
+                        rgba(0xEA, 0xF1, 0xFA, 0.95),
+                        rgba(0xEA, 0xF1, 0xF9, 0.93),
+                        hex(0xF4F8FC),
+                        hex(0x6A7B8F),
+                        Color::BLACK.alpha(0.09),
+                        Color::BLACK.alpha(0.045),
+                    ),
+                    LightPalette::Sage => (
+                        hex(0xEAF3EA),
+                        rgba(0xEA, 0xF4, 0xEB, 0.95),
+                        rgba(0xEA, 0xF4, 0xEA, 0.93),
+                        hex(0xF4F9F4),
+                        hex(0x667E6B),
+                        Color::BLACK.alpha(0.09),
+                        Color::BLACK.alpha(0.045),
+                    ),
+                    LightPalette::Lavender => (
+                        hex(0xF0EDF8),
+                        rgba(0xF0, 0xEC, 0xFA, 0.95),
+                        rgba(0xEF, 0xEB, 0xF8, 0.93),
+                        hex(0xF8F6FC),
+                        hex(0x7A7396),
+                        Color::BLACK.alpha(0.09),
+                        Color::BLACK.alpha(0.045),
+                    ),
                 };
             Self {
                 dark: false,
@@ -266,4 +399,33 @@ impl FridayTheme {
             }
         }
     }
+}
+
+/// Window-mode thumbnail wallpaper hues (`WindowModeHueA/B/C`, Theme.xaml / Palettes.xaml).
+pub fn window_mode_hues(
+    dark: bool,
+    dark_palette: DarkPalette,
+    light_palette: LightPalette,
+) -> [Color; 3] {
+    let v: [u32; 3] = if dark {
+        match dark_palette {
+            DarkPalette::Default => [0x6C4DFF, 0x1FA8E0, 0xE04A9B],
+            DarkPalette::Midnight => [0x2F5FF0, 0x22A8E8, 0x6B5CF0],
+            DarkPalette::Forest => [0x1FB47A, 0x6CC84A, 0x22B7B0],
+            DarkPalette::Plum => [0xB03CD0, 0xE0508F, 0x6A4CE8],
+        }
+    } else {
+        match light_palette {
+            LightPalette::Default => [0x6F8CFF, 0x4FC3E8, 0xFF9CC4],
+            LightPalette::Mist => [0x5B8FE8, 0x6FC4EE, 0x8FA0F0],
+            LightPalette::Sage => [0x4DB083, 0x8CCB7A, 0x52BFB0],
+            LightPalette::Lavender => [0x8A6FE6, 0xB48CF0, 0xE08FD8],
+        }
+    };
+    [hex(v[0]), hex(v[1]), hex(v[2])]
+}
+
+/// Warning-strip amber tuned per theme (`WarningBrush` text on a 14% tint).
+pub fn warning_text(t: &FridayTheme) -> Color {
+    if t.dark { hex(0xFFB547) } else { hex(0x9A5B00) }
 }

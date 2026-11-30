@@ -7,10 +7,23 @@
   - `anomalyco/rune` (`5cbe0f9c...`) および `MasterKPG/rust-glass` (`92ca11a5...`) を `.refs/` に取得・コード調査完了。
   - `C:\Users\hru00\Desktop\Project\fridayrune` に独立 Git リポジトリおよび `migration/` 管理文書一式を作成。
 
-## 2026-11-30 — Phase 1 一時停止チェックポイント
-- **完了事項**:
-  - WinLibs MinGW-w64（`gcc.exe` 16.2.0 / `dlltool.exe` 2.47 / `as.exe` 2.47）を `%USERPROFILE%\.local\winlibs\mingw64\bin` に導入完了（非管理者・オープンソース）。
-  - `assets/` に既存 Friday のフォント・アイコン・ブランド素材・Motion JSON・AI SVG（41ファイル）をコピー完了。
-  - ルート `Cargo.toml`（Rune rev `5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1` + `[patch.crates-io]` 8件）と `crates/friday-core/`（全ドメイン型・設定・Esc はしご・展開ばね・計算/単位/色カード・サービス契約・モックバックエンド）を作成完了。
-- **一時停止理由**: ユーザー指示により一時停止（実行中だった `.refs/rune` の `hello` ビルドタスクをクリーンに停止済み）。
-- **再開ポイント**: `migration/RESUME_HERE.md` を参照し、`hello` ビルド確認＆残クレート作成から即時再開可能。
+## 2026-11-30 — Phase 1 完了（環境構築・Liquid Glass 基盤・PoC 検証）
+- **担当**: Gemini 4 Neon（Lead）、Codex (`gpt-6.2-sol`, Effort: `high`, `P1-GLASS-01`)
+- **成果**:
+  - WinLibs MinGW-w64（`gcc.exe` 16.2.0 / `dlltool.exe` 2.47 / `as.exe` 2.47）を `%USERPROFILE%\.local\winlibs\mingw64\bin` に導入し、Rune (`5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1`) のビルド・DX12 描画・日本語セグメンテーション（`segmenter-dictionaries`）を検証完了。
+  - `assets/` に既存 Friday のフォント（11 TTF）・ブランド素材・Motion JSON・AI SVG（41 ファイル）をコピー。
+  - 4 クレート構成（`friday-core` / `friday-glass` / `friday-ui` / `friday-app`）を構築し初期 PoC コミット `554acf3` を記録。
+  - **実機 Liquid Glass エンジン (`friday-glass`)**:
+    - 物理ベース Liquid Glass WGSL シェーダー（連続角丸 SDF、ベベル＋ドーム法線、Snell 屈折、8 波長 Cauchy / RGB / 1-ray 色収差分散、13 タップ Jimenez ブラーピラミッド＋バイキュービック補間、背景輝度適応ベール、Fresnel リム光沢＋ポインターシーン、4x 回転グリッド SSAA）。
+    - 動的ユニフォームリング（16 スロット・256B アライン）＋ `Rgba16Float` 独立レイヤーパイプライン対応＋ `site.origin` 補正（ポップオーバー / Quick Look / ダイアログでも破綻なし）。
+    - **Windows 背面リアルタイム取得 (`desktop_win32.rs`)**: DXGI Desktop Duplication (`IDXGIOutputDuplication` + D3D11 GPU クロップ + 静的デスクトップ上でもドラッグ追従可能な GPU スナップショット + マルチモニタ負座標・DPI 物理境界・画面回転 90°/180°/270°・`WDA_EXCLUDEFROMCAPTURE` 自己除外・`pause()` 確実解放・RAII ガード）。
+
+## 2026-11-30 — Phase 2 完了（全 UI 再構築・実機/Headless 検証・GATE 1 提出準備完了）
+- **担当**: Claude Code (`claude-sonnet-5-5`, Effort: `high`, `P2-UI-01`)、Gemini 4 Neon（Lead 統合・目視比較・実機検証）
+- **成果**:
+  - `friday-ui` にて Friday 全主要画面を Rune ネイティブ実装：
+    - メインパレット 6 モード（ランチャー / ファイル検索 / クリップボード履歴 / スニペット / タスク / AI）、コンパクト展開ばね（64↔475px）、1.0×/1.1×/1.2× スケール、引数チップ、計算/単位/色カード、空状態（はじめに / `:?` 一致なし）、共有切断バナー、左下メニュー、操作メニュー（`Ctrl+K` 検索付き）、種別フィルタ、Quick Look（`Ctrl+Y`）、本文検索スケルトン、確認ダイアログ、HUD トースト。
+    - 設定ウィンドウ（不透明 `SurfaceSolid`、4 区画全 21 分類、リアルタイム設定検索、戻る/進む、Shortcut Recorder、WindowModePicker、InterfaceSizePicker、8 種配色スウォッチ、Liquid Glass 調整＋診断、ウィンドウ管理ベクターアイコン、AI プロバイダー一覧、`準備中` バッジ、About）。
+    - サブウィンドウ（Notes 編集窓・書式バー・`Ctrl+F`、Tile Launcher・`#D4645C` 赤画鋲・タブ・サイズ切替、Window Switcher・3px ニュートラル枠）。
+  - 全検証通過：`cargo fmt --all -- --check` 0、`cargo clippy --workspace --tests -- -D warnings` 0、`cargo test --workspace` **32/32 合格**、`cargo build --release --bin friday` 0、全 23 シーン Headless PNG 目視確認合格、Windows 実機起動・アイドル CPU 0.0% 確認済み。
+- **現在の状態**: **GATE 1 承認待ち（Phase 3 以降には未着手）**。

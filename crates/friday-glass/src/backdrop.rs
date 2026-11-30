@@ -47,6 +47,7 @@ struct ManagerState {
     headless: bool,
     status: BackdropStatus,
     latest: Option<BackdropFrame>,
+    latest_rect: Option<ScreenRect>,
     #[cfg(target_os = "windows")]
     win32: Option<crate::desktop_win32::DxgiDesktopCapturer>,
 }
@@ -74,6 +75,7 @@ impl DesktopBackdropManager {
                 headless,
                 status,
                 latest: None,
+                latest_rect: None,
                 #[cfg(target_os = "windows")]
                 win32: None,
             })),
@@ -81,13 +83,17 @@ impl DesktopBackdropManager {
     }
 
     pub fn clone_handle(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// Updates the window's screen rectangle and visibility. Immediately stops/releases
     /// capture resources when `visible == false` or `capture_enabled == false`.
     pub fn sync_window(&self, rect: ScreenRect, visible: bool, capture_enabled: bool) {
-        let Ok(mut st) = self.inner.lock() else { return };
+        let Ok(mut st) = self.inner.lock() else {
+            return;
+        };
         st.rect = rect;
         st.visible = visible;
         st.capture_enabled = capture_enabled;
@@ -101,14 +107,22 @@ impl DesktopBackdropManager {
             }
             st.status = BackdropStatus::Paused;
             st.latest = None;
+            st.latest_rect = None;
         }
     }
 
     /// Polls for the latest cropped desktop backdrop frame (if live capture is active).
     /// Returns `None` when headless, paused, or capture failed (caller uses safe procedural fallback).
     pub fn poll_frame(&self) -> Option<BackdropFrame> {
-        let Ok(mut st) = self.inner.lock() else { return None };
-        if st.headless || !st.visible || !st.capture_enabled || st.rect.width == 0 || st.rect.height == 0 {
+        let Ok(mut st) = self.inner.lock() else {
+            return None;
+        };
+        if st.headless
+            || !st.visible
+            || !st.capture_enabled
+            || st.rect.width == 0
+            || st.rect.height == 0
+        {
             return None;
         }
         #[cfg(target_os = "windows")]
@@ -123,13 +137,14 @@ impl DesktopBackdropManager {
                         monitor_name: capturer.active_output_name().to_owned(),
                     };
                     st.latest = Some(frame.clone());
+                    st.latest_rect = Some(rect);
                     Some(frame)
                 }
                 Ok(None) => {
-                    // No new desktop damage this frame; reuse last valid frame if dimensions match.
-                    if let Some(prev) = &st.latest
-                        && prev.width == rect.width
-                        && prev.height == rect.height
+                    // Reuse the cached frame only when the window did not move/resize onto
+                    // a different region (avoids showing stale pixels across monitor switches).
+                    if st.latest_rect == Some(rect)
+                        && let Some(prev) = &st.latest
                     {
                         return Some(prev.clone());
                     }
@@ -138,6 +153,7 @@ impl DesktopBackdropManager {
                 Err(reason) => {
                     st.status = BackdropStatus::ProceduralFallback { reason };
                     st.latest = None;
+                    st.latest_rect = None;
                     None
                 }
             }
@@ -146,6 +162,19 @@ impl DesktopBackdropManager {
         {
             None
         }
+    }
+
+    /// Lightweight live poll for `AppSpec::poll`: advances desktop capture if a new frame
+    /// arrived and returns `true` only when `revision` changed, avoiding unnecessary redraws
+    /// on a static desktop.
+    pub fn poll_if_changed(&self, last_revision: &mut u64) -> bool {
+        if let Some(frame) = self.poll_frame()
+            && frame.revision != *last_revision
+        {
+            *last_revision = frame.revision;
+            return true;
+        }
+        false
     }
 
     pub fn status(&self) -> BackdropStatus {

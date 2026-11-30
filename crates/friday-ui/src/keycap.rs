@@ -20,12 +20,7 @@ pub fn keycap(label: &str, kind: KeycapKind, t: &FridayTheme) -> El {
         KeycapKind::Hint => (15.0, 4.0, 3.0, 10.0),
     };
     let is_single = label.chars().count() == 1;
-    let mut box_el = el()
-        .h(h)
-        .min_w(h)
-        .radius(radius)
-        .fill(t.keycap_bg)
-        .center();
+    let mut box_el = el().h(h).min_w(h).radius(radius).fill(t.keycap_bg).center();
     if !is_single {
         box_el = box_el.px(pad_x);
     }
@@ -39,9 +34,12 @@ pub fn keycap(label: &str, kind: KeycapKind, t: &FridayTheme) -> El {
             .move_to([4.2, 3.3])
             .line_to([2.0, 5.5])
             .line_to([4.2, 7.7]);
-        let shape = Shape::new()
-            .view_box(9.0, 9.0)
-            .stroke_path(&path, 1.2, LineCap::Round, t.text_secondary);
+        let shape = Shape::new().view_box(9.0, 9.0).stroke_path(
+            &path,
+            1.2,
+            LineCap::Round,
+            t.text_secondary,
+        );
         canvas(shape).size(9.0, 9.0)
     } else {
         text(label)

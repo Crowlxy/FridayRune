@@ -28,14 +28,14 @@ pub fn try_evaluate_calc(query: &str, grouping: bool, allow_units: bool) -> Opti
         return None;
     }
 
-    if allow_units
-        && let Some(card) = try_unit_conversion(trimmed, grouping)
-    {
+    if allow_units && let Some(card) = try_unit_conversion(trimmed, grouping) {
         return Some(card);
     }
 
     // Only treat as math if it contains at least one operator and only math chars
-    let has_op = trimmed.chars().any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | '×' | '÷'));
+    let has_op = trimmed
+        .chars()
+        .any(|c| matches!(c, '+' | '-' | '*' | '/' | '^' | '%' | '×' | '÷'));
     if !has_op {
         return None;
     }
@@ -104,7 +104,11 @@ pub fn try_parse_color(query: &str) -> Option<ColorCard> {
     if let Some(hex_body) = s.strip_prefix('#') {
         let (r, g, b, a) = match hex_body.len() {
             3 => {
-                let d = |i| u8::from_str_radix(&hex_body[i..=i], 16).ok().map(|v| v * 17);
+                let d = |i| {
+                    u8::from_str_radix(&hex_body[i..=i], 16)
+                        .ok()
+                        .map(|v| v * 17)
+                };
                 (d(0)?, d(1)?, d(2)?, 255)
             }
             6 => (
@@ -185,7 +189,11 @@ fn format_number(value: f64, grouping: bool) -> String {
     if !grouping {
         return raw;
     }
-    let (sign, rest) = if let Some(r) = raw.strip_prefix('-') { ("-", r) } else { ("", raw.as_str()) };
+    let (sign, rest) = if let Some(r) = raw.strip_prefix('-') {
+        ("-", r)
+    } else {
+        ("", raw.as_str())
+    };
     let (int_part, frac_part) = match rest.split_once('.') {
         Some((i, f)) => (i, Some(f)),
         None => (rest, None),
@@ -212,7 +220,10 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(input: &'a str) -> Self {
-        Self { bytes: input.as_bytes(), pos: 0 }
+        Self {
+            bytes: input.as_bytes(),
+            pos: 0,
+        }
     }
 
     fn skip_ws(&mut self) {
@@ -231,7 +242,11 @@ impl<'a> Parser<'a> {
         while let Some(op @ (b'+' | b'-')) = self.peek() {
             self.pos += 1;
             let right = self.parse_mul()?;
-            left = if op == b'+' { left + right } else { left - right };
+            left = if op == b'+' {
+                left + right
+            } else {
+                left - right
+            };
         }
         Some(left)
     }
@@ -301,7 +316,10 @@ impl<'a> Parser<'a> {
         if self.pos == start {
             return None;
         }
-        std::str::from_utf8(&self.bytes[start..self.pos]).ok()?.parse().ok()
+        std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()?
+            .parse()
+            .ok()
     }
 }
 
