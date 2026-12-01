@@ -21,6 +21,7 @@ use friday_search::learning::LearningRecord;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::ai::AiConfig;
 use crate::catalog::{icon_for_path, parse_placeholders};
 use crate::paths::{FridayPaths, format_relative_time, now_unix, write_atomic};
 
@@ -58,6 +59,7 @@ pub struct LoadedSettings {
     pub web_search_engine: String,
     pub notes_folder: Option<PathBuf>,
     pub window_gap: i32,
+    pub ai: AiConfig,
 }
 
 impl LoadedSettings {
@@ -135,6 +137,22 @@ impl LoadedSettings {
         }
         if let Some(hk) = raw.get("snippetHotkey").and_then(Value::as_str) {
             s.snippet_hotkey = hk.to_owned();
+        }
+        if let Some(hk) = nested_str(&raw, "notes", "hotkey") {
+            s.notes_hotkey = hk;
+        }
+        if let Some(hk) = nested_str(&raw, "navigation", "switchWindowsHotkey") {
+            s.switcher_hotkey = hk;
+        }
+        if let Some(hk) = nested_str(&raw, "tileLauncher", "hotkey") {
+            s.tile_hotkey = hk;
+        }
+        if let Some(days) = raw
+            .get("clipboard")
+            .and_then(|v| v.get("retentionDays"))
+            .and_then(Value::as_u64)
+        {
+            s.clipboard_retention_days = days.min(3650) as u32;
         }
         if let Some(b) = raw.get("startWithWindows").and_then(Value::as_bool) {
             s.start_with_windows = b;
@@ -292,8 +310,13 @@ impl LoadedSettings {
             .get("windowManagement")
             .and_then(|v| v.get("gap"))
             .and_then(Value::as_i64)
-            .unwrap_or(0)
+            .unwrap_or(8)
             .clamp(0, 64) as i32;
+        s.window_gap = window_gap;
+        s.web_search_engine = web_search_engine.clone();
+
+        let ai = AiConfig::from_raw(&raw);
+        s.ai_default_provider = ai.default_provider.clone();
 
         Self {
             settings: s,
@@ -304,6 +327,7 @@ impl LoadedSettings {
             web_search_engine,
             notes_folder,
             window_gap,
+            ai,
         }
     }
 
@@ -465,6 +489,45 @@ impl LoadedSettings {
         );
         set_nested_bool(&mut self.raw, "navigation", "enabled", s.navigation_enabled);
         set_nested_bool(&mut self.raw, "ai", "enabled", s.ai_enabled);
+        set_nested_str(&mut self.raw, "notes", "hotkey", &s.notes_hotkey);
+        set_nested_str(
+            &mut self.raw,
+            "navigation",
+            "switchWindowsHotkey",
+            &s.switcher_hotkey,
+        );
+        set_nested_str(&mut self.raw, "tileLauncher", "hotkey", &s.tile_hotkey);
+        set_nested_i64(
+            &mut self.raw,
+            "clipboard",
+            "retentionDays",
+            i64::from(s.clipboard_retention_days),
+        );
+        set_nested_i64(
+            &mut self.raw,
+            "windowManagement",
+            "gap",
+            i64::from(s.window_gap.clamp(0, 64)),
+        );
+        set_nested_str(&mut self.raw, "webSearch", "engine", &s.web_search_engine);
+        self.window_gap = s.window_gap.clamp(0, 64);
+        self.web_search_engine = s.web_search_engine.clone();
+        self.ai.default_provider = s.ai_default_provider.clone();
+        self.ai.write_to_raw(&mut self.raw);
+
+        let folders_json: Vec<Value> = self
+            .registered_folders
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "path": f.path,
+                    "maxDepth": f.max_depth,
+                })
+            })
+            .collect();
+        self.raw
+            .insert("registeredFolders".to_owned(), Value::Array(folders_json));
+
         self.raw.insert(
             "loadSharedDefinitions".to_owned(),
             Value::Bool(s.shared_definitions_enabled),
@@ -480,6 +543,14 @@ fn nested_bool(map: &Map<String, Value>, section: &str, key: &str) -> Option<boo
     map.get(section)?.as_object()?.get(key)?.as_bool()
 }
 
+fn nested_str(map: &Map<String, Value>, section: &str, key: &str) -> Option<String> {
+    map.get(section)?
+        .as_object()?
+        .get(key)?
+        .as_str()
+        .map(|s| s.trim().to_owned())
+}
+
 fn set_nested_bool(map: &mut Map<String, Value>, section: &str, key: &str, val: bool) {
     let entry = map
         .entry(section.to_owned())
@@ -487,6 +558,47 @@ fn set_nested_bool(map: &mut Map<String, Value>, section: &str, key: &str, val: 
     if let Some(obj) = entry.as_object_mut() {
         obj.insert(key.to_owned(), Value::Bool(val));
     }
+}
+
+fn set_nested_str(map: &mut Map<String, Value>, section: &str, key: &str, val: &str) {
+    let entry = map
+        .entry(section.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert(key.to_owned(), Value::String(val.to_owned()));
+    }
+}
+
+fn set_nested_i64(map: &mut Map<String, Value>, section: &str, key: &str, val: i64) {
+    let entry = map
+        .entry(section.to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(obj) = entry.as_object_mut() {
+        obj.insert(key.to_owned(), Value::from(val));
+    }
+}
+
+/// Exports `settings.json`, `tiles.json`, and `snippets.json` into a single atomic JSON backup
+/// file under `paths.roaming/friday-backup.json`.
+pub fn export_backup_bundle(paths: &FridayPaths) -> Result<PathBuf, String> {
+    let read_json = |p: PathBuf| -> Value {
+        fs::read_to_string(p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{FEFF}')).ok())
+            .unwrap_or(Value::Null)
+    };
+    let bundle = serde_json::json!({
+        "format": "friday-backup-v1",
+        "exportedAtUnix": crate::paths::now_unix(),
+        "settings": read_json(paths.settings_json()),
+        "tiles": read_json(paths.tiles_json()),
+        "snippets": read_json(paths.snippets_json()),
+    });
+    let dest = paths.roaming.join("friday-backup.json");
+    let bytes = serde_json::to_vec_pretty(&bundle)
+        .map_err(|e| format!("バックアップの生成に失敗しました: {e}"))?;
+    write_atomic(&dest, &bytes).map_err(|e| format!("バックアップの保存に失敗しました: {e}"))?;
+    Ok(dest)
 }
 
 // ---------- Tiles (`tiles.json`, Old Friday PascalCase schema compatible) ----------

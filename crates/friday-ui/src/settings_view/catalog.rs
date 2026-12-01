@@ -32,6 +32,26 @@ pub enum Custom {
     PopToRoot,
     AiModel,
     ApiKey,
+    /// Live index summary (`FridayBackend::index_status`): count subtitle + 走査中…/最新 badge.
+    IndexStatus,
+    /// 「今すぐ再走査する」 (`trigger_index_rescan`).
+    Rescan,
+    /// Registered search folders (path + 深さ, trash) rendered from `index_status`.
+    Folders,
+    /// 「フォルダを追加…」 inline path row (`add_registered_folder`).
+    AddFolder,
+    /// `FridaySettings::window_gap` ([`WINDOW_GAPS`]).
+    WindowGap,
+    /// `FridaySettings::clipboard_retention_days` ([`CLIP_RETENTION`]).
+    ClipRetention,
+    /// 「履歴をクリア」 (`clear_clipboard_history`).
+    ClearClipboard,
+    /// `FridaySettings::web_search_engine` ([`SEARCH_ENGINES`]).
+    SearchEngine,
+    /// 「設定を書き出す…」 (`export_backup`).
+    ExportBackup,
+    /// About 「設定ファイル」 → 開く (`open_data_folder`).
+    OpenDataFolder,
 }
 
 pub enum Control {
@@ -451,7 +471,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "Web 検索",
                         "検索エンジン",
                         "",
-                        Choice("fb.engine", &["Google", "Bing", "DuckDuckGo"], 0),
+                        Control::Custom(self::Custom::SearchEngine),
                     ),
                     r(
                         "Web 検索",
@@ -510,13 +530,15 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "保存",
                         "保存期間",
                         "",
-                        Choice(
-                            "clip.keep",
-                            &["1 日", "7 日", "30 日", "90 日", "無期限"],
-                            2,
-                        ),
+                        Control::Custom(self::Custom::ClipRetention),
                     ),
                     r("保存", "画像を保存する", "", Mock("clip.images", true)),
+                    r(
+                        "保存",
+                        "履歴をクリア",
+                        "ピン留めした項目は残ります。",
+                        Control::Custom(self::Custom::ClearClipboard),
+                    ),
                     r(
                         "除外",
                         "パスワード管理アプリを除外する",
@@ -563,32 +585,26 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     r(
                         "インデックス",
                         "インデックスの状態",
-                        "12,480 件 ・ 最終更新 10:42（モック）",
-                        Value("最新"),
+                        "",
+                        Control::Custom(self::Custom::IndexStatus),
                     ),
                     r(
                         "インデックス",
                         "今すぐ再走査する",
                         "",
-                        Button("再走査を開始しました（モック）"),
+                        Control::Custom(self::Custom::Rescan),
                     ),
                     r(
                         "検索するフォルダ",
-                        "W:\\営業部",
-                        "共有フォルダ",
-                        Mock("fs.share", true),
-                    ),
-                    r(
-                        "検索するフォルダ",
-                        "ドキュメント",
-                        "C:\\Users\\…\\Documents",
-                        Mock("fs.docs", true),
+                        "登録済みのフォルダ",
+                        "",
+                        Control::Custom(self::Custom::Folders),
                     ),
                     r(
                         "検索するフォルダ",
                         "フォルダを追加…",
                         "",
-                        Button("フォルダの選択（Phase 3）"),
+                        Control::Custom(self::Custom::AddFolder),
                     ),
                     r(
                         "本文検索",
@@ -613,7 +629,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "配置",
                         "ウィンドウの間隔",
                         "",
-                        Choice("wm.gap", &["なし", "4 px", "8 px", "16 px"], 2),
+                        Control::Custom(self::Custom::WindowGap),
                     ),
                     r(
                         "配置",
@@ -754,7 +770,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "書き出し",
                         "設定を書き出す…",
                         "設定、Quicklinks、Commands、スニペット、ノートを 1 つのファイルにまとめます。",
-                        Button("書き出しました（モック）"),
+                        Control::Custom(self::Custom::ExportBackup),
                     ),
                     r(
                         "読み込み",
@@ -874,7 +890,7 @@ static ABOUT: [RowSpec; 5] = [
         "場所",
         "設定ファイル",
         "%APPDATA%\\Friday\\settings.json",
-        Control::Button("フォルダを開きます（モック）"),
+        Control::Custom(Custom::OpenDataFolder),
     ),
     r(
         "ライセンス",
@@ -893,6 +909,21 @@ pub const POP_TO_ROOT: [(&str, u32); 6] = [
     ("60 秒後", 60),
     ("90 秒後", 90),
 ];
+
+/// 「ウィンドウの間隔」 options and their `window_gap` pixels.
+pub const WINDOW_GAPS: [(&str, i32); 4] = [("なし", 0), ("4 px", 4), ("8 px", 8), ("16 px", 16)];
+
+/// 「保存期間」 options and their `clipboard_retention_days` (0 = 無期限).
+pub const CLIP_RETENTION: [(&str, u32); 5] = [
+    ("1 日", 1),
+    ("7 日", 7),
+    ("30 日", 30),
+    ("90 日", 90),
+    ("無期限", 0),
+];
+
+/// 「検索エンジン」 options stored verbatim in `web_search_engine`.
+pub const SEARCH_ENGINES: [&str; 4] = ["Google", "Bing", "DuckDuckGo", "Yahoo"];
 
 // ── Search ──────────────────────────────────────────────────────────────────
 

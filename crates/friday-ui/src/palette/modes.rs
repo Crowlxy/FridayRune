@@ -258,6 +258,7 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
             t,
         ));
     }
+    let n_turns = s.backend.ai_turns().len();
     for (i, turn) in s.backend.ai_turns().iter().enumerate() {
         let mut status = row().gap(8.0).center_y().child(
             text(turn.provider.as_str())
@@ -276,6 +277,31 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
         }
         if turn.provider.contains("モック") {
             status = status.child(badge("モック", t));
+        }
+        if i + 1 == n_turns
+            && matches!(turn.status, AiTurnStatus::Sending | AiTurnStatus::Streaming)
+        {
+            status = status.child(
+                row()
+                    .key("ai-stop")
+                    .role("button")
+                    .label("停止")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(dim::RADIUS_ROW)
+                    .hover(t.row_hover)
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| s.stop_ai())
+                    .child(
+                        text("停止")
+                            .font(typo::row_subtitle())
+                            .color(t.text_primary),
+                    )
+                    .child(keycap("Esc", KeycapKind::Standard, t)),
+            );
         }
         let mut turn_col = col()
             .key(format!("ai-turn-{i}"))

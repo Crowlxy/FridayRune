@@ -1,11 +1,10 @@
 //! Settings right pane: page shell plus bespoke blocks — 「準備中」 banners (権限 / Extension),
 //! `WindowCommandIcon` vector grid (ウィンドウ管理), AI provider list, and the About lockup.
 
-use friday_core::models::{HudNotice, TileTone};
+use friday_core::models::{AiProviderSummary, TileTone};
 use friday_core::settings::SurfaceMaterial;
 use rune::{
-    Color, El, LineCap, Path, ScrollSpec, Shape, TextStyle, Transition, canvas, col, el, row,
-    spacer, text,
+    Color, El, LineCap, Path, ScrollSpec, Shape, TextStyle, Transition, canvas, col, el, row, text,
 };
 
 use super::catalog::info;
@@ -14,7 +13,7 @@ use super::sidebar_tile;
 use crate::keycap::{KeycapKind, keycap_row};
 use crate::state::{FridayUiState, SettingsCategory};
 use crate::tokens::{FridayTheme, fixed, tile_tone_color, typo};
-use crate::widgets::{badge, caption, tinted_badge, toggle_switch};
+use crate::widgets::{badge, caption, text_button, tinted_badge, toggle_switch};
 
 pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
     let cat = s.settings_tab;
@@ -138,17 +137,63 @@ fn preparing_banner(cat: SettingsCategory, t: &FridayTheme) -> El {
     )
 }
 
-/// Window command layouts: filled region inside a 28×20 frame (`WindowCommandIcon`, DESIGN §7).
-const LAYOUTS: [(&str, [f32; 4], &[&str]); 9] = [
-    ("左半分", [0.0, 0.0, 0.5, 1.0], &["Ctrl", "Alt", "←"]),
-    ("右半分", [0.5, 0.0, 0.5, 1.0], &["Ctrl", "Alt", "→"]),
-    ("最大化", [0.0, 0.0, 1.0, 1.0], &["Ctrl", "Alt", "↵"]),
-    ("中央", [0.2, 0.15, 0.6, 0.7], &["Ctrl", "Alt", "C"]),
-    ("左上", [0.0, 0.0, 0.5, 0.5], &["Ctrl", "Alt", "U"]),
-    ("右上", [0.5, 0.0, 0.5, 0.5], &["Ctrl", "Alt", "I"]),
-    ("左下", [0.0, 0.5, 0.5, 0.5], &["Ctrl", "Alt", "J"]),
-    ("右下", [0.5, 0.5, 0.5, 0.5], &["Ctrl", "Alt", "K"]),
-    ("3分割", [0.0, 0.0, 1.0 / 3.0, 1.0], &["Ctrl", "Alt", "D"]),
+/// Window command layouts: filled region inside a 28×20 frame (`WindowCommandIcon`, DESIGN §7)
+/// and the `win:*` target the card runs through `ActionService::execute("open", …)`.
+pub const LAYOUTS: [(&str, [f32; 4], &[&str], &str); 9] = [
+    (
+        "左半分",
+        [0.0, 0.0, 0.5, 1.0],
+        &["Ctrl", "Alt", "←"],
+        "win:left",
+    ),
+    (
+        "右半分",
+        [0.5, 0.0, 0.5, 1.0],
+        &["Ctrl", "Alt", "→"],
+        "win:right",
+    ),
+    (
+        "最大化",
+        [0.0, 0.0, 1.0, 1.0],
+        &["Ctrl", "Alt", "↵"],
+        "win:maximize",
+    ),
+    (
+        "中央",
+        [0.2, 0.15, 0.6, 0.7],
+        &["Ctrl", "Alt", "C"],
+        "win:center",
+    ),
+    (
+        "左上",
+        [0.0, 0.0, 0.5, 0.5],
+        &["Ctrl", "Alt", "U"],
+        "win:top-left",
+    ),
+    (
+        "右上",
+        [0.5, 0.0, 0.5, 0.5],
+        &["Ctrl", "Alt", "I"],
+        "win:top-right",
+    ),
+    (
+        "左下",
+        [0.0, 0.5, 0.5, 0.5],
+        &["Ctrl", "Alt", "J"],
+        "win:bottom-left",
+    ),
+    (
+        "右下",
+        [0.5, 0.5, 0.5, 0.5],
+        &["Ctrl", "Alt", "K"],
+        "win:bottom-right",
+    ),
+    (
+        "3分割",
+        [0.0, 0.0, 1.0 / 3.0, 1.0],
+        &["Ctrl", "Alt", "D"],
+        "win:thirds",
+    ),
 ];
 
 pub fn window_command_icon(region: [f32; 4], thirds: bool, color: Color) -> El {
@@ -193,9 +238,9 @@ fn window_commands(t: &FridayTheme) -> El {
     let mut grid = col().w_full().padding(6.0).gap(4.0);
     for (chunk_i, chunk) in LAYOUTS.chunks(3).enumerate() {
         let mut r = row().w_full().gap(4.0);
-        for (j, (label, region, keys)) in chunk.iter().enumerate() {
+        for (j, (label, region, keys, id)) in chunk.iter().enumerate() {
             let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
-            let label_s = *label;
+            let id: &'static str = id;
             r = r.child(
                 col()
                     .key(format!("wm-cmd-{}", chunk_i * 3 + j))
@@ -210,12 +255,7 @@ fn window_commands(t: &FridayTheme) -> El {
                     .continuous_corners()
                     .hover(t.row_hover)
                     .press(t.row_hover)
-                    .on_press(move |s: &mut FridayUiState| {
-                        s.hud = Some(HudNotice {
-                            message: format!("「{label_s}」を実行（モック）"),
-                            is_error: false,
-                        })
-                    })
+                    .on_press(move |s: &mut FridayUiState| s.run_window_layout(id))
                     .child(window_command_icon(
                         *region,
                         *label == "3分割",
@@ -307,6 +347,113 @@ const PROVIDERS: [Provider; 6] = [
 ];
 
 fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
+    let live = s.backend.ai_providers();
+    let list = if live.is_empty() {
+        static_providers(s, t)
+    } else {
+        live_providers(s, &live, t)
+    };
+    col()
+        .w_full()
+        .gap(7.0)
+        .child(caption("プロバイダー", t).px(6.0))
+        .child(list)
+}
+
+/// Status badge tint: detected / local HTTP read as success, browser-only as secondary.
+fn provider_status_color(status: &str, t: &FridayTheme) -> Color {
+    match status {
+        "検出済み" | "ローカル HTTP" | "接続済み" => fixed::SUCCESS,
+        "CLI 未検出" | "未設定" => t.text_tertiary,
+        _ => t.text_secondary,
+    }
+}
+
+fn provider_tile(tone: TileTone, monogram: &str) -> El {
+    el().size(24.0, 24.0)
+        .radius(6.0)
+        .continuous_corners()
+        .fill(tile_tone_color(tone))
+        .center()
+        .child(
+            text(monogram)
+                .font(TextStyle::new(12.0, 700.0).lh(14.0))
+                .color(Color::WHITE),
+        )
+}
+
+/// Live providers (`FridayBackend::ai_providers`): status, 既定 selection and the enabled switch.
+fn live_providers(s: &FridayUiState, providers: &[AiProviderSummary], t: &FridayTheme) -> El {
+    let default_id = s.default_ai_provider_in(providers).map(|p| p.id);
+    let mut list = card("ai-providers", t);
+    for (i, p) in providers.iter().enumerate() {
+        if i > 0 {
+            list = list.child(inset_divider(t));
+        }
+        let is_default = default_id.as_deref() == Some(p.id.as_str());
+        let id = p.id.clone();
+        let default_ctl = if is_default {
+            tinted_badge("既定", t.text_primary).key(format!("ai-default-{}", p.id))
+        } else {
+            let id = id.clone();
+            text_button(
+                format!("ai-default-{}", p.id),
+                "既定にする",
+                t,
+                move |s: &mut FridayUiState| s.set_ai_default_provider(&id),
+            )
+        };
+        list = list.child(
+            row()
+                .key(format!("ai-provider-{}", p.id))
+                .role("group")
+                .label(p.name.as_str())
+                .checked(is_default)
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .gap(12.0)
+                .center_y()
+                .fill(if is_default {
+                    t.selection
+                } else {
+                    Color::TRANSPARENT
+                })
+                .child(provider_tile(p.tone, &p.monogram))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(p.name.as_str())
+                                .font(typo::settings_row_title())
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text(p.subtitle.as_str())
+                                .w_full()
+                                .truncate()
+                                .font(typo::subtitle())
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(tinted_badge(&p.status, provider_status_color(&p.status, t)))
+                .child(default_ctl)
+                .child(toggle_switch(
+                    format!("ai-provider-{}-switch", p.id),
+                    &p.name,
+                    p.enabled,
+                    t,
+                    move |s: &mut FridayUiState| s.toggle_ai_provider(&id),
+                )),
+        );
+    }
+    list
+}
+
+/// Static catalog shown only while the backend reports no providers (headless `MockBackend`).
+fn static_providers(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut list = card("ai-providers", t);
     for (i, p) in PROVIDERS.iter().enumerate() {
         if i > 0 {
@@ -322,11 +469,7 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
         };
         let on = s.mock_toggle(key, p.on);
         let default = p.on;
-        let status_color = match p.status {
-            "接続済み" => fixed::SUCCESS,
-            "未設定" => t.text_tertiary,
-            _ => t.text_secondary,
-        };
+        let status_color = provider_status_color(p.status, t);
         list = list.child(
             row()
                 .key(format!("ai-provider-{}", p.id))
@@ -337,18 +480,7 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
                 .py(10.0)
                 .gap(12.0)
                 .center_y()
-                .child(
-                    el().size(24.0, 24.0)
-                        .radius(6.0)
-                        .continuous_corners()
-                        .fill(tile_tone_color(p.tone))
-                        .center()
-                        .child(
-                            text(p.monogram)
-                                .font(TextStyle::new(12.0, 700.0).lh(14.0))
-                                .color(Color::WHITE),
-                        ),
-                )
+                .child(provider_tile(p.tone, p.monogram))
                 .child(
                     col()
                         .grow(1.0)
@@ -374,19 +506,7 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
                 )),
         );
     }
-    col()
-        .w_full()
-        .gap(7.0)
-        .child(
-            row()
-                .px(6.0)
-                .gap(8.0)
-                .center_y()
-                .child(caption("プロバイダー", t))
-                .child(spacer())
-                .child(badge("モック", t)),
-        )
-        .child(list)
+    list
 }
 
 fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {

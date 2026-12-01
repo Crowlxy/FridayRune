@@ -87,11 +87,13 @@ struct LiveWindowBridge {
     window: Mutex<Option<WindowHandle>>,
     tray: Mutex<Option<std::sync::Arc<Tray>>>,
     registered_shortcuts: Mutex<Vec<ShortcutId>>,
+    last_hotkey_signature: Mutex<String>,
     had_shortcut_conflict: AtomicBool,
     last_window_size: Mutex<(f32, f32)>,
     startup_trim_done: Mutex<bool>,
     last_trim_at: Mutex<Option<Instant>>,
     last_shown_at: Mutex<Option<Instant>>,
+    last_hidden_at: Mutex<Option<Instant>>,
     ever_focused: AtomicBool,
     focused_now: AtomicBool,
     activate_on_show: AtomicBool,
@@ -174,6 +176,18 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if bridge.headless {
         return dirty;
     }
+    // Re-register global hotkeys immediately when the user edits a shortcut in Settings.
+    let sig = hotkey_signature(s.backend.settings());
+    let should_rebind = bridge
+        .last_hotkey_signature
+        .lock()
+        .ok()
+        .is_some_and(|last| !last.is_empty() && *last != sig);
+    if should_rebind && let Some(app_handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone())
+    {
+        let tray = bridge.tray.lock().ok().and_then(|t| t.clone());
+        register_configured_shortcuts(&app_handle, tray.as_deref(), s.backend.settings());
+    }
     // Resize native window for window-kind switches, Compact 64px rest height, and temporary
     // +24px spring overshoot headroom (resized once on flight start and once on settle — zero
     // per-frame Win32 resize jank).
@@ -220,14 +234,21 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
         {
             activate_live_window(bridge);
         }
-    } else if s.backend.index_status_hint().is_none() {
-        if WINDOW_BRIDGE
-            .get()
-            .is_some_and(|b| b.startup_trim_done.lock().is_ok_and(|done| *done))
+    } else {
+        if let Some(bridge) = WINDOW_BRIDGE.get()
+            && let Ok(mut hidden) = bridge.last_hidden_at.lock()
         {
-            maybe_trim_working_set(false, "visibility");
-        } else {
-            tx.request_poll();
+            *hidden = Some(Instant::now());
+        }
+        if s.backend.index_status_hint().is_none() {
+            if WINDOW_BRIDGE
+                .get()
+                .is_some_and(|b| b.startup_trim_done.lock().is_ok_and(|done| *done))
+            {
+                maybe_trim_working_set(false, "visibility");
+            } else {
+                tx.request_poll();
+            }
         }
     }
 }
@@ -498,6 +519,25 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
     .ok()
 }
 
+fn maybe_apply_pop_to_root(s: &mut FridayUiState) {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return;
+    };
+    let hidden_at = bridge
+        .last_hidden_at
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    let Some(hidden_at) = hidden_at else {
+        return;
+    };
+    let timeout = Duration::from_secs(u64::from(s.backend.settings().pop_to_root_seconds));
+    if hidden_at.elapsed() >= timeout {
+        s.manually_expanded = false;
+        s.push_mode(PaletteMode::Launcher);
+    }
+}
+
 fn toggle_palette_from_hotkey(
     s: &mut FridayUiState,
     tx: &mut Tx,
@@ -509,8 +549,16 @@ fn toggle_palette_from_hotkey(
     if s.window_visible && focused && s.active_window == FridayWindowKind::Palette {
         s.close_transients();
         s.window_visible = false;
+        if let Some(bridge) = WINDOW_BRIDGE.get()
+            && let Ok(mut hidden) = bridge.last_hidden_at.lock()
+        {
+            *hidden = Some(Instant::now());
+        }
         handle.hide();
     } else {
+        if !s.window_visible {
+            maybe_apply_pop_to_root(s);
+        }
         s.open_window(FridayWindowKind::Palette);
         show_from_shortcut(s, handle);
         tx.focus_when_shown("search-input", true);
@@ -541,17 +589,33 @@ fn palette_hotkey(value: &str) -> &str {
     }
 }
 
+fn hotkey_signature(st: &FridaySettings) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        st.palette_hotkey.trim(),
+        st.file_search_hotkey.trim(),
+        st.clipboard_hotkey.trim(),
+        st.snippet_hotkey.trim(),
+        st.notes_hotkey.trim(),
+        st.switcher_hotkey.trim(),
+        st.tile_hotkey.trim(),
+    )
+}
+
 fn register_configured_shortcuts(
     handle: &AppHandle<FridayUiState>,
     tray: Option<&Tray>,
     st: &FridaySettings,
 ) {
     // Release any previously registered shortcuts first so re-registration never self-conflicts.
-    if let Some(bridge) = WINDOW_BRIDGE.get()
-        && let Ok(mut prev) = bridge.registered_shortcuts.lock()
-    {
-        for id in prev.drain(..) {
-            let _ = handle.unregister_shortcut(id);
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        if let Ok(mut prev) = bridge.registered_shortcuts.lock() {
+            for id in prev.drain(..) {
+                let _ = handle.unregister_shortcut(id);
+            }
+        }
+        if let Ok(mut sig) = bridge.last_hotkey_signature.lock() {
+            *sig = hotkey_signature(st);
         }
     }
 
@@ -566,12 +630,15 @@ fn register_configured_shortcuts(
     let mut failed = Vec::new();
     let mut registered_ids = Vec::new();
     let mut log_lines = vec![format!(
-        "pid={} palette_setting={:?} file={:?} clip={:?} snip={:?}",
+        "pid={} palette={:?} file={:?} clip={:?} snip={:?} notes={:?} switcher={:?} tiles={:?}",
         std::process::id(),
         st.palette_hotkey,
         st.file_search_hotkey,
         st.clipboard_hotkey,
-        st.snippet_hotkey
+        st.snippet_hotkey,
+        st.notes_hotkey,
+        st.switcher_hotkey,
+        st.tile_hotkey,
     )];
 
     for (chord, mode) in [
@@ -615,6 +682,9 @@ fn register_configured_shortcuts(
                         &st.file_search_hotkey,
                         &st.clipboard_hotkey,
                         &st.snippet_hotkey,
+                        &st.notes_hotkey,
+                        &st.switcher_hotkey,
+                        &st.tile_hotkey,
                     ]
                     .iter()
                     .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(&fallback))
@@ -634,6 +704,45 @@ fn register_configured_shortcuts(
                         }
                     }
                 }
+                failed.push(chord);
+            }
+        }
+    }
+
+    for (chord, window_kind, enabled) in [
+        (
+            st.notes_hotkey.trim(),
+            FridayWindowKind::Notes,
+            st.notes_enabled,
+        ),
+        (
+            st.switcher_hotkey.trim(),
+            FridayWindowKind::WindowSwitcher,
+            st.navigation_enabled,
+        ),
+        (
+            st.tile_hotkey.trim(),
+            FridayWindowKind::TileLauncher,
+            st.tile_launcher_enabled,
+        ),
+    ] {
+        if !enabled || chord.is_empty() {
+            continue;
+        }
+        let h = handle.clone();
+        match chord.parse::<Shortcut>().and_then(|sc| {
+            handle.register_shortcut(sc, move |s, _tx| {
+                s.open_window(window_kind);
+                show_from_shortcut(s, &h);
+            })
+        }) {
+            Ok(id) => {
+                registered_ids.push(id);
+                log_lines.push(format!("{window_kind:?} {chord} -> OK"));
+            }
+            Err(err) => {
+                eprintln!("Friday shortcut {chord}: {err}");
+                log_lines.push(format!("{window_kind:?} {chord} -> ERR: {err}"));
                 failed.push(chord);
             }
         }
@@ -704,11 +813,13 @@ fn main() {
         window: Mutex::new(None),
         tray: Mutex::new(None),
         registered_shortcuts: Mutex::new(Vec::new()),
+        last_hotkey_signature: Mutex::new(String::new()),
         had_shortcut_conflict: AtomicBool::new(false),
         last_window_size: Mutex::new((dim::PANEL_WIDTH, dim::PANEL_HEIGHT)),
         startup_trim_done: Mutex::new(false),
         last_trim_at: Mutex::new(None),
         last_shown_at: Mutex::new(None),
+        last_hidden_at: Mutex::new(None),
         ever_focused: AtomicBool::new(false),
         focused_now: AtomicBool::new(false),
         activate_on_show: AtomicBool::new(false),

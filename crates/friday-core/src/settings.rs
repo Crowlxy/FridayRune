@@ -163,11 +163,19 @@ pub struct FridaySettings {
     pub file_search_hotkey: String,
     pub clipboard_hotkey: String,
     pub snippet_hotkey: String,
+    #[serde(default)]
+    pub notes_hotkey: String,
+    #[serde(default)]
+    pub switcher_hotkey: String,
+    #[serde(default)]
+    pub tile_hotkey: String,
     pub start_with_windows: bool,
     pub palette_draggable: bool,
     pub pop_to_root_seconds: u32,
     pub reduced_motion: bool,
     pub clipboard_enabled: bool,
+    #[serde(default = "default_clipboard_retention_days")]
+    pub clipboard_retention_days: u32,
     pub snippets_enabled: bool,
     pub notes_enabled: bool,
     pub tile_launcher_enabled: bool,
@@ -179,9 +187,27 @@ pub struct FridaySettings {
     pub system_actions_enabled: bool,
     pub system_actions_confirm: bool,
     pub window_management_enabled: bool,
+    #[serde(default = "default_window_gap")]
+    pub window_gap: i32,
     pub navigation_enabled: bool,
     pub ai_enabled: bool,
+    #[serde(default)]
+    pub ai_default_provider: String,
+    #[serde(default = "default_web_search_engine")]
+    pub web_search_engine: String,
     pub shared_definitions_enabled: bool,
+}
+
+fn default_clipboard_retention_days() -> u32 {
+    7
+}
+
+fn default_window_gap() -> i32 {
+    8
+}
+
+fn default_web_search_engine() -> String {
+    "Google".to_owned()
 }
 
 impl Default for FridaySettings {
@@ -199,11 +225,15 @@ impl Default for FridaySettings {
             file_search_hotkey: String::new(),
             clipboard_hotkey: String::new(),
             snippet_hotkey: String::new(),
+            notes_hotkey: String::new(),
+            switcher_hotkey: String::new(),
+            tile_hotkey: String::new(),
             start_with_windows: true,
             palette_draggable: false,
             pop_to_root_seconds: 15,
             reduced_motion: false,
             clipboard_enabled: true,
+            clipboard_retention_days: default_clipboard_retention_days(),
             snippets_enabled: true,
             notes_enabled: true,
             tile_launcher_enabled: true,
@@ -215,8 +245,11 @@ impl Default for FridaySettings {
             system_actions_enabled: true,
             system_actions_confirm: true,
             window_management_enabled: true,
+            window_gap: default_window_gap(),
             navigation_enabled: true,
             ai_enabled: true,
+            ai_default_provider: String::new(),
+            web_search_engine: default_web_search_engine(),
             shared_definitions_enabled: true,
         }
     }

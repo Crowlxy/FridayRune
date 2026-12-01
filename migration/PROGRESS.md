@@ -84,3 +84,18 @@
 - **Rune UI 統合（`friday-ui`）**: `IconTextureCache`（512 件 LRU、`bitmap.id` 共有で GPU アトラスへ 1 回のみアップロード・ヒット時再アップロードなし）と検索を再実行しない `poll_icons_ready()` を接続。Launcher（行・引数ヘッダー・Ctrl+K ヘッダー）、ファイル検索（行・フォルダプレビュー子項目）、タイルランチャー（グリッド・Ctrl+F 検索）、ウィンドウスイッチャー（各ウィンドウ実アプリアイコン）に反映し、静止時アイドル 0 フレームを維持。
 - **ホットキー堅牢化（`friday-app` / `friday-backend`）**: 競合時のトレイ自動再取得＆「ホットキーを再登録」メニュー追加、トレイメニューへの現在キー／競合表示＋ `%LOCALAPPDATA%\Friday\friday-hotkeys.log` 診断出力、表示直後 200 ms のフォーカス喪失保護、`HWND_TOPMOST` 最前面化、二重起動 `.on_reopen` 表示、`settings.json` の UTF-8 BOM 除去を追加。
 - **検証・配布**: `cargo fmt --all -- --check`、Clippy（通常／`--features bench`、`-D warnings`）、全ワークスペーステスト **262/262 件 PASS**（新規テスト 13 件含む）。通常リリース `target\release\friday.exe`（26,404,864 B、bench マーカー 0 件）を `G:\マイドライブ\friday.exe` へ配布し、SHA-256 `fc3c736aee4d771b9369ae337d16df61e38bc8c2bb531e6b5d3dca99905ceee8` の一致を確認。
+
+## 2026-12-01 — Phase 5 全機能統合（実バックエンド接続・AI 実行・ライブ監視・ライフサイクル管理）
+
+- **担当**: Gemini 4 Neon（統合・コア契約・AI エンジン・ホットキー動的再登録・監査・配布）、Claude Opus（`P5-UI-REAL-CLAUDE-01`、`crates/friday-ui` 実機能接続＆テスト）、Codex（`P5-BACKEND-WATCHER-CODEX-01`、`crates/friday-backend` `ReadDirectoryChangesW` 監視＆統合テスト）
+- **実バックエンド・ライフサイクル（`friday-core` / `friday-backend` / `friday-app`）**:
+  - **ライブファイル監視 (`watcher.rs`)**: Overlapped `ReadDirectoryChangesW` + `WaitForMultipleObjects(INFINITE)`（アイドル時カーネル待機）、UNC・ネットワークドライブ除外、入れ子登録の親監視共有、63 ルート/スレッド分割、300 ms デバウンスによる差分インデックス更新、`Drop` 時の `CancelIoEx` + 完了待機。フォルダ追加・削除に追従して監視を動的再構成。
+  - **実 AI 実行エンジン (`ai.rs`)**: `@ollama` / `@claude` / `@codex` / `@gemini` / `@chatgpt` / `@copilot` プレフィックス解決、Ollama ローカル HTTP/1.1 ストリーミング NDJSON、ローカル CLI 非同期ストリーミング（`CREATE_NO_WINDOW`）、Web プロバイダー起動、`stop_ai()` 中断、`settings.json` の未知フィールドを壊さない AI 設定永続化。
+  - **システム連携＆ライフサイクル**: 登録フォルダの追加・削除・再走査＋ `snapshot.bin` 原子的保存、`HKCU\...\Run\Friday` スタートアップ登録同期（`FRIDAY_DATA_DIR` 隔離テスト時は抑止）、クリップボード非ピン留め一括削除、`friday-backup.json` エクスポート、データフォルダを開く、ウィンドウ管理 9 レイアウト（`win:thirds` 追加＋ `window_gap` 反映）、検索エンジン切替、`pop_to_root_seconds` の非表示時刻ベース自動リセット（バックグラウンドタイマー不要）、設定変更時のホットキー動的再登録（Notes / Window Switcher / Tile Launcher 含む）。
+  - **アイコン抽出整理 (`icons.rs`)**: `GetDC(0)` / `ReleaseDC` を `CreateCompatibleDC(0)` / `DeleteDC` へ置換。
+- **実 UI 統合（`friday-ui`）**:
+  - 設定画面のファイル検索（実インデックス件数・走査状態・再走査・フォルダ追加/削除）、AI プロバイダー実一覧（モック表記撤去・状態色分け・有効切替・既定設定）、パレット AI 停止ボタン、ウィンドウ管理 9 カード実行＋間隔保存、クリップボード保存期間＆履歴クリア、検索エンジン、バックアップ書き出し、データフォルダを開くを実バックエンドに接続。設定タイトルバーにコンテンツ非干渉・Glass 未使用の不透明ステータス HUD を追加。
+- **検証・配布**:
+  - `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS。
+  - `cargo test --workspace`: **275/275 合格**（`friday-app` 2 / `friday-backend` 25 / `friday-core` 9 / `friday-search` 174 / `friday-ui` 63 / `friday-ui-glass` 2）。UI 静止時 0 再描画テスト含む。
+  - リリース `target\release\friday.exe`（26,743,296 B、`Product=Friday`、`Ver=0.1.0`、警告 0、Windows Defender スキャン `found no threats` / exit 0）を `G:\マイドライブ\friday.exe` へ配置し、SHA-256 `4B89A9BA314C7EA062DC089F5288C3EE2FE54268F01A516B6113FDB3481589DD` の一致を確認。

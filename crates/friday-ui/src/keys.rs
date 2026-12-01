@@ -296,6 +296,11 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             s.activate_selected();
             true
         }
+        // Esc stops an in-flight AI answer first; a typed follow-up is still cleared before that.
+        Key::Escape if s.mode == PaletteMode::Ai && s.query.text.is_empty() && s.ai_in_flight() => {
+            s.stop_ai();
+            true
+        }
         Key::Escape => {
             match evaluate_escape(&escape_context(s)) {
                 EscapeOutcome::CloseDialog => s.confirm_dialog = None,
@@ -436,7 +441,9 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
         }
     }
     if ev.key == Key::Escape {
-        if !s.settings_search.text.is_empty() {
+        if s.folder_input_open {
+            s.toggle_folder_input();
+        } else if !s.settings_search.text.is_empty() {
             s.settings_search.clear();
         } else {
             s.open_window(FridayWindowKind::Palette);

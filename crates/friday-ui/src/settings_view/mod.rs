@@ -53,6 +53,38 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> 
         )
 }
 
+/// Compact opaque status pill in the Settings titlebar (ADR-0104: zero Glass, zero content overlap).
+fn settings_hud(hud: &friday_core::models::HudNotice, t: &FridayTheme) -> El {
+    let (icon, color) = if hud.is_error {
+        (glyphs::DANGER, fixed::DESTRUCTIVE)
+    } else {
+        (glyphs::SUCCESS, fixed::SUCCESS)
+    };
+    row()
+        .key("settings-hud-toast")
+        .role("status")
+        .label(hud.message.as_str())
+        .h(26.0)
+        .max_w(320.0)
+        .px(10.0)
+        .mr(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(dim::RADIUS_HUD)
+        .continuous_corners()
+        .fill(raised_fill(t))
+        .border(1.0, raised_stroke(t))
+        .no_window_drag()
+        .on_press(|s: &mut FridayUiState| s.hud = None)
+        .child(glyph(icon, 14.0, color))
+        .child(
+            text(hud.message.as_str())
+                .truncate()
+                .font(typo::subtitle())
+                .color(t.text_primary),
+        )
+}
+
 fn nav_button(
     key: &str,
     g: &str,
@@ -81,7 +113,7 @@ fn nav_button(
 fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
     let can_back = s.settings_history_pos > 0;
     let can_fwd = s.settings_history_pos + 1 < s.settings_history.len();
-    row()
+    let mut bar = row()
         .key("settings-titlebar")
         .w_full()
         .h(dim::SETTINGS_TITLEBAR_HEIGHT)
@@ -111,37 +143,40 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .font(typo::settings_title())
                 .color(t.text_primary),
         )
-        .child(spacer())
-        .child(
-            row()
-                .key("settings-to-palette")
-                .role("button")
-                .label("パレットへ戻る")
-                .focusable(true)
-                .h(26.0)
-                .pl(8.0)
-                .pr(11.0)
-                .gap(5.0)
-                .center_y()
-                .radius(7.0)
-                .continuous_corners()
-                .fill(raised_fill(t))
-                .border(1.0, raised_stroke(t))
-                .shadow(
-                    1.0,
-                    2.0,
-                    Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
-                )
-                .hover(t.row_hover)
-                .no_window_drag()
-                .on_press(|s: &mut FridayUiState| s.open_window(FridayWindowKind::Palette))
-                .child(glyph(glyphs::BACK, 12.0, t.text_secondary))
-                .child(
-                    text("パレットへ戻る")
-                        .font(typo::row_subtitle())
-                        .color(t.text_primary),
-                ),
-        )
+        .child(spacer());
+    if let Some(hud) = &s.hud {
+        bar = bar.child(settings_hud(hud, t));
+    }
+    bar.child(
+        row()
+            .key("settings-to-palette")
+            .role("button")
+            .label("パレットへ戻る")
+            .focusable(true)
+            .h(26.0)
+            .pl(8.0)
+            .pr(11.0)
+            .gap(5.0)
+            .center_y()
+            .radius(7.0)
+            .continuous_corners()
+            .fill(raised_fill(t))
+            .border(1.0, raised_stroke(t))
+            .shadow(
+                1.0,
+                2.0,
+                Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
+            )
+            .hover(t.row_hover)
+            .no_window_drag()
+            .on_press(|s: &mut FridayUiState| s.open_window(FridayWindowKind::Palette))
+            .child(glyph(glyphs::BACK, 12.0, t.text_secondary))
+            .child(
+                text("パレットへ戻る")
+                    .font(typo::row_subtitle())
+                    .color(t.text_primary),
+            ),
+    )
 }
 
 /// Rounded-square category tile: 20 (sidebar, 12px glyph), 32/34 (page headers, 16px glyph).

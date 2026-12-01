@@ -9,10 +9,10 @@ use std::collections::HashMap;
 use friday_core::calculator::{CalcCard, ColorCard, try_evaluate_calc, try_parse_color};
 use friday_core::mock::MockBackend;
 use friday_core::models::{
-    ActionEntry, ClipboardEntry, ClipboardTypeFilter, ConfirmDialog, FileTypeFilter,
-    FridayWindowKind, HudNotice, IconBitmap, IconHint, ItemId, ItemKind, PaletteMode,
-    PreviewContent, PreviewData, SearchItem, SearchPage, SearchStatus, SnippetEntry, TaskEntry,
-    TileSize,
+    ActionEntry, AiProviderSummary, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter,
+    ConfirmDialog, FileTypeFilter, FridayWindowKind, HudNotice, IconBitmap, IconHint, ItemId,
+    ItemKind, PaletteMode, PreviewContent, PreviewData, SearchItem, SearchPage, SearchStatus,
+    SnippetEntry, TaskEntry, TileSize,
 };
 use friday_core::navigation::is_compact_collapsed;
 use friday_core::services::{ActionResult, FridayBackend};
@@ -200,6 +200,9 @@ pub struct FridayUiState {
     /// Mock-backed settings rows (Phase 3+ wiring) keyed by catalog id.
     pub mock_toggles: HashMap<&'static str, bool>,
     pub mock_choices: HashMap<&'static str, usize>,
+    /// Settings › ファイル検索: inline 「フォルダを追加…」 path row and its text.
+    pub folder_input_open: bool,
+    pub folder_input: TextEdit,
 
     // Notes window state
     pub active_note_idx: usize,
@@ -323,6 +326,8 @@ impl FridayUiState {
             settings_pulse: None,
             mock_toggles: HashMap::new(),
             mock_choices: HashMap::new(),
+            folder_input_open: false,
+            folder_input: TextEdit::new(""),
             active_note_idx: 0,
             note_editor: TextEdit::new(initial_note_body),
             note_find_open: false,
@@ -1365,6 +1370,168 @@ impl FridayUiState {
 
     pub fn mock_choice(&self, id: &'static str, default: usize) -> usize {
         self.mock_choices.get(id).copied().unwrap_or(default)
+    }
+
+    /// Shows a backend `Ok(notice)` / `Err(message)` in the HUD.
+    pub fn show_result(&mut self, result: Result<String, String>) {
+        self.hud = Some(match result {
+            Ok(message) => HudNotice {
+                message,
+                is_error: false,
+            },
+            Err(message) => HudNotice {
+                message,
+                is_error: true,
+            },
+        });
+    }
+
+    /// Settings › ファイル検索 「今すぐ再走査する」.
+    pub fn rescan_index(&mut self) {
+        let r = self.backend.trigger_index_rescan();
+        self.show_result(r);
+    }
+
+    /// Toggles the inline 「フォルダを追加…」 path row.
+    pub fn toggle_folder_input(&mut self) {
+        self.folder_input_open = !self.folder_input_open;
+        self.folder_input.focused = self.folder_input_open;
+        if !self.folder_input_open {
+            self.folder_input.clear();
+        }
+    }
+
+    /// Adds the typed path as a search folder; the row clears and closes on success.
+    pub fn submit_folder_input(&mut self) {
+        let path = self.folder_input.text.trim().to_owned();
+        if path.is_empty() {
+            self.hud = Some(HudNotice {
+                message: "フォルダのパスを入力してください".into(),
+                is_error: true,
+            });
+            return;
+        }
+        let r = self.backend.add_registered_folder(&path);
+        if r.is_ok() {
+            self.folder_input.clear();
+            self.folder_input_open = false;
+        }
+        self.show_result(r);
+    }
+
+    pub fn remove_registered_folder(&mut self, path: &str) {
+        let r = self.backend.remove_registered_folder(path);
+        self.show_result(r);
+    }
+
+    /// Settings › ウィンドウ管理 command card: runs the `win:*` snap through `ActionService`.
+    pub fn run_window_layout(&mut self, id: &str) {
+        let message = match self.backend.execute("open", &ItemId::from(id), true) {
+            ActionResult::Success { notice } => Ok(notice),
+            ActionResult::NeedsConfirmation { message, .. } => Ok(message),
+            ActionResult::Error { message } => Err(message),
+        };
+        self.show_result(message);
+    }
+
+    /// Settings › クリップボード 「履歴をクリア」: clears history and re-reads visible items.
+    pub fn clear_clipboard_history(&mut self) {
+        let r = self.backend.clear_clipboard_history();
+        if r.is_ok() {
+            let q = self.query.text.trim().to_owned();
+            self.clipboard_items = self.backend.search_clipboard(&q, self.clipboard_filter);
+            self.selected = 0;
+        }
+        self.show_result(r);
+    }
+
+    pub fn export_backup(&mut self) {
+        let r = self.backend.export_backup();
+        self.show_result(r);
+    }
+
+    pub fn open_data_folder(&mut self) {
+        let r = self.backend.open_data_folder();
+        self.show_result(r);
+    }
+
+    /// The default AI provider: `settings().ai_default_provider`, else the backend's `is_default`.
+    pub fn default_ai_provider(&self) -> Option<AiProviderSummary> {
+        self.default_ai_provider_in(&self.backend.ai_providers())
+    }
+
+    /// [`Self::default_ai_provider`] over an already fetched list (`ai_providers` probes PATH).
+    pub fn default_ai_provider_in(
+        &self,
+        providers: &[AiProviderSummary],
+    ) -> Option<AiProviderSummary> {
+        let id = &self.backend.settings().ai_default_provider;
+        let by_setting = providers
+            .iter()
+            .position(|p| !id.is_empty() && p.id.eq_ignore_ascii_case(id));
+        by_setting
+            .or_else(|| providers.iter().position(|p| p.is_default))
+            .map(|i| providers[i].clone())
+    }
+
+    pub fn set_ai_default_provider(&mut self, id: &str) {
+        self.backend.set_ai_default_provider(id);
+        let name = self
+            .backend
+            .ai_providers()
+            .into_iter()
+            .find(|p| p.id.eq_ignore_ascii_case(id))
+            .map_or_else(|| id.to_owned(), |p| p.name);
+        self.hud = Some(HudNotice {
+            message: format!("既定の AI を {name} にしました"),
+            is_error: false,
+        });
+    }
+
+    /// 「既定のモデル」 combo: steps through the enabled providers (all of them when none is on).
+    pub fn cycle_ai_default_provider(&mut self) {
+        let providers = self.backend.ai_providers();
+        let enabled: Vec<&AiProviderSummary> = providers.iter().filter(|p| p.enabled).collect();
+        let pool = if enabled.is_empty() {
+            providers.iter().collect()
+        } else {
+            enabled
+        };
+        if pool.is_empty() {
+            return;
+        }
+        let cur = self.default_ai_provider().map(|p| p.id);
+        let next = cur
+            .and_then(|c| pool.iter().position(|p| p.id == c))
+            .map_or(0, |i| (i + 1) % pool.len());
+        let id = pool[next].id.clone();
+        self.set_ai_default_provider(&id);
+    }
+
+    pub fn toggle_ai_provider(&mut self, id: &str) {
+        let enabled = self
+            .backend
+            .ai_providers()
+            .iter()
+            .any(|p| p.id == id && p.enabled);
+        self.backend.set_ai_provider_enabled(id, !enabled);
+    }
+
+    /// Whether the latest AI turn is still being sent or streamed.
+    pub fn ai_in_flight(&self) -> bool {
+        self.backend
+            .ai_turns()
+            .last()
+            .is_some_and(|t| matches!(t.status, AiTurnStatus::Sending | AiTurnStatus::Streaming))
+    }
+
+    /// Palette AI 「停止」: stops the in-flight generation.
+    pub fn stop_ai(&mut self) {
+        self.backend.stop_ai();
+        self.hud = Some(HudNotice {
+            message: "生成を停止しました".into(),
+            is_error: false,
+        });
     }
 
     /// Steps an Acrylic parameter by `delta`, clamped to its range (濃さ 20…90 / 輝度 40…100).

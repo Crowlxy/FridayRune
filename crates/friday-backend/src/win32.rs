@@ -52,6 +52,10 @@ mod imp {
     const SHERB_NOCONFIRMATION: u32 = 0x0000_0001;
     const SHERB_NOPROGRESSUI: u32 = 0x0000_0002;
     const SHERB_NOSOUND: u32 = 0x0000_0004;
+    const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_FILE_NOT_FOUND: u32 = 2;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -94,6 +98,27 @@ mod imp {
         ) -> Hinstance;
         fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
         fn SHEmptyRecycleBinW(hwnd: Hwnd, psz_root_path: *const u16, dw_flags: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> u32;
+        fn RegSetValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> u32;
+        fn RegDeleteValueW(hkey: isize, lp_value_name: *const u16) -> u32;
+        fn RegCloseKey(hkey: isize) -> u32;
     }
 
     #[link(name = "user32")]
@@ -609,6 +634,7 @@ mod imp {
                     w - half_w - g,
                     h - half_h - g,
                 ),
+                "thirds" => (x0, y0, (w - g * 2) / 3, h),
                 "center" => {
                     let cw = (w * 72) / 100;
                     let ch = (h * 78) / 100;
@@ -620,6 +646,69 @@ mod imp {
             let _ = SetForegroundWindow(hwnd);
         }
         Ok(())
+    }
+
+    /// Synchronizes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Friday` with the current
+    /// executable path. Skipped when `FRIDAY_DATA_DIR` is set so isolated tests never mutate the
+    /// user's real Windows startup registry.
+    pub fn sync_startup_registration(enabled: bool) -> Result<(), String> {
+        if std::env::var_os("FRIDAY_DATA_DIR").is_some() {
+            return Ok(());
+        }
+        let subkey = to_wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let value_name = to_wide_null("Friday");
+        let mut hkey: isize = 0;
+        // SAFETY: Valid NUL-terminated UTF-16 subkey path and output HKEY pointer.
+        let open_rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if open_rc != 0 || hkey == 0 {
+            return Err(format!(
+                "スタートアップレジストリを開けませんでした (code {open_rc})"
+            ));
+        }
+        let result = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("実行ファイルのパスを取得できませんでした: {e}"))?;
+            let quoted = format!("\"{}\"", exe.display());
+            let wide = to_wide_null(&quoted);
+            let bytes = (wide.len() * std::mem::size_of::<u16>()) as u32;
+            // SAFETY: `hkey` is an open registry key and `wide` is NUL-terminated UTF-16 of `bytes` bytes.
+            let rc = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    wide.as_ptr().cast(),
+                    bytes,
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(format!("スタートアップ登録に失敗しました (code {rc})"))
+            }
+        } else {
+            // SAFETY: `hkey` is an open registry key and `value_name` is NUL-terminated UTF-16.
+            let rc = unsafe { RegDeleteValueW(hkey, value_name.as_ptr()) };
+            if rc == 0 || rc == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                Err(format!("スタートアップ解除に失敗しました (code {rc})"))
+            }
+        };
+        // SAFETY: Closes the key opened above.
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        result
     }
 }
 
@@ -676,6 +765,9 @@ mod imp {
         _layout: &str,
         _gap: i32,
     ) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn sync_startup_registration(_enabled: bool) -> Result<(), String> {
         Ok(())
     }
 }

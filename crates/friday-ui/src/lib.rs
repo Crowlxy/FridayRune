@@ -20,6 +20,8 @@ mod icon_tests;
 #[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
+mod phase5_tests;
+#[cfg(test)]
 mod preview_tests;
 #[cfg(test)]
 mod scroll_tests;

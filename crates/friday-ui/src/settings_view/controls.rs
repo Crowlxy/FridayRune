@@ -3,11 +3,13 @@
 //! WindowModePicker, unified segmented tracks (interface size / theme / 背景マテリアル), palette
 //! swatches and the Acrylic slider steppers.
 
-use friday_core::models::HudNotice;
+use friday_core::models::{HudNotice, IndexStatus};
 use friday_core::settings::{
     DarkPalette, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
 };
-use rune::{Color, El, Span, TextStyle, col, el, rich, row, spacer, text};
+use rune::{
+    Color, El, KeyEvent, Span, TextStyle, Tx, col, el, rich, row, spacer, text, text_input,
+};
 
 use super::catalog::{self, Control, Custom, RowSpec};
 use super::sidebar_tile;
@@ -19,7 +21,8 @@ use crate::tokens::{
     typo, window_mode_hues,
 };
 use crate::widgets::{
-    badge, caption, combo, glyph, segment, segmented_track, text_button, toggle_switch,
+    badge, caption, combo, glyph, segment, segmented_track, text_button, tinted_badge,
+    toggle_switch,
 };
 
 /// Renders every catalog row of `cat`, grouped into section cards. A feature head (first row with
@@ -150,9 +153,13 @@ fn setting_row(
         .min_w(0.0)
         .gap(if head { 3.0 } else { 2.0 })
         .child(title_el(spec, shown, s, head, t));
-    if !spec.subtitle.is_empty() {
+    let subtitle = match spec.control {
+        Control::Custom(Custom::IndexStatus) => index_summary(&s.backend.index_status()),
+        _ => spec.subtitle.to_owned(),
+    };
+    if !subtitle.is_empty() {
         labels = labels.child(
-            text(spec.subtitle)
+            text(subtitle)
                 .w_full()
                 .wrap()
                 .font(typo::subtitle())
@@ -166,29 +173,17 @@ fn setting_row(
         && spec.title.ends_with('…')
         && spec.title.contains("追加")
     {
-        return row()
-            .key(key)
-            .role("button")
-            .label(spec.title)
-            .w_full()
-            .px(14.0)
-            .py(11.0)
-            .gap(8.0)
-            .center_y()
-            .hover(t.row_hover)
-            .press(t.row_hover)
-            .on_press(move |s: &mut FridayUiState| {
-                s.hud = Some(HudNotice {
-                    message: msg.into(),
-                    is_error: false,
-                })
+        return add_button_row(key, spec.title, t, move |s: &mut FridayUiState| {
+            s.hud = Some(HudNotice {
+                message: msg.into(),
+                is_error: false,
             })
-            .child(glyph(glyphs::ADD, 16.0, t.text_secondary))
-            .child(
-                text(spec.title)
-                    .font(typo::settings_row_title())
-                    .color(t.text_primary),
-            );
+        });
+    }
+    match spec.control {
+        Control::Custom(Custom::Folders) => return folder_rows(s, t),
+        Control::Custom(Custom::AddFolder) => return add_folder_row(s, key, spec.title, t),
+        _ => {}
     }
 
     let control = control_el(s, &key, spec, t);
@@ -217,6 +212,184 @@ fn setting_row(
         r = r.pl(16.0).child(sidebar_tile(cat, 34.0));
     }
     r.child(labels).child(control)
+}
+
+/// Left-aligned `+ 〜を追加…` button filling a settings row (`SettingsAddButton`).
+fn add_button_row(
+    key: String,
+    title: &'static str,
+    t: &FridayTheme,
+    action: impl Fn(&mut FridayUiState) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(title)
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .center_y()
+        .hover(t.row_hover)
+        .press(t.row_hover)
+        .on_press(action)
+        .child(glyph(glyphs::ADD, 16.0, t.text_secondary))
+        .child(
+            text(title)
+                .font(typo::settings_row_title())
+                .color(t.text_primary),
+        )
+}
+
+/// `307824` → `"307,824"`.
+pub fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// 「インデックスの状態」 subtitle: `"307,824 件"`, or `"待機中"` before anything is configured.
+pub fn index_summary(st: &IndexStatus) -> String {
+    if st.item_count == 0 && st.registered_folders.is_empty() && !st.scanning {
+        "待機中".to_owned()
+    } else {
+        format!("{} 件", group_thousands(st.item_count))
+    }
+}
+
+/// Registered search folders (`index_status().registered_folders`): path, 深さ N and a trash button.
+fn folder_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let folders = s.backend.index_status().registered_folders;
+    let mut list = col().key("fs-folders").w_full();
+    if folders.is_empty() {
+        return list.child(
+            row()
+                .key("fs-folders-empty")
+                .w_full()
+                .px(14.0)
+                .py(11.0)
+                .child(
+                    text("登録されたフォルダはありません")
+                        .font(typo::subtitle())
+                        .color(t.text_tertiary),
+                ),
+        );
+    }
+    for (i, f) in folders.into_iter().enumerate() {
+        if i > 0 {
+            list = list.child(inset_divider(t));
+        }
+        let path = f.path.clone();
+        list = list.child(
+            row()
+                .key(format!("fs-folder-{i}"))
+                .role("group")
+                .label(f.path.as_str())
+                .w_full()
+                .px(14.0)
+                .py(11.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(f.path.as_str())
+                                .w_full()
+                                .truncate()
+                                .font(typo::settings_row_title())
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text(format!("深さ {}", f.max_depth))
+                                .font(typo::subtitle())
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    el().key(format!("fs-folder-{i}-delete"))
+                        .role("button")
+                        .label(format!("{} を削除", f.path))
+                        .focusable(true)
+                        .size(28.0, 28.0)
+                        .radius(dim::RADIUS_ROW)
+                        .hover(t.row_hover)
+                        .no_window_drag()
+                        .center()
+                        .on_press(move |s: &mut FridayUiState| s.remove_registered_folder(&path))
+                        .child(glyph(glyphs::TRASH, 16.0, fixed::DESTRUCTIVE)),
+                ),
+        );
+    }
+    list
+}
+
+/// 「フォルダを追加…」: the add button toggles an inline path field (Enter or 「追加」 submits).
+fn add_folder_row(s: &FridayUiState, key: String, title: &'static str, t: &FridayTheme) -> El {
+    let button = add_button_row(key, title, t, |s: &mut FridayUiState| {
+        s.toggle_folder_input()
+    });
+    if !s.folder_input_open {
+        return button;
+    }
+    let field = row()
+        .key("fs-folder-input-box")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(28.0)
+        .px(9.0)
+        .center_y()
+        .radius(7.0)
+        .continuous_corners()
+        .fill(recessed_fill(t))
+        .border(
+            1.0,
+            if s.folder_input.focused {
+                t.neutral_accent
+            } else {
+                t.card_stroke
+            },
+        )
+        .no_window_drag()
+        .child(
+            text_input(&s.folder_input, typo::row_subtitle())
+                .key("fs-folder-input")
+                .label("追加するフォルダのパス")
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .color(t.text_primary)
+                .placeholder("C:\\Users\\…\\Documents", t.text_tertiary)
+                .on_edit(|s: &mut FridayUiState| &mut s.folder_input)
+                .on_submit(|s: &mut FridayUiState, _tx: &mut Tx| s.submit_folder_input())
+                .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
+                    s.handle_key(ev, tx)
+                }),
+        );
+    col().w_full().child(button).child(
+        row()
+            .key("fs-folder-add-row")
+            .w_full()
+            .px(14.0)
+            .pb(11.0)
+            .gap(8.0)
+            .center_y()
+            .child(field)
+            .child(text_button(
+                "fs-folder-submit",
+                "追加",
+                t,
+                |s: &mut FridayUiState| s.submit_folder_input(),
+            )),
+    )
 }
 
 fn control_el(s: &FridayUiState, key: &str, spec: &RowSpec, t: &FridayTheme) -> El {
@@ -376,6 +549,15 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             })
         }
         Custom::AiModel => {
+            let providers = s.backend.ai_providers();
+            if !providers.is_empty() {
+                let label = s
+                    .default_ai_provider_in(&providers)
+                    .map_or_else(|| "未設定".to_owned(), |p| p.name);
+                return combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
+                    s.cycle_ai_default_provider()
+                });
+            }
             const MODELS: [&str; 4] = [
                 "Claude Sonnet",
                 "GPT-5",
@@ -397,7 +579,91 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                     .font(typo::row_subtitle())
                     .color(t.text_secondary),
             )
-            .child(badge("モック — Phase 3 で DPAPI 接続", t)),
+            .child(badge("準備中", t)),
+        Custom::IndexStatus => {
+            if s.backend.index_status().scanning {
+                badge("走査中…", t)
+            } else {
+                tinted_badge("最新", fixed::SUCCESS)
+            }
+        }
+        Custom::Rescan => text_button(
+            format!("{key}-run"),
+            "再走査",
+            t,
+            |s: &mut FridayUiState| s.rescan_index(),
+        ),
+        Custom::WindowGap => {
+            let label = catalog::WINDOW_GAPS
+                .iter()
+                .find(|(_, v)| *v == st.window_gap)
+                .map_or_else(|| format!("{} px", st.window_gap), |(l, _)| (*l).to_owned());
+            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
+                let opts = &catalog::WINDOW_GAPS;
+                let cur = s.backend.settings().window_gap;
+                let i = opts
+                    .iter()
+                    .position(|(_, v)| *v == cur)
+                    .map_or(0, |i| (i + 1) % opts.len());
+                s.backend.settings_mut().window_gap = opts[i].1;
+                s.notify_settings_changed();
+            })
+        }
+        Custom::ClipRetention => {
+            let label = catalog::CLIP_RETENTION
+                .iter()
+                .find(|(_, v)| *v == st.clipboard_retention_days)
+                .map_or_else(
+                    || format!("{} 日", st.clipboard_retention_days),
+                    |(l, _)| (*l).to_owned(),
+                );
+            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
+                let opts = &catalog::CLIP_RETENTION;
+                let cur = s.backend.settings().clipboard_retention_days;
+                let i = opts
+                    .iter()
+                    .position(|(_, v)| *v == cur)
+                    .map_or(0, |i| (i + 1) % opts.len());
+                s.backend.settings_mut().clipboard_retention_days = opts[i].1;
+                s.notify_settings_changed();
+            })
+        }
+        Custom::SearchEngine => {
+            let label = catalog::SEARCH_ENGINES
+                .iter()
+                .find(|e| e.eq_ignore_ascii_case(&st.web_search_engine))
+                .map_or_else(|| st.web_search_engine.clone(), |e| (*e).to_owned());
+            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
+                let opts = &catalog::SEARCH_ENGINES;
+                let cur = s.backend.settings().web_search_engine.clone();
+                let i = opts
+                    .iter()
+                    .position(|e| e.eq_ignore_ascii_case(&cur))
+                    .map_or(0, |i| (i + 1) % opts.len());
+                s.backend.settings_mut().web_search_engine = opts[i].to_owned();
+                s.notify_settings_changed();
+            })
+        }
+        Custom::ClearClipboard => text_button(
+            format!("{key}-run"),
+            "クリア",
+            t,
+            |s: &mut FridayUiState| s.clear_clipboard_history(),
+        ),
+        Custom::ExportBackup => text_button(
+            format!("{key}-run"),
+            "書き出す",
+            t,
+            |s: &mut FridayUiState| s.export_backup(),
+        ),
+        Custom::OpenDataFolder => text_button(
+            format!("{key}-run"),
+            "開く",
+            t,
+            |s: &mut FridayUiState| s.open_data_folder(),
+        ),
+        // Rendered as whole rows by `setting_row`.
+        Custom::Folders | Custom::AddFolder => el(),
     }
 }
 

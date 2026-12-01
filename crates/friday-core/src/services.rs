@@ -2,9 +2,9 @@
 //! implementations (Phase 3-5) and deterministic Phase 2 mocks (`crate::mock`).
 
 use crate::models::{
-    ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, IconBitmap, ItemId,
-    ItemKind, NoteDocument, PaletteMode, PreviewData, SearchPage, SnippetEntry, SwitcherWindowItem,
-    TaskEntry, TileTab,
+    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
+    IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewData, SearchPage,
+    SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
 };
 use crate::settings::FridaySettings;
 
@@ -125,4 +125,53 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
 
     /// Headless test helper for toggling simulated disconnected-share state.
     fn set_simulate_share_disconnected(&mut self, _enabled: bool) {}
+
+    /// Live file-search index summary (item count, scanning flag, registered folders).
+    fn index_status(&self) -> IndexStatus {
+        IndexStatus::default()
+    }
+
+    /// Triggers an asynchronous rescan of all configured folders and updates `snapshot.bin`.
+    fn trigger_index_rescan(&mut self) -> Result<String, String> {
+        Ok("インデックスの再走査を開始しました".to_owned())
+    }
+
+    /// Adds a folder to `registeredFolders`, persists `settings.json`, and triggers a rescan.
+    fn add_registered_folder(&mut self, _path: &str) -> Result<String, String> {
+        Ok("検索フォルダを追加しました".to_owned())
+    }
+
+    /// Removes a folder from `registeredFolders`, persists `settings.json`, and triggers a rescan.
+    fn remove_registered_folder(&mut self, _path: &str) -> Result<String, String> {
+        Ok("検索フォルダを削除しました".to_owned())
+    }
+
+    /// Returns real AI providers with local availability and enabled/default state.
+    fn ai_providers(&self) -> Vec<AiProviderSummary> {
+        Vec::new()
+    }
+
+    /// Toggles an AI provider's enabled state and persists to `settings.json`.
+    fn set_ai_provider_enabled(&mut self, _provider_id: &str, _enabled: bool) {}
+
+    /// Sets the default AI provider id (e.g. `"claude"`, `"codex"`, `"ollama"`) and persists.
+    fn set_ai_default_provider(&mut self, _provider_id: &str) {}
+
+    /// Stops any in-flight AI generation cleanly.
+    fn stop_ai(&mut self) {}
+
+    /// Opens the Friday configuration/data directory (`%APPDATA%\Friday`) in Explorer.
+    fn open_data_folder(&self) -> Result<String, String> {
+        Ok("設定フォルダを開きました".to_owned())
+    }
+
+    /// Clears non-pinned clipboard history entries from the store.
+    fn clear_clipboard_history(&mut self) -> Result<String, String> {
+        Ok("クリップボード履歴をクリアしました".to_owned())
+    }
+
+    /// Exports settings, tiles, and snippets as an atomic JSON backup file and returns its path.
+    fn export_backup(&self) -> Result<String, String> {
+        Ok("設定を書き出しました".to_owned())
+    }
 }

@@ -5,6 +5,7 @@
 //! reads/writes Old Friday's data formats atomically (`settings.json`, `tiles.json`, `notes/*.md`,
 //! `clipboard.db`, `snapshot.bin`, `usage.json`, `learning.json`), and invokes Win32 APIs directly.
 
+pub mod ai;
 pub mod catalog;
 pub mod clipboard;
 mod direct_path;
@@ -12,22 +13,24 @@ pub mod icons;
 pub mod paths;
 pub mod preview;
 pub mod storage;
+#[cfg(windows)]
+pub mod watcher;
 pub mod win32;
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 
 #[cfg(feature = "bench")]
 use friday_core::bench::{self, Detail};
 use friday_core::models::{
-    ActionEntry, AiTurn, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
-    IconBitmap, IconHint, ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode, PreviewContent,
-    PreviewData, SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry,
-    TileTab, TileTone,
+    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
+    IconBitmap, IconHint, IndexStatus, ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode,
+    PreviewContent, PreviewData, RegisteredFolderItem, SearchItem, SearchPage, SearchStatus,
+    SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab, TileTone,
 };
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -40,6 +43,7 @@ use friday_search::index::{
 };
 use friday_search::ranking::{RankingParams, search as core_search};
 
+use crate::ai::AiRunner;
 use crate::catalog::{
     builtin_features, discover_start_menu_apps, icon_for_app, icon_for_path, parse_placeholders,
     system_actions_catalog, window_commands_catalog, windows_settings_catalog,
@@ -47,28 +51,76 @@ use crate::catalog::{
 use crate::clipboard::ClipboardStore;
 use crate::direct_path::{DirectPath, Lookup};
 use crate::icons::IconService;
-use crate::paths::{FridayPaths, now_unix};
+use crate::paths::{FridayPaths, now_unix, write_atomic};
 use crate::preview::{build_clipboard_preview, build_file_preview, build_snippet_preview};
 use crate::storage::{
-    LoadedSettings, extract_tasks, load_learning, load_notes, load_snippets, load_tiles,
-    load_usage, notes_dir, save_learning, save_note, save_tiles, save_usage, toggle_task_in_notes,
+    LoadedSettings, RegisteredFolder, export_backup_bundle, extract_tasks, load_learning,
+    load_notes, load_snippets, load_tiles, load_usage, notes_dir, save_learning, save_note,
+    save_tiles, save_usage, toggle_task_in_notes,
 };
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
+// A scan must finish applying its filesystem reads before a live batch can
+// update the same source. Watcher shutdown can interrupt a wait for that scan.
+#[derive(Default)]
+struct IndexWork {
+    busy: Mutex<bool>,
+    available: Condvar,
+}
+
+impl IndexWork {
+    fn acquire(self: &Arc<Self>, stop: Option<&AtomicBool>) -> Option<IndexWorkGuard> {
+        let mut busy = self.busy.lock().unwrap();
+        while *busy && !stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            busy = self.available.wait(busy).unwrap();
+        }
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return None;
+        }
+        *busy = true;
+        Some(IndexWorkGuard(Arc::clone(self)))
+    }
+
+    #[cfg(windows)]
+    fn cancel_waits(&self, stop: &AtomicBool) {
+        let _busy = self.busy.lock().unwrap();
+        stop.store(true, Ordering::Release);
+        self.available.notify_all();
+    }
+}
+
+struct IndexWorkGuard(Arc<IndexWork>);
+
+impl Drop for IndexWorkGuard {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap() = false;
+        self.0.available.notify_all();
+    }
+}
+
 /// Production Windows native backend for Friday.
 pub struct RealBackend {
+    #[cfg(windows)]
+    watcher: Option<watcher::DirectoryWatcher>,
+    #[cfg(windows)]
+    background_index: bool,
     paths: FridayPaths,
     loaded_settings: LoadedSettings,
     index: Arc<RwLock<Index>>,
     content_cache: ContentCache,
     index_ready: Arc<AtomicBool>,
+    index_scanning: Arc<AtomicBool>,
+    index_work: Arc<IndexWork>,
+    index_epoch: Arc<AtomicUsize>,
     background_dirty: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
     manual_items: HashMap<String, SearchItem>,
     manual_order: Vec<String>,
     clipboard: ClipboardStore,
     icons: IconService,
+    ai_runner: AiRunner,
+    last_start_with_windows: bool,
     wake: Option<Wake>,
     wake_lookup: Option<Wake>,
     browse: Lookup<(DirectPath, FileTypeFilter), Vec<friday_search::ranking::Hit>>,
@@ -138,6 +190,7 @@ impl RealBackend {
         let initial_len = initial_index.len();
         let index = Arc::new(RwLock::new(initial_index));
         let index_ready = Arc::new(AtomicBool::new(!background_index));
+        let index_scanning = Arc::new(AtomicBool::new(false));
         let background_dirty = Arc::new(AtomicBool::new(false));
         let wake_lookup: Option<Wake> = wake.as_ref().map(|wake| {
             let wake = Arc::clone(wake);
@@ -148,33 +201,8 @@ impl RealBackend {
             }) as Wake
         });
         let indexed_count = Arc::new(AtomicUsize::new(initial_len));
-
-        if background_index {
-            let idx_bg = Arc::clone(&index);
-            let ready_bg = Arc::clone(&index_ready);
-            let wake_bg = wake_lookup.clone();
-            let dirty_bg = Arc::clone(&background_dirty);
-            let count_bg = Arc::clone(&indexed_count);
-            let paths_bg = paths.clone();
-            let folders_bg = loaded_settings.registered_folders.clone();
-            if thread::Builder::new()
-                .name("friday-index-loader".to_owned())
-                .spawn(move || {
-                    load_or_crawl_index(&idx_bg, &paths_bg, &folders_bg, &ready_bg, &count_bg);
-                    if let Some(wake) = wake_bg {
-                        wake();
-                    } else {
-                        dirty_bg.store(true, Ordering::Release);
-                    }
-                })
-                .is_err()
-            {
-                index_ready.store(true, Ordering::Release);
-                if let Some(wake) = &wake_lookup {
-                    wake();
-                }
-            }
-        }
+        let index_work: Arc<IndexWork> = Arc::default();
+        let index_epoch: Arc<AtomicUsize> = Arc::default();
 
         let switcher_windows = if background_index {
             win32::to_switcher_items(&win32::enumerate_windows())
@@ -182,19 +210,29 @@ impl RealBackend {
             Vec::new()
         };
         let preview_paths = paths.clone();
+        let last_start_with_windows = loaded_settings.settings.start_with_windows;
 
-        Self {
+        let mut backend = Self {
+            #[cfg(windows)]
+            watcher: None,
+            #[cfg(windows)]
+            background_index,
             paths,
             loaded_settings,
             index,
             content_cache: ContentCache::default(),
             index_ready,
+            index_scanning,
+            index_work,
+            index_epoch,
             background_dirty,
             indexed_count,
             manual_items,
             manual_order,
             clipboard,
             icons: IconService::new(wake.clone()),
+            ai_runner: AiRunner::new(wake.clone()),
+            last_start_with_windows,
             wake,
             wake_lookup,
             browse: Lookup::new(|(path, filter): &(DirectPath, FileTypeFilter)| {
@@ -211,7 +249,135 @@ impl RealBackend {
             switcher_windows,
             ai_turns: Vec::new(),
             favorites,
+        };
+        if background_index {
+            let guard = backend.index_work.acquire(None).unwrap();
+            backend.restart_watcher();
+            let idx_bg = Arc::clone(&backend.index);
+            let ready_bg = Arc::clone(&backend.index_ready);
+            let count_bg = Arc::clone(&backend.indexed_count);
+            let epoch = Arc::clone(&backend.index_epoch);
+            let paths_bg = backend.paths.clone();
+            let folders = backend.loaded_settings.registered_folders.clone();
+            let wake_bg = backend.index_wake();
+            if thread::Builder::new()
+                .name("friday-index-loader".to_owned())
+                .spawn(move || {
+                    let targets = index_targets(&paths_bg, &folders);
+                    load_or_crawl_index(&idx_bg, &paths_bg, &targets, &count_bg, (&epoch, 0));
+                    ready_bg.store(true, Ordering::Release);
+                    drop(guard);
+                    wake_bg();
+                })
+                .is_err()
+            {
+                backend.index_ready.store(true, Ordering::Release);
+                backend.index_wake()();
+            }
         }
+        backend
+    }
+
+    fn index_wake(&self) -> Wake {
+        self.wake_lookup.clone().unwrap_or_else(|| {
+            let dirty = Arc::clone(&self.background_dirty);
+            Arc::new(move || dirty.store(true, Ordering::Release))
+        })
+    }
+
+    fn restart_watcher(&mut self) {
+        #[cfg(windows)]
+        if self.background_index {
+            drop(self.watcher.take());
+            self.watcher = watcher::DirectoryWatcher::start_with_work(
+                &self.loaded_settings.registered_folders,
+                Arc::clone(&self.index),
+                Arc::clone(&self.indexed_count),
+                self.index_wake(),
+                Arc::clone(&self.index_work),
+            )
+            .ok();
+        }
+    }
+
+    fn request_rescan(&mut self, reconfigured: bool) -> Result<String, String> {
+        if self.index_scanning.swap(true, Ordering::AcqRel) && !reconfigured {
+            return Ok("すでに再走査を実行中です".to_owned());
+        }
+        let index = Arc::clone(&self.index);
+        let scanning = Arc::clone(&self.index_scanning);
+        let count = Arc::clone(&self.indexed_count);
+        let work = Arc::clone(&self.index_work);
+        let epoch = Arc::clone(&self.index_epoch);
+        let expected = epoch.load(Ordering::Acquire);
+        let wake = self.index_wake();
+        let paths = self.paths.clone();
+        let folders = self.loaded_settings.registered_folders.clone();
+        if thread::Builder::new()
+            .name("friday-index-rescan".to_owned())
+            .spawn(move || {
+                let guard = work.acquire(None).unwrap();
+                if epoch.load(Ordering::Acquire) != expected {
+                    return;
+                }
+                let targets = if reconfigured {
+                    folders
+                } else {
+                    index_targets(&paths, &folders)
+                };
+                let keep = targets
+                    .iter()
+                    .map(|folder| folder.path.clone())
+                    .collect::<Vec<_>>();
+                if let Ok(mut idx) = index.write()
+                    && epoch.load(Ordering::Relaxed) == expected
+                {
+                    idx.retain_folders(&keep);
+                    count.store(idx.len(), Ordering::Relaxed);
+                }
+                crawl_index_targets(&index, &targets, &count, (&epoch, expected));
+                let bytes = index.read().ok().and_then(|idx| {
+                    (epoch.load(Ordering::Relaxed) == expected)
+                        .then(|| idx.to_snapshot().encode().ok())
+                        .flatten()
+                });
+                if let Some(bytes) = bytes {
+                    let _ = write_atomic(&paths.snapshot_bin(), &bytes);
+                }
+                // Reconfiguration advances the epoch under the same index lock.
+                let finished = if let Ok(_index) = index.read()
+                    && epoch.load(Ordering::Relaxed) == expected
+                {
+                    scanning.store(false, Ordering::Release);
+                    true
+                } else {
+                    false
+                };
+                drop(guard);
+                if finished {
+                    wake();
+                }
+            })
+            .is_err()
+        {
+            self.index_scanning.store(false, Ordering::Release);
+            return Err("再走査スレッドを起動できませんでした".to_owned());
+        }
+        Ok("インデックスの再走査を開始しました".to_owned())
+    }
+
+    fn registered_folders_changed(&mut self, removed: Option<&str>) -> Result<(), String> {
+        #[cfg(windows)]
+        drop(self.watcher.take());
+        if let Ok(mut idx) = self.index.write() {
+            self.index_epoch.fetch_add(1, Ordering::Release);
+            if let Some(path) = removed {
+                idx.replace_source(path, Vec::new());
+                self.indexed_count.store(idx.len(), Ordering::Relaxed);
+            }
+        }
+        self.restart_watcher();
+        self.request_rescan(true).map(|_| ())
     }
 
     /// Direct access to the underlying `friday-search` index (useful for tests & benchmarks).
@@ -417,12 +583,28 @@ impl RealBackend {
     }
 }
 
+fn index_targets(paths: &FridayPaths, folders: &[RegisteredFolder]) -> Vec<RegisteredFolder> {
+    if !folders.is_empty() {
+        return folders.to_vec();
+    }
+    paths
+        .home
+        .iter()
+        .flat_map(|home| ["Desktop", "Documents", "Downloads"].map(|sub| home.join(sub)))
+        .filter(|path| path.is_dir())
+        .map(|path| RegisteredFolder {
+            path: path.to_string_lossy().into_owned(),
+            max_depth: 4,
+        })
+        .collect()
+}
+
 fn load_or_crawl_index(
-    index_lock: &Arc<RwLock<Index>>,
+    index_lock: &RwLock<Index>,
     paths: &FridayPaths,
-    registered_folders: &[storage::RegisteredFolder],
-    ready: &Arc<AtomicBool>,
-    count: &Arc<AtomicUsize>,
+    targets: &[RegisteredFolder],
+    count: &AtomicUsize,
+    (epoch, expected): (&AtomicUsize, usize),
 ) {
     let snap_path = paths.snapshot_bin();
     let mut loaded_from_snapshot = false;
@@ -446,8 +628,12 @@ fn load_or_crawl_index(
     });
     if let Some(snapshot) = decoded
         && let Ok(mut idx) = index_lock.write()
+        && epoch.load(Ordering::Relaxed) == expected
     {
-        let n = idx.load_snapshot(snapshot);
+        let keep = targets.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        let loaded = idx.load_snapshot(snapshot);
+        let n = loaded.saturating_sub(idx.retain_folders(&keep));
+        count.store(idx.len(), Ordering::Relaxed);
         #[cfg(feature = "bench")]
         {
             snapshot_items = n;
@@ -455,48 +641,13 @@ fn load_or_crawl_index(
         }
         if n > 0 {
             loaded_from_snapshot = true;
-            count.store(idx.len(), Ordering::Relaxed);
         }
     }
 
     if !loaded_from_snapshot {
-        let targets: Vec<(PathBuf, usize)> = if !registered_folders.is_empty() {
-            registered_folders
-                .iter()
-                .map(|f| (PathBuf::from(&f.path), f.max_depth))
-                .collect()
-        } else if let Some(home) = &paths.home {
-            ["Desktop", "Documents", "Downloads"]
-                .into_iter()
-                .map(|sub| (home.join(sub), 4))
-                .filter(|(p, _)| p.exists())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        for (dir, max_depth) in targets {
-            if !dir.exists() {
-                continue;
-            }
-            let opts = CrawlOptions {
-                max_depth,
-                skip_hidden: true,
-                ..Default::default()
-            };
-            let source_name = dir.to_string_lossy().into_owned();
-            let crawled = crawl_dir(&dir, &opts);
-            if !crawled.root_unreadable {
-                let prepared = PreparedItems::new(crawled.items);
-                if let Ok(mut idx) = index_lock.write() {
-                    idx.replace_source_prepared(&source_name, prepared);
-                    count.store(idx.len(), Ordering::Relaxed);
-                }
-            }
-        }
+        crawl_index_targets(index_lock, targets, count, (epoch, expected));
     }
 
-    ready.store(true, Ordering::Release);
     #[cfg(feature = "bench")]
     bench::record(
         "index_ready",
@@ -505,6 +656,33 @@ fn load_or_crawl_index(
             snapshot_items,
         },
     );
+}
+
+fn crawl_index_targets(
+    index_lock: &RwLock<Index>,
+    targets: &[RegisteredFolder],
+    count: &AtomicUsize,
+    (epoch, expected): (&AtomicUsize, usize),
+) {
+    for folder in targets {
+        if epoch.load(Ordering::Acquire) != expected {
+            break;
+        }
+        let opts = CrawlOptions {
+            max_depth: folder.max_depth,
+            ..Default::default()
+        };
+        let crawled = crawl_dir(Path::new(&folder.path), &opts);
+        if !crawled.root_unreadable {
+            let prepared = PreparedItems::new(crawled.items);
+            if let Ok(mut idx) = index_lock.write()
+                && epoch.load(Ordering::Relaxed) == expected
+            {
+                idx.replace_source_prepared(&folder.path, prepared);
+                count.store(idx.len(), Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 struct ManualCatalog {
@@ -1329,18 +1507,8 @@ impl WorkspaceService for RealBackend {
     }
 
     fn ask_ai(&mut self, prompt: &str) {
-        let q = prompt.trim();
-        if q.is_empty() {
-            return;
-        }
-        self.ai_turns.push(AiTurn {
-            question: q.to_owned(),
-            answer_markdown:
-                "AI プロバイダーが設定されていません。設定 → AI から Claude / Codex / Ollama を有効にしてください。"
-                    .to_owned(),
-            provider: "Friday AI".to_owned(),
-            status: AiTurnStatus::Done,
-        });
+        self.ai_runner
+            .start_turn(&self.loaded_settings.ai, prompt, &mut self.ai_turns);
     }
 
     fn toggle_pin_clipboard(&mut self, id: &ItemId) -> bool {
@@ -1376,6 +1544,9 @@ impl FridayBackend for RealBackend {
         {
             changed = true;
         }
+        if self.ai_runner.poll_updates(&mut self.ai_turns) {
+            changed = true;
+        }
         changed
     }
 
@@ -1396,6 +1567,10 @@ impl FridayBackend for RealBackend {
         let snapshot = self.loaded_settings.settings.clone();
         self.clipboard
             .observe(snapshot.clipboard_enabled, self.wake.as_ref());
+        if snapshot.start_with_windows != self.last_start_with_windows {
+            self.last_start_with_windows = snapshot.start_with_windows;
+            let _ = win32::sync_startup_registration(snapshot.start_with_windows);
+        }
         let _ = self.loaded_settings.save(&self.paths, &snapshot);
     }
 
@@ -1417,6 +1592,8 @@ impl FridayBackend for RealBackend {
     fn index_status_hint(&self) -> Option<String> {
         if !self.index_ready.load(Ordering::Acquire) {
             Some("インデックスを読み込み中…".to_owned())
+        } else if self.index_scanning.load(Ordering::Acquire) {
+            Some("インデックスを再走査中…".to_owned())
         } else {
             None
         }
@@ -1427,6 +1604,124 @@ impl FridayBackend for RealBackend {
             idx.record_use(&id.0, query.trim(), now_unix());
         }
         self.persist_usage_and_learning();
+    }
+
+    fn index_status(&self) -> IndexStatus {
+        IndexStatus {
+            item_count: self.indexed_count.load(Ordering::Relaxed),
+            scanning: !self.index_ready.load(Ordering::Acquire)
+                || self.index_scanning.load(Ordering::Acquire),
+            registered_folders: self
+                .loaded_settings
+                .registered_folders
+                .iter()
+                .map(|f| RegisteredFolderItem {
+                    path: f.path.clone(),
+                    max_depth: f.max_depth,
+                })
+                .collect(),
+        }
+    }
+
+    fn trigger_index_rescan(&mut self) -> Result<String, String> {
+        self.request_rescan(false)
+    }
+
+    fn add_registered_folder(&mut self, path: &str) -> Result<String, String> {
+        let trimmed = path.trim().trim_matches('"');
+        if trimmed.is_empty() {
+            return Err("フォルダのパスを入力してください".to_owned());
+        }
+        if !Path::new(trimmed).is_dir() {
+            return Err(format!("フォルダが見つかりません: {trimmed}"));
+        }
+        if self
+            .loaded_settings
+            .registered_folders
+            .iter()
+            .any(|f| f.path.eq_ignore_ascii_case(trimmed))
+        {
+            return Err("そのフォルダはすでに登録されています".to_owned());
+        }
+        self.loaded_settings
+            .registered_folders
+            .push(RegisteredFolder {
+                path: trimmed.to_owned(),
+                max_depth: 6,
+            });
+        let snapshot = self.loaded_settings.settings.clone();
+        if let Err(error) = self.loaded_settings.save(&self.paths, &snapshot) {
+            self.loaded_settings.registered_folders.pop();
+            return Err(error.to_string());
+        }
+        self.registered_folders_changed(None)?;
+        Ok(format!("「{trimmed}」を検索フォルダに追加しました"))
+    }
+
+    fn remove_registered_folder(&mut self, path: &str) -> Result<String, String> {
+        let Some(position) = self
+            .loaded_settings
+            .registered_folders
+            .iter()
+            .position(|f| f.path.eq_ignore_ascii_case(path.trim()))
+        else {
+            return Err("削除対象のフォルダが見つかりません".to_owned());
+        };
+        let removed = self.loaded_settings.registered_folders.remove(position);
+        let snapshot = self.loaded_settings.settings.clone();
+        if let Err(error) = self.loaded_settings.save(&self.paths, &snapshot) {
+            self.loaded_settings
+                .registered_folders
+                .insert(position, removed);
+            return Err(error.to_string());
+        }
+        self.registered_folders_changed(Some(&removed.path))?;
+        Ok(format!("「{}」を検索フォルダから削除しました", path.trim()))
+    }
+
+    fn ai_providers(&self) -> Vec<AiProviderSummary> {
+        self.loaded_settings.ai.summaries()
+    }
+
+    fn set_ai_provider_enabled(&mut self, provider_id: &str, enabled: bool) {
+        self.loaded_settings.ai.set_enabled(provider_id, enabled);
+        if enabled && self.loaded_settings.settings.ai_default_provider.is_empty() {
+            self.loaded_settings.settings.ai_default_provider = provider_id.to_ascii_lowercase();
+            self.loaded_settings.ai.default_provider = provider_id.to_ascii_lowercase();
+        }
+        let snapshot = self.loaded_settings.settings.clone();
+        let _ = self.loaded_settings.save(&self.paths, &snapshot);
+    }
+
+    fn set_ai_default_provider(&mut self, provider_id: &str) {
+        let lower = provider_id.trim().to_ascii_lowercase();
+        self.loaded_settings.settings.ai_default_provider = lower.clone();
+        self.loaded_settings.ai.default_provider = lower;
+        let snapshot = self.loaded_settings.settings.clone();
+        let _ = self.loaded_settings.save(&self.paths, &snapshot);
+    }
+
+    fn stop_ai(&mut self) {
+        self.ai_runner.stop(&mut self.ai_turns);
+    }
+
+    fn open_data_folder(&self) -> Result<String, String> {
+        let _ = fs::create_dir_all(&self.paths.roaming);
+        win32::shell_open(&self.paths.roaming.to_string_lossy())?;
+        Ok(format!(
+            "設定フォルダを開きました ({})",
+            self.paths.roaming.display()
+        ))
+    }
+
+    fn clear_clipboard_history(&mut self) -> Result<String, String> {
+        let removed = self.clipboard.clear_unpinned();
+        Ok(format!("ピン留め以外の履歴 {removed} 件を削除しました"))
+    }
+
+    fn export_backup(&self) -> Result<String, String> {
+        let dest = export_backup_bundle(&self.paths)?;
+        Ok(format!("バックアップを保存しました: {}", dest.display()))
     }
 }
 
@@ -1672,7 +1967,7 @@ mod tests {
     use friday_core::models::TileSize;
     use friday_core::settings::{LightPalette, ThemeMode, WindowMode};
 
-    fn temp_root(tag: &str) -> PathBuf {
+    pub(super) fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "friday-backend-test-{tag}-{}-{}",
             std::process::id(),
@@ -1681,6 +1976,264 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn read_json(path: impl AsRef<Path>) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        use std::time::{Duration, Instant};
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for backend update"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn registered_folders_persist_and_rescan_updates_index_and_snapshot() {
+        let root = temp_root("registered-folders");
+        let paths = FridayPaths::from_root(&root);
+        let folder = root.join("Desktop");
+        fs::create_dir(&folder).unwrap();
+        let first = folder.join("first.txt");
+        let second = folder.join("second.txt");
+        fs::write(&first, "").unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let original_count = backend.index_status().item_count;
+        let folder = folder.to_str().unwrap();
+        backend.add_registered_folder(folder).unwrap();
+        wait_until(|| !backend.index_status().scanning);
+        let status = backend.index_status();
+        assert_eq!(status.registered_folders.len(), 1);
+        assert_eq!(status.registered_folders[0].path, folder);
+        assert_eq!(status.registered_folders[0].max_depth, 6);
+        assert_eq!(status.item_count, original_count + 1);
+        assert_eq!(
+            read_json(paths.settings_json())["registeredFolders"][0]["path"],
+            folder
+        );
+        assert!(
+            backend
+                .index()
+                .read()
+                .unwrap()
+                .position_of(first.to_str().unwrap())
+                .is_some()
+        );
+
+        fs::remove_file(&first).unwrap();
+        fs::write(&second, "").unwrap();
+        backend.trigger_index_rescan().unwrap();
+        wait_until(|| !backend.index_status().scanning);
+        let snapshot = || {
+            let mut index = Index::new();
+            index
+                .load_snapshot(Snapshot::decode(&fs::read(paths.snapshot_bin()).unwrap()).unwrap());
+            index
+        };
+        let saved = snapshot();
+        assert_eq!(saved.len(), 1);
+        assert!(saved.position_of(second.to_str().unwrap()).is_some());
+        assert!(
+            backend
+                .index()
+                .read()
+                .unwrap()
+                .position_of(second.to_str().unwrap())
+                .is_some()
+        );
+
+        // A rescan queued before removal must never restore the removed source.
+        let guard = backend.index_work.acquire(None).unwrap();
+        backend.trigger_index_rescan().unwrap();
+        backend
+            .remove_registered_folder(&folder.to_ascii_uppercase())
+            .unwrap();
+        drop(guard);
+        wait_until(|| !backend.index_status().scanning);
+        assert!(backend.index_status().registered_folders.is_empty());
+        assert_eq!(backend.index_status().item_count, original_count);
+        assert_eq!(
+            read_json(paths.settings_json())["registeredFolders"],
+            serde_json::json!([])
+        );
+        assert!(snapshot().is_empty());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn changing_registered_folders_reconciles_live_watches() {
+        let root = temp_root("reconcile-watcher");
+        let folder = root.join("files");
+        let retained = root.join("retained");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&retained).unwrap();
+        let mut backend = RealBackend::start_in(FridayPaths::from_root(&root), true);
+        wait_until(|| !backend.index_status().scanning);
+        backend
+            .add_registered_folder(folder.to_str().unwrap())
+            .unwrap();
+        backend
+            .add_registered_folder(retained.to_str().unwrap())
+            .unwrap();
+        wait_until(|| !backend.index_status().scanning);
+        let file = folder.join("live.txt");
+        fs::write(&file, "").unwrap();
+        wait_until(|| {
+            backend
+                .index()
+                .read()
+                .unwrap()
+                .position_of(file.to_str().unwrap())
+                .is_some()
+        });
+        backend
+            .remove_registered_folder(folder.to_str().unwrap())
+            .unwrap();
+        wait_until(|| !backend.index_status().scanning);
+        assert!(
+            backend
+                .index()
+                .read()
+                .unwrap()
+                .position_of(file.to_str().unwrap())
+                .is_none()
+        );
+        let renamed = folder.join("after-removal.txt");
+        let sentinel = retained.join("still-watched.txt");
+        fs::rename(&file, &renamed).unwrap();
+        fs::write(&sentinel, "").unwrap();
+        wait_until(|| {
+            backend
+                .index()
+                .read()
+                .unwrap()
+                .position_of(sentinel.to_str().unwrap())
+                .is_some()
+        });
+        assert!(
+            backend
+                .index()
+                .read()
+                .unwrap()
+                .position_of(renamed.to_str().unwrap())
+                .is_none()
+        );
+        assert_eq!(backend.index_status().registered_folders.len(), 1);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ai_provider_changes_preserve_unknown_settings_and_stop_active_turns() {
+        use friday_core::models::AiTurnStatus;
+
+        let root = temp_root("ai-settings");
+        let paths = FridayPaths::from_root(&root);
+        let original = serde_json::json!({
+            "unrecognized": {"keep": 42},
+            "ai": {"providers": {"ollama": {"enabled": false, "extra": "retained"}}}
+        });
+        write_atomic(
+            &paths.settings_json(),
+            &serde_json::to_vec(&original).unwrap(),
+        )
+        .unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        assert!(
+            backend
+                .ai_providers()
+                .iter()
+                .any(|p| p.id == "ollama" && !p.enabled)
+        );
+        backend.set_ai_provider_enabled("OLLAMA", true);
+        backend.set_ai_default_provider(" OLLAMA ");
+        backend.ai_turns.push(AiTurn {
+            question: "Test".to_owned(),
+            answer_markdown: "Partial answer".to_owned(),
+            provider: "ollama".to_owned(),
+            status: AiTurnStatus::Streaming,
+        });
+        backend.stop_ai();
+        assert_eq!(backend.ai_turns()[0].status, AiTurnStatus::Stopped);
+        assert_eq!(backend.ai_turns()[0].answer_markdown, "Partial answer");
+        let saved = read_json(paths.settings_json());
+        assert_eq!(saved["ai"]["defaultProvider"], "ollama");
+        assert_eq!(saved["ai"]["providers"]["ollama"]["enabled"], true);
+        assert_eq!(saved["ai"]["providers"]["ollama"]["extra"], "retained");
+        assert_eq!(saved["unrecognized"], original["unrecognized"]);
+        drop(backend);
+        let reloaded = RealBackend::start_in(paths, false);
+        assert!(
+            reloaded
+                .ai_providers()
+                .iter()
+                .any(|p| p.id == "ollama" && p.enabled && p.is_default)
+        );
+        drop(reloaded);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clear_clipboard_history_keeps_pinned_items_in_sqlite() {
+        let root = temp_root("clear-clipboard");
+        let paths = FridayPaths::from_root(&root);
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        backend
+            .clipboard
+            .record_text("keep".to_owned(), "test".to_owned());
+        let pinned = backend.clipboard.entries()[0].id.clone();
+        assert!(backend.toggle_pin_clipboard(&pinned));
+        backend
+            .clipboard
+            .record_text("remove".to_owned(), "test".to_owned());
+        assert_eq!(backend.clipboard.entries().len(), 2);
+        backend.clear_clipboard_history().unwrap();
+        assert_eq!(backend.clipboard.entries().len(), 1);
+        assert_eq!(backend.clipboard.entries()[0].id, pinned);
+        drop(backend);
+        let reloaded = RealBackend::start_in(paths, false);
+        let entries = reloaded.clipboard.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, pinned);
+        assert!(entries[0].pinned);
+        drop(reloaded);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn export_backup_includes_settings_tiles_and_snippets() {
+        let root = temp_root("export-backup");
+        let paths = FridayPaths::from_root(&root);
+        let settings = serde_json::json!({"customField": "preserved"});
+        let tiles = serde_json::json!({"Pages": [{"Name": "Test"}]});
+        let snippets = serde_json::json!([{"name": "Greeting", "content": "Hello"}]);
+        for (path, value) in [
+            (paths.settings_json(), &settings),
+            (paths.tiles_json(), &tiles),
+            (paths.snippets_json(), &snippets),
+        ] {
+            write_atomic(&path, &serde_json::to_vec(value).unwrap()).unwrap();
+        }
+
+        let backend = RealBackend::start_in(paths.clone(), false);
+        backend.export_backup().unwrap();
+        let backup = read_json(paths.roaming.join("friday-backup.json"));
+        assert_eq!(backup["format"], "friday-backup-v1");
+        assert!(backup["exportedAtUnix"].as_i64().unwrap() > 0);
+        assert_eq!(backup["settings"], settings);
+        assert_eq!(backup["tiles"], tiles);
+        assert_eq!(backup["snippets"], snippets);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

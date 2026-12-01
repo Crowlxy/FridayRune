@@ -167,6 +167,16 @@ impl ClipboardStore {
         self.entries.len() != before
     }
 
+    /// Removes all non-pinned clipboard items from SQLite and returns the number removed.
+    pub fn clear_unpinned(&mut self) -> usize {
+        if let Some(conn) = &self.conn {
+            let _ = conn.execute("DELETE FROM items WHERE pinned_at IS NULL", []);
+        }
+        let before = self.entries.len();
+        self.entries.retain(|e| e.pinned);
+        before.saturating_sub(self.entries.len())
+    }
+
     /// Filters clipboard items by query and type filter.
     pub fn search(&self, query: &str, filter: ClipboardTypeFilter) -> Vec<ClipboardEntry> {
         let q = query.trim().to_lowercase();

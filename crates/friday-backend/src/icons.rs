@@ -695,12 +695,12 @@ mod platform {
     unsafe extern "system" {
         fn GetIconInfo(h_icon: HIcon, piconinfo: *mut IconInfo) -> Bool;
         fn DestroyIcon(h_icon: HIcon) -> Bool;
-        fn GetDC(hwnd: isize) -> HDc;
-        fn ReleaseDC(hwnd: isize, hdc: HDc) -> i32;
     }
 
     #[link(name = "gdi32")]
     unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: HDc) -> HDc;
+        fn DeleteDC(hdc: HDc) -> Bool;
         fn GetObjectW(h: isize, c: i32, pv: *mut c_void) -> i32;
         fn GetDIBits(
             hdc: HDc,
@@ -784,13 +784,13 @@ mod platform {
         }
     }
 
-    struct ScreenDcGuard(HDc);
-    impl Drop for ScreenDcGuard {
+    struct MemoryDcGuard(HDc);
+    impl Drop for MemoryDcGuard {
         fn drop(&mut self) {
             if self.0 != 0 {
-                // SAFETY: Screen DC obtained from `GetDC(0)`.
+                // SAFETY: Owns a DC obtained from `CreateCompatibleDC`.
                 unsafe {
-                    let _ = ReleaseDC(0, self.0);
+                    let _ = DeleteDC(self.0);
                 }
             }
         }
@@ -982,12 +982,12 @@ mod platform {
         if w <= 0 || h <= 0 || w > 2048 || h > 2048 {
             return None;
         }
-        // SAFETY: Screen DC released by `ScreenDcGuard`.
-        let hdc = unsafe { GetDC(0) };
+        // SAFETY: A null input creates a memory DC, released by `MemoryDcGuard`.
+        let hdc = unsafe { CreateCompatibleDC(0) };
         if hdc == 0 {
             return None;
         }
-        let _dc_guard = ScreenDcGuard(hdc);
+        let _dc_guard = MemoryDcGuard(hdc);
         let mut bgra = read_dib_32(hdc, hbm, w, h)?;
         let has_alpha = bgra.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
         if !has_alpha {
@@ -1034,12 +1034,12 @@ mod platform {
             return None;
         }
 
-        // SAFETY: Screen DC released by `ScreenDcGuard`.
-        let hdc = unsafe { GetDC(0) };
+        // SAFETY: A null input creates a memory DC, released by `MemoryDcGuard`.
+        let hdc = unsafe { CreateCompatibleDC(0) };
         if hdc == 0 {
             return None;
         }
-        let _dc_guard = ScreenDcGuard(hdc);
+        let _dc_guard = MemoryDcGuard(hdc);
         let mut color = read_dib_32(hdc, ii.hbm_color, w, h)?;
         let has_alpha = color.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
         if !has_alpha && ii.hbm_mask != 0 {

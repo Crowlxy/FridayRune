@@ -492,3 +492,32 @@ pub struct HudNotice {
     pub message: String,
     pub is_error: bool,
 }
+
+/// Configured search folder shown in Settings › ファイル検索.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredFolderItem {
+    pub path: String,
+    pub max_depth: usize,
+}
+
+/// Live search index summary exposed to Settings › ファイル検索.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStatus {
+    pub item_count: usize,
+    pub scanning: bool,
+    pub registered_folders: Vec<RegisteredFolderItem>,
+}
+
+/// Live AI provider configuration and local availability exposed to Settings › AI.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiProviderSummary {
+    pub id: String,
+    pub name: String,
+    pub monogram: String,
+    pub tone: TileTone,
+    pub subtitle: String,
+    pub status: String,
+    pub available: bool,
+    pub enabled: bool,
+    pub is_default: bool,
+}
