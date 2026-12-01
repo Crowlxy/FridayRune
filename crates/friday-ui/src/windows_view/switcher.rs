@@ -141,7 +141,7 @@ fn card(idx: usize, w: &SwitcherWindowItem, selected: bool, t: &FridayTheme) -> 
                 .radius(4.0)
                 .fill(tone)
                 .center()
-                .child(glyph(glyphs::APPLICATION, 10.0, fixed::TILE_GLYPH)),
+                .child(glyph(glyphs::APPLICATION, 12.0, fixed::TILE_GLYPH)),
         )
         .child(
             col()

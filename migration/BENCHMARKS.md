@@ -43,6 +43,15 @@
 
 > **実機プロファイリング所見（Phase 3 最適化対象）**：`RUNE_FRAME_LOG` 計測にて、起動直後（0〜2 秒）は完全にアイドル（`animating: false`, 0 フレーム）だが、起動 2.08 秒後に Rune Windows 側の `video_layers.opaque_due`（`any_host.rs:437`）が 1 回発火した後、可視・透明ウィンドウ状態で `animating: true` になり続ける現象（`UiGlassCompositor`・`quick-ai-glass` の有無によらず発生）を確認した。Phase 3 のトレイ常駐・非表示化および Win32 ウィンドウライフサイクル統合時に、非表示時の完全休止＋`K32EmptyWorkingSet` とあわせて根本解消する。
 
+### Phase 2 改訂版 v5（GATE 1 v5 — メモリ最適化・`WindfoilChromium` 鮮鋭化・実オーバーシュートばね、`target\release\friday.exe` 実測、2026-12-01）
+| 指標 | GATE 1 v4（最適化前） | GATE 1 v5（最適化後） | 改善幅 |
+|---|---|---|---|
+| タスクマネージャー「メモリ」（`WorkingSetPrivate`） | 69.09〜72.24 MB（他 PC 環境では ~200 MB 報告） | **8.10〜8.34 MB**（表示中・定常 5 秒時点） | **-88.5%**（`K32EmptyWorkingSet`＋4 MiB GPU ブロック） |
+| 合計 Working Set（`WorkingSet64`） | 124.96〜144.95 MB | **15.64〜17.02 MB**（表示中） | **-88.3%**（現行 Friday 非表示待機時 18.50 MB 以下） |
+| Private Commit（`PrivateMemorySize64`） | 161.37〜171.41 MB | **140.73〜149.54 MB** | **-21.9 MB**（`GpuMemoryPolicy::Manual(4 MiB)`＋DirectWrite COM 廃止） |
+| リリース実行ファイルサイズ | 21.81 MB | **21.81 MB**（22,872,576 B） | 変化なし（外部 DLL 依存 0） |
+| 自動テスト件数 | 43 件 | **44 件全合格** | `friday-core` 9 / `friday-ui-glass` 2 / `friday-ui` 33 |
+
 ### Phase 3〜4 統合後に実施する旧 Friday vs 新 Friday 実数値ベンチマーク計画
 GATE 1 承認後、実検索インデックス（`friday_search` rlib）・SQLite クリップボード・Win32 シェルを統合した段階で、現行 C# Friday と新 Rust+Rune Friday を同一マシン・同一データセット（85 万〜375 万件ファイルインデックス）で以下の実測比較を実施し、徹底的に最適化する：
 1. **起動・初回表示レイテンシ**（`WM_HOTKEY` → 可視 HWND / 初フレーム描画）

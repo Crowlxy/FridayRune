@@ -173,7 +173,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
                         .center()
                         .opacity(if on { 1.0 } else { 0.6 })
                         .on_press(move |s: &mut FridayUiState| s.close_tile_tab(i))
-                        .child(glyph(glyphs::DISMISS, 10.0, t.text_secondary)),
+                        .child(glyph(glyphs::DISMISS, 12.0, t.text_secondary)),
                 ),
         );
     }

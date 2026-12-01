@@ -21,10 +21,11 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
     cx.zoom(s.interface_scale());
     let compact = s.is_compact();
 
-    // Damped expansion spring (Friday PaletteExpansion: period 0.4 s, ζ 0.8) stepped from the
-    // app's poll (`FridayUiState::step_animations`), so typed (instant) commits still animate.
+    // Tactile damped expansion spring stepped from `FridayUiState::step_animations` so typed
+    // (instant) commits still animate with real overshoot past 475px (no hard ceiling clip).
     let raw_h = s.current_palette_height();
-    let height = raw_h.clamp(58.0, dim::PANEL_HEIGHT);
+    let max_h = dim::PANEL_HEIGHT + dim::SPRING_OVERSHOOT_HEADROOM;
+    let height = raw_h.clamp(60.0, max_h);
     s.last_drawn_height.set(Some(height));
     // Body and footer stay mounted (clipped by the root) while the spring moves through them,
     // so collapsing plays out instead of vanishing on the first frame.
@@ -96,9 +97,14 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
 /// lifts as it opens — a fade without an isolated layer, so glass cards inside keep sampling the
 /// real palette behind them.
 fn body_reveal(s: &FridayUiState, t: &FridayTheme, progress: f32) -> El {
-    const TRAVEL: f32 = 18.0;
+    const TRAVEL: f32 = 16.0;
     let body_h = dim::PANEL_HEIGHT - dim::HEADER_HEIGHT - dim::FOOTER_HEIGHT - 2.0;
-    let travel = -(1.0 - progress) * TRAVEL;
+    let travel = if progress <= 1.0 {
+        -(1.0 - progress) * TRAVEL
+    } else {
+        // Gentle physical momentum follow-through when the spring overshoots past 475px.
+        (progress - 1.0) * 12.0
+    };
     let mut inner = col()
         .key("palette-body-travel")
         .w_full()

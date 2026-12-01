@@ -12,6 +12,9 @@ pub mod dim {
     pub const PANEL_WIDTH: f32 = 750.0;
     pub const PANEL_HEIGHT: f32 = 475.0;
     pub const PANEL_COMPACT_HEIGHT: f32 = 64.0;
+    /// Transparent vertical canvas headroom reserved only while the palette spring is in flight so
+    /// expanding past 475px can overshoot organically instead of hitting a hard clip ceiling.
+    pub const SPRING_OVERSHOOT_HEADROOM: f32 = 24.0;
     pub const HEADER_HEIGHT: f32 = 64.0;
     pub const FOOTER_HEIGHT: f32 = 40.0;
     pub const ROW_HEIGHT: f32 = 38.0;

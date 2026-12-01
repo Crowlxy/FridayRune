@@ -1020,16 +1020,35 @@ fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
         "intermediate height at 80 ms, got {mid}"
     );
     assert!(ui.has("palette-body-clip"), "body mounts while opening");
+    assert_eq!(
+        ui.state().desired_window_size(),
+        (
+            dim::PANEL_WIDTH,
+            dim::PANEL_HEIGHT + dim::SPRING_OVERSHOOT_HEADROOM
+        ),
+        "window reserves transparent overshoot headroom while the spring is in flight"
+    );
     let mut now = 12.08;
+    let mut max_h = mid;
     while now < 12.8 {
         now += 1.0 / 60.0;
-        anim_frame(&mut ui, now);
+        max_h = max_h.max(anim_frame(&mut ui, now));
     }
+    assert!(
+        max_h > dim::PANEL_HEIGHT + 8.0
+            && max_h <= dim::PANEL_HEIGHT + dim::SPRING_OVERSHOOT_HEADROOM,
+        "expanding spring visibly overshoots past 475 within headroom, got {max_h}"
+    );
     assert_eq!(palette_root_h(&ui), dim::PANEL_HEIGHT);
     assert!(ui.state().expansion_spring.is_settled());
+    assert_eq!(
+        ui.state().desired_window_size(),
+        (dim::PANEL_WIDTH, dim::PANEL_HEIGHT),
+        "window trims overshoot headroom once settled"
+    );
     assert!(!ui.has("palette-body-veil"), "veil lifts once open");
 
-    // Clearing the query collapses back with a slight undershoot below 64, then settles.
+    // Clearing the query collapses back with a subtle micro-cushion below 64, then settles.
     ui.with(|s| {
         s.query.replace_text(String::new());
         s.refresh_results();
@@ -1053,6 +1072,11 @@ fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
     assert_eq!(palette_root_h(&ui), dim::PANEL_COMPACT_HEIGHT);
     assert!(!ui.has("palette-footer"));
     assert!(ui.state().expansion_spring.is_settled());
+    assert_eq!(
+        ui.state().desired_window_size(),
+        (dim::PANEL_WIDTH, dim::PANEL_COMPACT_HEIGHT),
+        "window shrinks cleanly to 64px in Compact rest state"
+    );
 }
 
 #[test]

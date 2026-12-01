@@ -1,14 +1,15 @@
 //! Friday Native Rust + Rune application entry point.
 //!
 //! Lean Windows-native architecture:
-//! - Uses Windows 11 native Acrylic + HostBackdrop blur (`windows-system-material`) and clean Opaque mode
-//! - Uses Windows native DirectWrite system fonts (`Segoe UI Variable`, `Yu Gothic UI`) so the binary
-//!   embeds only lightweight icon/mono/brand fonts (< 0.5 MB instead of 43 MB of CJK TTFs)
-//! - Zero custom GPU compositor, zero DXGI capture thread, zero idle polling (0.0% idle CPU)
+//! - Uses Windows 11 native Acrylic (`windows-system-material`) and clean Opaque mode
+//! - Uses Windows native system fonts (`Segoe UI Variable Text`, `Yu Gothic UI`) with Rune's
+//!   `WindfoilChromium` TrueType-hinted rasterizer so CJK text stays crisp at 100%–125% DPI
+//! - 4 MiB D3D12 GPU suballocation blocks + ADR-0130 idle `K32EmptyWorkingSet` trimming
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use friday_core::models::{FridayWindowKind, PaletteMode};
 use friday_core::settings::{DarkPalette, LightPalette, SurfaceMaterial, ThemeMode, WindowMode};
@@ -16,9 +17,11 @@ use friday_ui::state::SettingsCategory;
 use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, root_view};
 use friday_ui_glass::UiGlassCompositor;
-use rune::{App, AppSpec, FontSmoothing, KeyEvent, Mods, Tx, WindowHandle, WindowOptions};
+use rune::{
+    App, AppSpec, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Tx, WindowHandle, WindowOptions,
+};
 
-// Lightweight custom fonts only (~0.49 MB total); CJK UI text uses Windows DirectWrite system fonts.
+// Lightweight custom fonts only (~0.49 MB total); CJK UI text uses Windows system fonts.
 const FONT_MONO: &[u8] = include_bytes!("../../../assets/fonts/FridayMono/FridayMono-Regular.ttf");
 const FONT_CUT: &[u8] = include_bytes!("../../../assets/fonts/FridayCut.ttf");
 const FONT_SYM_12: &[u8] =
@@ -32,22 +35,57 @@ const FONT_SYM_24: &[u8] =
 const FONT_SYM_32: &[u8] =
     include_bytes!("../../../assets/fonts/FridaySymbols/FridaySymbols-32.ttf");
 
+/// Minimum interval between `K32EmptyWorkingSet` trims so rapid focus switches never thrash pages.
+const TRIM_COOLDOWN: Duration = Duration::from_secs(15);
+/// One-shot delay after startup (after Rune's 2s `video_layers` settle) to release one-time
+/// shader-compiler & GPU init scratch pages.
+const STARTUP_TRIM_DELAY: Duration = Duration::from_millis(2500);
+
+/// Returns unused physical pages (startup shader compiler & init scratch buffers) to Windows
+/// without freeing committed allocations (parity with Friday ADR-0130 `Win32.TrimWorkingSet`).
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn trim_working_set_now() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn K32EmptyWorkingSet(h_process: isize) -> i32;
+    }
+    // SAFETY: `-1isize` is the documented Win32 pseudo-handle returned by `GetCurrentProcess()`
+    // with `PROCESS_ALL_ACCESS`; `K32EmptyWorkingSet` trims only our own process's working set.
+    unsafe {
+        let _ = K32EmptyWorkingSet(-1);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_working_set_now() {}
+
 struct LiveWindowBridge {
     headless: bool,
+    started_at: Instant,
     window: Mutex<Option<WindowHandle>>,
-    last_window_kind: Mutex<Option<FridayWindowKind>>,
+    last_window_size: Mutex<(f32, f32)>,
+    startup_trim_done: Mutex<bool>,
+    last_trim_at: Mutex<Option<Instant>>,
 }
 
 static WINDOW_BRIDGE: OnceLock<LiveWindowBridge> = OnceLock::new();
 
-fn desired_window_size(kind: FridayWindowKind) -> (f32, f32) {
-    match kind {
-        FridayWindowKind::Palette => (dim::PANEL_WIDTH, dim::PANEL_HEIGHT),
-        FridayWindowKind::Settings => (900.0, 700.0),
-        FridayWindowKind::Notes => (560.0, 400.0),
-        FridayWindowKind::TileLauncher => (720.0, 560.0),
-        FridayWindowKind::WindowSwitcher => (750.0, 440.0),
+fn maybe_trim_working_set(force_startup: bool) {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return;
+    };
+    if bridge.headless {
+        return;
     }
+    let now = Instant::now();
+    if let Ok(mut last) = bridge.last_trim_at.lock() {
+        if !force_startup && last.is_some_and(|t| now.duration_since(t) < TRIM_COOLDOWN) {
+            return;
+        }
+        *last = Some(now);
+    }
+    trim_working_set_now();
 }
 
 fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -62,22 +100,50 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if bridge.headless {
         return animated;
     }
-    // Resize native window automatically when switching between Palette / Settings / Notes / Tiles / Switcher.
-    if let Ok(mut last_kind) = bridge.last_window_kind.lock()
-        && *last_kind != Some(s.active_window)
+    // Resize native window for window-kind switches, Compact 64px rest height, and temporary
+    // +24px spring overshoot headroom (resized once on flight start and once on settle — zero
+    // per-frame Win32 resize jank).
+    let target_size = s.desired_window_size();
+    if let Ok(mut last_size) = bridge.last_window_size.lock()
+        && (*last_size != target_size)
     {
-        *last_kind = Some(s.active_window);
+        *last_size = target_size;
         if let Ok(win) = bridge.window.lock()
             && let Some(handle) = win.as_ref()
         {
-            handle.resize(desired_window_size(s.active_window));
+            handle.resize(target_size);
         }
     }
+
+    // One-shot startup working-set trim once the initial frame settles (releases shader-compiler
+    // and GPU init scratch pages back to the OS).
+    if let Ok(mut done) = bridge.startup_trim_done.lock()
+        && !*done
+    {
+        if !animated && bridge.started_at.elapsed() >= STARTUP_TRIM_DELAY {
+            *done = true;
+            drop(done);
+            maybe_trim_working_set(true);
+        } else if !animated {
+            let remaining = STARTUP_TRIM_DELAY.saturating_sub(bridge.started_at.elapsed());
+            tx.wake_after(remaining.max(Duration::from_millis(25)));
+        }
+    }
+
     animated
 }
 
 fn on_visibility(s: &mut FridayUiState, visible: bool, _tx: &mut Tx) {
     s.window_visible = visible;
+    if !visible {
+        maybe_trim_working_set(false);
+    }
+}
+
+fn on_focus(_s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
+    if !focused {
+        maybe_trim_working_set(false);
+    }
 }
 
 fn on_modifiers(s: &mut FridayUiState, mods: Mods, _tx: &mut Tx) {
@@ -88,8 +154,11 @@ fn main() {
     let headless = rune::is_headless();
     let _ = WINDOW_BRIDGE.set(LiveWindowBridge {
         headless,
+        started_at: Instant::now(),
         window: Mutex::new(None),
-        last_window_kind: Mutex::new(Some(FridayWindowKind::Palette)),
+        last_window_size: Mutex::new((dim::PANEL_WIDTH, dim::PANEL_HEIGHT)),
+        startup_trim_done: Mutex::new(false),
+        last_trim_at: Mutex::new(None),
     });
 
     let spec = AppSpec::<FridayUiState> {
@@ -248,7 +317,15 @@ fn main() {
 
     let app = App::new(spec)
         .window_options(options)
-        .font_smoothing(FontSmoothing::DirectWrite)
+        // Request 4 MiB D3D12 suballocation blocks instead of wgpu's 32 MiB default slabs so the
+        // launcher keeps a minimal GPU/commit footprint without sacrificing allocation headroom.
+        .gpu_memory_policy(GpuMemoryPolicy::Manual {
+            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+        })
+        // Rune's WindfoilChromium rasterizer snaps TrueType-hinted CJK outlines to whole pixels
+        // with exact box coverage instead of ClearType-to-grayscale averaging, keeping 100%/125%
+        // Windows UI text crisp while also avoiding DirectWrite COM face-cache overhead.
+        .font_smoothing(FontSmoothing::WindfoilChromium)
         .compositor(UiGlassCompositor::new())
         .on_window(move |handle| {
             if let Some(bridge) = WINDOW_BRIDGE.get()
@@ -258,6 +335,7 @@ fn main() {
             }
         })
         .on_visibility(on_visibility)
+        .on_focus(on_focus)
         .on_modifiers(on_modifiers);
 
     app.run();

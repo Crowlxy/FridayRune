@@ -344,7 +344,7 @@ impl FridayUiState {
                 // Starting from rest: count time from this frame, not from the last motion.
                 self.last_frame_time = Some(now);
             }
-            self.expansion_spring.set_target(target);
+            self.expansion_spring.retarget_palette(target);
         }
         if self.expansion_spring.is_settled() {
             self.last_frame_time = None;
@@ -376,6 +376,38 @@ impl FridayUiState {
             tx.wake_after(std::time::Duration::ZERO);
         }
         changed
+    }
+
+    /// Native OS window size for the active window & palette spring state.
+    ///
+    /// While the palette spring is in flight, the native window temporarily adds
+    /// `SPRING_OVERSHOOT_HEADROOM` (24px transparent canvas below the panel) so the spring can
+    /// overshoot past 475px at 120fps with zero Win32 per-frame resize jank, then trims back to
+    /// exact 750×475 (or 750×64 in Compact mode) the instant it settles.
+    pub fn desired_window_size(&self) -> (f32, f32) {
+        match self.active_window {
+            FridayWindowKind::Palette => {
+                let in_flight = self.has_animated_frame
+                    && (!self.expansion_spring.is_settled()
+                        || self.expansion_spring.target != self.target_palette_height());
+                let h = if in_flight {
+                    if self.target_palette_height() > dim::PANEL_COMPACT_HEIGHT
+                        || self.expansion_spring.value > dim::PANEL_HEIGHT
+                    {
+                        dim::PANEL_HEIGHT + dim::SPRING_OVERSHOOT_HEADROOM
+                    } else {
+                        dim::PANEL_HEIGHT
+                    }
+                } else {
+                    self.target_palette_height()
+                };
+                (dim::PANEL_WIDTH, h)
+            }
+            FridayWindowKind::Settings => (dim::SETTINGS_WIDTH, dim::SETTINGS_HEIGHT),
+            FridayWindowKind::Notes => (dim::NOTES_WIDTH, dim::NOTES_HEIGHT),
+            FridayWindowKind::TileLauncher => (dim::TILE_WINDOW_WIDTH, dim::TILE_WINDOW_HEIGHT),
+            FridayWindowKind::WindowSwitcher => (750.0, 440.0),
+        }
     }
 
     /// Interface size multiplier (`InterfaceSize::scale`) applied to the palette only (DESIGN §6).
