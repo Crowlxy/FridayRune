@@ -18,6 +18,8 @@ pub mod dim {
     pub const HEADER_HEIGHT: f32 = 64.0;
     pub const FOOTER_HEIGHT: f32 = 40.0;
     pub const ROW_HEIGHT: f32 = 38.0;
+    /// Space a keyboard-revealed row keeps from a list viewport's faded edge.
+    pub const LIST_SCROLL_MARGIN: f32 = 16.0;
     pub const SECTION_HEADER_HEIGHT: f32 = 30.0;
     pub const FILE_LIST_WIDTH: f32 = 290.0;
     pub const CLIPBOARD_LIST_WIDTH: f32 = 290.0;

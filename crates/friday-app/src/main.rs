@@ -16,8 +16,14 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use friday_backend::RealBackend;
+#[cfg(feature = "bench")]
+use friday_core::bench::{self as trace, Detail};
+#[cfg(feature = "bench")]
+mod bench;
 use friday_core::models::{FridayWindowKind, PaletteMode};
-use friday_core::settings::{DarkPalette, LightPalette, SurfaceMaterial, ThemeMode, WindowMode};
+use friday_core::settings::{
+    DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
+};
 use friday_ui::state::SettingsCategory;
 use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, root_view};
@@ -26,6 +32,9 @@ use rune::{
     App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut, Tray,
     TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions, WindowsWindowOptions,
 };
+
+#[cfg(windows)]
+mod activation;
 
 // Lightweight custom fonts only (~0.49 MB total); CJK UI text uses Windows system fonts.
 const FONT_MONO: &[u8] = include_bytes!("../../../assets/fonts/FridayMono/FridayMono-Regular.ttf");
@@ -43,33 +52,31 @@ const FONT_SYM_32: &[u8] =
 
 /// Minimum interval between `K32EmptyWorkingSet` trims so rapid focus switches never thrash pages.
 const TRIM_COOLDOWN: Duration = Duration::from_secs(15);
-/// One-shot delay after startup (after Rune's 2s `video_layers` settle) to release one-time
-/// shader-compiler & GPU init scratch pages.
+/// Give startup GPU and index work a chance to finish before trimming scratch pages.
 const STARTUP_TRIM_DELAY: Duration = Duration::from_millis(2500);
-/// Lightweight background poll interval for clipboard sequence check & async index ready signal.
-const BG_POLL_INTERVAL: Duration = Duration::from_millis(450);
-
 /// Returns unused physical pages (startup shader compiler & init scratch buffers) to Windows
 /// without freeing committed allocations (parity with Friday ADR-0130 `Win32.TrimWorkingSet`).
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-fn trim_working_set_now() {
+fn trim_working_set_now() -> i32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn K32EmptyWorkingSet(h_process: isize) -> i32;
     }
     // SAFETY: `-1isize` is the documented Win32 pseudo-handle returned by `GetCurrentProcess()`
     // with `PROCESS_ALL_ACCESS`; `K32EmptyWorkingSet` trims only our own process's working set.
-    unsafe {
-        let _ = K32EmptyWorkingSet(-1);
-    }
+    unsafe { K32EmptyWorkingSet(-1) }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn trim_working_set_now() {}
+fn trim_working_set_now() -> i32 {
+    0
+}
 
 struct LiveWindowBridge {
     headless: bool,
+    #[cfg(feature = "bench")]
+    disable_ws_trim: bool,
     started_at: Instant,
     window: Mutex<Option<WindowHandle>>,
     last_window_size: Mutex<(f32, f32)>,
@@ -77,15 +84,20 @@ struct LiveWindowBridge {
     last_trim_at: Mutex<Option<Instant>>,
     ever_focused: AtomicBool,
     focused_now: AtomicBool,
+    activate_on_show: AtomicBool,
 }
 
 static WINDOW_BRIDGE: OnceLock<LiveWindowBridge> = OnceLock::new();
 
-fn maybe_trim_working_set(force_startup: bool) {
+fn maybe_trim_working_set(force_startup: bool, _reason: &'static str) {
     let Some(bridge) = WINDOW_BRIDGE.get() else {
         return;
     };
-    if bridge.headless {
+    if bridge.headless || native_window_visible(bridge) {
+        return;
+    }
+    #[cfg(feature = "bench")]
+    if bridge.disable_ws_trim {
         return;
     }
     let now = Instant::now();
@@ -95,7 +107,23 @@ fn maybe_trim_working_set(force_startup: bool) {
         }
         *last = Some(now);
     }
-    trim_working_set_now();
+    #[cfg(feature = "bench")]
+    trace::record(
+        "trim_begin",
+        Detail::Trim {
+            reason: _reason,
+            return_code: None,
+        },
+    );
+    let _return_code = trim_working_set_now();
+    #[cfg(feature = "bench")]
+    trace::record(
+        "trim_end",
+        Detail::Trim {
+            reason: _reason,
+            return_code: Some(_return_code),
+        },
+    );
 }
 
 fn hide_live_window() {
@@ -106,7 +134,6 @@ fn hide_live_window() {
     {
         handle.hide();
     }
-    maybe_trim_working_set(false);
 }
 
 fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -119,7 +146,11 @@ fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
-    let mut dirty = s.step_animations(now, tx);
+    #[cfg(feature = "bench")]
+    if !s.window_visible {
+        trace::record("hidden_poll", Detail::None);
+    }
+    let mut dirty = s.window_visible && s.step_animations(now, tx);
     if s.poll_backend() {
         dirty = true;
     }
@@ -150,34 +181,44 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
 
     // One-shot startup working-set trim once the initial frame settles (releases shader-compiler
     // and GPU init scratch pages back to the OS).
-    if let Ok(mut done) = bridge.startup_trim_done.lock()
+    if !s.window_visible
+        && s.backend.index_status_hint().is_none()
+        && !native_window_visible(bridge)
+        && let Ok(mut done) = bridge.startup_trim_done.lock()
         && !*done
     {
-        if !dirty && bridge.started_at.elapsed() >= STARTUP_TRIM_DELAY {
+        if bridge.started_at.elapsed() >= STARTUP_TRIM_DELAY {
             *done = true;
             drop(done);
-            maybe_trim_working_set(true);
-        } else if !dirty {
+            maybe_trim_working_set(true, "startup");
+        } else {
             let remaining = STARTUP_TRIM_DELAY.saturating_sub(bridge.started_at.elapsed());
             tx.wake_after(remaining.max(Duration::from_millis(25)));
         }
     }
 
-    // Clipboard history also needs to observe changes while the palette is hidden.
-    if s.window_visible
-        || s.backend.settings().clipboard_enabled
-        || s.backend.index_status_hint().is_some()
-    {
-        tx.wake_after(BG_POLL_INTERVAL);
-    }
-
     dirty
 }
 
-fn on_visibility(s: &mut FridayUiState, visible: bool, _tx: &mut Tx) {
+fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
     s.window_visible = visible;
-    if !visible {
-        maybe_trim_working_set(false);
+    #[cfg(feature = "bench")]
+    bench::visibility(visible, "rune_visibility");
+    if visible {
+        if let Some(bridge) = WINDOW_BRIDGE.get()
+            && bridge.activate_on_show.swap(false, Ordering::Relaxed)
+        {
+            activate_live_window(bridge);
+        }
+    } else if s.backend.index_status_hint().is_none() {
+        if WINDOW_BRIDGE
+            .get()
+            .is_some_and(|b| b.startup_trim_done.lock().is_ok_and(|done| *done))
+        {
+            maybe_trim_working_set(false, "visibility");
+        } else {
+            tx.request_poll();
+        }
     }
 }
 
@@ -190,6 +231,10 @@ fn on_focus(s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
     }
     bridge.focused_now.store(focused, Ordering::Relaxed);
     if focused {
+        #[cfg(feature = "bench")]
+        if s.window_visible {
+            bench::visibility(true, "native_focus");
+        }
         bridge.ever_focused.store(true, Ordering::Relaxed);
         return;
     }
@@ -209,9 +254,46 @@ fn on_focus(s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
         s.close_transients();
         s.window_visible = false;
         hide_live_window();
-    } else {
-        maybe_trim_working_set(false);
     }
+}
+
+fn activate_live_window(bridge: &LiveWindowBridge) {
+    let window = bridge.window.lock().ok().and_then(|window| window.clone());
+    if let Some(window) = window {
+        #[cfg(windows)]
+        activation::bring_to_front(&window);
+        #[cfg(not(windows))]
+        window.focus();
+    }
+}
+
+fn native_window_visible(bridge: &LiveWindowBridge) -> bool {
+    #[cfg(windows)]
+    return bridge
+        .window
+        .lock()
+        .ok()
+        .is_some_and(|window| window.as_ref().is_some_and(activation::is_visible));
+    #[cfg(not(windows))]
+    {
+        let _ = bridge;
+        false
+    }
+}
+
+fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) {
+    let was_visible = s.window_visible;
+    s.window_visible = true;
+    #[cfg(feature = "bench")]
+    trace::record("window_open_called", Detail::None);
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        if was_visible {
+            activate_live_window(bridge);
+        } else {
+            bridge.activate_on_show.store(true, Ordering::Relaxed);
+        }
+    }
+    handle.open();
 }
 
 fn on_modifiers(s: &mut FridayUiState, mods: Mods, _tx: &mut Tx) {
@@ -323,36 +405,28 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
                 let h = handle.clone();
                 handle.update_urgent(move |s, _tx| {
                     s.open_window(FridayWindowKind::TileLauncher);
-                    s.window_visible = true;
-                    h.open();
-                    h.focus();
+                    show_from_shortcut(s, &h);
                 });
             }
             "open-notes" => {
                 let h = handle.clone();
                 handle.update_urgent(move |s, _tx| {
                     s.open_window(FridayWindowKind::Notes);
-                    s.window_visible = true;
-                    h.open();
-                    h.focus();
+                    show_from_shortcut(s, &h);
                 });
             }
             "open-switcher" => {
                 let h = handle.clone();
                 handle.update_urgent(move |s, _tx| {
                     s.open_window(FridayWindowKind::WindowSwitcher);
-                    s.window_visible = true;
-                    h.open();
-                    h.focus();
+                    show_from_shortcut(s, &h);
                 });
             }
             "open-settings" => {
                 let h = handle.clone();
                 handle.update_urgent(move |s, _tx| {
                     s.open_window(FridayWindowKind::Settings);
-                    s.window_visible = true;
-                    h.open();
-                    h.focus();
+                    show_from_shortcut(s, &h);
                 });
             }
             _ => {}
@@ -374,13 +448,10 @@ fn toggle_palette_from_hotkey(
         s.close_transients();
         s.window_visible = false;
         handle.hide();
-        maybe_trim_working_set(false);
     } else {
         s.open_window(FridayWindowKind::Palette);
-        s.window_visible = true;
-        handle.open();
-        handle.focus();
-        tx.focus("search-input", true);
+        show_from_shortcut(s, handle);
+        tx.focus_when_shown("search-input", true);
     }
 }
 
@@ -392,22 +463,35 @@ fn open_palette_mode(
 ) {
     s.open_window(FridayWindowKind::Palette);
     s.push_mode(mode);
-    s.window_visible = true;
-    handle.open();
-    handle.focus();
-    tx.focus("search-input", true);
+    show_from_shortcut(s, handle);
+    tx.focus_when_shown("search-input", true);
 }
 
-fn register_configured_shortcuts(handle: &AppHandle<FridayUiState>, tray: Option<&Tray>) {
-    let paths = friday_backend::paths::FridayPaths::resolve();
-    let loaded = friday_backend::storage::LoadedSettings::load(&paths);
-    let st = &loaded.settings;
+const DEFAULT_PALETTE_HOTKEY: &str = "Alt+Space";
+const FALLBACK_PALETTE_HOTKEY: &str = "Ctrl+Alt+Space";
 
-    let palette = if st.palette_hotkey.trim().is_empty() {
-        "Alt+Space"
+fn palette_hotkey(value: &str) -> &str {
+    let chord = value.trim();
+    if chord.is_empty() {
+        DEFAULT_PALETTE_HOTKEY
     } else {
-        st.palette_hotkey.trim()
-    };
+        chord
+    }
+}
+
+fn register_configured_shortcuts(
+    handle: &AppHandle<FridayUiState>,
+    tray: Option<&Tray>,
+    st: &FridaySettings,
+) {
+    let palette = palette_hotkey(&st.palette_hotkey);
+    let default: Shortcut = DEFAULT_PALETTE_HOTKEY
+        .parse()
+        .expect("valid default hotkey");
+    let fallback: Shortcut = FALLBACK_PALETTE_HOTKEY
+        .parse()
+        .expect("valid fallback hotkey");
+    let mut active_palette = None;
     let mut failed = Vec::new();
     for (chord, mode) in [
         (palette, PaletteMode::Launcher),
@@ -418,31 +502,66 @@ fn register_configured_shortcuts(handle: &AppHandle<FridayUiState>, tray: Option
         if chord.is_empty() {
             continue;
         }
-        let h = handle.clone();
-        let result = chord.parse::<Shortcut>().and_then(|shortcut| {
+        let register = |shortcut: Shortcut| {
+            let h = handle.clone();
             handle.register_shortcut(shortcut, move |s, tx| {
+                #[cfg(feature = "bench")]
+                trace::record("hotkey_received", Detail::None);
                 if mode == PaletteMode::Launcher {
                     toggle_palette_from_hotkey(s, tx, &h);
                 } else {
                     open_palette_mode(s, tx, &h, mode);
                 }
             })
-        });
-        if let Err(err) = result {
+        };
+        let shortcut = chord.parse::<Shortcut>();
+        let default_palette =
+            mode == PaletteMode::Launcher && shortcut.as_ref().ok() == Some(&default);
+        if let Err(err) = shortcut.and_then(register) {
             eprintln!("Friday shortcut {chord}: {err}");
+            if default_palette
+                && matches!(err, rune::ShortcutError::Conflict)
+                && ![
+                    &st.file_search_hotkey,
+                    &st.clipboard_hotkey,
+                    &st.snippet_hotkey,
+                ]
+                .iter()
+                .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(&fallback))
+            {
+                match register(fallback.clone()) {
+                    Ok(_) => active_palette = Some(FALLBACK_PALETTE_HOTKEY),
+                    Err(err) => eprintln!("Friday shortcut {FALLBACK_PALETTE_HOTKEY}: {err}"),
+                }
+            }
             failed.push(chord);
+        } else if mode == PaletteMode::Launcher {
+            active_palette = Some(palette);
         }
     }
+    #[cfg(feature = "bench")]
+    trace::record(
+        "shortcuts_ready",
+        Detail::Success {
+            ok: failed.is_empty(),
+        },
+    );
     if let Some(tray) = tray {
-        tray.set_tooltip(if failed.is_empty() {
-            format!("Friday — {palette} で開く")
-        } else {
-            format!("Friday — 利用できないショートカット {}", failed.join(", "))
-        });
+        let opening = active_palette.map_or_else(
+            || "トレイから開く".to_owned(),
+            |chord| format!("{chord} で開く"),
+        );
+        let mut tooltip = format!("Friday — {opening}");
+        if !failed.is_empty() {
+            tooltip.push_str(&format!("（利用不可: {}）", failed.join(", ")));
+        }
+        tray.set_tooltip(tooltip);
     }
 }
 
 fn main() {
+    #[cfg(feature = "bench")]
+    bench::start();
     let headless = rune::is_headless();
     if !headless && !rune::single_instance("jp.friday.launcher") {
         return;
@@ -450,6 +569,8 @@ fn main() {
 
     let _ = WINDOW_BRIDGE.set(LiveWindowBridge {
         headless,
+        #[cfg(feature = "bench")]
+        disable_ws_trim: std::env::var("FRIDAY_DISABLE_WS_TRIM").as_deref() == Ok("1"),
         started_at: Instant::now(),
         window: Mutex::new(None),
         last_window_size: Mutex::new((dim::PANEL_WIDTH, dim::PANEL_HEIGHT)),
@@ -457,6 +578,7 @@ fn main() {
         last_trim_at: Mutex::new(None),
         ever_focused: AtomicBool::new(false),
         focused_now: AtomicBool::new(false),
+        activate_on_show: AtomicBool::new(false),
     });
 
     let spec = AppSpec::<FridayUiState> {
@@ -641,7 +763,6 @@ fn main() {
         // with exact box coverage instead of ClearType-to-grayscale averaging, keeping 100%/125%
         // Windows UI text crisp while also avoiding DirectWrite COM face-cache overhead.
         .font_smoothing(FontSmoothing::WindfoilChromium)
-        .compositor(UiGlassCompositor::new())
         .on_window(move |handle| {
             if let Some(bridge) = WINDOW_BRIDGE.get()
                 && let Ok(mut win) = bridge.window.lock()
@@ -653,27 +774,90 @@ fn main() {
         .on_focus(on_focus)
         .on_modifiers(on_modifiers);
 
-    if !headless {
+    let compositor = UiGlassCompositor::new();
+    #[cfg(windows)]
+    let compositor = {
+        let mut compositor = compositor;
+        #[cfg(feature = "bench")]
+        let skip = std::env::var("FRIDAY_DISABLE_GLASS_PREWARM").as_deref() == Ok("1");
+        #[cfg(not(feature = "bench"))]
+        let skip = false;
+        if !headless && !skip {
+            compositor.prewarm(&app.handle());
+        }
+        compositor
+    };
+    app = app.compositor(compositor);
+
+    #[cfg(feature = "bench")]
+    if trace::timestamp_us().is_some() {
+        app = bench::with_frame_hooks(app).on_quit(|_, _| bench::flush());
+    }
+
+    let tray = if !headless {
         app = app.keep_running();
         let handle = app.handle();
         let tray = spawn_tray(handle.clone());
+        #[cfg(feature = "bench")]
+        trace::record("tray_ready", Detail::Success { ok: tray.is_some() });
+        #[cfg(feature = "bench")]
+        bench::configure_exit(&handle);
         // Like the original resident launcher, start hidden when the tray is available.
         options.visible = tray.is_none();
         let visible = options.visible;
-        let mut handle = Some(handle);
-        app = app
-            .init(move || {
-                let mut state = FridayUiState::with_backend(Box::new(RealBackend::start()));
-                state.window_visible = visible;
-                state
-            })
-            .on_ready(move |_| {
-                if let Some(handle) = handle.take() {
-                    register_configured_shortcuts(&handle, tray.as_ref());
-                    handle.update_urgent(|_, tx| tx.request_poll());
-                }
-            });
-    }
+        let tray = tray.map(std::sync::Arc::new);
+        // The first startup update runs after Rune attaches its shortcut service, before
+        // it opens or waits for the initial transparent window and its GPU.
+        let ready_handle = handle.clone();
+        // Tray callbacks are pinned to the desktop loop. Keep its owner around app.run().
+        let shortcuts_tray = tray.clone();
+        handle.update_if(move |s, tx| {
+            register_configured_shortcuts(
+                &ready_handle,
+                shortcuts_tray.as_deref(),
+                s.backend.settings(),
+            );
+            tx.request_poll();
+            false
+        });
+        app = app.init(move || {
+            let backend = RealBackend::start_with_wake(move || handle.wake());
+            #[cfg(feature = "bench")]
+            trace::record("backend_start_done", Detail::None);
+            let mut state = FridayUiState::with_backend(Box::new(backend));
+            state.window_visible = visible;
+            state
+        });
+        tray
+    } else {
+        None
+    };
 
     app.window_options(options).run();
+    drop(tray);
+    #[cfg(feature = "bench")]
+    if headless {
+        bench::flush();
+    }
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_and_legacy_palette_chords() {
+        let default: Shortcut = DEFAULT_PALETTE_HOTKEY.parse().unwrap();
+        for value in ["Alt+Space", "Alt + Space", "  ALT + Spacebar  ", "", " \t"] {
+            assert_eq!(palette_hotkey(value).parse::<Shortcut>().unwrap(), default);
+        }
+        assert_eq!(
+            palette_hotkey(" Ctrl + Alt + Shift + F9 ")
+                .parse::<Shortcut>()
+                .unwrap()
+                .to_string(),
+            "ctrl+alt+shift+f9"
+        );
+        assert!(palette_hotkey("Alt++Space").parse::<Shortcut>().is_err());
+    }
 }

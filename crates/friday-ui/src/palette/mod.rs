@@ -167,10 +167,20 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .color(t.text_primary)
         .placeholder(placeholder, t.text_tertiary)
         .on_edit(|s: &mut FridayUiState| &mut s.query)
-        .on_input_change(|s: &mut FridayUiState, _| {
+        .on_input_change(|s: &mut FridayUiState, tx: &mut Tx| {
+            #[cfg(feature = "bench")]
+            friday_core::bench::record(
+                "input_changed",
+                friday_core::bench::Detail::Input {
+                    generation: s.generation + 1,
+                    query_length: s.query.text.chars().count(),
+                },
+            );
             s.selected = 0;
             s.popover_open = false;
             s.refresh_results();
+            // New results start at their first row: show the list from its top.
+            crate::keys::reveal_selection(s, tx);
         })
         .on_focus_change(|s: &mut FridayUiState, focused: bool, _: &mut Tx| {
             if focused {

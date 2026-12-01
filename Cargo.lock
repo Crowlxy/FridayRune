@@ -2873,7 +2873,6 @@ dependencies = [
 [[package]]
 name = "rune"
 version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1#5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1"
 dependencies = [
  "accesskit",
  "accesskit_android",

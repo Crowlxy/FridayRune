@@ -5,7 +5,7 @@
 ## UI フレームワーク・コアライブラリ
 | 名称 | バージョン / コミット | ライセンス | 採用区分 | 採用理由 |
 |---|---|---|---|---|
-| [anomalyco/rune](https://github.com/anomalyco/rune) | `5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1` | MIT | ライブラリ依存（Git rev 固定） | ネイティブ GPU 描画・テキスト・IME・アクセシビリティ・Headless PNG 検証・Windows プラットフォーム対応を備えた移行先 UI フレームワーク |
+| [anomalyco/rune](https://github.com/anomalyco/rune) | `5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1` | MIT | `vendor/rune` に本体とライセンスを収録し、兄弟クレートは同じ Git rev に固定 | ネイティブ GPU 描画・テキスト・IME・アクセシビリティ・Headless PNG 検証・Windows プラットフォーム対応を備えた移行先 UI フレームワーク |
 | `rune-light` (anomalyco/rune 内) | 同上 | MIT | 設計・シェーダーアルゴリズム参照 | 物理ベース厚ガラス（Snell 屈折・Cauchy 色収差・Jimenez 13-tap ぼかしピラミッド・GGX）の設計参照 |
 | [MasterKPG/rust-glass](https://github.com/MasterKPG/rust-glass) | `92ca11a5902f4804cac4dda4d287b0f44c18914d` | MIT OR Apache-2.0 | アルゴリズム設計参照（直接依存せず） | エッジレンズ・輝度適応ティント・スペキュラリム・コーナーディスパージョンの光学表現を参考にした独自 WGSL 実装 |
 | `wgpu` / `winit` / `windows-sys` / `windows` | Rune lockfile 整合版 | MIT OR Apache-2.0 | ライブラリ依存 | GPU 描画・ウィンドウ管理・Windows ネイティブ API（DXGI/D3D11/Win32） |

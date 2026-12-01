@@ -1,5 +1,5 @@
 //! SQLite-backed Clipboard History store compatible with Old Friday's
-//! `%LOCALAPPDATA%\Friday\clipboard\clipboard.db` plus zero-CPU Windows sequence monitoring.
+//! `%LOCALAPPDATA%\Friday\clipboard\clipboard.db` plus Win32 change notifications.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -8,8 +8,12 @@ use friday_core::calculator::try_parse_color;
 use friday_core::models::{ClipboardEntry, ClipboardTypeFilter, ItemId};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::Wake;
 use crate::paths::{format_bytes, format_relative_time, now_unix};
 use crate::win32;
+
+#[cfg(windows)]
+mod listener;
 
 /// Native clipboard history store backed by SQLite (statically bundled via `rusqlite`).
 pub struct ClipboardStore {
@@ -17,6 +21,8 @@ pub struct ClipboardStore {
     conn: Option<Connection>,
     entries: Vec<ClipboardEntry>,
     last_seq: u32,
+    #[cfg(windows)]
+    listener: Option<listener::Listener>,
 }
 
 impl ClipboardStore {
@@ -27,6 +33,8 @@ impl ClipboardStore {
             conn,
             entries: Vec::new(),
             last_seq: win32::clipboard_sequence_number(),
+            #[cfg(windows)]
+            listener: None,
         };
         store.reload_from_db();
         store
@@ -40,10 +48,33 @@ impl ClipboardStore {
         &self.db_path
     }
 
-    /// Checks `GetClipboardSequenceNumber()` in O(1) (zero CPU / zero clipboard lock when unchanged).
+    pub(crate) fn observe(&mut self, enabled: bool, wake: Option<&Wake>) {
+        #[cfg(windows)]
+        if enabled && self.listener.is_none() {
+            if let Some(wake) = wake {
+                self.last_seq = win32::clipboard_sequence_number();
+                match listener::Listener::new(wake.clone()) {
+                    Ok(listener) => self.listener = Some(listener),
+                    Err(err) => eprintln!("Friday clipboard listener: {err}"),
+                }
+            }
+        } else if !enabled {
+            self.listener = None;
+        }
+        #[cfg(not(windows))]
+        let _ = (enabled, wake);
+    }
+
+    /// Checks the sequence before opening the clipboard, including after a change notification.
     /// Returns `true` if a new clipboard entry was captured.
     pub fn poll_system_clipboard(&mut self, enabled: bool) -> bool {
         if !enabled {
+            return false;
+        }
+        #[cfg(windows)]
+        if let Some(listener) = &self.listener
+            && !listener.take_pending()
+        {
             return false;
         }
         let seq = win32::clipboard_sequence_number();
@@ -51,7 +82,10 @@ impl ClipboardStore {
             return false;
         }
         let Ok(text) = win32::read_clipboard_text() else {
-            // A different application can hold the clipboard open across this poll.
+            #[cfg(windows)]
+            if let Some(listener) = &self.listener {
+                listener.retry();
+            }
             return false;
         };
         self.last_seq = seq;

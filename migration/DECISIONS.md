@@ -59,3 +59,10 @@
      - `FridayUiState` を `Box<dyn FridayBackend>` へ抽象化（本番は `RealBackend`、ヘッドレス `--scene` / テストは `MockBackend`）。
      - File Search リストを Rune `El::virtual_rows` で仮想化し、大量ヒット時も可視行のみレイアウト。
      - `friday-app` に `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`、`rune::single_instance`、`rune::Tray`（`:(` アイコン＋日本語メニュー）、グローバルホットキー（`Alt+Space` / `Alt+F` / `Alt+C` / `Alt+S`）、`App::keep_running()`、`tool_window(true)`、Esc/フォーカス喪失時の非表示化＋`K32EmptyWorkingSet` を統合。
+
+## DEC-0008: Phase 4 — 透明サーフェスの描画停止とイベント駆動の常駐
+
+- **日付** 2026-12-01
+- **背景** Windows の透明 DirectComposition サーフェスに対して、Rune の動画レイヤーが 2 秒後に不透明化を要求し、`rebind_alpha` の `Ok(false)` のたびに次のフレームを要求していた。
+- **決定** Rune 本体のライブラリを MIT ライセンス付きで `vendor/rune` に固定し、Cargo の Git ソースパッチとして適用する。透明サーフェスは現在のアルファ形式を維持する。不透明ウィンドウの動画レイヤー用遷移と VRR ガードを維持し、適用できなかった遷移は新しいサーフェスの設定まで再試行を抑止する。
+- **常駐方針** `WM_CLIPBOARDUPDATE` で受信し、クリップボードを開けない間だけ有限回再試行する。起動トリムは 2.5 秒経過・インデックス準備済み・実 HWND 非表示を条件とし、以降の非表示時トリムは 15 秒間隔で制限する。評価には Private WS、Private Commit、復帰時ページフォールトを併記する。

@@ -8,6 +8,7 @@ members = [
     "crates/friday-ui",
     "crates/friday-app",
 ]
+exclude = ["vendor/rune"]
 
 [workspace.package]
 edition = "2024"
@@ -47,6 +48,9 @@ naga = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd
 accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5cbe0f9c7a6f9e47b21dd338f25277be0951e1a1" }
+
+[patch."https://github.com/anomalyco/rune"]
+rune = { path = "vendor/rune" }
 
 [profile.release]
 lto = "thin"

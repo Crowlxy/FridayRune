@@ -36,7 +36,8 @@ pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
         .px(8.0)
         .pb(6.0)
         .scroll(ScrollSpec::default())
-        .scroll_fade(ScrollFade::strength(16.0));
+        .scroll_fade(ScrollFade::strength(16.0))
+        .scroll_margin(dim::LIST_SCROLL_MARGIN);
 
     match s.mode {
         PaletteMode::FileSearch if loading => left = skeleton_list(left, t),
@@ -447,19 +448,31 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             } else {
                 typo::mono_preview()
             };
-            let body = if matches.is_empty() {
-                text(content.as_str())
-                    .w_full()
-                    .font(mono)
-                    .color(t.text_primary)
+            let win = text_window(content, matches, *active_match, large);
+            let body = if win.matches.is_empty() {
+                text(win.text).w_full().font(mono).color(t.text_primary)
             } else {
                 rich(
-                    content.as_str(),
-                    match_spans(content.len(), matches, *active_match, t),
+                    win.text,
+                    match_spans(win.text.len(), &win.matches, win.active, t),
                 )
                 .w_full()
                 .font(mono)
                 .color(t.text_primary)
+            };
+            let body = if win.cut_before || win.cut_after {
+                let ellipsis = || text("…").font(mono).color(t.text_tertiary);
+                let mut col_body = col().w_full();
+                if win.cut_before {
+                    col_body = col_body.child(ellipsis());
+                }
+                col_body = col_body.child(body);
+                if win.cut_after {
+                    col_body = col_body.child(ellipsis());
+                }
+                col_body
+            } else {
+                body
             };
             let mut card = el()
                 .key("preview-text")
@@ -604,6 +617,83 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                     .color(t.text_tertiary),
             )
         }
+    }
+}
+
+/// Lines / bytes of a text preview the split pane lays out (its card shows ~18 lines), and
+/// the larger window Quick Look gets. A previewed source file can be 64 KB; shaping and
+/// wrapping all of it on every selection cost File Search 10+ ms per frame for `*.rs`.
+pub const PREVIEW_TEXT_LINES: usize = 80;
+pub const PREVIEW_TEXT_BYTES: usize = 6 * 1024;
+pub const QUICKLOOK_TEXT_LINES: usize = 400;
+pub const QUICKLOOK_TEXT_BYTES: usize = 32 * 1024;
+/// Lines kept above the active content match when the window has to start past the top.
+const MATCH_CONTEXT_LINES: usize = 3;
+
+/// The slice of a text preview that is laid out, with match ranges rebased onto it.
+pub struct TextWindow<'a> {
+    pub text: &'a str,
+    pub matches: Vec<MatchRange>,
+    pub active: usize,
+    pub cut_before: bool,
+    pub cut_after: bool,
+}
+
+/// Picks at most `lines` lines / `bytes` bytes of `content` (on char boundaries): from the
+/// top, or — when the active content match lies past that — from a few lines above the match.
+pub fn text_window<'a>(
+    content: &'a str,
+    matches: &[MatchRange],
+    active: usize,
+    large: bool,
+) -> TextWindow<'a> {
+    let (max_lines, max_bytes) = if large {
+        (QUICKLOOK_TEXT_LINES, QUICKLOOK_TEXT_BYTES)
+    } else {
+        (PREVIEW_TEXT_LINES, PREVIEW_TEXT_BYTES)
+    };
+    let end_from = |start: usize| -> usize {
+        let mut end = (start + max_bytes).min(content.len());
+        while !content.is_char_boundary(end) {
+            end -= 1;
+        }
+        content[start..end]
+            .match_indices('\n')
+            .nth(max_lines.saturating_sub(1))
+            .map_or(end, |(i, _)| start + i)
+    };
+    let mut start = 0;
+    let mut end = end_from(start);
+    if let Some(m) = matches.get(active).filter(|m| m.end <= content.len())
+        && m.end > end
+        && content.is_char_boundary(m.start)
+        && content.is_char_boundary(m.end)
+    {
+        start = content[..m.start]
+            .rmatch_indices('\n')
+            .nth(MATCH_CONTEXT_LINES)
+            .map_or(0, |(i, _)| i + 1);
+        end = end_from(start).max(m.end.min(content.len()));
+    }
+    let mut rebased = Vec::new();
+    let mut new_active = 0;
+    for (i, m) in matches.iter().enumerate() {
+        if m.start >= start && m.end <= end && m.start < m.end {
+            if i == active {
+                new_active = rebased.len();
+            }
+            rebased.push(MatchRange {
+                start: m.start - start,
+                end: m.end - start,
+            });
+        }
+    }
+    TextWindow {
+        text: &content[start..end],
+        matches: rebased,
+        active: new_active,
+        cut_before: start > 0,
+        cut_after: end < content.trim_end().len(),
     }
 }
 

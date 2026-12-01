@@ -16,6 +16,12 @@ pub mod widgets;
 pub mod windows_view;
 
 #[cfg(test)]
+mod idle_tests;
+#[cfg(test)]
+mod preview_tests;
+#[cfg(test)]
+mod scroll_tests;
+#[cfg(test)]
 mod tests;
 
 pub use state::FridayUiState;

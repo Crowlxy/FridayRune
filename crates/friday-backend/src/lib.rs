@@ -7,6 +7,7 @@
 
 pub mod catalog;
 pub mod clipboard;
+mod direct_path;
 pub mod paths;
 pub mod preview;
 pub mod storage;
@@ -19,6 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
+#[cfg(feature = "bench")]
+use friday_core::bench::{self, Detail};
 use friday_core::models::{
     ActionEntry, AiTurn, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
     IconHint, ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData,
@@ -41,12 +44,15 @@ use crate::catalog::{
     system_actions_catalog, window_commands_catalog, windows_settings_catalog,
 };
 use crate::clipboard::ClipboardStore;
+use crate::direct_path::{DirectPath, Lookup};
 use crate::paths::{FridayPaths, now_unix};
 use crate::preview::{build_clipboard_preview, build_file_preview, build_snippet_preview};
 use crate::storage::{
     LoadedSettings, extract_tasks, load_learning, load_notes, load_snippets, load_tiles,
     load_usage, notes_dir, save_learning, save_note, save_tiles, save_usage, toggle_task_in_notes,
 };
+
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Production Windows native backend for Friday.
 pub struct RealBackend {
@@ -55,11 +61,15 @@ pub struct RealBackend {
     index: Arc<RwLock<Index>>,
     content_cache: ContentCache,
     index_ready: Arc<AtomicBool>,
-    index_dirty: Arc<AtomicBool>,
+    background_dirty: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
     manual_items: HashMap<String, SearchItem>,
     manual_order: Vec<String>,
     clipboard: ClipboardStore,
+    wake: Option<Wake>,
+    wake_lookup: Option<Wake>,
+    browse: Lookup<(DirectPath, FileTypeFilter), Vec<friday_search::ranking::Hit>>,
+    preview: Lookup<(String, Option<String>), PreviewData>,
     snippets: Vec<SnippetEntry>,
     notes_root: PathBuf,
     notes: Vec<NoteDocument>,
@@ -77,16 +87,26 @@ impl RealBackend {
         Self::start_in(FridayPaths::resolve(), true)
     }
 
+    /// Starts the native backend on the UI thread and wakes the host when background work completes.
+    pub fn start_with_wake(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self::start_inner(FridayPaths::resolve(), true, Some(Arc::new(wake)))
+    }
+
     /// Starts the backend rooted at `paths`. When `background_index` is `true`, loads
     /// `snapshot.bin` (or crawls registered folders) asynchronously on a background thread.
     pub fn start_in(paths: FridayPaths, background_index: bool) -> Self {
+        Self::start_inner(paths, background_index, None)
+    }
+
+    fn start_inner(paths: FridayPaths, background_index: bool, wake: Option<Wake>) -> Self {
         let loaded_settings = LoadedSettings::load(&paths);
         let notes_root = notes_dir(&paths, loaded_settings.notes_folder.as_deref());
         let notes = load_notes(&notes_root);
         let tasks = extract_tasks(&notes);
         let tile_tabs = load_tiles(&paths);
         let snippets = load_snippets(&paths);
-        let clipboard = ClipboardStore::open(paths.clipboard_db());
+        let mut clipboard = ClipboardStore::open(paths.clipboard_db());
+        clipboard.observe(loaded_settings.settings.clipboard_enabled, wake.as_ref());
 
         let ManualCatalog {
             items: manual_items,
@@ -115,31 +135,41 @@ impl RealBackend {
         let initial_len = initial_index.len();
         let index = Arc::new(RwLock::new(initial_index));
         let index_ready = Arc::new(AtomicBool::new(!background_index));
-        let index_dirty = Arc::new(AtomicBool::new(false));
+        let background_dirty = Arc::new(AtomicBool::new(false));
+        let wake_lookup: Option<Wake> = wake.as_ref().map(|wake| {
+            let wake = Arc::clone(wake);
+            let dirty = Arc::clone(&background_dirty);
+            Arc::new(move || {
+                dirty.store(true, Ordering::Release);
+                wake();
+            }) as Wake
+        });
         let indexed_count = Arc::new(AtomicUsize::new(initial_len));
 
         if background_index {
             let idx_bg = Arc::clone(&index);
             let ready_bg = Arc::clone(&index_ready);
-            let dirty_bg = Arc::clone(&index_dirty);
+            let wake_bg = wake_lookup.clone();
+            let dirty_bg = Arc::clone(&background_dirty);
             let count_bg = Arc::clone(&indexed_count);
             let paths_bg = paths.clone();
             let folders_bg = loaded_settings.registered_folders.clone();
             if thread::Builder::new()
                 .name("friday-index-loader".to_owned())
                 .spawn(move || {
-                    load_or_crawl_index(
-                        &idx_bg,
-                        &paths_bg,
-                        &folders_bg,
-                        &ready_bg,
-                        &dirty_bg,
-                        &count_bg,
-                    );
+                    load_or_crawl_index(&idx_bg, &paths_bg, &folders_bg, &ready_bg, &count_bg);
+                    if let Some(wake) = wake_bg {
+                        wake();
+                    } else {
+                        dirty_bg.store(true, Ordering::Release);
+                    }
                 })
                 .is_err()
             {
                 index_ready.store(true, Ordering::Release);
+                if let Some(wake) = &wake_lookup {
+                    wake();
+                }
             }
         }
 
@@ -148,6 +178,7 @@ impl RealBackend {
         } else {
             Vec::new()
         };
+        let preview_paths = paths.clone();
 
         Self {
             paths,
@@ -155,11 +186,19 @@ impl RealBackend {
             index,
             content_cache: ContentCache::default(),
             index_ready,
-            index_dirty,
+            background_dirty,
             indexed_count,
             manual_items,
             manual_order,
             clipboard,
+            wake,
+            wake_lookup,
+            browse: Lookup::new(|(path, filter): &(DirectPath, FileTypeFilter)| {
+                path.browse(*filter)
+            }),
+            preview: Lookup::new(move |(path, query): &(String, Option<String>)| {
+                build_file_preview(&preview_paths, path, query.as_deref())
+            }),
             snippets,
             notes_root,
             notes,
@@ -255,6 +294,52 @@ impl RealBackend {
         }
     }
 
+    fn search_direct_path(
+        &self,
+        generation: u64,
+        query: &str,
+        filter: FileTypeFilter,
+    ) -> Option<SearchPage> {
+        let Some(path) = DirectPath::parse(query, self.paths.home.as_deref()) else {
+            self.browse.clear();
+            return None;
+        };
+        let hits = if let Some(wake) = &self.wake_lookup {
+            self.browse.get((path, filter), wake)
+        } else {
+            Ok(Some(Arc::new(path.browse(filter))))
+        };
+        let items: Vec<_> = hits
+            .iter()
+            .filter_map(|hits| hits.as_ref())
+            .flat_map(|hits| hits.iter())
+            .map(|hit| {
+                let section = if hit.kind == CoreItemKind::Folder {
+                    "フォルダ"
+                } else {
+                    "ファイル"
+                };
+                self.hit_to_search_item(hit, "", section)
+            })
+            .collect();
+        Some(SearchPage {
+            generation,
+            status: if !matches!(hits, Ok(None)) && items.is_empty() {
+                SearchStatus::EmptyNoResults
+            } else {
+                SearchStatus::Ready
+            },
+            total_count: items.len(),
+            items,
+            fallbacks: Vec::new(),
+            status_notice: match hits {
+                Ok(None) => Some("パスを確認しています…".to_owned()),
+                Err(_) => Some("パスを確認できませんでした".to_owned()),
+                Ok(Some(_)) => None,
+            },
+        })
+    }
+
     fn build_fallbacks(&self, query: &str) -> Vec<SearchItem> {
         let q = query.trim();
         if q.is_empty() {
@@ -333,17 +418,37 @@ fn load_or_crawl_index(
     paths: &FridayPaths,
     registered_folders: &[storage::RegisteredFolder],
     ready: &Arc<AtomicBool>,
-    dirty: &Arc<AtomicBool>,
     count: &Arc<AtomicUsize>,
 ) {
     let snap_path = paths.snapshot_bin();
     let mut loaded_from_snapshot = false;
+    #[cfg(feature = "bench")]
+    let mut snapshot_items = 0;
 
-    if let Ok(bytes) = fs::read(&snap_path)
-        && let Ok(snapshot) = Snapshot::decode(&bytes)
+    let bytes = fs::read(&snap_path);
+    #[cfg(feature = "bench")]
+    bench::record("snapshot_read_end", Detail::Success { ok: bytes.is_ok() });
+
+    let decoded = bytes.ok().and_then(|bytes| {
+        let decoded = Snapshot::decode(&bytes);
+        #[cfg(feature = "bench")]
+        bench::record(
+            "snapshot_decode_end",
+            Detail::Success {
+                ok: decoded.is_ok(),
+            },
+        );
+        decoded.ok()
+    });
+    if let Some(snapshot) = decoded
         && let Ok(mut idx) = index_lock.write()
     {
         let n = idx.load_snapshot(snapshot);
+        #[cfg(feature = "bench")]
+        {
+            snapshot_items = n;
+            bench::record("snapshot_build_end", Detail::Count { items: n });
+        }
         if n > 0 {
             loaded_from_snapshot = true;
             count.store(idx.len(), Ordering::Relaxed);
@@ -388,7 +493,14 @@ fn load_or_crawl_index(
     }
 
     ready.store(true, Ordering::Release);
-    dirty.store(true, Ordering::Release);
+    #[cfg(feature = "bench")]
+    bench::record(
+        "index_ready",
+        Detail::Index {
+            items: count.load(Ordering::Relaxed),
+            snapshot_items,
+        },
+    );
 }
 
 struct ManualCatalog {
@@ -547,6 +659,9 @@ impl SearchService for RealBackend {
             };
         }
         let q = query.trim();
+        if let Some(page) = self.search_direct_path(generation, q, FileTypeFilter::All) {
+            return page;
+        }
         let now = now_unix();
         let params = RankingParams::default();
 
@@ -637,6 +752,7 @@ impl SearchService for RealBackend {
         if let Some((prefix_q, content_needle)) = split_content_query(q)
             && !content_needle.is_empty()
         {
+            self.browse.clear();
             let Ok(idx) = self.index.read() else {
                 return SearchPage {
                     generation,
@@ -690,6 +806,9 @@ impl SearchService for RealBackend {
             };
         }
 
+        if let Some(page) = self.search_direct_path(generation, q, filter) {
+            return page;
+        }
         let effective = build_file_search_query(q, filter, folder_scope);
         let hits = self
             .index
@@ -775,6 +894,24 @@ impl PreviewService for RealBackend {
                 info: Vec::new(),
             };
         };
+        // A preview for a direct path or a network share can also require filesystem I/O.
+        if let Some(wake) = &self.wake_lookup
+            && (path.starts_with("\\\\") || self.browse.is_requested())
+        {
+            let key = (path, content_query.map(str::to_owned));
+            let pending_title = Path::new(&key.0)
+                .file_name()
+                .map_or_else(|| key.0.clone(), |name| name.to_string_lossy().into_owned());
+            return self.preview.get(key, wake).ok().flatten().map_or_else(
+                || PreviewData {
+                    title: pending_title,
+                    content: PreviewContent::None,
+                    info: Vec::new(),
+                },
+                |preview| (*preview).clone(),
+            );
+        }
+        self.preview.clear();
         build_file_preview(&self.paths, &path, content_query)
     }
 
@@ -1228,7 +1365,7 @@ impl WorkspaceService for RealBackend {
 
 impl FridayBackend for RealBackend {
     fn poll_background(&mut self) -> bool {
-        let mut changed = self.index_dirty.swap(false, Ordering::AcqRel);
+        let mut changed = self.background_dirty.swap(false, Ordering::AcqRel);
         if self
             .clipboard
             .poll_system_clipboard(self.loaded_settings.settings.clipboard_enabled)
@@ -1240,6 +1377,8 @@ impl FridayBackend for RealBackend {
 
     fn notify_settings_changed(&mut self) {
         let snapshot = self.loaded_settings.settings.clone();
+        self.clipboard
+            .observe(snapshot.clipboard_enabled, self.wake.as_ref());
         let _ = self.loaded_settings.save(&self.paths, &snapshot);
     }
 
@@ -1418,6 +1557,101 @@ fn compute_match_ranges(title: &str, query: &str) -> Vec<MatchRange> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_paths_browse_and_preview_without_index_entries() {
+        let root = temp_root("direct-path");
+        fs::create_dir_all(root.join("Desktop")).unwrap();
+        fs::create_dir_all(root.join("Desktop").join("Nested")).unwrap();
+        fs::write(root.join("Design.txt"), "Friday direct preview").unwrap();
+        fs::write(root.join("Other.rs"), "").unwrap();
+        let backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
+        let query = format!("{}/", root.display());
+        let page = backend.search_launcher(1, &query, false);
+        assert_eq!(page.generation, 1);
+        assert_eq!(page.items[0].kind, ItemKind::Folder);
+        assert_eq!(page.items[0].title, "Desktop");
+        assert!(page.items.iter().all(|item| item.title != "Nested"));
+
+        let page = backend.search_files(2, "~/deS", FileTypeFilter::All, None);
+        let titles: Vec<_> = page.items.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(titles, ["Desktop", "Design.txt"]);
+        let filtered = backend.search_files(3, "~/deS", FileTypeFilter::Folder, None);
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].title, "Desktop");
+
+        let file = backend.search_files(4, "~/Design.txt", FileTypeFilter::All, None);
+        assert_eq!(file.items.len(), 1);
+        assert_eq!(file.items[0].kind, ItemKind::File);
+        assert_eq!(
+            backend.preview_file(&file.items[0].id, None).title,
+            "Design.txt"
+        );
+        assert_eq!(
+            backend.resolve_target_path(&file.items[0].id).as_deref(),
+            root.join("Design.txt").to_str()
+        );
+        assert_eq!(
+            backend.search_launcher(4, "~/Design.txt", false).items[0].id,
+            file.items[0].id
+        );
+        assert!(matches!(
+            backend.preview_file(&file.items[0].id, None).content,
+            PreviewContent::Text { .. }
+        ));
+        assert_eq!(
+            backend.search_launcher(5, "~/Missing/Child", false).status,
+            SearchStatus::EmptyNoResults
+        );
+        assert!(
+            backend
+                .search_launcher(6, "~/Design.txt/", false)
+                .items
+                .is_empty()
+        );
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn direct_path_results_are_capped_and_sorted_before_truncation() {
+        let root = temp_root("direct-path-cap");
+        let files = root.join("files");
+        fs::create_dir(&files).unwrap();
+        for number in (0..205).rev() {
+            fs::write(files.join(format!("{number:03}.txt")), "").unwrap();
+        }
+        fs::create_dir(files.join("Zulu")).unwrap();
+        let backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
+        let page = backend.search_files(1, "~/files/", FileTypeFilter::All, None);
+        assert_eq!(page.items.len(), 200);
+        assert_eq!(page.items[0].title, "Zulu");
+        assert_eq!(page.items[1].title, "000.txt");
+        assert_eq!(page.items[199].title, "198.txt");
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn index_completion_wakes_the_host_once() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = temp_root("index-wake");
+        let (wake, events) = mpsc::channel();
+        let mut backend = RealBackend::start_inner(
+            FridayPaths::from_root(&root),
+            true,
+            Some(Arc::new(move || wake.send(()).unwrap())),
+        );
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(backend.index_status_hint().is_none());
+        assert!(backend.poll_background());
+        assert!(!backend.poll_background());
+        assert!(events.try_recv().is_err());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
     use friday_core::models::TileSize;
     use friday_core::settings::{LightPalette, ThemeMode, WindowMode};
 
@@ -1469,6 +1703,31 @@ mod tests {
         assert_eq!(reread_raw["customUnknownField"]["keepMe"], 42);
         assert_eq!(reread_raw["registeredFolders"][0]["path"], "C:\\Work");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_reads_legacy_palette_hotkey_and_prefers_canonical_key() {
+        let root = temp_root("settings-hotkey");
+        let paths = FridayPaths::from_root(&root);
+        fs::create_dir_all(&paths.roaming).unwrap();
+        for key in ["hotkey", "PaletteHotkey", "paletteHotkey", "palette_hotkey"] {
+            let fixture = format!(r#"{{"{key}": " Alt + Space "}}"#);
+            fs::write(paths.settings_json(), fixture).unwrap();
+            assert_eq!(
+                LoadedSettings::load(&paths).settings.palette_hotkey,
+                "Alt + Space"
+            );
+        }
+        fs::write(
+            paths.settings_json(),
+            r#"{"PaletteHotkey":"Alt + Space","hotkey":"Ctrl+Alt+F9"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            LoadedSettings::load(&paths).settings.palette_hotkey,
+            "Ctrl+Alt+F9"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

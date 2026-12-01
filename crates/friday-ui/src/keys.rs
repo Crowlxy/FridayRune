@@ -240,6 +240,17 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
+    // Typed path (`C:\Users\…`, `\\server\…`): Tab on a folder completes the path into it.
+    if ev.key == Key::Tab
+        && !ev.mods.shift
+        && !ev.mods.ctrl
+        && matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch)
+        && s.complete_path_query()
+    {
+        reveal_selection(s, tx);
+        return true;
+    }
+
     // Folder drill-in (Tab on a folder row in File Search).
     if ev.key == Key::Tab && !ev.mods.shift && s.mode == PaletteMode::FileSearch {
         if let Some(item) = s.selected_search_item()
@@ -264,24 +275,23 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     let count = s.selectable_count();
+    // Home / End move the caret while there is text; with Ctrl, or an empty field, they jump
+    // the list like PageUp / PageDown always do (a single-line field has no pages).
+    let list_jump = ev.mods.ctrl || ev.mods.cmd || s.query.text.is_empty();
     match ev.key {
-        Key::Down => {
-            if s.is_compact() {
-                s.manually_expanded = true;
-                return true;
-            }
-            // Clamped, not wrapped (Friday `MainWindow.Palette.MoveSelection`).
-            if s.selected + 1 < count {
-                s.select(s.selected + 1);
-            }
+        Key::Down if s.is_compact() => {
+            s.manually_expanded = true;
             true
         }
-        Key::Up => {
-            if s.selected > 0 && count > 0 {
-                s.select(s.selected - 1);
-            }
-            true
+        // Clamped, not wrapped (Friday `MainWindow.Palette.MoveSelection`).
+        Key::Down => move_selection(s, tx, s.selected + 1),
+        Key::Up => move_selection(s, tx, s.selected.saturating_sub(1)),
+        Key::PageDown if !s.is_compact() => move_selection(s, tx, s.selected + PAGE_ROWS),
+        Key::PageUp if !s.is_compact() => {
+            move_selection(s, tx, s.selected.saturating_sub(PAGE_ROWS))
         }
+        Key::Home if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, 0),
+        Key::End if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, count - 1),
         Key::Enter => {
             s.activate_selected();
             true
@@ -335,6 +345,39 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             false
         }
         _ => false,
+    }
+}
+
+/// Rows PageUp / PageDown step: one viewport of 38pt rows in the 369pt body, less one row
+/// kept for context (as a Windows list view pages).
+pub const PAGE_ROWS: usize = 8;
+
+/// Moves the palette selection to `target` (clamped to the list) and scrolls its row into view.
+fn move_selection(s: &mut FridayUiState, tx: &mut Tx, target: usize) -> bool {
+    let count = s.selectable_count();
+    if count == 0 {
+        return true;
+    }
+    let target = target.min(count - 1);
+    if target != s.selected {
+        s.select(target);
+    }
+    reveal_selection(s, tx);
+    true
+}
+
+/// Keeps the selected palette row on screen after keyboard navigation (Friday's list follows
+/// the selection). The first row scrolls the list to its top so the section header above it
+/// shows too; any other row scrolls just far enough. Works for `virtual_rows` (File Search)
+/// whether or not the row is mounted.
+pub fn reveal_selection(s: &FridayUiState, tx: &mut Tx) {
+    let Some((list, row)) = s.selected_row_key() else {
+        return;
+    };
+    if s.selected == 0 {
+        tx.scroll_to_y(list, 0.0);
+    } else {
+        tx.scroll_into_view_in(list, row);
     }
 }
 

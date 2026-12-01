@@ -10,8 +10,8 @@ use friday_core::calculator::{CalcCard, ColorCard, try_evaluate_calc, try_parse_
 use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, ClipboardEntry, ClipboardTypeFilter, ConfirmDialog, FileTypeFilter,
-    FridayWindowKind, HudNotice, IconHint, ItemId, PaletteMode, PreviewContent, PreviewData,
-    SearchItem, SearchPage, SearchStatus, SnippetEntry, TaskEntry, TileSize,
+    FridayWindowKind, HudNotice, IconHint, ItemId, ItemKind, PaletteMode, PreviewContent,
+    PreviewData, SearchItem, SearchPage, SearchStatus, SnippetEntry, TaskEntry, TileSize,
 };
 use friday_core::navigation::is_compact_collapsed;
 use friday_core::services::{ActionResult, FridayBackend};
@@ -454,6 +454,51 @@ impl FridayUiState {
         }
     }
 
+    /// Key of the scroll viewport holding the active palette list (see `palette::rows` /
+    /// `palette::split` / `palette::modes`), or `None` when the mode has no selectable list.
+    pub fn list_viewport_key(&self) -> Option<&'static str> {
+        if self.active_window != FridayWindowKind::Palette {
+            return None;
+        }
+        match self.mode {
+            PaletteMode::Launcher => Some("launcher-list"),
+            PaletteMode::FileSearch | PaletteMode::Clipboard | PaletteMode::Snippets => {
+                Some("split-left")
+            }
+            PaletteMode::Tasks => Some("tasks-list"),
+            PaletteMode::Ai => None,
+        }
+    }
+
+    /// Viewport key and row key of the selected row, as the views key them, so keyboard
+    /// navigation can scroll it into view. File Search rows are `virtual_rows` keyed `row-{i}`.
+    pub fn selected_row_key(&self) -> Option<(&'static str, String)> {
+        let list = self.list_viewport_key()?;
+        if self.selected >= self.selectable_count() {
+            return None;
+        }
+        let i = self.selected;
+        let row = match self.mode {
+            PaletteMode::Launcher => {
+                if self.search_page.status == SearchStatus::EmptyGettingStarted {
+                    return None;
+                }
+                if self.calc_card.is_some() && i == 0 {
+                    "calc-card".to_owned()
+                } else if self.color_card.is_some() && i == usize::from(self.calc_card.is_some()) {
+                    "color-card".to_owned()
+                } else {
+                    format!("item-{i}-{}", self.selected_search_item()?.id.0)
+                }
+            }
+            PaletteMode::FileSearch => format!("row-{i}"),
+            PaletteMode::Clipboard | PaletteMode::Snippets => format!("split-row-{i}"),
+            PaletteMode::Tasks => format!("task-row-{i}"),
+            PaletteMode::Ai => return None,
+        };
+        Some((list, row))
+    }
+
     fn launcher_offset(&self) -> usize {
         usize::from(self.calc_card.is_some()) + usize::from(self.color_card.is_some())
     }
@@ -603,6 +648,18 @@ impl FridayUiState {
     pub fn refresh_results(&mut self) {
         self.generation += 1;
         let q = self.query.text.clone();
+        #[cfg(feature = "bench")]
+        let searches_index = matches!(self.mode, PaletteMode::Launcher | PaletteMode::FileSearch);
+        #[cfg(feature = "bench")]
+        if searches_index {
+            friday_core::bench::record(
+                "search_begin",
+                friday_core::bench::Detail::Input {
+                    generation: self.generation,
+                    query_length: q.chars().count(),
+                },
+            );
+        }
         match self.mode {
             PaletteMode::Launcher => {
                 self.calc_card = try_evaluate_calc(
@@ -640,12 +697,31 @@ impl FridayUiState {
             }
             PaletteMode::Ai => {}
         }
+        #[cfg(feature = "bench")]
+        if searches_index {
+            friday_core::bench::record(
+                "search_end",
+                friday_core::bench::Detail::Search {
+                    generation: self.generation,
+                    hits: self.search_page.items.len(),
+                },
+            );
+        }
         let max_idx = self.selectable_count().saturating_sub(1);
         if self.selected > max_idx {
             self.selected = 0;
         }
         self.refresh_preview();
         self.sync_inline_arguments();
+        #[cfg(feature = "bench")]
+        if searches_index {
+            friday_core::bench::record(
+                "results_committed",
+                friday_core::bench::Detail::Generation {
+                    generation: self.generation,
+                },
+            );
+        }
     }
 
     pub fn refresh_preview(&mut self) {
@@ -833,6 +909,35 @@ impl FridayUiState {
         self.query.clear();
         self.selected = 0;
         self.refresh_results();
+    }
+
+    /// Tab on a folder result while the query is a typed path (`C:\…`, `\\server\…`, `~\…`,
+    /// `%VAR%\…`): completes the query to that folder plus `\`, so the backend's direct path
+    /// browse lists its contents next. Returns whether it completed.
+    pub fn complete_path_query(&mut self) -> bool {
+        if !is_path_query(&self.query.text) {
+            return false;
+        }
+        let Some(item) = self.selected_search_item() else {
+            return false;
+        };
+        if item.kind != ItemKind::Folder {
+            return false;
+        }
+        let folder = item.target_path.trim_end_matches(['\\', '/']);
+        if !is_path_query(folder) {
+            return false;
+        }
+        let next = format!("{folder}\\");
+        if next == self.query.text {
+            return false;
+        }
+        self.query.replace_text(next);
+        self.query.set_caret(self.query.text.len());
+        self.selected = 0;
+        self.popover_open = false;
+        self.refresh_results();
+        true
     }
 
     pub fn leave_folder(&mut self) {
@@ -1346,6 +1451,20 @@ pub fn clipboard_icon(c: &ClipboardEntry) -> IconHint {
             },
         },
     }
+}
+
+/// Whether `q` reads as a typed filesystem path: a drive (`C:\`, `C:/`), a UNC share (`\\…`),
+/// the home folder (`~\`, `~/`) or a leading environment variable (`%USERPROFILE%\…`).
+pub fn is_path_query(q: &str) -> bool {
+    let q = q.trim().trim_start_matches('"');
+    let b = q.as_bytes();
+    let drive =
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    drive
+        || q.starts_with("\\\\")
+        || q.starts_with("~\\")
+        || q.starts_with("~/")
+        || (q.starts_with('%') && q[1..].contains('%'))
 }
 
 fn is_subsequence(needle: &str, hay: &str) -> bool {

@@ -26,6 +26,8 @@ pub fn list_container(key: &str) -> El {
         .scroll(ScrollSpec::default())
         // Rows dissolve into the header / footer hairlines instead of clipping hard.
         .scroll_fade(ScrollFade::strength(16.0))
+        // A row revealed by ↑↓ stops clear of that fade.
+        .scroll_margin(dim::LIST_SCROLL_MARGIN)
 }
 
 pub fn launcher_list(s: &FridayUiState, t: &FridayTheme) -> El {

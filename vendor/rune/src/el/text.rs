@@ -1,0 +1,273 @@
+//! Text builders: font, spans and decorations, input pills, wrapping and truncation, reveal,
+//! links, placeholder and caret, selection, and edit callbacks.
+
+use super::*;
+
+mod pills;
+mod selection;
+mod spans;
+mod wrap;
+
+impl El {
+    /// Keeps this text's height its lines' own, unrounded (22.4 points for a line at a 22.4
+    /// line height, 24.375 device pixels for a 19.5 point line at 1.25x), as a browser lays out
+    /// a paragraph: a stack of texts lands where a web page's does rather than gaining up to a
+    /// pixel per text. Every text does this unless it asks for [`El::rounded_lines`].
+    pub fn exact_lines(mut self) -> Self {
+        if let Some(t) = &mut self.text {
+            t.exact_lines = true;
+        }
+        self
+    }
+    /// Rounds this text's height up to whole device pixels instead of keeping its lines' own
+    /// ([`El::exact_lines`]), as Rune laid out every text before: a box sized by one text keeps
+    /// its edges on the pixel grid at any scale.
+    pub fn rounded_lines(mut self) -> Self {
+        if let Some(t) = &mut self.text {
+            t.exact_lines = false;
+        }
+        self
+    }
+    #[inline]
+    pub fn font(mut self, s: TextStyle) -> Self {
+        self.set_font(s);
+        self
+    }
+    /// Replaces the string of a [`text`] element, keeping its style, colour and every other
+    /// setting: a styled text cloned as a template takes each use's words. Spans and other byte
+    /// ranges of the old string are dropped. Does nothing to other elements or to a text input.
+    pub fn set_content(&mut self, content: impl Into<String>) -> &mut Self {
+        if self.cold.input.is_none()
+            && let Some(t) = &mut self.text
+        {
+            let redacted = t.redacted;
+            let content = content.into();
+            if redacted {
+                t.replace_content(content);
+                if let Some(mut src) = t.source.take() {
+                    text_spec::wipe_string(&mut src.text);
+                }
+            } else {
+                t.content = content;
+                t.shape = None;
+                t.source = None;
+            }
+            t.spans.clear();
+            if let Some(cold) = t.cold.get_mut_if_some() {
+                if redacted {
+                    text_spec::wipe_links(&mut cold.links);
+                } else {
+                    cold.links.clear();
+                }
+                cold.uncopied.clear();
+                cold.strikes.clear();
+                cold.overlines.clear();
+                cold.span_boxes.clear();
+                cold.highlights.clear();
+                cold.line_fills.clear();
+                cold.isolates.clear();
+                cold.inline_boxes.clear();
+                cold.inline_anchors.clear();
+                cold.pills.clear();
+                cold.rings.clear();
+                cold.blocks.clear();
+                cold.soft_breaks.clear();
+            }
+        }
+        self
+    }
+    /// [`El::font`] in place.
+    #[inline]
+    pub fn set_font(&mut self, s: TextStyle) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.style = s;
+        }
+        if self.cold.input.is_some() {
+            self.sync_input_rich();
+        }
+        self
+    }
+}
+
+impl El {
+    /// Paint the latest text in this element's fixed layout box without rebuilding the view or
+    /// reflowing siblings. `text("00:00")` reserves that placeholder's size; explicit
+    /// `.size(w, h)` also works, and overflow is clipped.
+    ///
+    /// Plain single-line text (including [`El::truncate_fade`]) shapes one line directly.
+    /// [`El::wrap`], [`El::truncate`] (and `truncate_middle` / `truncate_head`), and
+    /// [`El::max_lines`] re-wrap or re-elide inside the existing box width. [`El::inline`] boxes
+    /// stay in flow and reposition their child elements on every live update (a box placed at the
+    /// end of a non-empty placeholder stays anchored at the end as length changes; any earlier
+    /// offset stays at its authored byte clamped down to the nearest UTF-8 char boundary). Where
+    /// plain string replacement cannot apply (a text editor, non-text element, [`El::spans`],
+    /// [`El::reveal`], [`El::secure`], links, pills, or byte-indexed text decorations), the
+    /// binding is ignored and the element keeps its authored text without panicking.
+    ///
+    /// ```no_run
+    /// # use rune::{LiveText, text};
+    /// let caption = LiveText::new("Starting...");
+    /// let el = text("Placeholder").size(160.0, 40.0).max_lines(2).live_text(&caption);
+    /// caption.set("Live caption that wraps and elides inside the box");
+    /// ```
+    pub fn live_text(mut self, value: &crate::LiveText) -> Self {
+        if self.cold.input.is_none()
+            && let Some(spec) = &mut self.text
+        {
+            spec.cold.live = Some(value.clone());
+        }
+        self
+    }
+    #[inline]
+    pub fn color(mut self, c: Color) -> Self {
+        self.set_color(c);
+        self
+    }
+    /// [`El::color`] in place.
+    #[inline]
+    pub fn set_color(&mut self, c: Color) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.color = c;
+            t.inked = true;
+        }
+        if let Some(cold) = self.vis.cold.get_mut_if_some() && let Some((_, ic)) = &mut cold.icon {
+            *ic = c;
+            cold.icon_inked = true;
+        }
+        let has_input = if let Some(i) = self.cold.get_mut_if_some().and_then(|cold| cold.input.as_deref_mut()) {
+            if !i.placeholder_inked { i.placeholder_color = c.alpha(0.4); }
+            if !i.caret_inked { i.caret = c; }
+            if !i.selection_inked { i.selection = c.alpha(0.2); }
+            true
+        } else {
+            false
+        };
+        if has_input {
+            self.sync_input_rich();
+        }
+        self
+    }
+    #[inline]
+    pub fn align(mut self, a: Align) -> Self {
+        self.set_align(a);
+        self
+    }
+    /// [`El::align`] in place.
+    #[inline]
+    pub fn set_align(&mut self, a: Align) -> &mut Self {
+        if let Some(t) = &mut self.text {
+            t.align = a;
+        }
+        self
+    }
+    /// Vertically aligns a text element's or [`text_input`](crate::text_input)'s laid-out lines
+    /// inside its content box when the box is taller than the text, as CSS Box Alignment
+    /// `align-content` does (`Align::Center` matches HTML `<input type="text">` vertical
+    /// centring). Defaults to [`Align::Start`] (top of the content box).
+    ///
+    /// Moves glyphs, placeholder, selection highlight, caret, IME candidate area, inline links,
+    /// pills, pointer hit-testing, [`Runtime::text_offset_at`](crate::Runtime::text_offset_at),
+    /// [`Cx::caret`](crate::Cx::caret), [`Cx::field_selection_rects`](crate::Cx::field_selection_rects),
+    /// and accessibility text-run bounds together. Auto-height fields and boxes no taller than the
+    /// text receive zero vertical shift.
+    ///
+    /// ```no_run
+    /// # use rune::{Align, TextEdit, TextStyle, text_input};
+    /// let edit = TextEdit::new("Search");
+    /// let field = text_input(&edit, TextStyle::new(14.0, 400.0).lh(20.0))
+    ///     .single_line()
+    ///     .h(56.0)
+    ///     .px(12.0)
+    ///     .align_y(Align::Center);
+    /// ```
+    #[inline]
+    pub fn align_y(mut self, a: Align) -> Self {
+        self.set_align_y(a);
+        self
+    }
+    /// [`El::align_y`] in place.
+    #[inline]
+    pub fn set_align_y(&mut self, a: Align) -> &mut Self {
+        if let Some(t) = &mut self.text && t.cold.align_y != a {
+            t.cold.align_y = a;
+        }
+        self
+    }
+    /// Draw this text in capitals or lower case without changing its string, like SwiftUI's
+    /// `textCase`: `text("Text channels").text_case(TextCase::Uppercase)` draws "TEXT CHANNELS".
+    /// The dev tree, tools and link labels keep the authored text, and [`Span`] and [`Link`]
+    /// ranges stay byte ranges of it. Casing follows `str::to_uppercase`, so "ß" draws "SS".
+    /// Text fields draw what is typed and ignore it.
+    pub fn text_case(mut self, case: crate::TextCase) -> Self {
+        if let Some(t) = &mut self.text {
+            t.case = Some(case);
+        }
+        self
+    }
+    /// Spread each wrapped line but the last to fill the width; the last line and unwrapped text
+    /// keep [`El::align`].
+    pub fn justify(mut self) -> Self {
+        if let Some(t) = &mut self.text {
+            t.justify = true;
+        }
+        self
+    }
+    /// Indents the first formatted line of a [`text`](crate::text()), [`rich`], or
+    /// [`text_input`] element by `points` from its inline-start edge,
+    /// matching CSS Text Module Level 3 `text-indent: <length>`.
+    ///
+    /// Positive values indent the first line inward; negative values pull it outward into leading
+    /// padding (for example `.pl(48.0).text_indent(-48.0)` for a hanging indent). Mirrors to the
+    /// right edge in right-to-left text. Subsequent wrapped lines and lines after explicit `\n`
+    /// breaks stay unindented. Non-finite values are ignored.
+    ///
+    /// ```no_run
+    /// # use rune::text;
+    /// let msg = text("10:42 Ada: Wrapping message body aligned under the body column.")
+    ///     .w(280.0)
+    ///     .pl(48.0)
+    ///     .wrap()
+    ///     .text_indent(-48.0);
+    /// ```
+    #[inline]
+    pub fn text_indent(mut self, points: f32) -> Self {
+        self.set_text_indent(points);
+        self
+    }
+    /// [`El::text_indent`] in place.
+    #[inline]
+    pub fn set_text_indent(&mut self, points: f32) -> &mut Self {
+        if points.is_finite()
+            && let Some(t) = &mut self.text
+        {
+            let points = if points == 0.0 { 0.0 } else { points };
+            if t.cold.text_indent != points {
+                t.cold.text_indent = points;
+            }
+        }
+        self
+    }
+    /// Measure this text as the grapheme at byte `at` of `run`, shaped as one line in the same
+    /// style, instead of on its own rounded up to a device pixel. Neighbouring cells of one run
+    /// then sit at its fractional, kerned advances and together take its width, and each draws
+    /// the run's own glyphs for its grapheme (contextual forms included).
+    pub fn advance_in(mut self, run: &crate::text::Run, at: usize) -> Self {
+        if let Some(t) = &mut self.text {
+            t.cold.advance_in = Some((run.clone(), at));
+        }
+        self
+    }
+    /// A filled disc in a list's outside marker column. The column's inline end is where the
+    /// item's text begins; its top is the top of the first line. Its width, and thus wrapping,
+    /// is up to the caller. The disc's diameter and inset resolve from the primary font's
+    /// metrics in whole device pixels during layout, also after a zoom or display change.
+    pub fn outside_list_disc(mut self, font: TextStyle) -> Self {
+        let (a, d) = crate::text::primary_extents(font).unwrap_or((0.8, 0.2));
+        self.cold_mut().list_disc = Some([a * font.size, d.abs() * font.size, font.line_px()]);
+        self.radius(999.0).a11y_hidden()
+    }
+}
+
+#[cfg(test)]
+#[path = "text_tests.rs"]
+mod tests;

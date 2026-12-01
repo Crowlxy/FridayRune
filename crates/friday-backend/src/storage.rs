@@ -119,8 +119,11 @@ impl LoadedSettings {
         if let Some(lum) = raw.get("acrylicLuminosity").and_then(Value::as_f64) {
             s.acrylic_luminosity = (lum as f32).clamp(0.0, 100.0);
         }
-        if let Some(hk) = raw.get("hotkey").and_then(Value::as_str)
-            && !hk.is_empty()
+        if let Some(hk) = ["hotkey", "PaletteHotkey", "paletteHotkey", "palette_hotkey"]
+            .into_iter()
+            .filter_map(|key| raw.get(key).and_then(Value::as_str))
+            .map(str::trim)
+            .find(|hotkey| !hotkey.is_empty())
         {
             s.palette_hotkey = hk.to_owned();
         }

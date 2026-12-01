@@ -2,6 +2,8 @@
 //! `Renderer::draw_with_backdrop` (zero DXGI capture, zero second GPU device, zero idle overhead).
 
 use std::num::NonZeroU64;
+#[cfg(windows)]
+use std::sync::mpsc::{Receiver, sync_channel};
 
 use bytemuck::{Pod, Zeroable};
 use rune::compose::{Compositor, DeviceKey, Frame};
@@ -202,7 +204,6 @@ struct PyramidTarget {
 
 #[allow(dead_code)]
 struct GpuResources {
-    device_key: DeviceKey,
     format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
@@ -260,7 +261,9 @@ impl GpuResources {
         })
     }
 
-    fn new(device: &wgpu::Device, device_key: DeviceKey, format: wgpu::TextureFormat) -> Self {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        #[cfg(feature = "bench")]
+        friday_core::bench::record("glass_gpu_init_begin", friday_core::bench::Detail::None);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("friday-ui-glass"),
             source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
@@ -407,8 +410,9 @@ impl GpuResources {
             mapped_at_creation: false,
         });
 
+        #[cfg(feature = "bench")]
+        friday_core::bench::record("glass_gpu_init_end", friday_core::bench::Detail::None);
         Self {
-            device_key,
             format,
             shader,
             sampler,
@@ -740,18 +744,63 @@ impl GpuResources {
 /// directly over Rune's own in-window backdrop (coexisting cleanly with Windows 11 Acrylic).
 #[derive(Default)]
 pub struct UiGlassCompositor {
-    gpu: Option<GpuResources>,
+    gpu: Option<(DeviceKey, GpuResources)>,
+    #[cfg(windows)]
+    warmed: Option<Receiver<WarmedGlass>>,
 }
 
 impl UiGlassCompositor {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Compile the standard Windows surface pipelines on Rune's GPU warm-up thread.
+    #[cfg(windows)]
+    pub fn prewarm<S: 'static>(&mut self, app: &rune::AppHandle<S>) {
+        let (send, receive) = sync_channel(1);
+        self.warmed = Some(receive);
+        app.warm_gpu_with(wgpu::Features::empty(), move |device| {
+            let gpu = GpuResources::new(device, wgpu::TextureFormat::Bgra8Unorm);
+            let _ = send.send(WarmedGlass {
+                device: device.clone(),
+                gpu,
+            });
+        });
+    }
+
+    fn take_warmed(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> Option<GpuResources> {
+        #[cfg(windows)]
+        {
+            let warm = self.warmed.take()?.try_recv().ok()?;
+            if &warm.device == device && warm.gpu.format == format {
+                #[cfg(feature = "bench")]
+                friday_core::bench::record("glass_gpu_warm_used", friday_core::bench::Detail::None);
+                return Some(warm.gpu);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (device, format);
+        None
+    }
+}
+
+#[cfg(windows)]
+struct WarmedGlass {
+    device: wgpu::Device,
+    gpu: GpuResources,
 }
 
 impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
     fn release_gpu(&mut self) {
         self.gpu = None;
+        #[cfg(windows)]
+        {
+            self.warmed = None;
+        }
     }
 
     fn draws_own(&self) -> bool {
@@ -767,7 +816,7 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
 
         // Fast path: zero extra GPU passes or pyramid VRAM when no in-UI glass slot is visible
         if !has_glass {
-            if let Some(gpu) = self.gpu.as_mut() {
+            if let Some((_, gpu)) = self.gpu.as_mut() {
                 gpu.pyramid = None;
             }
             f.draw_ui();
@@ -778,13 +827,16 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
         let needs_rebuild = self
             .gpu
             .as_ref()
-            .is_none_or(|g| g.device_key != device_key || g.format != f.format);
+            .is_none_or(|(key, gpu)| *key != device_key || gpu.format != f.format);
         if needs_rebuild {
             self.gpu = None;
-            self.gpu = Some(GpuResources::new(f.device, device_key, f.format));
+            let gpu = self
+                .take_warmed(f.device, f.format)
+                .unwrap_or_else(|| GpuResources::new(f.device, f.format));
+            self.gpu = Some((device_key, gpu));
         }
 
-        let gpu = self.gpu.as_mut().expect("ui glass gpu initialized");
+        let (_, gpu) = self.gpu.as_mut().expect("ui glass gpu initialized");
         gpu.ensure_pyramid(f.device, f.queue, f.size);
 
         let default_dark = f.rt.state.ui_glass_dark(f.rt.env.system_dark);
@@ -806,6 +858,9 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
             let Some(preset) = Preset::for_mark(site.mark) else {
                 return;
             };
+            if next_slot >= MAX_GLASS_SLOTS {
+                return;
+            }
             match phase {
                 EffectPhase::Backdrop(encoder) => {
                     if let Some(backdrop) = site.backdrop {
@@ -813,17 +868,16 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                     }
                 }
                 EffectPhase::Draw(pass) => {
-                    if next_slot >= MAX_GLASS_SLOTS {
-                        return;
-                    }
                     let offset = (next_slot as u32) * UNIFORM_STRIDE;
                     next_slot += 1;
                     let u = gpu.build_uniforms(site, preset, default_dark);
                     queue.write_buffer(&gpu.uniform_buf, u64::from(offset), bytemuck::bytes_of(&u));
-                    if site.format == wgpu::TextureFormat::Rgba16Float {
+                    let isolated = site.format == wgpu::TextureFormat::Rgba16Float
+                        && site.format != gpu.format;
+                    if isolated {
                         gpu.ensure_f16_pipe(device);
                     }
-                    let pipe = if site.format == wgpu::TextureFormat::Rgba16Float {
+                    let pipe = if isolated {
                         gpu.glass_pipe_f16
                             .as_ref()
                             .expect("f16 glass pipe initialized")
