@@ -50,4 +50,15 @@
   - **コンパクト ↔ 拡張 ばね修正 (`motion.rs`)**: `text_input` の `Tx::instant()` に抑止されない解析解 `DampedSpring`（period `0.4s`, `ζ = 0.8`）＋ `body_reveal` スライド＋ベールを実装し、文字入力・Backspace・`↓`・`Esc` の全遷移と Reduce Motion 即時着地をユニットテストで保証。
   - **表記統一**: 「アクリル＋ぼかし」を全コード・設定 UI・テストから撤去し、すべて **「アクリル」** に統一（該当残存 0 件）。
   - **全検証通過**: `cargo fmt --all -- --check` 0、`cargo clippy --workspace --tests -- -D warnings` 0、`cargo test --workspace` **43/43 合格**（`friday-core` 9 / `friday-ui-glass` 2 / `friday-ui` 32）、軽量リリース exe **`21.81 MB`**、全 15 シーン Headless PNG 目視確認合格、Windows 11 実機スモーク確認済み。
-- **現在の状態**: **GATE 1 v3 承認待ち（Phase 3 以降には未着手）**。
+- **現在の状態**: GATE 1 v3 フィードバック受領（「縁と白い光が安っぽい」）→ Neon 光学監査＆v4 改修へ反映。
+
+## 2026-12-01 — Phase 2 改訂版 v4（Neon 光学監査：Apple Liquid Glass HIG & `rust-glass` 準拠の縁・光沢・配置見直し）
+- **担当**: Gemini 4 Neon（監査・シェーダー再設計・UI 配置整理・全 16 シーン目視検証）
+- **監査で特定・修正した 5 点**:
+  1. **斜め光源と三重の白い曇り撤去**：光源を `rust-glass` / Apple 準拠の頭上オフセット（`normalize(-0.32, -0.95)`）へ変更し、広大な 34pt `inner_glow`・太い `halo`・長い `soft` テールを撤去。
+  2. **ダークモード減衰と極細クリスタル縁**：`rust-glass` `paint.rs` 準拠のダーク減衰（`rim * 0.62` / `rim_base * 0.45` / `inner_glow * 0.30`）＋極細 `0.66–0.72pt` ガウシアン反射＋対角コーナー光沢により、白い枠線感ゼロの繊細なカットガラス縁を実現。
+  3. **小コントロールの `k` スケーリング追加**：`28pt` ピル（`AI に聞く Tab` / `閉じる Esc` / `Notes` / `Tiles`）のベベル幅・屈折・影を高さ比 `k` で比例縮小。
+  4. **縁のアルファ急増抑制**：`+ rim_a * 0.85 → + rim_a * 0.22` に抑え、アクリル透過面上で縁だけ白枠として浮く現象を解消。
+  5. **Apple HIG に基づく配置整理**：分割ペイン内の埋め込みプレビュー枠（`files` / `clipboard` / `snippets`）の厚いガラス枠を外して落ち着いた半透明面（`card_fill`＋1px 境界）へ変更し、浮遊オーバーレイ（Ctrl+K・Quick Look・HUD・ピル）の立体階層を際立たせた（`files` 初フレーム `331ms → 86.9ms` に高速化）。
+- **検証結果**: `cargo fmt` 0、`cargo clippy --workspace --tests -- -D warnings` 0、`cargo test --workspace` **43/43 合格**、リリース exe **`21.81 MB`**、ライト版 Ctrl+K を含む全 16 シーン PNG 目視監査合格。
+- **現在の状態**: **GATE 1 v4 承認待ち（Phase 3 以降には未着手）**。

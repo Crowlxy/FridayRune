@@ -42,10 +42,10 @@ impl Glass {
     /// contrast without heavy smoke tint.
     pub fn tint(self, dark: bool) -> f32 {
         match (self, dark) {
-            (Self::Thick, true) => 0.18,
-            (Self::Thick, false) => 0.16,
-            (Self::Regular, true) => 0.08,
-            (Self::Regular, false) => 0.06,
+            (Self::Thick, true) => 0.16,
+            (Self::Thick, false) => 0.14,
+            (Self::Regular, true) => 0.05,
+            (Self::Regular, false) => 0.05,
             (Self::Clear, _) => 0.0,
         }
     }

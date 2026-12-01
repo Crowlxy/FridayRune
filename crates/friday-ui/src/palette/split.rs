@@ -10,7 +10,6 @@ use rune::{
 };
 
 use super::rows::{self, ListRow, empty_row, list_row, render_icon, section_header};
-use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{FridayUiState, clipboard_icon};
@@ -402,25 +401,21 @@ fn template_variables(template: &str) -> Vec<String> {
     out
 }
 
-/// Stage frame behind image / chart previews: REGULAR glass in the split preview pane. Inside
-/// Quick Look (`large`) the THICK sheet already is the glass, so the stage stays flat there.
+/// Stage frame behind image / chart previews. Per Apple Liquid Glass HIG and `rust-glass`,
+/// inline content containers stay quiet and recessed (`card_fill` + hairline stroke) while
+/// floating overlays (Quick Look, popovers, pills) carry refractive Liquid Glass.
 fn stage_card(t: &FridayTheme, large: bool) -> El {
     let stage = el()
         .key("preview-stage")
         .w_full()
         .aspect_ratio(16.0 / 9.0)
         .radius(dim::RADIUS_CARD)
+        .continuous_corners()
         .center();
     if large {
         stage
     } else {
-        stage.child(glass_layer(
-            "preview-stage-glass",
-            Glass::Regular,
-            dim::RADIUS_CARD,
-            t,
-            0.0,
-        ))
+        stage.fill(t.card_fill).border(1.0, t.card_stroke)
     }
 }
 
@@ -450,24 +445,18 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                 .font(mono)
                 .color(t.text_primary)
             };
-            el().key("preview-text")
+            let mut card = el()
+                .key("preview-text")
                 .role("document")
                 .w_full()
                 .min_h(if large { 240.0 } else { 150.0 })
                 .padding(12.0)
                 .radius(dim::RADIUS_CARD)
-                .child(if large {
-                    el()
-                } else {
-                    glass_layer(
-                        "preview-text-glass",
-                        Glass::Regular,
-                        dim::RADIUS_CARD,
-                        t,
-                        0.0,
-                    )
-                })
-                .child(body)
+                .continuous_corners();
+            if !large {
+                card = card.fill(t.card_fill).border(1.0, t.card_stroke);
+            }
+            card.child(body)
         }
         PreviewContent::ImageMock {
             caption,

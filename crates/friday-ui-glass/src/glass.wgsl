@@ -1,12 +1,13 @@
-// Friday In-UI Translucent Liquid Glass WGSL Shader
-// Optical model adapted from MasterKPG/rust-glass (MIT OR Apache-2.0) for Rune's
-// in-window `EffectSite::backdrop` + 6-mip tent-filter blur pyramid.
+// Friday In-UI Translucent Liquid Glass WGSL Shader (v4 — Apple HIG & rust-glass optical polish)
+// Optical model adapted from MasterKPG/rust-glass (MIT OR Apache-2.0) and Apple Liquid Glass
+// principles for Rune's in-window `EffectSite::backdrop` + 6-mip tent-filter blur pyramid.
 //
-// Operates in perceptual sRGB space (matching `rust-glass` 1:1) with:
-// 1. C1-smooth interior SDF normal (eliminates 45-degree corner crease artifacts)
-// 2. Curved bevel refraction + spectral dispersion + bicubic mip sampling
-// 3. Razor-thin directional specular rim + soft colored drop shadow
-// 4. Translucent glass alpha over Windows 11 native Acrylic without unblurred ghosting
+// Key optical guarantees:
+// 1. Perceptual sRGB optical pipeline (matching `rust-glass` 1:1)
+// 2. C1-smooth interior SDF normal (zero 45-degree corner creases)
+// 3. Razor-thin (~1px) crystal specular rim with overhead + subtle dual-corner caustic glint
+//    (zero fat milky inner fog, zero chalky wireframe outline, zero blurry white edge halo)
+// 4. Backdrop-tinted optical specular + crisp contact shadow + translucent alpha over Win11 Acrylic
 
 struct Uniforms {
     // [x, y, w, h] of the glass element in window device pixels
@@ -80,8 +81,8 @@ fn gauss(x: f32) -> f32 {
 }
 
 // Continuous superellipse rounded rectangle SDF + C1-smooth outward normal.
-// Keeps exact distance `d` and exact rim normal, while smoothing the interior
-// normal transition across the 45-degree diagonal so inner glow/shadow never crease.
+// Keeps exact distance `d` and exact rim normal while smoothing the interior normal
+// across the 45-degree diagonal so inner bevel shading never shows a diagonal crease.
 fn sd_squircle(p: vec2<f32>, half: vec2<f32>, r_in: vec2<f32>, n: f32) -> vec3<f32> {
     let r = max(min(r_in, half), vec2<f32>(0.001));
     let s = select(vec2<f32>(-1.0), vec2<f32>(1.0), p >= vec2<f32>(0.0));
@@ -97,7 +98,6 @@ fn sd_squircle(p: vec2<f32>, half: vec2<f32>, r_in: vec2<f32>, n: f32) -> vec3<f
     let e = q - r;
     let d = max(e.x, e.y);
     let depth = max(-d, 0.0);
-    // Zero smoothing right on the rim (exact straight edge normal); widens smoothly inside
     let w = depth * 0.55;
     var n_out: vec2<f32>;
     if (w < 0.001) {
@@ -122,7 +122,7 @@ fn resolve_squircle_params(half: vec2<f32>, radius: f32) -> vec3<f32> {
 }
 
 fn edge_aa(d: f32) -> f32 {
-    return smoothstep(0.72, -0.72, d);
+    return smoothstep(0.68, -0.68, d);
 }
 
 // Quarter-circle bevel falloff: 1 at rim, falling steeply to 0 at end of curved shoulder.
@@ -215,19 +215,20 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dark = u.face.w;
     let min_half = min(half.x, half.y);
 
-    // 1. Soft colored drop shadow beneath the glass (composited over existing backdrop)
+    // 1. Soft colored drop shadow + crisp ambient contact shadow beneath the glass
     var under = vec4<f32>(0.0);
     if (cov < 1.0 && u.shadow_cfg.x > 0.001) {
         let ds = sd_squircle(p - vec2<f32>(0.0, u.shadow_cfg.z) - center, half, sq.xy, sq.z).x;
         let soft = 1.0 / (1.0 + exp(ds / max(u.shadow_cfg.y * 0.38, 0.5)));
-        let contact = exp(-max(d, 0.0) / (1.2 * ppp)) * min(u.rim_cfg.w, 0.3) * 0.30;
-        let a = clamp(u.shadow_cfg.x * soft + contact * op, 0.0, 1.0) * op;
+        let contact = exp(-max(d, 0.0) / (1.4 * ppp)) * mix(0.08, 0.22, dark) * op;
+        let a = clamp(u.shadow_cfg.x * soft + contact, 0.0, 1.0) * op;
         var s_rgb = vec3<f32>(0.0);
         if (u.shadow_cfg.w > 0.0 && a > 0.004) {
             let q = p - n * (max(d, 0.0) + min_half * 0.95);
             let spread_px = max(min_half * 1.6, 10.0 * ppp);
-            let bg = vibrance(sample_wide(mix(q, center, 0.55), spread_px), 2.4);
-            s_rgb = min(bg * bg * 1.05, vec3<f32>(1.0)) * u.shadow_cfg.w;
+            let bg = vibrance(sample_wide(mix(q, center, 0.55), spread_px), 2.2);
+            // Keep shadows grounded and deep in dark mode, gently tinted in light mode
+            s_rgb = min(bg * bg * 0.95, vec3<f32>(1.0)) * u.shadow_cfg.w * mix(1.0, 0.35, dark);
         }
         under = vec4<f32>(s_rgb * a, a);
     }
@@ -236,8 +237,8 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     var out = under_over_dst;
     if (cov > 0.0) {
         let depth = max(-d, 0.0);
-        // Upper-left diagonal studio key light matching rust-glass
-        let light = normalize(vec2<f32>(-0.62, -0.78));
+        // Overhead studio key light gently angled from upper-left (Apple Liquid Glass / rust-glass)
+        let light = normalize(vec2<f32>(-0.32, -0.95));
         let facing = dot(n, light);
         let near = max(facing, 0.0);
         let far = max(-facing, 0.0);
@@ -248,14 +249,13 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let base = center + (p - center) / max(u.optics.z, 0.05);
         let shift = lens_shift(depth);
         let foot = abs(1.0 - lens_shift(depth + 0.5) + lens_shift(max(depth - 0.5, 0.0)));
-        // Real glass rim stays optically clearer than the frosted center
-        var blur = u.optics.y * mix(0.45, 1.0, smoothstep(0.0, max(u.lens.y, 1.0), depth));
+        // Real glass rim stays optically clearer than the frosted interior
+        var blur = u.optics.y * mix(0.40, 1.0, smoothstep(0.0, max(u.lens.y, 1.0), depth));
 
         var c: vec3<f32>;
         var bg_a: f32 = dst_raw.a;
         let spread = abs(shift * disp);
         if (blur < 3.0 && (spread > 0.35 || foot > 1.3)) {
-            // 8-band spectral supersampling along crisp clear refractive edges
             var sum = vec3<f32>(0.0);
             var wsum = vec3<f32>(0.0);
             var asum = 0.0;
@@ -288,17 +288,17 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
 
-        // 3. Ambient light spill from surroundings onto the glass shoulder
+        // 3. Ambient light spill from surroundings onto the curved glass shoulder
         let spill_cfg = u.light_cfg.x;
         if (spill_cfg > 0.0) {
-            let e = spill_cfg * (1.0 - 0.5 * dark) * exp(-depth / max(u.lens.y * 0.8, 1.0));
+            let e = spill_cfg * mix(1.0, 0.45, dark) * exp(-depth / max(u.lens.y * 0.75, 1.0));
             if (e > 0.008) {
-                let q = p + n * (u.lens.y * 0.8 + 6.0 * ppp);
-                c = mix(c, vibrance(sample_wide(q, 14.0 * ppp), 1.5), e);
+                let q = p + n * (u.lens.y * 0.75 + 5.0 * ppp);
+                c = mix(c, vibrance(sample_wide(q, 14.0 * ppp), 1.45), e);
             }
         }
 
-        // 4. Vibrance, sRGB range compression (matches rust-glass 1:1), and subtle neutral tint
+        // 4. Vibrance, sRGB range compression (preserves text contrast), and subtle neutral tint
         c = vibrance(c, mix(1.0, u.face.z, op));
         let lum = luma(c);
         let lo = mix(0.0, u.face.x, op);
@@ -307,58 +307,69 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 
         let ta = u.tint.a * op;
         if (ta > 0.0) {
-            let toned = u.tint.rgb * (0.86 + 0.26 * lum) + vec3<f32>(0.05 * lum);
+            let toned = u.tint.rgb * (0.88 + 0.24 * lum) + vec3<f32>(0.04 * lum);
             c = mix(c, toned, ta);
         }
 
-        // 5. Directional inner shadow (near key) & focused inner glow (far side)
-        let body = max(min(min_half * 0.95, 34.0 * ppp), 1.0);
+        // 5. Restrained optical bevel depth (tight to the curved shoulder, NEVER milky fog!)
+        let body = max(min(min_half * 0.55, u.lens.y * 0.85), 2.0 * ppp);
         let eb = 1.0 - smoothstep(0.0, body, depth);
-        c = c * (1.0 - u.light_cfg.z * eb * eb * near * op);
-        c = mix(c, vec3<f32>(1.0), u.light_cfg.y * eb * eb * far * op);
+        let eb_sq = eb * eb;
+        // Subtle shade on the light-facing shoulder and ultra-delicate caustic on the far shoulder
+        c = c * (1.0 - u.light_cfg.z * eb_sq * near * op);
+        let glow_target = mix(vec3<f32>(1.0), min(c * 1.45 + vec3<f32>(0.18), vec3<f32>(1.0)), dark);
+        c = mix(c, glow_target, u.light_cfg.y * eb_sq * eb * far * op);
 
-        // 6. Subtle dark_edge hairline just inside the outline (carries refracted body color)
+        // 6. Crisp dark optical refraction seam right inside the glass outline
         let sd = -d;
-        let edge = gauss(max(sd - 0.18 * ppp, 0.0) / max(0.40 * ppp, 0.7));
+        let edge = gauss(max(sd - 0.15 * ppp, 0.0) / max(0.36 * ppp, 0.65));
         if (edge > 0.01 && u.rim_cfg.w > 0.0) {
             let q = mix(p - n * min_half, center, 0.8);
-            let body_c = vibrance(sample_wide(q, max(min_half * 0.85, 6.0 * ppp)), 10.0);
-            let k = u.rim_cfg.w * edge * op * (1.0 - 0.92 * smoothstep(0.1, 0.8, far));
-            c = mix(c, body_c * 0.5, k);
+            let body_c = vibrance(sample_wide(q, max(min_half * 0.85, 6.0 * ppp)), 6.0);
+            let k = u.rim_cfg.w * edge * op * (1.0 - 0.78 * smoothstep(0.15, 0.85, far));
+            c = mix(c, body_c * mix(0.45, 0.22, dark), k);
         }
 
-        // Soft curved-away turning band (rust-glass body turn cue on light glass)
-        let band_w = max(min(u.lens.y * 0.55, min_half * 0.5), 2.0 * ppp);
+        // Subtle curved-away turning band on light glass so edges feel physically bent
+        let band_w = max(min(u.lens.y * 0.50, min_half * 0.45), 2.0 * ppp);
         let band = 1.0 - smoothstep(0.0, band_w, depth);
-        let toward = mix(vec3<f32>(0.0), vec3<f32>(1.0), dark);
-        c = mix(c, toward, band * band * mix(0.05, 0.0, dark) * op);
+        c = mix(c, vec3<f32>(0.0), band * band * mix(0.035, 0.0, dark) * op);
 
-        // 7. Razor-thin directional specular rim (the signature rust-glass liquid highlight)
-        let rw = max(u.rim_cfg.y, 0.9);
-        let line = gauss((sd - rw * 0.55) / (rw * 0.68));
-        let soft = exp(-max(sd, 0.0) / (rw * 3.2));
-        let profile = 0.55 * line + 0.45 * soft * (1.0 - 0.5 * dark);
-        let halo = exp(-depth / max(2.0 * ppp, 0.8)) * min(u.light_cfg.y * 2.4, 0.6) * smoothstep(0.0, 0.5, far);
-        let dir = (1.0 - 0.9 * u.rim_cfg.w) * pow(near, 1.6) + pow(far, 1.2);
-        let key = u.rim_cfg.z + (1.0 - u.rim_cfg.z) * min(dir, 1.0);
-        let rim_rgb = mix(vec3<f32>(1.0), min(vibrance(c, 1.4) * 1.5 + 0.15, vec3<f32>(1.0)), 0.25);
-        let rim_a = clamp(u.rim_cfg.x * (key * profile + dir * halo), 0.0, 1.0) * op;
+        // 7. Apple Liquid Glass / rust-glass jewel specular rim:
+        //    Razor-sharp ~1px optical highlight catching the upper edge + opposing diagonal
+        //    corner crystal glint, with ZERO thick white fog and ZERO chalky wireframe outline.
+        let rw = max(u.rim_cfg.y, 0.72);
+        let line = gauss((sd - rw * 0.50) / (rw * 0.45));
+        let bevel_sheen = exp(-max(sd, 0.0) / max(rw * 1.45, 1.0));
+        let profile = 0.88 * line + 0.12 * bevel_sheen * mix(1.0, 0.35, dark);
+
+        // Directional studio reflection: crisp crystal glint on upper bevel & diagonal corners,
+        // quiet receding sides so dark glass feels like real cut obsidian glass.
+        let upper_catch = pow(near, 1.85);
+        let lower_caustic = pow(far, 2.35) * mix(0.82, 0.48, dark);
+        let diag = abs(n.x * n.y) * 2.0;
+        let corner_glint = pow(diag, 1.6) * (0.36 * smoothstep(-0.15, 0.75, -n.x - n.y) + 0.24 * smoothstep(-0.15, 0.75, n.x + n.y));
+        let dir = clamp(upper_catch * (1.0 - 0.28 * u.rim_cfg.w) + lower_caustic + corner_glint, 0.0, 1.0);
+
+        let key = u.rim_cfg.z + (1.0 - u.rim_cfg.z) * dir;
+        // Luminous cool-crystal specular softly tinted by refracted environment light
+        let env_tint = min(vibrance(c, 1.5) * mix(1.45, 1.85, dark) + vec3<f32>(mix(0.32, 0.28, dark)), vec3<f32>(1.0));
+        let rim_rgb = mix(vec3<f32>(0.96, 0.975, 1.0), env_tint, mix(0.24, 0.28, dark));
+        let rim_a = clamp(u.rim_cfg.x * key * profile, 0.0, 1.0) * op;
         c = mix(c, rim_rgb, rim_a);
 
         // Subtle press/hover brightness boost
         c = mix(c, vec3<f32>(1.0), clamp(u.extra.w, 0.0, 1.0) * op);
 
-        // Preserve translucency over Windows 11 Acrylic while keeping specular rim & Opaque crisp
-        let glass_a = clamp(mix(bg_a, 1.0, u.alpha_cfg.x * op) + rim_a * 0.85, 0.0, 1.0);
+        // Preserve translucency over Windows 11 Acrylic without spiking rim into a chalk outline
+        let glass_a = clamp(mix(bg_a, 1.0, u.alpha_cfg.x * op) + rim_a * 0.22, 0.0, 1.0);
         let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
         let glass_pre = vec4<f32>(clamped * glass_a, glass_a);
         let a = cov * smoothstep(0.0, 0.25, op);
         out = mix(under_over_dst, glass_pre, a);
     }
 
-    // Output matches Rune's target color space:
-    // - srgb_blend > 0.5 (Bgra8Unorm / Rgba8Unorm): already premultiplied sRGB!
-    // - srgb_blend < 0.5 (*Srgb / Rgba16Float): decode straight sRGB -> linear, then premultiply.
+    // Output matches Rune's target color space (`srgb_blend`)
     if (u.light_cfg.w < 0.5 && out.a > 1e-5) {
         let straight = clamp(out.rgb / out.a, vec3<f32>(0.0), vec3<f32>(1.0));
         return vec4<f32>(srgb_to_linear(straight) * out.a, out.a);
@@ -383,11 +394,9 @@ fn fs_copy_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dst_sz = max(vec2<f32>(copy_params.dst_w, copy_params.dst_h), vec2<f32>(1.0));
     let uv = pos.xy / dst_sz;
     let raw = textureSampleLevel(copy_src, copy_samp, uv, 0.0);
-    // Unpremultiply to straight RGB while preserving exact alpha for Windows 11 Acrylic translucency
     let straight = select(vec3<f32>(0.0), raw.rgb / max(raw.a, 1e-4), raw.a > 1e-4);
     var rgb = straight;
     if (copy_params.srgb_input < 0.5) {
-        // Linear backdrop (*Srgb or Rgba16Float) -> encode to perceptual sRGB for rust-glass optics
         rgb = linear_to_srgb(rgb);
     }
     return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(raw.a, 0.0, 1.0));

@@ -99,82 +99,85 @@ struct Preset {
 }
 
 impl Preset {
-    // Tuned directly from MasterKPG/rust-glass `Material::REGULAR`
+    // Refined from MasterKPG/rust-glass `Material::REGULAR` + Apple Liquid Glass HIG:
+    // razor-thin optical rim, zero milky white inner fog, deeper obsidian contrast in dark mode.
     const REGULAR: Self = Self {
-        refraction: 17.0,
-        depth: 13.0,
-        outer_refraction: 3.0,
-        outer_depth: 4.0,
+        refraction: 16.0,
+        depth: 12.0,
+        outer_refraction: 2.8,
+        outer_depth: 3.5,
         dispersion: 0.10,
-        blur: 4.5,
-        magnify: 1.0,
-        light_range: (0.62, 1.0),
-        dark_range: (0.06, 0.52),
-        saturation: 1.45,
-        rim: 0.78,
-        rim_width: 0.80,
-        rim_base: 0.34,
-        dark_edge: 0.22,
-        light_spill: 0.18,
-        inner_glow: 0.16,
-        inner_shadow: 0.05,
-        shadow: 0.18,
-        shadow_radius: 16.0,
-        shadow_y: 6.0,
-        shadow_tint: 0.35,
-        body_opacity: 0.28,
-    };
-
-    // Tuned directly from MasterKPG/rust-glass `Material::THICK` (for popovers, menus, dialogs)
-    const THICK: Self = Self {
-        refraction: 32.0,
-        depth: 24.0,
-        outer_refraction: 4.0,
-        outer_depth: 5.0,
-        dispersion: 0.10,
-        blur: 11.0,
+        blur: 5.5,
         magnify: 1.0,
         light_range: (0.68, 1.0),
-        dark_range: (0.08, 0.44),
-        saturation: 1.60,
-        rim: 0.78,
-        rim_width: 0.85,
-        rim_base: 0.34,
-        dark_edge: 0.22,
-        light_spill: 0.26,
-        inner_glow: 0.10,
-        inner_shadow: 0.05,
-        shadow: 0.28,
-        shadow_radius: 32.0,
-        shadow_y: 12.0,
-        shadow_tint: 0.35,
-        body_opacity: 0.68,
-    };
-
-    // Tuned directly from MasterKPG/rust-glass `Material::CLEAR` (for crisp optical pills/lenses)
-    const CLEAR: Self = Self {
-        refraction: 24.0,
-        depth: 18.0,
-        outer_refraction: 4.0,
-        outer_depth: 4.0,
-        dispersion: 0.20,
-        blur: 0.6,
-        magnify: 1.0,
-        light_range: (0.12, 1.0),
-        dark_range: (0.04, 0.90),
-        saturation: 1.25,
-        rim: 0.86,
-        rim_width: 0.80,
-        rim_base: 0.30,
-        dark_edge: 0.26,
-        light_spill: 0.18,
-        inner_glow: 0.12,
-        inner_shadow: 0.07,
+        dark_range: (0.045, 0.48),
+        saturation: 1.40,
+        rim: 0.72,
+        rim_width: 0.68,
+        rim_base: 0.22,
+        dark_edge: 0.20,
+        light_spill: 0.16,
+        inner_glow: 0.055,
+        inner_shadow: 0.04,
         shadow: 0.16,
         shadow_radius: 14.0,
         shadow_y: 5.0,
-        shadow_tint: 0.45,
-        body_opacity: 0.14,
+        shadow_tint: 0.30,
+        body_opacity: 0.28,
+    };
+
+    // Refined from MasterKPG/rust-glass `Material::THICK` (floating menus, popovers, Quick Look, dialogs):
+    // unmistakable curved refraction around bevel + silky frost + grounded elevation shadow.
+    const THICK: Self = Self {
+        refraction: 30.0,
+        depth: 22.0,
+        outer_refraction: 3.8,
+        outer_depth: 4.5,
+        dispersion: 0.10,
+        blur: 11.5,
+        magnify: 1.0,
+        light_range: (0.72, 1.0),
+        dark_range: (0.055, 0.40),
+        saturation: 1.55,
+        rim: 0.74,
+        rim_width: 0.72,
+        rim_base: 0.22,
+        dark_edge: 0.22,
+        light_spill: 0.22,
+        inner_glow: 0.04,
+        inner_shadow: 0.045,
+        shadow: 0.32,
+        shadow_radius: 30.0,
+        shadow_y: 12.0,
+        shadow_tint: 0.30,
+        body_opacity: 0.68,
+    };
+
+    // Refined from MasterKPG/rust-glass `Material::CLEAR` (crystal optical pills & active segments):
+    // optically clear lens with delicate specular rim & dispersion, zero milky haze.
+    const CLEAR: Self = Self {
+        refraction: 20.0,
+        depth: 14.0,
+        outer_refraction: 3.5,
+        outer_depth: 3.5,
+        dispersion: 0.18,
+        blur: 0.9,
+        magnify: 1.0,
+        light_range: (0.16, 1.0),
+        dark_range: (0.03, 0.86),
+        saturation: 1.25,
+        rim: 0.78,
+        rim_width: 0.66,
+        rim_base: 0.18,
+        dark_edge: 0.22,
+        light_spill: 0.14,
+        inner_glow: 0.045,
+        inner_shadow: 0.05,
+        shadow: 0.14,
+        shadow_radius: 12.0,
+        shadow_y: 4.0,
+        shadow_tint: 0.35,
+        body_opacity: 0.16,
     };
 
     fn for_mark(mark: u32) -> Option<Self> {
@@ -618,9 +621,32 @@ impl GpuResources {
         } else {
             preset.light_range
         };
+        // Match rust-glass `paint.rs`: curved bevel cannot exceed the element's half-size, so small
+        // pills (`28pt` tall) scale down bevel depth & bend proportionally instead of washing out.
+        let min_half_pt = (site.instance.rect[2].min(site.instance.rect[3]) * 0.5) / ppp;
+        let k = ((min_half_pt * 0.92) / preset.depth.max(0.1)).clamp(0.25, 1.0);
+        let depth_px = preset.depth * k * ppp;
+        let refraction_px = preset.refraction * k.max(0.35) * ppp;
+        let outer_depth_px = preset.outer_depth * k * ppp;
+        let outer_refraction_px = preset.outer_refraction * k * ppp;
+        // Match rust-glass `paint.rs` dark-mode attenuation (and Apple Liquid Glass dark discipline):
+        // directional top/corner specular catches cleanly like cut crystal while unlit sides stay quiet
+        // and inner glow never creates milky fog.
+        let rim_strength = if dark { preset.rim * 0.62 } else { preset.rim };
+        let rim_base = if dark {
+            preset.rim_base * 0.45
+        } else {
+            preset.rim_base
+        };
+        let inner_glow = if dark {
+            preset.inner_glow * 0.30
+        } else {
+            preset.inner_glow
+        };
+
         // Subtle neutral glass tint in sRGB when tint_a > 0 (crisp obsidian dark / studio frost light)
         let tint_rgb = if dark {
-            [0.06, 0.065, 0.08]
+            [0.055, 0.060, 0.075]
         } else {
             [0.97, 0.975, 0.99]
         };
@@ -629,12 +655,7 @@ impl GpuResources {
             rect: site.instance.rect,
             // Rune's `EffectSite::backdrop` is always full-window sized and populated at `origin`
             viewport: [self.size.0 as f32, self.size.1 as f32, ppp, radius_px],
-            lens: [
-                preset.refraction * ppp,
-                preset.depth * ppp,
-                preset.outer_refraction * ppp,
-                preset.outer_depth * ppp,
-            ],
+            lens: [refraction_px, depth_px, outer_refraction_px, outer_depth_px],
             optics: [
                 preset.dispersion,
                 preset.blur * ppp,
@@ -648,21 +669,21 @@ impl GpuResources {
                 if dark { 1.0 } else { 0.0 },
             ],
             rim_cfg: [
-                preset.rim,
+                rim_strength,
                 preset.rim_width * ppp,
-                preset.rim_base,
+                rim_base,
                 preset.dark_edge,
             ],
             light_cfg: [
                 preset.light_spill,
-                preset.inner_glow,
+                inner_glow,
                 preset.inner_shadow,
                 if site.srgb_blend { 1.0 } else { 0.0 },
             ],
             shadow_cfg: [
-                preset.shadow,
-                preset.shadow_radius * ppp,
-                preset.shadow_y * ppp,
+                preset.shadow * if dark { 1.15 } else { 0.85 },
+                preset.shadow_radius * k.max(0.55) * ppp,
+                preset.shadow_y * k.max(0.55) * ppp,
                 preset.shadow_tint,
             ],
             tint: [tint_rgb[0], tint_rgb[1], tint_rgb[2], tint_a],

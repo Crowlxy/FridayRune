@@ -155,6 +155,13 @@ fn main() {
                 s.selected = 1;
                 s.refresh_results();
             }),
+            ("launcher-actions-light", |s| {
+                s.backend.settings.theme = ThemeMode::Light;
+                s.set_query("見積");
+                s.selected = 2;
+                s.refresh_results();
+                s.open_popover();
+            }),
             ("launcher-midnight", |s| {
                 s.backend.settings.theme = ThemeMode::Dark;
                 s.backend.settings.dark_palette = DarkPalette::Midnight;
