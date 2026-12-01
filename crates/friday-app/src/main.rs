@@ -975,6 +975,9 @@ fn main() {
         None
     };
 
+    #[cfg(target_os = "windows")]
+    rune::set_app_icon_resource(1);
+
     app.window_options(options).run();
     drop(tray);
     #[cfg(feature = "bench")]
