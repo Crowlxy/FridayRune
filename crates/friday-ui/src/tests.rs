@@ -240,9 +240,9 @@ fn secondary_windows_render_their_chrome() {
     }
     ui.click("tiles-pin");
     assert!(ui.state().tile_pinned);
-    let tabs = ui.state().backend.tile_tabs.len();
+    let tabs = ui.state().backend.tile_tabs().len();
     ui.click("tile-tab-add");
-    assert_eq!(ui.state().backend.tile_tabs.len(), tabs + 1);
+    assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
     ui.click("tile-size-Large");
     assert_eq!(
         ui.state().current_tile_tab().map(|t| t.size),
@@ -344,7 +344,7 @@ fn ctrl_y_quick_look_and_ctrl_p_filter_in_file_search() {
 #[test]
 fn compact_mode_expands_on_down() {
     let mut ui = Ui::new();
-    ui.with(|s| s.backend.settings.window_mode = friday_core::settings::WindowMode::Compact);
+    ui.with(|s| s.backend.settings_mut().window_mode = friday_core::settings::WindowMode::Compact);
     ui.settle();
     assert!(ui.state().is_compact());
     let root_h = |ui: &Ui| {
@@ -391,8 +391,8 @@ fn tasks_space_and_ctrl_d() {
     let now = ui
         .state()
         .backend
-        .tasks
-        .iter()
+        .search_tasks("", true)
+        .into_iter()
         .find(|t| t.id == first.id)
         .map(|t| t.completed);
     assert_eq!(now, Some(!first.completed));
@@ -413,19 +413,19 @@ fn left_menu_click_opens_windows_and_toggles() {
     ui.with(|s| s.open_window(FridayWindowKind::Palette));
     ui.with(|s| s.toggle_left_menu());
     assert_eq!(
-        ui.state().backend.settings.surface_material,
+        ui.state().backend.settings().surface_material,
         SurfaceMaterial::Acrylic
     );
     ui.click("left-menu-surface");
     assert_eq!(
-        ui.state().backend.settings.surface_material,
+        ui.state().backend.settings().surface_material,
         SurfaceMaterial::Opaque
     );
     assert!(ui.state().hud.is_some(), "toggle confirms with a HUD");
     ui.with(|s| s.toggle_left_menu());
     ui.click("left-menu-surface");
     assert_eq!(
-        ui.state().backend.settings.surface_material,
+        ui.state().backend.settings().surface_material,
         SurfaceMaterial::Acrylic
     );
 }
@@ -443,7 +443,7 @@ fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
     ] {
         ui.with(|s| {
             s.open_window(window);
-            s.backend.settings.surface_material = SurfaceMaterial::Acrylic;
+            s.backend.settings_mut().surface_material = SurfaceMaterial::Acrylic;
         });
         ui.settle();
         assert_eq!(
@@ -451,7 +451,7 @@ fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
             1,
             "{window:?}: Acrylic requests one native system material"
         );
-        ui.with(|s| s.backend.settings.surface_material = SurfaceMaterial::Opaque);
+        ui.with(|s| s.backend.settings_mut().surface_material = SurfaceMaterial::Opaque);
         ui.settle();
         assert_eq!(
             ui.material_count(),
@@ -462,7 +462,7 @@ fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
 
     // Settings is always opaque, whatever the palette uses.
     ui.with(|s| {
-        s.backend.settings.surface_material = SurfaceMaterial::Acrylic;
+        s.backend.settings_mut().surface_material = SurfaceMaterial::Acrylic;
         s.open_window(FridayWindowKind::Settings);
     });
     ui.settle();
@@ -475,7 +475,7 @@ fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
     // Compact mode keeps the Acrylic surface on the 64px bar.
     ui.with(|s| {
         s.open_window(FridayWindowKind::Palette);
-        s.backend.settings.window_mode = WindowMode::Compact;
+        s.backend.settings_mut().window_mode = WindowMode::Compact;
         s.query.clear();
         s.manually_expanded = false;
         s.refresh_results();
@@ -522,7 +522,7 @@ fn acrylic_scrim_densifies_without_live_blur() {
     assert!((root_alpha(&ui) - 0.62).abs() < 0.01, "{}", root_alpha(&ui));
 
     // Opaque is fully solid either way.
-    ui.with(|s| s.backend.settings.surface_material = SurfaceMaterial::Opaque);
+    ui.with(|s| s.backend.settings_mut().surface_material = SurfaceMaterial::Opaque);
     ui.settle();
     assert!((root_alpha(&ui) - 1.0).abs() < 1e-4);
 }
@@ -659,12 +659,12 @@ fn quick_ai_pill_and_tab_open_ai() {
     assert!(!ui.has("quick-ai"), "pill is Launcher-only");
 
     let mut ui = Ui::new();
-    let before = ui.state().backend.ai_turns.len();
+    let before = ui.state().backend.ai_turns().len();
     ui.with(|s| s.set_query("今日の予定"));
     assert!(ui.key(Key::Tab));
     assert_eq!(ui.state().mode, PaletteMode::Ai);
     assert_eq!(
-        ui.state().backend.ai_turns.len(),
+        ui.state().backend.ai_turns().len(),
         before + 1,
         "typed text is sent to AI"
     );
@@ -743,9 +743,9 @@ fn theme_palette_and_surface_material_controls() {
     ui.with(|s| s.open_window(FridayWindowKind::Settings));
     assert_eq!(ui.state().settings_tab, SettingsCategory::General);
 
-    assert_eq!(ui.state().backend.settings.theme, ThemeMode::Dark);
+    assert_eq!(ui.state().backend.settings().theme, ThemeMode::Dark);
     ui.with(|s| s.toggle_theme());
-    assert_eq!(ui.state().backend.settings.theme, ThemeMode::Light);
+    assert_eq!(ui.state().backend.settings().theme, ThemeMode::Light);
     ui.with(|s| s.toggle_theme());
 
     let swatch = ui
@@ -757,7 +757,7 @@ fn theme_palette_and_surface_material_controls() {
         .expect("Midnight swatch");
     ui.click(&swatch);
     assert_eq!(
-        ui.state().backend.settings.dark_palette,
+        ui.state().backend.settings().dark_palette,
         DarkPalette::Midnight
     );
 
@@ -781,14 +781,14 @@ fn theme_palette_and_surface_material_controls() {
     assert_eq!(opaque.len(), 1, "one 不透明 segment: {opaque:?}");
     ui.click(&opaque[0]);
     assert_eq!(
-        ui.state().backend.settings.surface_material,
+        ui.state().backend.settings().surface_material,
         SurfaceMaterial::Opaque
     );
     let acrylic = keys_ending(&ui, "-Acrylic");
     assert_eq!(acrylic.len(), 1, "one アクリル segment: {acrylic:?}");
     ui.click(&acrylic[0]);
     assert_eq!(
-        ui.state().backend.settings.surface_material,
+        ui.state().backend.settings().surface_material,
         SurfaceMaterial::Acrylic
     );
 
@@ -796,24 +796,32 @@ fn theme_palette_and_surface_material_controls() {
     let plus = keys_ending(&ui, "-plus");
     let minus = keys_ending(&ui, "-minus");
     assert_eq!((plus.len(), minus.len()), (2, 2), "{plus:?} {minus:?}");
-    let o = ui.state().backend.settings.acrylic_opacity;
+    let o = ui.state().backend.settings().acrylic_opacity;
     ui.click(&plus[0]);
-    assert!((ui.state().backend.settings.acrylic_opacity - (o + 5.0)).abs() < 0.01);
+    assert!((ui.state().backend.settings().acrylic_opacity - (o + 5.0)).abs() < 0.01);
     ui.with(|s| s.step_acrylic(AcrylicParam::Opacity, 1000.0));
-    assert_eq!(ui.state().backend.settings.acrylic_opacity, 90.0, "max 90%");
+    assert_eq!(
+        ui.state().backend.settings().acrylic_opacity,
+        90.0,
+        "max 90%"
+    );
     ui.with(|s| s.step_acrylic(AcrylicParam::Opacity, -1000.0));
-    assert_eq!(ui.state().backend.settings.acrylic_opacity, 20.0, "min 20%");
+    assert_eq!(
+        ui.state().backend.settings().acrylic_opacity,
+        20.0,
+        "min 20%"
+    );
     ui.click(&minus[1]);
-    assert!((ui.state().backend.settings.acrylic_luminosity - 77.0).abs() < 0.01);
+    assert!((ui.state().backend.settings().acrylic_luminosity - 77.0).abs() < 0.01);
     ui.with(|s| s.step_acrylic(AcrylicParam::Luminosity, -1000.0));
     assert_eq!(
-        ui.state().backend.settings.acrylic_luminosity,
+        ui.state().backend.settings().acrylic_luminosity,
         40.0,
         "min 40%"
     );
     ui.with(|s| s.step_acrylic(AcrylicParam::Luminosity, 1000.0));
     assert_eq!(
-        ui.state().backend.settings.acrylic_luminosity,
+        ui.state().backend.settings().acrylic_luminosity,
         100.0,
         "max 100%"
     );
@@ -854,12 +862,12 @@ fn conditional_palette_surfaces_render() {
     });
     assert!(ui.has("color-card"));
     ui.with(|s| {
-        s.backend.simulate_share_disconnected = true;
+        s.backend.set_simulate_share_disconnected(true);
         s.set_query("");
         s.refresh_results();
     });
     assert!(ui.has("share-warning"));
-    ui.with(|s| s.backend.simulate_share_disconnected = false);
+    ui.with(|s| s.backend.set_simulate_share_disconnected(false));
 
     // Inline arguments on an item that takes them, then the required-argument error on submit.
     ui.with(|s| {
@@ -904,12 +912,12 @@ fn conditional_palette_surfaces_render() {
     // File search skeleton.
     ui.mode(PaletteMode::FileSearch);
     ui.with(|s| {
-        s.backend.simulate_content_loading = true;
+        s.backend.set_simulate_content_loading(true);
         s.refresh_results();
     });
     assert!(ui.has("skel-0") && ui.has("skel-8"), "9 skeleton rows");
     ui.with(|s| {
-        s.backend.simulate_content_loading = false;
+        s.backend.set_simulate_content_loading(false);
         s.refresh_results();
     });
 
@@ -961,7 +969,7 @@ fn conditional_window_surfaces_render() {
     assert!(!ui.state().note_find_open);
     ui.click("note-browse");
     assert!(ui.has("note-switcher") && ui.has("note-item-0"));
-    if ui.state().backend.notes.len() > 1 {
+    if ui.state().backend.notes().len() > 1 {
         ui.click("note-item-1");
         assert_eq!(ui.state().active_note_idx, 1);
     }
@@ -997,7 +1005,7 @@ fn anim_frame(ui: &mut Ui, now: f64) -> f32 {
 fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
     use crate::tokens::dim;
     let mut ui = Ui::new();
-    ui.with(|s| s.backend.settings.window_mode = WindowMode::Compact);
+    ui.with(|s| s.backend.settings_mut().window_mode = WindowMode::Compact);
     ui.settle();
     // Un-stepped views (headless scenes) render the target directly.
     assert_eq!(palette_root_h(&ui), dim::PANEL_COMPACT_HEIGHT);
@@ -1084,8 +1092,8 @@ fn reduced_motion_lands_the_palette_height_at_once() {
     use crate::tokens::dim;
     let mut ui = Ui::new();
     ui.with(|s| {
-        s.backend.settings.reduced_motion = true;
-        s.backend.settings.window_mode = WindowMode::Compact;
+        s.backend.settings_mut().reduced_motion = true;
+        s.backend.settings_mut().window_mode = WindowMode::Compact;
     });
     anim_frame(&mut ui, 1.0);
     ui.with(|s| {
@@ -1100,7 +1108,7 @@ fn reduced_motion_lands_the_palette_height_at_once() {
 fn down_and_escape_drive_the_spring_both_ways() {
     use crate::tokens::dim;
     let mut ui = Ui::new();
-    ui.with(|s| s.backend.settings.window_mode = WindowMode::Compact);
+    ui.with(|s| s.backend.settings_mut().window_mode = WindowMode::Compact);
     anim_frame(&mut ui, 1.0);
     ui.key(Key::Down);
     assert!(!ui.state().is_compact());
@@ -1201,7 +1209,7 @@ fn surface_label_is_plain_acrylic_everywhere() {
 fn switching_windows_never_replays_the_palette_spring() {
     use crate::tokens::dim;
     let mut ui = Ui::new();
-    ui.with(|s| s.backend.settings.window_mode = WindowMode::Compact);
+    ui.with(|s| s.backend.settings_mut().window_mode = WindowMode::Compact);
     anim_frame(&mut ui, 1.0);
     ui.with(|s| s.open_window(FridayWindowKind::Settings));
     for i in 0..5 {

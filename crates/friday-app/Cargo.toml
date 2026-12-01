@@ -15,6 +15,7 @@ name = "friday"
 path = "src/main.rs"
 
 [dependencies]
+friday-backend = { workspace = true }
 friday-core = { workspace = true }
 friday-ui-glass = { workspace = true }
 friday-ui = { workspace = true }

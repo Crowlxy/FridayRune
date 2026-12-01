@@ -268,7 +268,7 @@ const FALLBACK_SCRIM_ALPHA: f32 = 0.94;
 ///
 /// Both keep the 1px `panel_border` and continuous corners.
 pub fn window_surface(base: El, s: &FridayUiState, t: &FridayTheme) -> El {
-    let st = &s.backend.settings;
+    let st = s.backend.settings();
     let base = base.continuous_corners();
     match st.surface_material {
         SurfaceMaterial::Acrylic => {
@@ -294,7 +294,7 @@ pub fn window_surface(base: El, s: &FridayUiState, t: &FridayTheme) -> El {
 /// Opaque colour of the window surface (the Acrylic tint or the matte fill), for veils that
 /// imitate a fade over the surface without isolating a layer.
 pub fn surface_color(s: &FridayUiState, t: &FridayTheme) -> Color {
-    match s.backend.settings.surface_material {
+    match s.backend.settings().surface_material {
         SurfaceMaterial::Acrylic => t.acrylic_tint.alpha(1.0),
         SurfaceMaterial::Opaque => t.surface_solid.alpha(1.0),
     }

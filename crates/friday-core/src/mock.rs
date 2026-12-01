@@ -13,7 +13,7 @@ use crate::models::{
     TileTone,
 };
 use crate::services::{
-    ActionResult, ActionService, PreviewService, SearchService, WorkspaceService,
+    ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
 };
 use crate::settings::FridaySettings;
 
@@ -694,66 +694,79 @@ impl MockBackend {
                 size: TileSize::Standard,
                 slots: vec![
                     Some(TileSlot {
+                        folder: None,
                         name: "営業部".into(),
                         path: "W:\\営業部".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "売上".into(),
                         path: "W:\\営業部\\売上".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "見積".into(),
                         path: "W:\\営業部\\見積".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "経理".into(),
                         path: "W:\\経理".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "経費精算".into(),
                         path: "W:\\経理\\経費精算".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "人事".into(),
                         path: "W:\\人事".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "総務".into(),
                         path: "W:\\総務".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "規程".into(),
                         path: "W:\\総務\\規程".into(),
                         icon: IconHint::Folder,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "社内ポータル".into(),
                         path: "https://portal.example.com".into(),
                         icon: IconHint::Browser,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "勤怠システム".into(),
                         path: "https://time.example.com".into(),
                         icon: IconHint::Browser,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "経費精算システム".into(),
                         path: "https://expense.example.com".into(),
                         icon: IconHint::Browser,
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "就業規則".into(),
                         path: "W:\\総務\\就業規則.pdf".into(),
                         icon: IconHint::FileExt("pdf".into()),
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "売上推移".into(),
                         path: "W:\\営業部\\売上\\売上推移_2026年度.png".into(),
                         icon: IconHint::FileExt("png".into()),
@@ -770,6 +783,7 @@ impl MockBackend {
                 size: TileSize::Standard,
                 slots: vec![
                     Some(TileSlot {
+                        folder: None,
                         name: "VS Code".into(),
                         path: "Code.exe".into(),
                         icon: IconHint::AppBadge {
@@ -778,6 +792,7 @@ impl MockBackend {
                         },
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "Terminal".into(),
                         path: "wt.exe".into(),
                         icon: IconHint::AppBadge {
@@ -786,6 +801,7 @@ impl MockBackend {
                         },
                     }),
                     Some(TileSlot {
+                        folder: None,
                         name: "Friday Rune".into(),
                         path: "C:\\Users\\hru00\\Desktop\\Project\\fridayrune".into(),
                         icon: IconHint::Folder,
@@ -1634,6 +1650,16 @@ impl WorkspaceService for MockBackend {
             return t.completed;
         }
         false
+    }
+}
+
+impl FridayBackend for MockBackend {
+    fn set_simulate_content_loading(&mut self, enabled: bool) {
+        self.simulate_content_loading = enabled;
+    }
+
+    fn set_simulate_share_disconnected(&mut self, enabled: bool) {
+        self.simulate_share_disconnected = enabled;
     }
 }
 

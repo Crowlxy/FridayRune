@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/friday-core",
+    "crates/friday-search",
+    "crates/friday-backend",
     "crates/friday-ui-glass",
     "crates/friday-ui",
     "crates/friday-app",
@@ -16,6 +18,8 @@ publish = false
 [workspace.dependencies]
 # Internal crates
 friday-core = { path = "crates/friday-core" }
+friday-search = { path = "crates/friday-search" }
+friday-backend = { path = "crates/friday-backend" }
 friday-ui-glass = { path = "crates/friday-ui-glass" }
 friday-ui = { path = "crates/friday-ui" }
 

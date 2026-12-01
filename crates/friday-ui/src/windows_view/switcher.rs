@@ -18,7 +18,7 @@ const PER_PAGE: usize = SWITCHER_COLUMNS * PAGE_ROWS;
 const RING: f32 = 3.0;
 
 pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
-    let wins = &s.backend.switcher_windows;
+    let wins = s.backend.switcher_windows();
     let n = wins.len();
     let sel = s.switcher_selected.min(n.saturating_sub(1));
     let page = sel / PER_PAGE;

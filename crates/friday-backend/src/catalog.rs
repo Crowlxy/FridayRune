@@ -1,0 +1,686 @@
+//! Native Windows Start Menu discovery, Built-in Friday features, Windows Settings (`ms-settings:`),
+//! System Actions, and Window Management command catalog.
+
+use std::collections::HashSet;
+use std::env;
+use std::path::PathBuf;
+
+use friday_core::models::{
+    ArgumentSpec, FridayWindowKind, IconHint, ItemId, ItemKind, PaletteMode, SearchItem, TileTone,
+};
+
+/// Discovered desktop application from Windows Start Menu folders.
+#[derive(Clone, Debug)]
+pub struct DiscoveredApp {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub aliases: Vec<String>,
+}
+
+/// Scans standard Windows Start Menu Programs folders (All Users + Current User) for `.lnk`/`.appref-ms` apps.
+pub fn discover_start_menu_apps() -> Vec<DiscoveredApp> {
+    let mut roots = Vec::new();
+    if let Some(pd) = env::var_os("ProgramData") {
+        roots.push(
+            PathBuf::from(pd)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+    if let Some(ad) = env::var_os("APPDATA") {
+        roots.push(
+            PathBuf::from(ad)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs"),
+        );
+    }
+
+    let mut seen_names = HashSet::new();
+    let mut apps = Vec::new();
+
+    for root in roots {
+        if !root.exists() {
+            continue;
+        }
+        for entry in jwalk::WalkDir::new(&root)
+            .max_depth(5)
+            .skip_hidden(true)
+            .into_iter()
+            .flatten()
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if !ext.eq_ignore_ascii_case("lnk") && !ext.eq_ignore_ascii_case("appref-ms") {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let trimmed = stem.trim();
+            if trimmed.is_empty() || is_noise_shortcut(trimmed) {
+                continue;
+            }
+            let key = trimmed.to_lowercase();
+            if !seen_names.insert(key) {
+                continue;
+            }
+            let full = path.to_string_lossy().into_owned();
+            apps.push(DiscoveredApp {
+                id: format!("app:{full}"),
+                name: trimmed.to_owned(),
+                path: full,
+                aliases: app_aliases(trimmed),
+            });
+        }
+    }
+
+    apps.sort_by_key(|a| a.name.to_lowercase());
+    apps
+}
+
+fn is_noise_shortcut(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("uninstall")
+        || lower.contains("アンインストール")
+        || lower.contains("readme")
+        || lower.contains("help")
+        || lower.contains("manual")
+        || lower.contains("license")
+        || lower.contains("website")
+        || lower.starts_with("visit ")
+}
+
+fn app_aliases(name: &str) -> Vec<String> {
+    let lower = name.to_ascii_lowercase();
+    let mut out = Vec::new();
+    if lower.contains("visual studio code") {
+        out.extend(["vscode".to_owned(), "code".to_owned()]);
+    } else if lower.contains("windows terminal") || lower == "terminal" {
+        out.extend(["wt".to_owned(), "term".to_owned(), "ターミナル".to_owned()]);
+    } else if lower.contains("notepad") || name.contains("メモ帳") {
+        out.extend(["notepad".to_owned(), "メモ帳".to_owned()]);
+    } else if lower.contains("google chrome") {
+        out.extend(["chrome".to_owned(), "browser".to_owned()]);
+    } else if lower.contains("microsoft edge") {
+        out.extend(["edge".to_owned(), "browser".to_owned()]);
+    } else if lower.contains("powershell") {
+        out.extend(["pwsh".to_owned(), "ps".to_owned()]);
+    } else if lower.contains("command prompt") || name.contains("コマンド プロンプト") {
+        out.extend(["cmd".to_owned(), "コマンド".to_owned()]);
+    }
+    out
+}
+
+/// Built-in Friday features exposed in Launcher.
+pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
+    vec![
+        (
+            SearchItem {
+                id: ItemId::from("friday:file-search"),
+                kind: ItemKind::BuiltinFeature,
+                title: "ファイルを検索".to_owned(),
+                location: None,
+                target_path: "friday://files".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F3AF}',
+                    tone: Some(TileTone::Teal),
+                },
+                pinned: false,
+                primary_action_label: "ファイル検索を開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: Some(PaletteMode::FileSearch),
+                opens_window: None,
+            },
+            vec![
+                "files".to_owned(),
+                "file search".to_owned(),
+                "ファイル検索".to_owned(),
+            ],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:clipboard-history"),
+                kind: ItemKind::BuiltinFeature,
+                title: "クリップボード履歴".to_owned(),
+                location: None,
+                target_path: "friday://clipboard".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F2CA}',
+                    tone: Some(TileTone::Orange),
+                },
+                pinned: false,
+                primary_action_label: "クリップボード履歴を開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: Some(PaletteMode::Clipboard),
+                opens_window: None,
+            },
+            vec!["clipboard".to_owned(), "clip".to_owned(), "履歴".to_owned()],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:snippets"),
+                kind: ItemKind::BuiltinFeature,
+                title: "スニペット".to_owned(),
+                location: None,
+                target_path: "friday://snippets".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F2F0}',
+                    tone: Some(TileTone::Green),
+                },
+                pinned: false,
+                primary_action_label: "スニペットを開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: Some(PaletteMode::Snippets),
+                opens_window: None,
+            },
+            vec!["snippets".to_owned(), "定型文".to_owned()],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:notes"),
+                kind: ItemKind::BuiltinFeature,
+                title: "Notes を開く".to_owned(),
+                location: None,
+                target_path: "friday://notes".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F56C}',
+                    tone: Some(TileTone::Amber),
+                },
+                pinned: false,
+                primary_action_label: "Notes を開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: None,
+                opens_window: Some(FridayWindowKind::Notes),
+            },
+            vec!["notes".to_owned(), "ノート".to_owned(), "メモ".to_owned()],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:tiles"),
+                kind: ItemKind::BuiltinFeature,
+                title: "タイルランチャー".to_owned(),
+                location: None,
+                target_path: "friday://tiles".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F134}',
+                    tone: Some(TileTone::Blue),
+                },
+                pinned: false,
+                primary_action_label: "タイルランチャーを開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: None,
+                opens_window: Some(FridayWindowKind::TileLauncher),
+            },
+            vec![
+                "tiles".to_owned(),
+                "tile launcher".to_owned(),
+                "タイル".to_owned(),
+            ],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:tasks"),
+                kind: ItemKind::BuiltinFeature,
+                title: "ノートのタスク".to_owned(),
+                location: None,
+                target_path: "friday://tasks".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{EC92}',
+                    tone: Some(TileTone::Amber),
+                },
+                pinned: false,
+                primary_action_label: "タスクを開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: Some(PaletteMode::Tasks),
+                opens_window: None,
+            },
+            vec!["tasks".to_owned(), "todo".to_owned(), "タスク".to_owned()],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:switcher"),
+                kind: ItemKind::BuiltinFeature,
+                title: "ウィンドウ切り替え".to_owned(),
+                location: None,
+                target_path: "friday://switcher".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F4DF}',
+                    tone: Some(TileTone::Blue),
+                },
+                pinned: false,
+                primary_action_label: "ウィンドウ切り替えを開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: None,
+                opens_window: Some(FridayWindowKind::WindowSwitcher),
+            },
+            vec!["switch".to_owned(), "window switcher".to_owned()],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:settings"),
+                kind: ItemKind::BuiltinFeature,
+                title: "Friday 設定".to_owned(),
+                location: None,
+                target_path: "friday://settings".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F6AA}',
+                    tone: Some(TileTone::Slate),
+                },
+                pinned: false,
+                primary_action_label: "設定を開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: None,
+                opens_window: Some(FridayWindowKind::Settings),
+            },
+            vec![
+                "settings".to_owned(),
+                "preferences".to_owned(),
+                "設定".to_owned(),
+            ],
+        ),
+        (
+            SearchItem {
+                id: ItemId::from("friday:ai"),
+                kind: ItemKind::BuiltinFeature,
+                title: "AI に聞く".to_owned(),
+                location: None,
+                target_path: "friday://ai".to_owned(),
+                section: "よく使う項目".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F708}',
+                    tone: Some(TileTone::Purple),
+                },
+                pinned: false,
+                primary_action_label: "AI を開く".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: Some(PaletteMode::Ai),
+                opens_window: None,
+            },
+            vec!["ai".to_owned(), "ask".to_owned()],
+        ),
+    ]
+}
+
+/// Real Windows Settings (`ms-settings:*`) catalog.
+pub fn windows_settings_catalog() -> Vec<(SearchItem, Vec<String>)> {
+    const PAGES: &[(&str, &str, &[&str])] = &[
+        (
+            "ms-settings:display",
+            "ディスプレイ設定",
+            &["display", "monitor", "resolution", "画面"],
+        ),
+        (
+            "ms-settings:sound",
+            "サウンド設定",
+            &["sound", "audio", "volume", "音"],
+        ),
+        (
+            "ms-settings:bluetooth",
+            "Bluetooth とデバイス",
+            &["bluetooth", "devices", "デバイス"],
+        ),
+        (
+            "ms-settings:network-wifi",
+            "Wi-Fi・ネットワーク設定",
+            &["wifi", "network", "ネット"],
+        ),
+        (
+            "ms-settings:personalization",
+            "個人用設定・テーマ",
+            &["personalization", "theme", "wallpaper", "壁紙"],
+        ),
+        (
+            "ms-settings:colors",
+            "色・ダークモード設定",
+            &["colors", "dark mode", "light mode", "色"],
+        ),
+        (
+            "ms-settings:appsfeatures",
+            "インストール済みアプリ",
+            &["apps", "uninstall", "アプリ"],
+        ),
+        (
+            "ms-settings:startupapps",
+            "スタートアップ アプリ",
+            &["startup", "自動起動"],
+        ),
+        (
+            "ms-settings:defaultapps",
+            "既定のアプリ",
+            &["default apps", "関連付け"],
+        ),
+        (
+            "ms-settings:windowsupdate",
+            "Windows Update",
+            &["update", "更新"],
+        ),
+        (
+            "ms-settings:powersleep",
+            "電源とバッテリー",
+            &["power", "battery", "sleep", "電源"],
+        ),
+        (
+            "ms-settings:storagesense",
+            "ストレージ",
+            &["storage", "disk", "容量"],
+        ),
+        (
+            "ms-settings:privacy",
+            "プライバシーとセキュリティ",
+            &["privacy", "security"],
+        ),
+        (
+            "ms-settings:dateandtime",
+            "日付と時刻",
+            &["date", "time", "clock", "時刻"],
+        ),
+        (
+            "ms-settings:regionlanguage",
+            "言語と地域・IME",
+            &["language", "ime", "keyboard", "言語"],
+        ),
+        (
+            "ms-settings:taskbar",
+            "タスクバー設定",
+            &["taskbar", "タスクバー"],
+        ),
+        (
+            "ms-settings:about",
+            "システム情報 (PC の仕様)",
+            &["about", "system info", "スペック"],
+        ),
+        (
+            "ms-settings:notifications",
+            "通知設定",
+            &["notifications", "通知"],
+        ),
+        (
+            "ms-settings:clipboard",
+            "Windows クリップボード設定",
+            &["windows clipboard"],
+        ),
+    ];
+
+    PAGES
+        .iter()
+        .map(|(uri, title, aliases)| {
+            (
+                SearchItem {
+                    id: ItemId::from(format!("friday:{uri}").as_str()),
+                    kind: ItemKind::WindowsSetting,
+                    title: (*title).to_owned(),
+                    location: Some("Windows 設定".to_owned()),
+                    target_path: (*uri).to_owned(),
+                    section: "Windows 設定".to_owned(),
+                    icon: IconHint::Glyph {
+                        codepoint: '\u{F6AA}',
+                        tone: Some(TileTone::Slate),
+                    },
+                    pinned: false,
+                    primary_action_label: "設定を開く".to_owned(),
+                    match_ranges: Vec::new(),
+                    arguments: Vec::new(),
+                    opens_mode: None,
+                    opens_window: None,
+                },
+                aliases.iter().map(|s| (*s).to_owned()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Real Windows System Actions (Lock, Sleep, Sign Out, Restart, Shutdown, Empty Recycle Bin).
+pub fn system_actions_catalog() -> Vec<(SearchItem, Vec<String>)> {
+    const ACTIONS: &[(&str, &str, char, &[&str])] = &[
+        ("sys:lock", "画面をロック", '\u{F50F}', &["lock", "ロック"]),
+        (
+            "sys:sleep",
+            "スリープ",
+            '\u{F8A2}',
+            &["sleep", "suspend", "スリープ"],
+        ),
+        (
+            "sys:signout",
+            "サインアウト",
+            '\u{F6C4}',
+            &["sign out", "logout", "ログアウト"],
+        ),
+        (
+            "sys:restart",
+            "再起動",
+            '\u{F182}',
+            &["restart", "reboot", "再起動"],
+        ),
+        (
+            "sys:shutdown",
+            "シャットダウン",
+            '\u{F62E}',
+            &["shutdown", "power off", "電源切る"],
+        ),
+        (
+            "sys:empty-trash",
+            "ゴミ箱を空にする",
+            '\u{F34D}',
+            &["empty recycle bin", "trash", "ゴミ箱"],
+        ),
+    ];
+
+    ACTIONS
+        .iter()
+        .map(|(id, title, glyph, aliases)| {
+            (
+                SearchItem {
+                    id: ItemId::from(*id),
+                    kind: ItemKind::SystemAction,
+                    title: (*title).to_owned(),
+                    location: Some("システム操作".to_owned()),
+                    target_path: (*id).to_owned(),
+                    section: "システム操作".to_owned(),
+                    icon: IconHint::Glyph {
+                        codepoint: *glyph,
+                        tone: Some(TileTone::Red),
+                    },
+                    pinned: false,
+                    primary_action_label: "実行".to_owned(),
+                    match_ranges: Vec::new(),
+                    arguments: Vec::new(),
+                    opens_mode: None,
+                    opens_window: None,
+                },
+                aliases.iter().map(|s| (*s).to_owned()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Real Window Management snap commands.
+pub fn window_commands_catalog() -> Vec<(SearchItem, Vec<String>)> {
+    const CMDS: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "win:left",
+            "ウィンドウを左半分に配置",
+            "left",
+            &["left half", "左半分", "snap left"],
+        ),
+        (
+            "win:right",
+            "ウィンドウを右半分に配置",
+            "right",
+            &["right half", "右半分", "snap right"],
+        ),
+        (
+            "win:maximize",
+            "ウィンドウを最大化",
+            "maximize",
+            &["maximize", "最大化"],
+        ),
+        (
+            "win:center",
+            "ウィンドウを中央に配置",
+            "center",
+            &["center", "中央"],
+        ),
+        (
+            "win:top",
+            "ウィンドウを上半分に配置",
+            "top",
+            &["top half", "上半分"],
+        ),
+        (
+            "win:bottom",
+            "ウィンドウを下半分に配置",
+            "bottom",
+            &["bottom half", "下半分"],
+        ),
+        (
+            "win:top-left",
+            "ウィンドウを左上に配置",
+            "top-left",
+            &["top left", "左上"],
+        ),
+        (
+            "win:top-right",
+            "ウィンドウを右上に配置",
+            "top-right",
+            &["top right", "右上"],
+        ),
+        (
+            "win:bottom-left",
+            "ウィンドウを左下に配置",
+            "bottom-left",
+            &["bottom left", "左下"],
+        ),
+        (
+            "win:bottom-right",
+            "ウィンドウを右下に配置",
+            "bottom-right",
+            &["bottom right", "右下"],
+        ),
+    ];
+
+    CMDS.iter()
+        .map(|(id, title, layout, aliases)| {
+            (
+                SearchItem {
+                    id: ItemId::from(*id),
+                    kind: ItemKind::WindowCommand,
+                    title: (*title).to_owned(),
+                    location: Some("ウィンドウ管理".to_owned()),
+                    target_path: (*layout).to_owned(),
+                    section: "ウィンドウ管理".to_owned(),
+                    icon: IconHint::WindowLayout((*layout).to_owned()),
+                    pinned: false,
+                    primary_action_label: "配置".to_owned(),
+                    match_ranges: Vec::new(),
+                    arguments: Vec::new(),
+                    opens_mode: None,
+                    opens_window: None,
+                },
+                aliases.iter().map(|s| (*s).to_owned()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Parses `{argument}` or `{name}` placeholders from Quicklinks/Snippets into `ArgumentSpec`.
+pub fn parse_placeholders(template: &str) -> Vec<ArgumentSpec> {
+    let mut specs = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            break;
+        };
+        let raw = after[..close].trim();
+        if !raw.is_empty()
+            && !raw.eq_ignore_ascii_case("clipboard")
+            && !raw.eq_ignore_ascii_case("date")
+        {
+            let name = raw.to_owned();
+            if !specs.iter().any(|s: &ArgumentSpec| s.name == name) {
+                specs.push(ArgumentSpec {
+                    placeholder: format!("{name} を入力"),
+                    name,
+                    required: true,
+                    choices: Vec::new(),
+                });
+            }
+        }
+        rest = &after[close + 1..];
+    }
+    specs
+}
+
+/// Builds a concise icon hint for a file/folder path.
+pub fn icon_for_path(path: &str, is_dir: bool) -> IconHint {
+    if is_dir {
+        return IconHint::Folder;
+    }
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext.is_empty() {
+        IconHint::FileExt("file".to_owned())
+    } else {
+        IconHint::FileExt(ext)
+    }
+}
+
+/// Builds a monogram app badge for a discovered application.
+pub fn icon_for_app(name: &str) -> IconHint {
+    let mono: String = name
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    let hash = name
+        .bytes()
+        .fold(0usize, |acc, b| acc.wrapping_add(b as usize));
+    const TONES: [TileTone; 7] = [
+        TileTone::Blue,
+        TileTone::Teal,
+        TileTone::Green,
+        TileTone::Amber,
+        TileTone::Orange,
+        TileTone::Purple,
+        TileTone::Ink,
+    ];
+    IconHint::AppBadge {
+        monogram: if mono.is_empty() {
+            "A".to_owned()
+        } else {
+            mono
+        },
+        tone: TONES[hash % TONES.len()],
+    }
+}

@@ -164,7 +164,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         .gap(4.0)
         .center_y()
         .min_w(0.0);
-    for (i, tab) in s.backend.tile_tabs.iter().enumerate() {
+    for (i, tab) in s.backend.tile_tabs().iter().enumerate() {
         let on = i == s.active_tile_tab;
         let mut tab_el = row()
             .key(format!("tile-tab-{i}"))
@@ -581,7 +581,7 @@ fn search_results(s: &FridayUiState, t: &FridayTheme) -> El {
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(18.0);
     let mut n = 0;
-    for (ti, tab) in s.backend.tile_tabs.iter().enumerate() {
+    for (ti, tab) in s.backend.tile_tabs().iter().enumerate() {
         for (si, slot) in tab.slots.iter().enumerate() {
             let Some(slot) = slot else { continue };
             if !q.is_empty()

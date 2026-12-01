@@ -102,7 +102,7 @@ pub fn has_feature_head(cat: SettingsCategory) -> bool {
 }
 
 fn read_bool(s: &FridayUiState, f: catalog::BoolField) -> bool {
-    let mut tmp = s.backend.settings.clone();
+    let mut tmp = s.backend.settings().clone();
     *f(&mut tmp)
 }
 
@@ -228,8 +228,9 @@ fn control_el(s: &FridayUiState, key: &str, spec: &RowSpec, t: &FridayTheme) -> 
             read_bool(s, f),
             t,
             move |s: &mut FridayUiState| {
-                let v = f(&mut s.backend.settings);
+                let v = f(s.backend.settings_mut());
                 *v = !*v;
+                s.notify_settings_changed();
             },
         ),
         Control::Mock(id, d) => toggle_switch(
@@ -288,7 +289,7 @@ fn control_el(s: &FridayUiState, key: &str, spec: &RowSpec, t: &FridayTheme) -> 
 }
 
 fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> El {
-    let st = &s.backend.settings;
+    let st = s.backend.settings();
     match c {
         Custom::Hotkey => hotkey_recorder(s, key, t),
         Custom::WindowMode => row()
@@ -311,7 +312,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                         on,
                         t,
                         move |s: &mut FridayUiState| {
-                            s.backend.settings.interface_size = size;
+                            s.backend.settings_mut().interface_size = size;
+                            s.notify_settings_changed();
                         },
                     )
                     .w(44.0)
@@ -331,7 +333,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                     st.theme == mode,
                     t,
                     move |s: &mut FridayUiState| {
-                        s.backend.settings.theme = mode;
+                        s.backend.settings_mut().theme = mode;
+                        s.notify_settings_changed();
                     },
                 ));
             }
@@ -349,7 +352,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                     st.surface_material == m,
                     t,
                     move |s: &mut FridayUiState| {
-                        s.backend.settings.surface_material = m;
+                        s.backend.settings_mut().surface_material = m;
+                        s.notify_settings_changed();
                     },
                 ));
             }
@@ -367,7 +371,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             };
             combo(key.to_owned(), &label, t, move |s: &mut FridayUiState| {
                 let i = cur.map_or(0, |i| (i + 1) % catalog::POP_TO_ROOT.len());
-                s.backend.settings.pop_to_root_seconds = catalog::POP_TO_ROOT[i].1;
+                s.backend.settings_mut().pop_to_root_seconds = catalog::POP_TO_ROOT[i].1;
+                s.notify_settings_changed();
             })
         }
         Custom::AiModel => {
@@ -409,7 +414,7 @@ fn segment_label(label: &str, on: bool, t: &FridayTheme) -> El {
 
 /// Shortcut Recorder (`Ui/ShortcutRecorder`): a recessed keycap well; the field itself records.
 fn hotkey_recorder(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
-    let hk = &s.backend.settings.palette_hotkey;
+    let hk = &s.backend.settings().palette_hotkey;
     let mut keys = row().gap(4.0).center_y();
     if hk.is_empty() {
         keys = keys.child(
@@ -503,7 +508,7 @@ fn recorder_callout(t: &FridayTheme) -> El {
 /// WindowModePicker thumbnail (148×88): a smooth layered ambient wallpaper (no hard stripes), a
 /// crisp mini palette with a soft drop shadow, concentric 10/13px frame and a 2px neutral ring.
 fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El {
-    let st = &s.backend.settings;
+    let st = s.backend.settings();
     let selected = st.window_mode == mode;
     let [a, b, c] = window_mode_hues(t.dark, st.dark_palette, st.light_palette);
     let (panel, edge, ink, faint) = if t.dark {
@@ -667,8 +672,9 @@ fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El 
         .gap(7.0)
         .items_center()
         .on_press(move |s: &mut FridayUiState| {
-            s.backend.settings.window_mode = mode;
+            s.backend.settings_mut().window_mode = mode;
             s.manually_expanded = false;
+            s.notify_settings_changed();
         })
         .child(ring)
         .child(segment_label(mode.label(), selected, t))
@@ -676,7 +682,7 @@ fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El 
 
 /// Eight palette swatches (Dark: 標準 / ミッドナイト / フォレスト / プラム, Light: 標準 / ミスト / セージ / ラベンダー).
 fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
-    let st = &s.backend.settings;
+    let st = s.backend.settings();
     let swatch = |id: String,
                   label: &'static str,
                   th: FridayTheme,
@@ -761,7 +767,10 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
             p.label(),
             th,
             on,
-            Box::new(move |s: &mut FridayUiState| s.backend.settings.dark_palette = p),
+            Box::new(move |s: &mut FridayUiState| {
+                s.backend.settings_mut().dark_palette = p;
+                s.notify_settings_changed();
+            }),
         ));
     }
     let mut light_row = row().gap(6.0);
@@ -773,7 +782,10 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
             p.label(),
             th,
             on,
-            Box::new(move |s: &mut FridayUiState| s.backend.settings.light_palette = p),
+            Box::new(move |s: &mut FridayUiState| {
+                s.backend.settings_mut().light_palette = p;
+                s.notify_settings_changed();
+            }),
         ));
     }
     let label = |l: &str| {
@@ -806,7 +818,7 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
 /// Dimmed while the opaque surface is selected (the values only affect Acrylic).
 fn acrylic_stepper(s: &FridayUiState, key: &str, p: AcrylicParam, t: &FridayTheme) -> El {
     const TRACK: f32 = 120.0;
-    let st = &s.backend.settings;
+    let st = s.backend.settings();
     let v = match p {
         AcrylicParam::Opacity => st.acrylic_opacity,
         AcrylicParam::Luminosity => st.acrylic_luminosity,

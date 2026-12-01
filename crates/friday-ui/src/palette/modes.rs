@@ -251,14 +251,14 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
         .scroll(ScrollSpec::default())
         .scroll_fade(ScrollFade::strength(16.0));
 
-    if s.backend.ai_turns.is_empty() {
+    if s.backend.ai_turns().is_empty() {
         pane = pane.child(empty_row(
             ":/",
             "まだ質問はありません。入力して Enter で送信します",
             t,
         ));
     }
-    for (i, turn) in s.backend.ai_turns.iter().enumerate() {
+    for (i, turn) in s.backend.ai_turns().iter().enumerate() {
         let mut status = row().gap(8.0).center_y().child(
             text(turn.provider.as_str())
                 .font(typo::ai_question())
@@ -322,7 +322,7 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
 fn ai_send_confirmation(s: &FridayUiState, prompt: &str, t: &FridayTheme) -> El {
     let provider = s
         .backend
-        .ai_turns
+        .ai_turns()
         .last()
         .map(|x| x.provider.split(' ').next().unwrap_or("Ollama").to_owned())
         .unwrap_or_else(|| "Ollama".to_owned());

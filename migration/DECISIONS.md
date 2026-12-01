@@ -46,3 +46,16 @@
   2. `sd_squircle` の内部法線を 45° 対角線上で C1 滑らか補間し、コーナーの斜め折れ筋を完全除去。さらに `blend: None` による自前合成で Windows 11 アクリル上の透過アルファを保持しつつ未ぼかし背景の二重映りをゼロ化。隔離レイヤー内の入れ子 Glass（Quick Look 内 `閉じる Esc` 等）でもフルウィンドウ座標 UV 参照によりピクセル正確な背景合成を実現。
   3. Rune の `text_input` がキー入力時に `Tx::instant()` を設定して宣言的ばねを抑止する挙動に対し、`crates/friday-ui/src/motion.rs` に dt 非依存の解析解 `DampedSpring`（period `0.4s`, `ζ = 0.8`）を実装し、`AppSpec::poll` (`step_animations`) 駆動で文字入力・Backspace・`↓`・`Esc` の全経路で滑らかな 64↔475px ばね動作と停止後ゼロ負荷を両立。
   4. **実測サイズ維持**: リリース exe は **`21.81 MB`**（v2 比わずか +0.05 MB、初期比 -78.2%）。`UiGlassCompositor` のエンコード負荷は `+0.18 ms/frame`（デバッグ実測）。
+
+## DEC-0007: Phase 3 — 純粋 Rust `friday-search` インプロセス統合・`friday-backend` 実 Windows サービス・Rune デスクトップ常駐
+- **日付**: 2026-12-01
+- **背景**: GATE 1 v6 承認を受け、モック層から本番 Windows ネイティブ実機能へ移行する。旧 C# 版 Friday は `friday_search.dll` を P/Invoke C ABI + JSON + UTF-16 変換経由で呼び出していた。
+- **決定**:
+  1. **`crates/friday-search` (純粋 Rust `rlib`)**: `friday_search` を C ABI (`cdylib` / `ffi.rs`) を排した純粋 Rust クレートとしてワークスペースに統合。`StrPred::eval` のゼロ確保 ASCII 高速経路・スレッドローカル `SubjectScratch` 再利用・`PreparedItems::from_snapshot_source` の Rayon 並列構築・`duplicate_aliases` 高速ハッシュを実装し、307,478 件の実索引で `*.rs` を **90.65 ms → 1.86 ms（48.7 倍高速化）** かつ全 10 クエリの結果ハッシュ 100% 一致を達成。
+  2. **`crates/friday-backend` (実 Windows ネイティブバックエンド)**:
+     - `%APPDATA%\Friday\settings.json`（未知キー完全保持＋アトミック書込）・`tiles.json`（PascalCase 互換）・`notes/*.md`（`- [ ]` / `- [x]` ライブ同期）・`%LOCALAPPDATA%\Friday\index\snapshot.bin`（バックグラウンド非同期読込＋未存在時 `jwalk` 自動クロール）・`usage.json` / `learning.json`・`clipboard/clipboard.db`（`rusqlite` 静的バンドル、外部 DLL 0）と完全互換。
+     - Win32 API 直接呼び出しにより、スタートメニューアプリ自動検出、`ms-settings:*` Windows 設定、システム操作（ロック / スリープ / サインアウト / 再起動 / シャットダウン / ゴミ箱を空にする・確認ダイアログ付）、`ShellExecuteW` / `explorer /select` / `SHFileOperationW`（ゴミ箱移動）、`GetClipboardSequenceNumber` ゼロ CPU クリップボード監視、`EnumWindows` + `SetForegroundWindow` 実ウィンドウ切替、`SetWindowPos` 実ウィンドウ配置を実現。
+  3. **Rune ネイティブデスクトップ化 + `El::virtual_rows`**:
+     - `FridayUiState` を `Box<dyn FridayBackend>` へ抽象化（本番は `RealBackend`、ヘッドレス `--scene` / テストは `MockBackend`）。
+     - File Search リストを Rune `El::virtual_rows` で仮想化し、大量ヒット時も可視行のみレイアウト。
+     - `friday-app` に `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`、`rune::single_instance`、`rune::Tray`（`:(` アイコン＋日本語メニュー）、グローバルホットキー（`Alt+Space` / `Alt+F` / `Alt+C` / `Alt+S`）、`App::keep_running()`、`tool_window(true)`、Esc/フォーカス喪失時の非表示化＋`K32EmptyWorkingSet` を統合。

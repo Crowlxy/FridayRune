@@ -6,7 +6,8 @@ use friday_core::models::{
     SearchStatus,
 };
 use rune::{
-    Color, El, LoopSpec, ScrollFade, ScrollSpec, Span, TextStyle, col, el, rich, row, spacer, text,
+    Color, El, GrowthSpec, LoopSpec, ScrollFade, ScrollSpec, Span, TextStyle, col, el, rich, row,
+    spacer, text,
 };
 
 use super::rows::{self, ListRow, empty_row, list_row, render_icon, section_header};
@@ -91,25 +92,40 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
         _ => "最近使った項目".to_owned(),
     };
     left = left.child(section_header(&header, true, t));
-    for (idx, item) in s.search_page.items.iter().enumerate() {
-        // Folders are prefixed with their parent name (secondary) unless we're inside a folder.
-        let prefix = (item.kind == ItemKind::Folder && s.folder_drilldown.is_none())
-            .then(|| item.location.as_deref().and_then(|l| l.rsplit('\\').next()))
-            .flatten();
-        left = left.child(list_row(
-            ListRow {
-                title: &item.title,
-                prefix,
-                ranges: &item.match_ranges,
-                trailing: None,
-                icon: render_icon(&item.icon, t),
+    let theme = *t;
+    let count = s.search_page.items.len();
+    let selected_key = (count > 0).then(|| format!("row-{}", s.selected));
+    let vlist = col()
+        .key("file-virtual-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            dim::ROW_HEIGHT,
+            |_s: &FridayUiState, idx| format!("row-{idx}").into(),
+            move |s: &FridayUiState, idx| {
+                let item = &s.search_page.items[idx];
+                // Folders are prefixed with their parent name (secondary) unless we're inside a folder.
+                let prefix = (item.kind == ItemKind::Folder && s.folder_drilldown.is_none())
+                    .then(|| item.location.as_deref().and_then(|l| l.rsplit('\\').next()))
+                    .flatten();
+                list_row(
+                    ListRow {
+                        title: &item.title,
+                        prefix,
+                        ranges: &item.match_ranges,
+                        trailing: None,
+                        icon: render_icon(&item.icon, &theme),
+                    },
+                    idx == s.selected,
+                    idx,
+                    &theme,
+                )
             },
-            idx == s.selected,
-            idx,
-            t,
-        ));
-    }
-    left
+        )
+        .virtual_rows_version((s.generation, s.selected, t.dark))
+        .virtual_selected_row(selected_key.as_deref());
+    left.child(vlist)
 }
 
 fn clipboard_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {

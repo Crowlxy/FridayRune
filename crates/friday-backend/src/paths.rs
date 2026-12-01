@@ -1,0 +1,191 @@
+//! Data directory resolution, atomic file writes, and display path helpers.
+//!
+//! Honors `FRIDAY_DATA_DIR` when set (used by unit/integration tests so real user data
+//! under `%APPDATA%\Friday` and `%LOCALAPPDATA%\Friday` is never touched during tests).
+
+use std::env;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Resolved roaming (`%APPDATA%\Friday`) and local (`%LOCALAPPDATA%\Friday`) data directories.
+#[derive(Clone, Debug)]
+pub struct FridayPaths {
+    pub roaming: PathBuf,
+    pub local: PathBuf,
+    pub home: Option<PathBuf>,
+}
+
+impl FridayPaths {
+    /// Resolves Friday's standard data directories (or `FRIDAY_DATA_DIR` override for isolated runs).
+    pub fn resolve() -> Self {
+        let home = env::var_os("USERPROFILE")
+            .or_else(|| env::var_os("HOME"))
+            .map(PathBuf::from);
+        if let Some(override_root) = env::var_os("FRIDAY_DATA_DIR") {
+            let root = PathBuf::from(override_root);
+            return Self {
+                roaming: root.join("roaming"),
+                local: root.join("local"),
+                home,
+            };
+        }
+        let roaming = env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join("AppData").join("Roaming")))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Friday");
+        let local = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join("AppData").join("Local")))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Friday");
+        Self {
+            roaming,
+            local,
+            home,
+        }
+    }
+
+    /// Creates an isolated path set rooted at `root` (for tests).
+    pub fn from_root(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        Self {
+            roaming: root.join("roaming"),
+            local: root.join("local"),
+            home: Some(root),
+        }
+    }
+
+    pub fn settings_json(&self) -> PathBuf {
+        self.roaming.join("settings.json")
+    }
+
+    pub fn tiles_json(&self) -> PathBuf {
+        self.roaming.join("tiles.json")
+    }
+
+    pub fn snippets_json(&self) -> PathBuf {
+        self.roaming.join("snippets.json")
+    }
+
+    pub fn default_notes_dir(&self) -> PathBuf {
+        self.roaming.join("notes")
+    }
+
+    pub fn snapshot_bin(&self) -> PathBuf {
+        let nested = self.local.join("index").join("snapshot.bin");
+        if nested.exists() {
+            return nested;
+        }
+        let flat = self.local.join("snapshot.bin");
+        if flat.exists() { flat } else { nested }
+    }
+
+    pub fn clipboard_db(&self) -> PathBuf {
+        let nested = self.local.join("clipboard").join("clipboard.db");
+        if nested.exists() {
+            return nested;
+        }
+        let flat = self.local.join("clipboard.db");
+        if flat.exists() { flat } else { nested }
+    }
+
+    pub fn usage_json(&self) -> PathBuf {
+        self.local.join("usage.json")
+    }
+
+    pub fn learning_json(&self) -> PathBuf {
+        self.local.join("learning.json")
+    }
+
+    /// Shortens paths under the user's home directory with `~`.
+    pub fn shorten_display(&self, path: &str) -> String {
+        if let Some(home) = &self.home {
+            let home_str = home.to_string_lossy();
+            let home_trimmed = home_str.trim_end_matches(['\\', '/']);
+            if !home_trimmed.is_empty()
+                && path
+                    .get(..home_trimmed.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(home_trimmed))
+            {
+                let rest = &path[home_trimmed.len()..];
+                if rest.is_empty() || rest.starts_with(['\\', '/']) {
+                    return format!("~{rest}");
+                }
+            }
+        }
+        path.to_owned()
+    }
+}
+
+/// Writes `bytes` atomically via a sibling temporary file + replace.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{stamp}", std::process::id()));
+    let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Current Unix timestamp in seconds.
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Formats a byte size cleanly for Japanese UI metadata rows.
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats a relative timestamp label in Japanese (`たった今` / `5分前` / `3時間前` / `2日前`).
+pub fn format_relative_time(unix_secs: i64, now_secs: i64) -> (String, String) {
+    let diff = now_secs.saturating_sub(unix_secs).max(0);
+    let label = if diff < 60 {
+        "たった今".to_owned()
+    } else if diff < 3600 {
+        format!("{}分前", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}時間前", diff / 3600)
+    } else {
+        format!("{}日前", diff / 86_400)
+    };
+    let group = if diff < 86_400 {
+        "今日".to_owned()
+    } else if diff < 86_400 * 2 {
+        "昨日".to_owned()
+    } else if diff < 86_400 * 7 {
+        "今週".to_owned()
+    } else {
+        "以前".to_owned()
+    };
+    (label, group)
+}

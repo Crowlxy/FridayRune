@@ -1,0 +1,19 @@
+[package]
+name = "friday-backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Native Windows backend services for Friday (real search index, Start Menu apps, shell actions, clipboard SQLite, persistence, Window Switcher & Management)"
+
+[dependencies]
+encoding_rs = "0.8.35"
+friday-core.workspace = true
+friday-search.workspace = true
+jwalk = "0.8"
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

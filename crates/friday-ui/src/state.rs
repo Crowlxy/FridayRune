@@ -14,9 +14,7 @@ use friday_core::models::{
     SearchItem, SearchPage, SearchStatus, SnippetEntry, TaskEntry, TileSize,
 };
 use friday_core::navigation::is_compact_collapsed;
-use friday_core::services::{
-    ActionResult, ActionService, PreviewService, SearchService, WorkspaceService,
-};
+use friday_core::services::{ActionResult, FridayBackend};
 use friday_core::settings::{SurfaceMaterial, ThemeMode};
 use rune::{KeyEvent, TextEdit, Tx};
 
@@ -79,7 +77,7 @@ impl SettingsCategory {
 
 /// Complete UI state driven by Rune `App<FridayUiState>`.
 pub struct FridayUiState {
-    pub backend: MockBackend,
+    pub backend: Box<dyn FridayBackend>,
     pub active_window: FridayWindowKind,
     pub mode: PaletteMode,
     pub query: TextEdit,
@@ -163,6 +161,8 @@ pub struct FridayUiState {
     // Native window state reported by `friday-app`
     pub window_visible: bool,
     pub ctrl_held: bool,
+    /// Set when the user requests dismissing the launcher (Esc at root or after launch).
+    pub hide_requested: bool,
 
     // Compact (64px) ↔ Expanded (475px) palette spring, stepped by `step_animations`.
     pub expansion_spring: DampedSpring,
@@ -193,11 +193,15 @@ fn empty_preview() -> PreviewData {
 
 impl FridayUiState {
     pub fn new() -> Self {
-        let backend = MockBackend::new();
+        Self::with_backend(Box::new(MockBackend::new()))
+    }
+
+    /// Creates UI state backed by any `FridayBackend` (e.g. `RealBackend` in live desktop mode).
+    pub fn with_backend(backend: Box<dyn FridayBackend>) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
         let initial_note_body = backend
-            .notes
+            .notes()
             .first()
             .map(|n| n.body.clone())
             .unwrap_or_default();
@@ -268,6 +272,7 @@ impl FridayUiState {
             preview: empty_preview(),
             window_visible: true,
             ctrl_held: false,
+            hide_requested: false,
             expansion_spring: DampedSpring::palette_expansion(dim::PANEL_HEIGHT),
             last_frame_time: None,
             has_animated_frame: false,
@@ -276,6 +281,25 @@ impl FridayUiState {
         };
         s.refresh_results();
         s
+    }
+
+    /// Polls background backend updates (index load completion, clipboard changes) and refreshes UI.
+    pub fn poll_backend(&mut self) -> bool {
+        if self.backend.poll_background() {
+            self.refresh_results();
+            return true;
+        }
+        false
+    }
+
+    /// Returns and clears any pending hide request (triggered by Esc at root or item launch).
+    pub fn take_hide_request(&mut self) -> bool {
+        std::mem::take(&mut self.hide_requested)
+    }
+
+    /// Persists settings changes through the active backend.
+    pub fn notify_settings_changed(&mut self) {
+        self.backend.notify_settings_changed();
     }
 
     pub fn set_query(&mut self, value: &str) {
@@ -287,7 +311,7 @@ impl FridayUiState {
     pub fn is_compact(&self) -> bool {
         self.active_window == FridayWindowKind::Palette
             && is_compact_collapsed(
-                self.backend.settings.window_mode,
+                self.backend.settings().window_mode,
                 self.mode,
                 self.query.text.is_empty(),
                 self.query.is_composing(),
@@ -330,7 +354,7 @@ impl FridayUiState {
         // Switcher) lands at once while the native window resizes.
         let switched = self.spring_window != self.active_window;
         self.spring_window = self.active_window;
-        if self.backend.settings.reduced_motion
+        if self.backend.settings().reduced_motion
             || switched
             || self.active_window != FridayWindowKind::Palette
         {
@@ -412,7 +436,7 @@ impl FridayUiState {
 
     /// Interface size multiplier (`InterfaceSize::scale`) applied to the palette only (DESIGN §6).
     pub fn interface_scale(&self) -> f32 {
-        self.backend.settings.interface_size.scale()
+        self.backend.settings().interface_size.scale()
     }
 
     pub fn selectable_count(&self) -> usize {
@@ -583,8 +607,8 @@ impl FridayUiState {
             PaletteMode::Launcher => {
                 self.calc_card = try_evaluate_calc(
                     &q,
-                    self.backend.settings.calculator_grouping,
-                    self.backend.settings.calculator_units,
+                    self.backend.settings().calculator_grouping,
+                    self.backend.settings().calculator_units,
                 );
                 self.color_card = try_parse_color(&q);
                 self.search_page = self.backend.search_launcher(
@@ -706,10 +730,14 @@ impl FridayUiState {
         self.filter_menu_open = false;
         self.recording_hotkey = false;
         if window == FridayWindowKind::Notes
-            && let Some(doc) = self.backend.notes.get(self.active_note_idx)
+            && let Some(doc) = self.backend.notes().get(self.active_note_idx)
         {
             self.note_editor = TextEdit::new(doc.body.clone());
             self.note_dirty = false;
+        }
+        if window == FridayWindowKind::WindowSwitcher {
+            self.backend.refresh_switcher_windows();
+            self.switcher_selected = 0;
         }
     }
 
@@ -846,32 +874,38 @@ impl FridayUiState {
     }
 
     pub fn toggle_theme(&mut self) {
-        let st = &mut self.backend.settings;
+        let st = self.backend.settings_mut();
         st.theme = match st.theme {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light | ThemeMode::System => ThemeMode::Dark,
         };
+        self.backend.notify_settings_changed();
     }
 
     pub fn toggle_window_mode(&mut self) {
         use friday_core::settings::WindowMode;
-        let st = &mut self.backend.settings;
+        let st = self.backend.settings_mut();
         st.window_mode = match st.window_mode {
             WindowMode::Expanded => WindowMode::Compact,
             WindowMode::Compact => WindowMode::Expanded,
         };
         self.manually_expanded = false;
+        self.backend.notify_settings_changed();
     }
 
     /// Flips the translucent windows between Windows 11 Acrylic + blur and the opaque matte surface.
     pub fn toggle_surface_material(&mut self) {
-        let st = &mut self.backend.settings;
-        st.surface_material = match st.surface_material {
-            SurfaceMaterial::Acrylic => SurfaceMaterial::Opaque,
-            SurfaceMaterial::Opaque => SurfaceMaterial::Acrylic,
+        let label = {
+            let st = self.backend.settings_mut();
+            st.surface_material = match st.surface_material {
+                SurfaceMaterial::Acrylic => SurfaceMaterial::Opaque,
+                SurfaceMaterial::Opaque => SurfaceMaterial::Acrylic,
+            };
+            st.surface_material.label()
         };
+        self.backend.notify_settings_changed();
         self.hud = Some(HudNotice {
-            message: format!("背景: {}", st.surface_material.label()),
+            message: format!("背景: {label}"),
             is_error: false,
         });
     }
@@ -907,9 +941,12 @@ impl FridayUiState {
             return;
         }
         if self.mode == PaletteMode::Launcher && self.calc_card.is_some() && self.selected == 0 {
-            if let Some(card) = &self.calc_card {
+            if let Some(answer) = self.calc_card.as_ref().map(|c| c.answer.clone()) {
+                let _ = self
+                    .backend
+                    .execute("copy-text", &ItemId(answer.clone()), false);
                 self.hud = Some(HudNotice {
-                    message: format!("答え {} をコピーしました（モック）", card.answer),
+                    message: format!("答え {answer} をコピーしました"),
                     is_error: false,
                 });
             }
@@ -919,9 +956,12 @@ impl FridayUiState {
             && self.color_card.is_some()
             && self.selected == usize::from(self.calc_card.is_some())
         {
-            if let Some(card) = &self.color_card {
+            if let Some(hex) = self.color_card.as_ref().map(|c| c.hex.clone()) {
+                let _ = self
+                    .backend
+                    .execute("copy-text", &ItemId(hex.clone()), false);
                 self.hud = Some(HudNotice {
-                    message: format!("{} をコピーしました（モック）", card.hex),
+                    message: format!("{hex} をコピーしました"),
                     is_error: false,
                 });
             }
@@ -948,16 +988,36 @@ impl FridayUiState {
                 });
                 return;
             }
-            let values: Vec<String> = self
+            let pairs: Vec<(String, String)> = self
                 .active_args
                 .iter()
-                .map(|(_, e)| e.text.trim().to_owned())
+                .map(|(k, e)| (k.clone(), e.text.trim().to_owned()))
                 .collect();
+            let values: Vec<String> = pairs.iter().map(|(_, v)| v.clone()).collect();
             let title = self.selected_title().map(|(t, _)| t).unwrap_or_default();
-            self.hud = Some(HudNotice {
-                message: format!("{title}: {}（モック）", values.join(" / ")),
-                is_error: false,
-            });
+            if let Some(item) = self.selected_search_item().cloned() {
+                let mut resolved = item.target_path.clone();
+                for (k, v) in &pairs {
+                    resolved = resolved.replace(&format!("{{{k}}}"), v);
+                }
+                if resolved.starts_with("http://")
+                    || resolved.starts_with("https://")
+                    || std::path::Path::new(&resolved).is_absolute()
+                {
+                    self.backend.record_launch(&item.id, &self.query.text);
+                    self.run_action("open", &ItemId(resolved), false);
+                } else {
+                    self.hud = Some(HudNotice {
+                        message: format!("{title}: {}", values.join(" / ")),
+                        is_error: false,
+                    });
+                }
+            } else {
+                self.hud = Some(HudNotice {
+                    message: format!("{title}: {}", values.join(" / ")),
+                    is_error: false,
+                });
+            }
             for (_, e) in &mut self.active_args {
                 e.clear();
             }
@@ -969,7 +1029,9 @@ impl FridayUiState {
             if let Some(target_mode) = item.opens_mode {
                 let carry = self.query.text.clone();
                 self.push_mode(target_mode);
-                if target_mode == PaletteMode::Ai && item.id.0 == "fb:ai" {
+                if target_mode == PaletteMode::Ai
+                    && (item.id.0 == "fb:ai" || item.id.0.starts_with("fallback:ai:"))
+                {
                     self.backend.ask_ai(&carry);
                 }
                 return;
@@ -978,6 +1040,7 @@ impl FridayUiState {
                 self.open_window(target_win);
                 return;
             }
+            self.backend.record_launch(&item.id, &self.query.text);
             self.run_action("open", &item.id, false);
             return;
         }
@@ -1075,19 +1138,20 @@ impl FridayUiState {
     /// Steps an Acrylic parameter by `delta`, clamped to its range (濃さ 20…90 / 輝度 40…100).
     pub fn step_acrylic(&mut self, which: AcrylicParam, delta: f32) {
         let (lo, hi) = which.range();
-        let st = &mut self.backend.settings;
+        let st = self.backend.settings_mut();
         let v = match which {
             AcrylicParam::Opacity => &mut st.acrylic_opacity,
             AcrylicParam::Luminosity => &mut st.acrylic_luminosity,
         };
         *v = (*v + delta).clamp(lo, hi);
+        self.backend.notify_settings_changed();
     }
 
     // ── Notes ─────────────────────────────────────────────────────────────────
 
     pub fn switch_note(&mut self, idx: usize) {
         self.commit_note();
-        if let Some(doc) = self.backend.notes.get(idx) {
+        if let Some(doc) = self.backend.notes().get(idx) {
             self.active_note_idx = idx;
             self.note_editor = TextEdit::new(doc.body.clone());
             self.note_dirty = false;
@@ -1096,25 +1160,35 @@ impl FridayUiState {
     }
 
     pub fn commit_note(&mut self) {
-        if let Some(doc) = self.backend.notes.get_mut(self.active_note_idx)
+        let mut changed = false;
+        if let Some(doc) = self.backend.notes_mut().get_mut(self.active_note_idx)
             && doc.body != self.note_editor.text
         {
             doc.body = self.note_editor.text.clone();
             doc.updated_label = "たった今".into();
+            changed = true;
+        }
+        if changed {
+            self.backend.notify_note_saved(self.active_note_idx);
         }
         self.note_dirty = false;
     }
 
     pub fn new_note(&mut self) {
         self.commit_note();
-        let n = self.backend.notes.len() + 1;
-        self.backend.notes.push(friday_core::models::NoteDocument {
-            id: format!("note:new-{n}"),
-            title: format!("新しいメモ {n}"),
-            body: String::new(),
-            updated_label: "たった今".into(),
-        });
-        self.switch_note(self.backend.notes.len() - 1);
+        let new_idx = {
+            let notes = self.backend.notes_mut();
+            let n = notes.len() + 1;
+            notes.push(friday_core::models::NoteDocument {
+                id: format!("note:new-{n}"),
+                title: format!("新しいメモ {n}"),
+                body: String::new(),
+                updated_label: "たった今".into(),
+            });
+            notes.len() - 1
+        };
+        self.backend.notify_note_saved(new_idx);
+        self.switch_note(new_idx);
     }
 
     /// Inserts a Markdown snippet from the formatting bar at the caret.
@@ -1139,46 +1213,53 @@ impl FridayUiState {
     // ── Tiles ─────────────────────────────────────────────────────────────────
 
     pub fn current_tile_tab(&self) -> Option<&friday_core::models::TileTab> {
-        self.backend.tile_tabs.get(
-            self.active_tile_tab
-                .min(self.backend.tile_tabs.len().saturating_sub(1)),
-        )
+        let tabs = self.backend.tile_tabs();
+        tabs.get(self.active_tile_tab.min(tabs.len().saturating_sub(1)))
     }
 
     pub fn set_tile_size(&mut self, size: TileSize) {
         let idx = self.active_tile_tab;
-        if let Some(tab) = self.backend.tile_tabs.get_mut(idx) {
+        if let Some(tab) = self.backend.tile_tabs_mut().get_mut(idx) {
             tab.size = size;
+            self.backend.notify_tiles_changed();
         }
     }
 
     pub fn add_tile_tab(&mut self) {
-        let n = self.backend.tile_tabs.len() + 1;
-        self.backend.tile_tabs.push(friday_core::models::TileTab {
-            id: format!("tab:new-{n}"),
-            name: format!("タブ {n}"),
-            columns: 5,
-            rows: 3,
-            size: TileSize::Standard,
-            slots: vec![None; 15],
-        });
-        self.active_tile_tab = self.backend.tile_tabs.len() - 1;
+        let new_idx = {
+            let tabs = self.backend.tile_tabs_mut();
+            let n = tabs.len() + 1;
+            tabs.push(friday_core::models::TileTab {
+                id: format!("tab:new-{n}"),
+                name: format!("タブ {n}"),
+                columns: 5,
+                rows: 3,
+                size: TileSize::Standard,
+                slots: vec![None; 15],
+            });
+            tabs.len() - 1
+        };
+        self.active_tile_tab = new_idx;
         self.selected_tile_slot = 0;
+        self.backend.notify_tiles_changed();
     }
 
     pub fn close_tile_tab(&mut self, idx: usize) {
-        if self.backend.tile_tabs.len() <= 1 || idx >= self.backend.tile_tabs.len() {
+        let len = self.backend.tile_tabs().len();
+        if len <= 1 || idx >= len {
             self.hud = Some(HudNotice {
                 message: "最後のタブは閉じられません".into(),
                 is_error: true,
             });
             return;
         }
-        self.backend.tile_tabs.remove(idx);
-        if self.active_tile_tab >= self.backend.tile_tabs.len() || self.active_tile_tab > idx {
+        self.backend.tile_tabs_mut().remove(idx);
+        let new_len = self.backend.tile_tabs().len();
+        if self.active_tile_tab >= new_len || self.active_tile_tab > idx {
             self.active_tile_tab = self.active_tile_tab.saturating_sub(1);
         }
         self.selected_tile_slot = 0;
+        self.backend.notify_tiles_changed();
     }
 
     pub fn select_tile_tab(&mut self, idx: usize) {
@@ -1189,17 +1270,30 @@ impl FridayUiState {
 
     pub fn activate_tile(&mut self, idx: usize) {
         self.selected_tile_slot = idx;
-        let name = self
+        let slot = self
             .current_tile_tab()
-            .and_then(|t| t.slots.get(idx).cloned().flatten())
-            .map(|s| s.name);
-        self.hud = Some(HudNotice {
-            message: match name {
-                Some(n) => format!("{n} を開きました（モック）"),
-                None => "空きマス: ファイル・フォルダを登録（モック）".into(),
-            },
-            is_error: false,
-        });
+            .and_then(|t| t.slots.get(idx).cloned().flatten());
+        match slot {
+            Some(s) => {
+                if std::path::Path::new(&s.path).is_absolute()
+                    || s.path.starts_with("http://")
+                    || s.path.starts_with("https://")
+                {
+                    self.run_action("open", &ItemId(s.path.clone()), false);
+                } else {
+                    self.hud = Some(HudNotice {
+                        message: format!("{} を開きました", s.name),
+                        is_error: false,
+                    });
+                }
+            }
+            None => {
+                self.hud = Some(HudNotice {
+                    message: "空きマス: ファイル・フォルダを登録".into(),
+                    is_error: false,
+                });
+            }
+        }
     }
 
     /// Delegates to the keyboard router (kept here so `friday-app` keeps calling the same method).
@@ -1210,7 +1304,7 @@ impl FridayUiState {
 
 impl friday_ui_glass::GlassStateProvider for FridayUiState {
     fn ui_glass_dark(&self, system_dark: bool) -> bool {
-        self.backend.settings.is_dark(system_dark)
+        self.backend.settings().is_dark(system_dark)
     }
 }
 

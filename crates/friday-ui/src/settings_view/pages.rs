@@ -390,7 +390,7 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
 }
 
 fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
-    let st = &s.backend.settings;
+    let st = s.backend.settings();
     let surface = match st.surface_material {
         SurfaceMaterial::Acrylic => format!(
             "背景: Windows 11 ネイティブ アクリル (HostBackdropBrush) ・ 濃さ {:.0}% ・ 輝度 {:.0}%",

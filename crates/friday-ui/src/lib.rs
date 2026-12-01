@@ -25,13 +25,10 @@ use rune::{Cx, El, WindowBackdrop};
 
 /// Root Rune view dispatching the active Friday surface (Palette / Settings / Notes / Tiles / Switcher).
 pub fn root_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
-    cx.reduced_motion(state.backend.settings.reduced_motion);
-    let dark = state.backend.settings.is_dark(cx.system_dark());
-    let mut theme = tokens::FridayTheme::resolve(
-        dark,
-        state.backend.settings.dark_palette,
-        state.backend.settings.light_palette,
-    );
+    let st = state.backend.settings();
+    cx.reduced_motion(st.reduced_motion);
+    let dark = st.is_dark(cx.system_dark());
+    let mut theme = tokens::FridayTheme::resolve(dark, st.dark_palette, st.light_palette);
     // Live Acrylic needs an eligible Windows 11 surface with Transparency effects on.
     theme.acrylic_live =
         cx.window_backdrop_supported(WindowBackdrop::Acrylic) && !cx.system_reduced_transparency();

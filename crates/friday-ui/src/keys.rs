@@ -303,10 +303,8 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
                 EscapeOutcome::PopMode => s.push_mode(PaletteMode::Launcher),
                 EscapeOutcome::HidePalette => {
                     s.manually_expanded = false;
-                    s.hud = Some(HudNotice {
-                        message: "Esc: パレットを閉じる動作（Phase 3 で非表示化を接続）".into(),
-                        is_error: false,
-                    });
+                    s.hide_requested = true;
+                    s.hud = None;
                 }
                 EscapeOutcome::NoOp => {}
             }
@@ -371,7 +369,8 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
                 parts.push("Win".to_owned());
             }
             parts.push(k);
-            s.backend.settings.palette_hotkey = parts.join("+");
+            s.backend.settings_mut().palette_hotkey = parts.join("+");
+            s.notify_settings_changed();
             s.recording_hotkey = false;
         }
         return true;
@@ -424,7 +423,7 @@ fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         Some('s') => {
             s.commit_note();
             s.hud = Some(HudNotice {
-                message: "ノートを保存しました（モック）".into(),
+                message: "ノートを保存しました".into(),
                 is_error: false,
             });
             return true;
@@ -480,7 +479,7 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
             return true;
         }
         Key::Tab => {
-            let n = s.backend.tile_tabs.len().max(1);
+            let n = s.backend.tile_tabs().len().max(1);
             let t = if ev.mods.shift {
                 (s.active_tile_tab + n - 1) % n
             } else {
@@ -499,7 +498,7 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
 pub const SWITCHER_COLUMNS: usize = 3;
 
 fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent) -> bool {
-    let n = s.backend.switcher_windows.len();
+    let n = s.backend.switcher_windows().len();
     if n == 0 {
         return false;
     }
@@ -511,12 +510,17 @@ fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent) -> bool {
         Key::Down => (cur + SWITCHER_COLUMNS).min(n - 1),
         Key::Up => cur.saturating_sub(SWITCHER_COLUMNS),
         Key::Enter => {
-            let title = s.backend.switcher_windows[cur].title.clone();
+            let win = s.backend.switcher_windows()[cur].clone();
             s.open_window(FridayWindowKind::Palette);
-            s.hud = Some(HudNotice {
-                message: format!("「{title}」へ切り替えました（モック）"),
-                is_error: false,
-            });
+            if win.id.starts_with("hwnd:") {
+                s.run_action("open", &friday_core::models::ItemId(win.id), false);
+                s.hide_requested = true;
+            } else {
+                s.hud = Some(HudNotice {
+                    message: format!("「{}」へ切り替えました", win.title),
+                    is_error: false,
+                });
+            }
             return true;
         }
         Key::Escape => {

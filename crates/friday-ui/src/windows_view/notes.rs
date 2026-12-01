@@ -25,7 +25,7 @@ const FORMATS: [(&str, &str, &str); 7] = [
 pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
     let title = s
         .backend
-        .notes
+        .notes()
         .get(s.active_note_idx)
         .map(|n| n.title.as_str())
         .unwrap_or("ノート");
@@ -326,7 +326,7 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
 
 fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut list = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
-    for (i, n) in s.backend.notes.iter().enumerate() {
+    for (i, n) in s.backend.notes().iter().enumerate() {
         let on = i == s.active_note_idx;
         list = list.child(
             row()

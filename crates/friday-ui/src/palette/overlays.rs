@@ -107,7 +107,7 @@ fn status_text(label: &str, t: &FridayTheme) -> El {
 }
 
 pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
-    let st = &s.backend.settings;
+    let st = s.backend.settings();
     let theme_now = match st.theme {
         ThemeMode::Dark => "ダーク",
         ThemeMode::Light => "ライト",

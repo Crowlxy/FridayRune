@@ -388,6 +388,8 @@ pub struct TileSlot {
     pub name: String,
     pub path: String,
     pub icon: IconHint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

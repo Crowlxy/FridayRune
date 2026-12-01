@@ -67,3 +67,40 @@ pub trait WorkspaceService {
     fn toggle_favorite_item(&mut self, id: &ItemId) -> bool;
     fn toggle_task_completed(&mut self, id: &ItemId) -> bool;
 }
+
+/// Unified backend interface implemented by both `MockBackend` (tests / headless scenes)
+/// and `RealBackend` (`crates/friday-backend`, production Windows native services).
+pub trait FridayBackend: SearchService + PreviewService + ActionService + WorkspaceService {
+    /// Non-blocking poll hook called from the UI frame loop to pick up asynchronous updates
+    /// (background index loaded, clipboard changes, refreshed desktop windows).
+    /// Returns `true` when the UI should refresh its visible results.
+    fn poll_background(&mut self) -> bool {
+        false
+    }
+
+    /// Persist settings changes atomically to disk (and update live runtime bindings).
+    fn notify_settings_changed(&mut self) {}
+
+    /// Persist an edited note document atomically to disk.
+    fn notify_note_saved(&mut self, _index: usize) {}
+
+    /// Persist modified tile launcher tabs atomically to disk.
+    fn notify_tiles_changed(&mut self) {}
+
+    /// Refresh live desktop windows before displaying the Window Switcher.
+    fn refresh_switcher_windows(&mut self) {}
+
+    /// Optional status text when the background search index is still warming up.
+    fn index_status_hint(&self) -> Option<String> {
+        None
+    }
+
+    /// Record that the user launched an item for a query (updates usage + query learning).
+    fn record_launch(&mut self, _id: &ItemId, _query: &str) {}
+
+    /// Headless scene helper for toggling simulated content-search loading state.
+    fn set_simulate_content_loading(&mut self, _enabled: bool) {}
+
+    /// Headless test helper for toggling simulated disconnected-share state.
+    fn set_simulate_share_disconnected(&mut self, _enabled: bool) {}
+}
