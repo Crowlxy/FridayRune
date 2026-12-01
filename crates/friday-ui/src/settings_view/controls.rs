@@ -1,6 +1,7 @@
-//! Settings cards, rows (`SettingsCard` / `SettingsRow` 14×11), feature heads (30×30 tile), and every
-//! control: toggles, combos, Shortcut Recorder, WindowModePicker, InterfaceSizePicker, theme /
-//! palette pickers, and the 背景マテリアル controls (Acrylic / Opaque segments + Acrylic steppers).
+//! Settings cards (12px continuous corners, inset hairlines), rows (`SettingsRow` 14×11), Tinycast
+//! feature-head cards (34×34 tile), and every control: toggles, combos, Shortcut Recorder,
+//! WindowModePicker, unified segmented tracks (interface size / theme / 背景マテリアル), palette
+//! swatches and the Acrylic slider steppers.
 
 use friday_core::models::HudNotice;
 use friday_core::settings::{
@@ -13,8 +14,13 @@ use super::sidebar_tile;
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{AcrylicParam, FridayUiState, SettingsCategory};
-use crate::tokens::{FridayTheme, dim, fixed, typo, window_mode_hues};
-use crate::widgets::{badge, caption, combo, glyph, segment, text_button, toggle_switch};
+use crate::tokens::{
+    FridayTheme, dim, fixed, hex, raised_fill, raised_stroke, recessed_fill, settings_card_fill,
+    typo, window_mode_hues,
+};
+use crate::widgets::{
+    badge, caption, combo, glyph, segment, segmented_track, text_button, toggle_switch,
+};
 
 /// Renders every catalog row of `cat`, grouped into section cards. A feature head (first row with
 /// no section and a real toggle) leads; while it is off, the other sections dim to 50 % (DESIGN §7).
@@ -36,15 +42,10 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
         while i < rows.len() && rows[i].section == section {
             i += 1;
         }
-        let mut card = col()
-            .key(format!("settings-card-{cat:?}-{start}"))
-            .w_full()
-            .radius(dim::RADIUS_CARD)
-            .fill(t.card_fill)
-            .border(1.0, t.card_stroke);
+        let mut card = settings_card(format!("settings-card-{cat:?}-{start}"), t);
         for (n, spec) in rows[start..i].iter().enumerate() {
             if n > 0 {
-                card = card.child(el().w_full().h(1.0).fill(t.separator));
+                card = card.child(inset_divider(t));
             }
             let head = section.is_empty() && n == 0 && matches!(spec.control, Control::Bool(_));
             card = card.child(setting_row(s, cat, start + n, spec, head, t));
@@ -52,9 +53,9 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
                 card = card.child(recorder_callout(t));
             }
         }
-        let mut block = col().w_full().gap(8.0);
+        let mut block = col().w_full().gap(7.0);
         if !section.is_empty() {
-            block = block.child(caption(section, t).px(4.0));
+            block = block.child(caption(section, t).px(6.0));
         }
         block = block.child(card);
         if head_off && !section.is_empty() {
@@ -63,6 +64,41 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
         page = page.child(block);
     }
     page
+}
+
+/// Grouped settings card: 12px continuous corners, calm plane and a crisp 1px hairline.
+pub fn settings_card(key: impl Into<String>, t: &FridayTheme) -> El {
+    col()
+        .key(key.into())
+        .w_full()
+        .radius(SETTINGS_CARD_RADIUS)
+        .continuous_corners()
+        .clip_rounded(SETTINGS_CARD_RADIUS)
+        .fill(settings_card_fill(t))
+        .border(1.0, t.card_stroke)
+}
+
+pub const SETTINGS_CARD_RADIUS: f32 = 12.0;
+
+/// Row divider inset 14px on both sides so it never collides with the card's rounded corners.
+pub fn inset_divider(t: &FridayTheme) -> El {
+    row()
+        .w_full()
+        .h(1.0)
+        .px(14.0)
+        .child(el().grow(1.0).h(1.0).fill(t.separator))
+}
+
+/// Whether `cat` opens with a feature master toggle (first row: no section + a real toggle).
+pub fn has_feature_head(cat: SettingsCategory) -> bool {
+    matches!(
+        catalog::rows(cat).first(),
+        Some(RowSpec {
+            section: "",
+            control: Control::Bool(_),
+            ..
+        })
+    )
 }
 
 fn read_bool(s: &FridayUiState, f: catalog::BoolField) -> bool {
@@ -74,20 +110,24 @@ fn is_wide(c: &Control) -> bool {
     matches!(c, Control::Custom(Custom::WindowMode | Custom::Palettes))
 }
 
-fn title_el(spec: &RowSpec, s: &FridayUiState, head: bool, t: &FridayTheme) -> El {
+fn title_el(
+    spec: &RowSpec,
+    shown: &'static str,
+    s: &FridayUiState,
+    head: bool,
+    t: &FridayTheme,
+) -> El {
     let style = if head {
-        typo::settings_feature_title()
+        TextStyle::new(15.0, 600.0).lh(20.0)
     } else {
         typo::settings_row_title()
     };
     // One-shot pulse on the title range only after choosing a row search result (DESIGN §7).
     if s.settings_pulse == Some(spec.title) {
-        let span = Span::new(0, spec.title.len()).bg(t.neutral_accent.alpha(0.28), 3.0);
-        return rich(spec.title, vec![span])
-            .font(style)
-            .color(t.text_primary);
+        let span = Span::new(0, shown.len()).bg(t.neutral_accent.alpha(0.28), 3.0);
+        return rich(shown, vec![span]).font(style).color(t.text_primary);
     }
-    text(spec.title).font(style).color(t.text_primary)
+    text(shown).font(style).color(t.text_primary)
 }
 
 fn setting_row(
@@ -98,15 +138,23 @@ fn setting_row(
     head: bool,
     t: &FridayTheme,
 ) -> El {
+    // The feature head reads like a Tinycast module card: the feature's own name in bold, its
+    // one-line description, and the master switch (the row title stays the accessible label).
+    let shown = if head {
+        catalog::info(cat).title
+    } else {
+        spec.title
+    };
     let mut labels = col()
         .grow(1.0)
         .min_w(0.0)
-        .gap(2.0)
-        .child(title_el(spec, s, head, t));
+        .gap(if head { 3.0 } else { 2.0 })
+        .child(title_el(spec, shown, s, head, t));
     if !spec.subtitle.is_empty() {
         labels = labels.child(
             text(spec.subtitle)
                 .w_full()
+                .wrap()
                 .font(typo::subtitle())
                 .color(t.text_secondary),
         );
@@ -128,6 +176,7 @@ fn setting_row(
             .gap(8.0)
             .center_y()
             .hover(t.row_hover)
+            .press(t.row_hover)
             .on_press(move |s: &mut FridayUiState| {
                 s.hud = Some(HudNotice {
                     message: msg.into(),
@@ -161,16 +210,11 @@ fn setting_row(
         .label(spec.title)
         .w_full()
         .px(14.0)
-        .py(11.0)
-        .gap(12.0)
+        .py(if head { 16.0 } else { 11.0 })
+        .gap(if head { 14.0 } else { 12.0 })
         .center_y();
     if head {
-        r = r.child(
-            el().size(30.0, 30.0)
-                .radius(8.0)
-                .clip_rounded(8.0)
-                .child(sidebar_tile(cat, 30.0)),
-        );
+        r = r.pl(16.0).child(sidebar_tile(cat, 34.0));
     }
     r.child(labels).child(control)
 }
@@ -253,42 +297,33 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             .child(window_mode_card(s, WindowMode::Expanded, t))
             .child(window_mode_card(s, WindowMode::Compact, t)),
         Custom::InterfaceSize => {
-            let mut r = row()
-                .key(key.to_owned())
-                .role("radiogroup")
-                .label("インターフェイスの大きさ")
-                .gap(6.0);
-            for (size, px) in InterfaceSize::ALL.into_iter().zip([12.0, 15.0, 18.0]) {
+            let mut r = segmented_track(key, "インターフェイスの大きさ", t);
+            for (size, px) in InterfaceSize::ALL.into_iter().zip([11.0, 13.0, 16.0]) {
+                let on = st.interface_size == size;
                 let content = text("Aa")
-                    .font(TextStyle::new(px, 500.0).lh(px + 2.0))
-                    .color(t.text_primary);
+                    .font(TextStyle::new(px, if on { 600.0 } else { 500.0 }).lh(px + 2.0))
+                    .color(if on { t.text_primary } else { t.text_secondary });
                 r = r.child(
                     segment(
                         format!("{key}-{size:?}"),
                         content,
                         size.label(),
-                        st.interface_size == size,
+                        on,
                         t,
                         move |s: &mut FridayUiState| {
                             s.backend.settings.interface_size = size;
                         },
                     )
-                    .w(40.0)
+                    .w(44.0)
                     .px(0.0),
                 );
             }
             r
         }
         Custom::Theme => {
-            let mut r = row()
-                .key(key.to_owned())
-                .role("radiogroup")
-                .label("テーマ")
-                .gap(6.0);
+            let mut r = segmented_track(key, "テーマ", t);
             for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
-                let content = text(mode.label())
-                    .font(typo::row_subtitle())
-                    .color(t.text_primary);
+                let content = segment_label(mode.label(), st.theme == mode, t);
                 r = r.child(segment(
                     format!("{key}-{mode:?}"),
                     content,
@@ -304,15 +339,9 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         }
         Custom::Palettes => palette_picker(s, key, t),
         Custom::SurfaceMaterial => {
-            let mut r = row()
-                .key(key.to_owned())
-                .role("radiogroup")
-                .label("背景スタイル")
-                .gap(6.0);
+            let mut r = segmented_track(key, "背景スタイル", t);
             for m in SurfaceMaterial::ALL {
-                let content = text(m.label())
-                    .font(typo::row_subtitle())
-                    .color(t.text_primary);
+                let content = segment_label(m.label(), st.surface_material == m, t);
                 r = r.child(segment(
                     format!("{key}-{m:?}"),
                     content,
@@ -367,10 +396,21 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
     }
 }
 
-/// Shortcut Recorder (`Ui/ShortcutRecorder`): the 120×24 field itself starts recording.
+/// Segment caption: primary + semibold when active, secondary at rest.
+fn segment_label(label: &str, on: bool, t: &FridayTheme) -> El {
+    text(label)
+        .font(if on {
+            TextStyle::new(13.0, 600.0).lh(17.0)
+        } else {
+            typo::row_subtitle()
+        })
+        .color(if on { t.text_primary } else { t.text_secondary })
+}
+
+/// Shortcut Recorder (`Ui/ShortcutRecorder`): a recessed keycap well; the field itself records.
 fn hotkey_recorder(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
     let hk = &s.backend.settings.palette_hotkey;
-    let mut keys = row().gap(3.0).center_y();
+    let mut keys = row().gap(4.0).center_y();
     if hk.is_empty() {
         keys = keys.child(
             text("ホットキーを記録")
@@ -379,7 +419,7 @@ fn hotkey_recorder(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
         );
     } else {
         for part in hk.split('+') {
-            keys = keys.child(keycap(part, KeycapKind::Field, t));
+            keys = keys.child(keycap(part, KeycapKind::Standard, t));
         }
     }
     el().key(key.to_owned())
@@ -387,16 +427,18 @@ fn hotkey_recorder(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
         .label(format!("Friday を開くショートカット: {hk}"))
         .checked(s.recording_hotkey)
         .focusable(true)
-        .w(120.0)
-        .h(24.0)
-        .radius(6.0)
+        .min_w(132.0)
+        .h(28.0)
+        .px(8.0)
+        .radius(7.0)
+        .continuous_corners()
         .fill(if s.recording_hotkey {
             t.selection
         } else {
-            t.card_fill
+            recessed_fill(t)
         })
         .border(
-            1.0,
+            if s.recording_hotkey { 1.5 } else { 1.0 },
             if s.recording_hotkey {
                 t.neutral_accent
             } else {
@@ -458,106 +500,136 @@ fn recorder_callout(t: &FridayTheme) -> El {
         )
 }
 
-/// WindowModePicker thumbnail (148×88): flowing wallpaper + mini palette, neutral selection ring.
+/// WindowModePicker thumbnail (148×88): a smooth layered ambient wallpaper (no hard stripes), a
+/// crisp mini palette with a soft drop shadow, concentric 10/13px frame and a 2px neutral ring.
 fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El {
     let st = &s.backend.settings;
     let selected = st.window_mode == mode;
     let [a, b, c] = window_mode_hues(t.dark, st.dark_palette, st.light_palette);
-    let panel = if t.dark {
-        Color::BLACK.alpha(0.55)
+    let (panel, edge, ink, faint) = if t.dark {
+        (
+            hex(0x1C1C20).alpha(0.90),
+            Color::WHITE.alpha(0.14),
+            Color::WHITE.alpha(0.72),
+            Color::WHITE.alpha(0.22),
+        )
     } else {
-        Color::WHITE.alpha(0.78)
-    };
-    let ink = if t.dark {
-        Color::WHITE.alpha(0.55)
-    } else {
-        Color::BLACK.alpha(0.4)
-    };
-    let faint = if t.dark {
-        Color::WHITE.alpha(0.22)
-    } else {
-        Color::BLACK.alpha(0.16)
+        (
+            Color::WHITE.alpha(0.92),
+            Color::BLACK.alpha(0.08),
+            Color::BLACK.alpha(0.50),
+            Color::BLACK.alpha(0.14),
+        )
     };
     let bar = |w: f32, col: Color| el().w(w).h(3.0).radius(1.5).fill(col);
+    let search_row = || {
+        row()
+            .w_full()
+            .h(15.0)
+            .px(6.0)
+            .gap(4.0)
+            .center_y()
+            .child(el().size(5.0, 5.0).radius(2.5).border(1.0, ink))
+            .child(bar(34.0, ink))
+    };
 
     let mini = match mode {
         WindowMode::Expanded => {
-            let mut body = col().w_full().px(5.0).py(4.0).gap(4.0);
-            for (i, w) in [52.0, 40.0, 46.0, 34.0].into_iter().enumerate() {
+            let mut body = col().w_full().px(3.0).py(3.0).gap(1.0);
+            for (i, (w, hue)) in [(50.0, a), (38.0, b), (44.0, c), (30.0, a)]
+                .into_iter()
+                .enumerate()
+            {
                 body = body.child(
                     row()
+                        .w_full()
+                        .h(9.0)
+                        .px(3.0)
                         .gap(4.0)
                         .center_y()
-                        .child(el().size(5.0, 5.0).radius(1.5).fill(ink))
+                        .radius(2.5)
+                        .fill(if i == 0 {
+                            faint.alpha(faint.a * 0.7)
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .child(el().size(5.0, 5.0).radius(1.5).fill(hue))
                         .child(bar(w, if i == 0 { ink } else { faint })),
                 );
             }
             col()
-                .w(96.0)
-                .h(60.0)
-                .radius(4.0)
+                .w(100.0)
+                .h(62.0)
+                .radius(6.0)
+                .continuous_corners()
                 .fill(panel)
-                .border(1.0, faint)
-                .child(
-                    row()
-                        .w_full()
-                        .h(13.0)
-                        .px(5.0)
-                        .gap(4.0)
-                        .center_y()
-                        .child(el().size(5.0, 5.0).radius(2.5).border(1.0, ink))
-                        .child(bar(30.0, ink)),
+                .border(1.0, edge)
+                .shadow(
+                    4.0,
+                    12.0,
+                    Color::BLACK.alpha(if t.dark { 0.45 } else { 0.22 }),
                 )
-                .child(el().w_full().h(1.0).fill(faint))
+                .child(search_row())
+                .child(el().w_full().h(1.0).fill(faint.alpha(faint.a * 0.6)))
                 .child(body)
         }
-        WindowMode::Compact => row()
-            .w(96.0)
-            .h(14.0)
-            .radius(4.0)
-            .px(5.0)
-            .gap(4.0)
-            .center_y()
+        WindowMode::Compact => col()
+            .w(100.0)
+            .h(16.0)
+            .radius(5.0)
+            .continuous_corners()
             .fill(panel)
-            .border(1.0, faint)
-            .child(el().size(5.0, 5.0).radius(2.5).border(1.0, ink))
-            .child(bar(30.0, ink)),
+            .border(1.0, edge)
+            .shadow(
+                4.0,
+                12.0,
+                Color::BLACK.alpha(if t.dark { 0.45 } else { 0.22 }),
+            )
+            .justify_center()
+            .child(search_row()),
     };
 
     let mut thumb = el()
         .size(148.0, 88.0)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(10.0)
+        .continuous_corners()
+        .clip_rounded(10.0)
         .linear_gradient(2.356, [(0.0, a), (0.55, b), (1.0, c)])
+        // Layered ambient glows instead of hard horizontal stripes.
         .child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .linear_gradient(
-                    0.35,
-                    [
-                        (0.0, b.alpha(0.0)),
-                        (0.5, c.alpha(0.55)),
-                        (1.0, a.alpha(0.0)),
-                    ],
+                .radial_gradient(
+                    [0.18, 0.22],
+                    [96.0, 70.0],
+                    [(0.0, c.alpha(0.55)), (1.0, c.alpha(0.0))],
                 ),
         )
         .child(
-            el().pin(Some(-20.0), Some(30.0), Some(-20.0), None)
-                .h(2.0)
-                .fill(Color::WHITE.alpha(0.35)),
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .radial_gradient(
+                    [0.88, 0.92],
+                    [90.0, 64.0],
+                    [(0.0, a.alpha(0.50)), (1.0, a.alpha(0.0))],
+                ),
         )
         .child(
-            el().pin(Some(-20.0), Some(56.0), Some(-20.0), None)
-                .h(1.0)
-                .fill(Color::WHITE.alpha(0.25)),
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, Color::WHITE.alpha(if t.dark { 0.06 } else { 0.14 })),
+                        (1.0, Color::BLACK.alpha(if t.dark { 0.18 } else { 0.04 })),
+                    ],
+                ),
         )
         .child(
             col()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .items_center()
                 .pt(if mode == WindowMode::Compact {
-                    18.0
+                    20.0
                 } else {
-                    14.0
+                    13.0
                 })
                 .child(mini),
         );
@@ -565,12 +637,13 @@ fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El 
         // Unselected thumbnails sit behind a surface-colored veil (`WindowModeVeilOpacity`).
         thumb = thumb.child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(t.surface_solid.alpha(0.42)),
+                .fill(t.surface_solid.alpha(0.38)),
         );
     }
     let ring = el()
         .padding(3.0)
-        .radius(11.0)
+        .radius(13.0)
+        .continuous_corners()
         .border(
             2.0,
             if selected {
@@ -579,6 +652,11 @@ fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El 
                 Color::TRANSPARENT
             },
         )
+        .hover_border(if selected {
+            t.neutral_accent
+        } else {
+            t.outline
+        })
         .child(thumb);
     col()
         .key(format!("window-mode-{mode:?}"))
@@ -586,33 +664,14 @@ fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El 
         .label(mode.label())
         .checked(selected)
         .focusable(true)
-        .gap(6.0)
+        .gap(7.0)
         .items_center()
         .on_press(move |s: &mut FridayUiState| {
             s.backend.settings.window_mode = mode;
             s.manually_expanded = false;
         })
         .child(ring)
-        .child(
-            el().h(22.0)
-                .px(10.0)
-                .radius(dim::RADIUS_ROW)
-                .fill(if selected {
-                    t.selection
-                } else {
-                    Color::TRANSPARENT
-                })
-                .center()
-                .child(
-                    text(mode.label())
-                        .font(typo::row_subtitle())
-                        .color(if selected {
-                            t.text_primary
-                        } else {
-                            t.text_secondary
-                        }),
-                ),
-        )
+        .child(segment_label(mode.label(), selected, t))
 }
 
 /// Eight palette swatches (Dark: 標準 / ミッドナイト / フォレスト / プラム, Light: 標準 / ミスト / セージ / ラベンダー).
@@ -620,23 +679,45 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
     let st = &s.backend.settings;
     let swatch = |id: String,
                   label: &'static str,
-                  surface: Color,
-                  accent: Color,
+                  th: FridayTheme,
                   selected: bool,
                   action: Box<dyn Fn(&mut FridayUiState)>| {
+        // Dual-tone disc: the palette's surface, its card plane on the lower half, a neutral
+        // accent dot and a hairline rim; the selection ring is concentric (15 + 2 + 2 = 19).
+        let lower = if th.dark {
+            Color::WHITE.alpha(0.10)
+        } else {
+            Color::BLACK.alpha(0.07)
+        };
+        let disc = el()
+            .size(30.0, 30.0)
+            .radius(15.0)
+            .clip_rounded(15.0)
+            .fill(th.surface_solid)
+            .center()
+            .child(
+                el().pin(Some(0.0), Some(15.0), Some(0.0), Some(0.0))
+                    .fill(lower),
+            )
+            .child(
+                el().size(10.0, 10.0)
+                    .radius(5.0)
+                    .fill(th.neutral_accent)
+                    .border(1.0, Color::WHITE.alpha(if th.dark { 0.18 } else { 0.55 })),
+            );
         col()
             .key(id)
             .role("radio")
             .label(label)
             .checked(selected)
             .focusable(true)
-            .w(64.0)
-            .gap(4.0)
+            .w(68.0)
+            .gap(6.0)
             .items_center()
             .on_press(move |s: &mut FridayUiState| action(s))
             .child(
                 el().padding(2.0)
-                    .radius(18.0)
+                    .radius(19.0)
                     .border(
                         2.0,
                         if selected {
@@ -645,56 +726,66 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
                             Color::TRANSPARENT
                         },
                     )
+                    .hover_border(if selected {
+                        t.neutral_accent
+                    } else {
+                        t.outline
+                    })
                     .child(
-                        el().size(28.0, 28.0)
-                            .radius(14.0)
-                            .fill(surface)
+                        el().size(30.0, 30.0)
+                            .radius(15.0)
                             .border(1.0, t.outline)
-                            .center()
-                            .child(el().size(10.0, 10.0).radius(5.0).fill(accent)),
+                            .child(disc),
                     ),
             )
-            .child(text(label).font(typo::preview_info()).color(if selected {
-                t.text_primary
-            } else {
-                t.text_secondary
-            }))
+            .child(
+                text(label)
+                    .font(if selected {
+                        TextStyle::new(11.0, 600.0).lh(15.0)
+                    } else {
+                        typo::preview_info()
+                    })
+                    .color(if selected {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    }),
+            )
     };
-    let mut dark_row = row().gap(4.0);
+    let mut dark_row = row().gap(6.0);
     for p in DarkPalette::ALL {
         let th = FridayTheme::resolve(true, p, st.light_palette);
         let on = st.dark_palette == p;
         dark_row = dark_row.child(swatch(
             format!("{key}-dark-{}", p.id()),
             p.label(),
-            th.surface_solid,
-            th.neutral_accent,
+            th,
             on,
             Box::new(move |s: &mut FridayUiState| s.backend.settings.dark_palette = p),
         ));
     }
-    let mut light_row = row().gap(4.0);
+    let mut light_row = row().gap(6.0);
     for p in LightPalette::ALL {
         let th = FridayTheme::resolve(false, st.dark_palette, p);
         let on = st.light_palette == p;
         light_row = light_row.child(swatch(
             format!("{key}-light-{}", p.id()),
             p.label(),
-            th.surface_solid,
-            th.neutral_accent,
+            th,
             on,
             Box::new(move |s: &mut FridayUiState| s.backend.settings.light_palette = p),
         ));
     }
     let label = |l: &str| {
         text(l)
-            .w(48.0)
+            .w(52.0)
             .font(typo::subtitle())
             .color(t.text_secondary)
     };
     col()
         .key(key.to_owned())
-        .gap(10.0)
+        .pt(2.0)
+        .gap(12.0)
         .child(
             row()
                 .gap(8.0)
@@ -711,9 +802,10 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
         )
 }
 
-/// `−` [value bar] `+` stepper for アクリルの濃さ (20…90 %) / 輝度バランス (40…100 %), step 5.
+/// `−` [slider track] `+` stepper for アクリルの濃さ (20…90 %) / 輝度バランス (40…100 %), step 5.
 /// Dimmed while the opaque surface is selected (the values only affect Acrylic).
 fn acrylic_stepper(s: &FridayUiState, key: &str, p: AcrylicParam, t: &FridayTheme) -> El {
+    const TRACK: f32 = 120.0;
     let st = &s.backend.settings;
     let v = match p {
         AcrylicParam::Opacity => st.acrylic_opacity,
@@ -729,44 +821,60 @@ fn acrylic_stepper(s: &FridayUiState, key: &str, p: AcrylicParam, t: &FridayThem
             } else {
                 "上げる"
             })
-            .size(28.0, 28.0)
-            .radius(dim::RADIUS_ROW)
-            .fill(t.control_surface)
+            .size(26.0, 26.0)
+            .radius(13.0)
+            .fill(raised_fill(t))
+            .border(1.0, raised_stroke(t))
+            .shadow(
+                1.0,
+                2.0,
+                Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
+            )
             .hover(t.row_hover)
             .center()
             .on_press(move |s: &mut FridayUiState| s.step_acrylic(p, delta))
             .child(
                 text(g)
-                    .font(TextStyle::new(15.0, 500.0).lh(17.0))
+                    .font(TextStyle::new(14.0, 500.0).lh(16.0))
                     .color(t.text_primary),
             )
     };
     let frac = ((v - lo) / (hi - lo)).clamp(0.0, 1.0);
+    let tip = (TRACK * frac).round();
     row()
         .key(key.to_owned())
         .role("slider")
         .label(format!("{v:.0}%"))
-        .gap(8.0)
+        .gap(10.0)
         .center_y()
         .opacity(if active { 1.0 } else { 0.5 })
         .child(step_btn("minus", "−", -5.0))
         .child(
-            el().w(120.0)
-                .h(4.0)
-                .radius(2.0)
-                .fill(t.control_surface)
+            el().w(TRACK)
+                .h(6.0)
+                .radius(3.0)
+                .fill(recessed_fill(t))
                 .child(
                     el().pin(Some(0.0), Some(0.0), None, Some(0.0))
-                        .w(120.0 * frac)
-                        .radius(2.0)
+                        .w(tip)
+                        .radius(3.0)
                         .fill(t.neutral_accent),
+                )
+                .child(
+                    el().pin(Some(tip - 6.0), Some(-3.0), None, None)
+                        .size(12.0, 12.0)
+                        .radius(6.0)
+                        .fill(Color::WHITE)
+                        .border(0.5, Color::BLACK.alpha(0.12))
+                        .shadow(1.0, 3.0, Color::BLACK.alpha(0.30)),
                 ),
         )
         .child(step_btn("plus", "+", 5.0))
         .child(
-            text(format!("{v:.0}%"))
-                .w(36.0)
-                .font(typo::row_subtitle())
-                .color(t.text_secondary),
+            row().w(40.0).justify_end().child(
+                text(format!("{v:.0}%"))
+                    .font(typo::row_subtitle())
+                    .color(t.text_secondary),
+            ),
         )
 }

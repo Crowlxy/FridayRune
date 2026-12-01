@@ -8,7 +8,9 @@ pub mod rows;
 pub mod split;
 
 use friday_core::models::{PaletteMode, SearchStatus};
-use rune::{Color, Cx, El, KeyEvent, TextStyle, Tx, col, el, row, spacer, text, text_input};
+use rune::{
+    Color, Cx, El, KeyEvent, TextStyle, Transition, Tx, col, el, row, spacer, text, text_input,
+};
 
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
@@ -56,7 +58,9 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
             .h(height)
             .radius(dim::RADIUS_WINDOW)
             .clip_rounded(dim::RADIUS_WINDOW)
-            .border(1.0, t.panel_border),
+            .border(1.0, t.panel_border)
+            .transition(Transition::none())
+            .instant_changes(),
         s,
         t,
     )

@@ -289,11 +289,27 @@ fn main() {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::Ai;
             }),
+            ("settings-light", |s| {
+                s.backend.settings.theme = ThemeMode::Light;
+                s.open_window(FridayWindowKind::Settings);
+            }),
+            ("settings-about", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::About;
+            }),
             ("notes", |s| {
                 s.open_window(FridayWindowKind::Notes);
             }),
             ("tiles", |s| {
                 s.open_window(FridayWindowKind::TileLauncher);
+            }),
+            ("tiles-light", |s| {
+                s.backend.settings.theme = ThemeMode::Light;
+                s.open_window(FridayWindowKind::TileLauncher);
+            }),
+            ("tiles-search", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.tile_search_open = true;
             }),
             ("switcher", |s| {
                 s.open_window(FridayWindowKind::WindowSwitcher);

@@ -73,6 +73,17 @@ pub mod typo {
     pub fn settings_title() -> TextStyle {
         TextStyle::new(15.0, 700.0).lh(20.0)
     }
+    /// Settings page identity header (Tinycast-style hero title).
+    pub fn settings_page_title() -> TextStyle {
+        TextStyle::new(17.0, 700.0).lh(22.0)
+    }
+    /// Settings sidebar row label.
+    pub fn sidebar_item() -> TextStyle {
+        TextStyle::new(13.0, 500.0).lh(17.0)
+    }
+    pub fn sidebar_item_selected() -> TextStyle {
+        TextStyle::new(13.0, 600.0).lh(17.0)
+    }
     pub fn subtitle() -> TextStyle {
         TextStyle::new(12.0, 400.0).lh(16.0)
     }
@@ -461,6 +472,62 @@ pub fn window_mode_hues(
         }
     };
     [hex(v[0]), hex(v[1]), hex(v[2])]
+}
+
+/// Linear-space mix of two colours (`k = 0` → `a`, `k = 1` → `b`), alpha from `a`.
+fn mix(a: Color, b: Color, k: f32) -> Color {
+    Color {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+        a: a.a,
+    }
+}
+
+/// Recessed sidebar plane of the opaque Settings window, derived from the palette's
+/// `surface_solid` so all 4 Dark + 4 Light palettes keep their hue (#202020 → ≈#18181A,
+/// #F3F3F3 → ≈#EAEAEC).
+pub fn sidebar_surface(t: &FridayTheme) -> Color {
+    if t.dark {
+        mix(t.surface_solid, Color::BLACK, 0.34)
+    } else {
+        mix(t.surface_solid, hex(0x8E8EA0), 0.085)
+    }
+}
+
+/// Settings card plane: a calm lift in Dark, a near-white sheet in Light (System Settings style).
+pub fn settings_card_fill(t: &FridayTheme) -> Color {
+    if t.dark {
+        t.card_fill
+    } else {
+        Color::WHITE.alpha(0.78)
+    }
+}
+
+/// Recessed well under segmented tracks, search fields, sliders and shortcut fields.
+pub fn recessed_fill(t: &FridayTheme) -> Color {
+    if t.dark {
+        Color::BLACK.alpha(0.24)
+    } else {
+        Color::BLACK.alpha(0.055)
+    }
+}
+
+/// Raised control face (active segment, combo, stepper buttons) and its crisp 1px edge.
+pub fn raised_fill(t: &FridayTheme) -> Color {
+    if t.dark {
+        Color::WHITE.alpha(0.15)
+    } else {
+        Color::WHITE
+    }
+}
+
+pub fn raised_stroke(t: &FridayTheme) -> Color {
+    if t.dark {
+        Color::WHITE.alpha(0.10)
+    } else {
+        Color::BLACK.alpha(0.10)
+    }
 }
 
 /// Warning-strip amber tuned per theme (`WarningBrush` text on a 14% tint).

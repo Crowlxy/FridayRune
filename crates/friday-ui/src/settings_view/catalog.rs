@@ -879,7 +879,7 @@ static ABOUT: [RowSpec; 5] = [
     r(
         "ライセンス",
         "フォント",
-        "UI 文字は DirectWrite のシステムフォント (Segoe UI Variable Text / Yu Gothic UI) ・ 同梱: Friday Mono (OFL) ・ Fluent System Icons (MIT)",
+        "UI 文字は Windows システムフォント (Segoe UI Variable Text / Yu Gothic UI ・ WindfoilChromium) ・ 同梱: Friday Mono (OFL) ・ Fluent System Icons (MIT)",
         Control::Value("OFL / MIT"),
     ),
 ];

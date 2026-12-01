@@ -5,7 +5,7 @@ use friday_core::settings::SurfaceMaterial;
 use rune::{Color, El, MaterialParams, Shape, SystemMaterial, canvas, col, el, row, text};
 
 use crate::state::FridayUiState;
-use crate::tokens::{FridayTheme, dim, fixed, hex, typo};
+use crate::tokens::{self, FridayTheme, dim, fixed, hex, typo};
 
 pub type Action = Box<dyn Fn(&mut FridayUiState) + 'static>;
 
@@ -65,6 +65,7 @@ pub fn glyph_button(
             Color::TRANSPARENT
         })
         .hover(t.row_hover)
+        .press_scale(0.95)
         .center()
         .no_window_drag()
         .on_press(action)
@@ -106,7 +107,8 @@ pub fn text_button(
         )
 }
 
-/// OS-standard toggle switch with Friday's neutral-accent "on" track (ADR-0149 — never blue).
+/// Tactile 38×22 pill switch with Friday's neutral-accent "on" track (ADR-0149 — never blue):
+/// a soft recessed track at rest, and a crisp 16px knob with a subtle drop shadow.
 pub fn toggle_switch(
     key: impl Into<String>,
     label: &str,
@@ -114,38 +116,58 @@ pub fn toggle_switch(
     t: &FridayTheme,
     action: impl Fn(&mut FridayUiState) + 'static,
 ) -> El {
-    let knob = el().size(12.0, 12.0).radius(6.0).fill(if on {
-        t.on_neutral_accent
-    } else {
-        t.text_secondary
-    });
+    let key = key.into();
+    let knob = el()
+        .key(format!("sw-knob-{key}"))
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(Color::WHITE)
+        .shadow(1.0, 3.0, Color::BLACK.alpha(0.28));
     let track = row()
-        .size(40.0, 20.0)
-        .radius(10.0)
-        .px(4.0)
+        .size(38.0, 22.0)
+        .radius(11.0)
+        .px(3.0)
         .center_y()
         .fill(if on {
             t.neutral_accent
         } else {
-            Color::TRANSPARENT
+            t.control_surface
         })
-        .border(1.0, if on { t.neutral_accent } else { t.outline });
+        .border(1.0, if on { t.neutral_accent } else { t.card_stroke });
     let track = if on {
         track.justify_end()
     } else {
         track.justify_start()
     };
-    el().key(key.into())
+    el().key(key)
         .role("switch")
         .label(label)
         .checked(on)
         .focusable(true)
         .no_window_drag()
+        .animated_changes()
+        .press_scale(0.95)
         .on_press(action)
         .child(track.child(knob))
 }
 
-/// Square segmented control (`InterfaceSizeSegment` / theme picker): selected = selection fill + outline.
+/// Recessed track that holds concentric [`segment`]s (padding 3, radius 9 → segments radius 6).
+pub fn segmented_track(key: impl Into<String>, label: &str, t: &FridayTheme) -> El {
+    row()
+        .key(key.into())
+        .role("radiogroup")
+        .label(label)
+        .gap(2.0)
+        .padding(3.0)
+        .radius(9.0)
+        .continuous_corners()
+        .fill(tokens::recessed_fill(t))
+        .border(1.0, t.card_stroke)
+        .center_y()
+}
+
+/// One segment of a [`segmented_track`]: the active segment rises with a crisp raised face,
+/// hairline edge and soft shadow; the rest stay flat with a gentle hover.
 pub fn segment(
     key: impl Into<String>,
     content: El,
@@ -154,29 +176,37 @@ pub fn segment(
     t: &FridayTheme,
     action: impl Fn(&mut FridayUiState) + 'static,
 ) -> El {
-    el().key(key.into())
+    let mut s = el()
+        .key(key.into())
         .role("radio")
         .label(label)
         .checked(selected)
         .focusable(true)
-        .h(32.0)
+        .h(26.0)
         .min_w(40.0)
-        .px(8.0)
-        .radius(dim::RADIUS_CONTROL)
-        .fill(if selected {
-            t.selection
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(1.0, if selected { t.outline } else { t.card_stroke })
-        .hover(t.row_hover)
+        .px(10.0)
+        .radius(6.0)
+        .continuous_corners()
         .center()
         .no_window_drag()
+        .press_scale(0.97)
         .on_press(action)
-        .child(content)
+        .child(content);
+    s = if selected {
+        s.fill(tokens::raised_fill(t))
+            .border(1.0, tokens::raised_stroke(t))
+            .shadow(
+                1.0,
+                2.0,
+                Color::BLACK.alpha(if t.dark { 0.30 } else { 0.10 }),
+            )
+    } else {
+        s.hover(t.row_hover)
+    };
+    s
 }
 
-/// Settings-style combo pill (`SettingsCombo`, height 28) — shows a value and a chevron.
+/// Settings-style combo pill (`SettingsCombo`, height 28, radius 7) — a value and a crisp chevron.
 pub fn combo(
     key: impl Into<String>,
     value: &str,
@@ -189,14 +219,22 @@ pub fn combo(
         .label(value)
         .focusable(true)
         .h(28.0)
-        .px(10.0)
+        .pl(11.0)
+        .pr(9.0)
         .gap(8.0)
         .center_y()
-        .radius(dim::RADIUS_CONTROL)
-        .fill(t.control_surface)
-        .border(1.0, t.card_stroke)
+        .radius(7.0)
+        .continuous_corners()
+        .fill(tokens::raised_fill(t))
+        .border(1.0, tokens::raised_stroke(t))
+        .shadow(
+            1.0,
+            2.0,
+            Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
+        )
         .hover(t.row_hover)
         .no_window_drag()
+        .press_scale(0.97)
         .on_press(action)
         .child(text(value).font(typo::row_subtitle()).color(t.text_primary))
         .child(glyph(crate::glyphs::CHEVRON_DOWN, 12.0, t.text_secondary))

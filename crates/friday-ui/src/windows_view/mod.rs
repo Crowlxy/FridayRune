@@ -10,7 +10,7 @@ pub use notes::notes_view;
 pub use switcher::switcher_view;
 pub use tiles::tiles_view;
 
-use rune::{El, el};
+use rune::{El, Transition, el};
 
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim};
@@ -31,7 +31,9 @@ pub(crate) fn surface_window(
             .w_full()
             .h_full()
             .radius(dim::RADIUS_WINDOW)
-            .clip_rounded(dim::RADIUS_WINDOW),
+            .clip_rounded(dim::RADIUS_WINDOW)
+            .transition(Transition::none())
+            .instant_changes(),
         s,
         t,
     )

@@ -1,40 +1,54 @@
-//! Settings window (DESIGN §7): always OPAQUE `surface_solid` (ADR-0104 — no Acrylic / behind-window blur), 48px draggable
-//! titlebar with Back / Forward history, 236px sidebar (search + 4 sections × 21 categories with
-//! colored tiles and 「準備中」 badges), and data-driven pages from [`catalog`].
+//! Settings window (DESIGN §7): always OPAQUE `surface_solid` (ADR-0104 — no Acrylic / behind-window
+//! blur, no in-UI glass). Full-height split pane: a recessed 236px sidebar (search + 4 sections × 21
+//! categories with colored tiles and 「準備中」 badges) beside the detail pane, whose 48px draggable
+//! titlebar carries Back / Forward history; pages are data-driven from [`catalog`].
 
 pub mod catalog;
 pub mod controls;
 pub mod pages;
 
 use friday_core::models::FridayWindowKind;
-use rune::{Color, Cx, El, KeyEvent, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
+use rune::{
+    Color, Cx, El, KeyEvent, ScrollSpec, Transition, Tx, col, el, row, spacer, text, text_input,
+};
 
 use crate::glyphs;
 use crate::state::{FridayUiState, SettingsCategory};
-use crate::tokens::{FridayTheme, dim, fixed, tile_tone_color, typo};
+use crate::tokens::{
+    FridayTheme, dim, fixed, raised_fill, raised_stroke, recessed_fill, sidebar_surface,
+    tile_tone_color, typo,
+};
 use crate::widgets::{badge, glyph, hairline, vline};
 use catalog::{SearchHit, info};
 
 pub fn view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
-    col()
+    // Full-height split pane (System Settings / Tinycast): a recessed tonal sidebar spanning the
+    // whole window height, then the detail pane with its own 48px titlebar above the content.
+    row()
         .key("settings-root")
         .role("dialog")
         .label("Friday 設定")
         .w_full()
         .h_full()
         .radius(dim::RADIUS_WINDOW)
+        .continuous_corners()
         .clip_rounded(dim::RADIUS_WINDOW)
         .fill(t.surface_solid)
         .border(1.0, t.window_border)
-        .child(titlebar(s, t))
-        .child(hairline(t))
+        .transition(Transition::none())
+        .instant_changes()
+        .child(sidebar(s, t))
+        .child(vline(t))
         .child(
-            row()
-                .w_full()
+            col()
+                .key("settings-detail")
                 .grow(1.0)
-                .min_h(0.0)
-                .child(sidebar(s, t))
-                .child(vline(t))
+                .h_full()
+                .min_w(0.0)
+                .transition(Transition::none())
+                .instant_changes()
+                .child(titlebar(s, t))
+                .child(hairline(t))
                 .child(pages::page(s, t)),
         )
 }
@@ -71,8 +85,8 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
         .key("settings-titlebar")
         .w_full()
         .h(dim::SETTINGS_TITLEBAR_HEIGHT)
-        .px(10.0)
-        .gap(4.0)
+        .px(12.0)
+        .gap(2.0)
         .center_y()
         .window_drag()
         .child(nav_button(
@@ -93,7 +107,7 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
         ))
         .child(
             text(info(s.settings_tab).title)
-                .ml(8.0)
+                .ml(10.0)
                 .font(typo::settings_title())
                 .color(t.text_primary),
         )
@@ -104,11 +118,20 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .role("button")
                 .label("パレットへ戻る")
                 .focusable(true)
-                .h(28.0)
-                .px(10.0)
-                .gap(6.0)
+                .h(26.0)
+                .pl(8.0)
+                .pr(11.0)
+                .gap(5.0)
                 .center_y()
-                .radius(dim::RADIUS_ROW)
+                .radius(7.0)
+                .continuous_corners()
+                .fill(raised_fill(t))
+                .border(1.0, raised_stroke(t))
+                .shadow(
+                    1.0,
+                    2.0,
+                    Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
+                )
                 .hover(t.row_hover)
                 .no_window_drag()
                 .on_press(|s: &mut FridayUiState| s.open_window(FridayWindowKind::Palette))
@@ -116,17 +139,32 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .child(
                     text("パレットへ戻る")
                         .font(typo::row_subtitle())
-                        .color(t.text_secondary),
+                        .color(t.text_primary),
                 ),
         )
 }
 
+/// Rounded-square category tile: 20 (sidebar, 12px glyph), 32/34 (page headers, 16px glyph).
 pub fn sidebar_tile(cat: SettingsCategory, size: f32) -> El {
     let i = info(cat);
+    let r = (size * 0.26).round();
     el().size(size, size)
-        .radius(6.0)
+        .radius(r)
+        .continuous_corners()
+        .clip_rounded(r)
         .fill(tile_tone_color(i.tone))
         .center()
+        // Subtle top sheen so the tile reads as a crisp lit surface, not a flat sticker.
+        .child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .linear_gradient(
+                    std::f32::consts::PI,
+                    [
+                        (0.0, Color::WHITE.alpha(0.20)),
+                        (0.55, Color::WHITE.alpha(0.0)),
+                    ],
+                ),
+        )
         .child(glyph(
             i.glyph,
             if size > 24.0 { 16.0 } else { 12.0 },
@@ -135,24 +173,28 @@ pub fn sidebar_tile(cat: SettingsCategory, size: f32) -> El {
 }
 
 fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
-    let search = row()
+    let has_query = !s.settings_search.text.is_empty();
+    let mut search = row()
         .key("settings-search-box")
         .w_full()
-        .h(32.0)
-        .px(10.0)
-        .gap(8.0)
+        .h(30.0)
+        .pl(9.0)
+        .pr(5.0)
+        .gap(7.0)
         .center_y()
-        .radius(dim::RADIUS_CONTROL)
-        .fill(t.card_fill)
+        .radius(9.0)
+        .continuous_corners()
+        .fill(recessed_fill(t))
         .border(
             1.0,
             if s.settings_search.focused {
                 t.neutral_accent
             } else {
-                t.card_stroke
+                t.card_stroke.alpha(t.card_stroke.a * 0.6)
             },
         )
-        .child(glyph(glyphs::SEARCH, 16.0, t.text_tertiary))
+        .no_window_drag()
+        .child(glyph(glyphs::SEARCH, 12.0, t.text_tertiary))
         .child(
             text_input(&s.settings_search, typo::row_subtitle())
                 .key("settings-search")
@@ -167,6 +209,19 @@ fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
                     s.handle_key(ev, tx)
                 }),
         );
+    if has_query {
+        search = search.child(
+            el().key("settings-search-clear")
+                .role("button")
+                .label("検索をクリア")
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .center()
+                .hover(t.row_hover)
+                .on_press(|s: &mut FridayUiState| s.settings_search.replace_text(""))
+                .child(glyph(glyphs::DISMISS, 12.0, t.text_tertiary)),
+        );
+    }
 
     let mut list = col()
         .key("settings-sidebar-list")
@@ -174,8 +229,11 @@ fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .px(10.0)
+        .pb(10.0)
         .gap(1.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(18.0);
     let q = s.settings_search.text.trim();
     if q.is_empty() {
         for (gi, (group, cats)) in catalog::GROUPS.iter().enumerate() {
@@ -184,8 +242,8 @@ fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
                     .key(format!("settings-group-{gi}"))
                     .role("heading")
                     .px(8.0)
-                    .pt(if gi == 0 { 6.0 } else { 14.0 })
-                    .pb(4.0)
+                    .pt(if gi == 0 { 4.0 } else { 16.0 })
+                    .pb(5.0)
                     .font(typo::settings_section())
                     .color(t.text_tertiary),
             );
@@ -198,8 +256,8 @@ fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
         list = list.child(
             text("結果")
                 .px(8.0)
-                .pt(6.0)
-                .pb(4.0)
+                .pt(4.0)
+                .pb(5.0)
                 .font(typo::settings_section())
                 .color(t.text_tertiary),
         );
@@ -224,9 +282,18 @@ fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
         .role("navigation")
         .w(dim::SETTINGS_SIDEBAR_WIDTH)
         .h_full()
-        .padding(10.0)
-        .gap(8.0)
-        .child(search)
+        .fill(sidebar_surface(t))
+        .child(
+            // Draggable top band, vertically aligned with the detail pane's 48px titlebar.
+            row()
+                .key("settings-sidebar-top")
+                .w_full()
+                .h(dim::SETTINGS_TITLEBAR_HEIGHT)
+                .px(10.0)
+                .center_y()
+                .window_drag()
+                .child(search),
+        )
         .child(list)
 }
 
@@ -240,11 +307,13 @@ fn cat_item(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -> El {
         .checked(selected)
         .focusable(true)
         .w_full()
-        .h(34.0)
-        .px(8.0)
-        .gap(10.0)
+        .h(32.0)
+        .pl(6.0)
+        .pr(8.0)
+        .gap(9.0)
         .center_y()
-        .radius(dim::RADIUS_ROW)
+        .radius(8.0)
+        .continuous_corners()
         .fill(if selected {
             t.selection
         } else {
@@ -252,13 +321,17 @@ fn cat_item(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -> El {
         })
         .hover(t.row_hover)
         .on_press(move |s: &mut FridayUiState| s.navigate_settings(cat))
-        .child(sidebar_tile(cat, 22.0))
+        .child(sidebar_tile(cat, 20.0))
         .child(
             text(i.title)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(typo::row_title())
+                .font(if selected {
+                    typo::sidebar_item_selected()
+                } else {
+                    typo::sidebar_item()
+                })
                 .color(t.text_primary),
         );
     if !i.available {
@@ -300,10 +373,12 @@ fn search_result(i: usize, hit: SearchHit, s: &FridayUiState, t: &FridayTheme) -
         .focusable(true)
         .w_full()
         .py(6.0)
-        .px(8.0)
-        .gap(10.0)
+        .pl(6.0)
+        .pr(8.0)
+        .gap(9.0)
         .center_y()
-        .radius(dim::RADIUS_ROW)
+        .radius(8.0)
+        .continuous_corners()
         .fill(if selected {
             t.selection
         } else {
@@ -314,7 +389,7 @@ fn search_result(i: usize, hit: SearchHit, s: &FridayUiState, t: &FridayTheme) -
             s.navigate_settings(cat);
             s.settings_pulse = pulse;
         })
-        .child(sidebar_tile(cat, 22.0))
+        .child(sidebar_tile(cat, 20.0))
         .child(
             col()
                 .grow(1.0)
@@ -324,7 +399,7 @@ fn search_result(i: usize, hit: SearchHit, s: &FridayUiState, t: &FridayTheme) -
                     text(title)
                         .w_full()
                         .truncate()
-                        .font(typo::row_title())
+                        .font(typo::sidebar_item())
                         .color(t.text_primary),
                 )
                 .child(

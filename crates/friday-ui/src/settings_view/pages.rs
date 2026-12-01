@@ -4,15 +4,17 @@
 use friday_core::models::{HudNotice, TileTone};
 use friday_core::settings::SurfaceMaterial;
 use rune::{
-    Color, El, LineCap, Path, ScrollSpec, Shape, TextStyle, canvas, col, el, row, spacer, text,
+    Color, El, LineCap, Path, ScrollSpec, Shape, TextStyle, Transition, canvas, col, el, row,
+    spacer, text,
 };
 
 use super::catalog::info;
-use super::controls::rows_section;
+use super::controls::{has_feature_head, inset_divider, rows_section, settings_card};
+use super::sidebar_tile;
 use crate::keycap::{KeycapKind, keycap_row};
 use crate::state::{FridayUiState, SettingsCategory};
-use crate::tokens::{FridayTheme, dim, fixed, tile_tone_color, typo};
-use crate::widgets::{badge, caption, glyph, tinted_badge, toggle_switch};
+use crate::tokens::{FridayTheme, fixed, tile_tone_color, typo};
+use crate::widgets::{badge, caption, tinted_badge, toggle_switch};
 
 pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
     let cat = s.settings_tab;
@@ -21,13 +23,16 @@ pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
         .key(format!("settings-page-{cat:?}"))
         .w_full()
         .max_w(640.0)
-        .gap(18.0);
+        .gap(20.0)
+        .transition(Transition::none())
+        .instant_changes();
 
     if !i.available {
         body = body.child(preparing_banner(cat, t));
-    }
-    if cat == SettingsCategory::About {
+    } else if cat == SettingsCategory::About {
         body = body.child(about_header(s, t));
+    } else if !has_feature_head(cat) {
+        body = body.child(page_header(cat, t));
     }
     body = body.child(rows_section(s, cat, t));
     match cat {
@@ -43,19 +48,48 @@ pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
         .grow(1.0)
         .h_full()
         .min_w(0.0)
-        .px(24.0)
-        .py(20.0)
+        .px(28.0)
+        .pt(22.0)
+        .pb(28.0)
         .scroll(ScrollSpec::default())
+        .scroll_edge_fade(18.0)
         .child(body)
 }
 
 fn card(key: &str, t: &FridayTheme) -> El {
-    col()
-        .key(key.to_owned())
+    settings_card(key, t)
+}
+
+/// Understated page identity header (Tinycast): 32×32 tone tile, bold title, one-line summary.
+fn page_header(cat: SettingsCategory, t: &FridayTheme) -> El {
+    let i = info(cat);
+    row()
+        .key("settings-page-header")
+        .role("heading")
+        .label(i.title)
         .w_full()
-        .radius(dim::RADIUS_CARD)
-        .fill(t.card_fill)
-        .border(1.0, t.card_stroke)
+        .px(2.0)
+        .gap(12.0)
+        .center_y()
+        .child(sidebar_tile(cat, 32.0))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(i.title)
+                        .font(typo::settings_page_title())
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(i.summary)
+                        .w_full()
+                        .truncate()
+                        .font(typo::subtitle())
+                        .color(t.text_secondary),
+                ),
+        )
 }
 
 fn preparing_banner(cat: SettingsCategory, t: &FridayTheme) -> El {
@@ -71,13 +105,7 @@ fn preparing_banner(cat: SettingsCategory, t: &FridayTheme) -> El {
             .padding(16.0)
             .gap(14.0)
             .items_start()
-            .child(
-                el().size(30.0, 30.0)
-                    .radius(8.0)
-                    .fill(tile_tone_color(i.tone))
-                    .center()
-                    .child(glyph(i.glyph, 16.0, fixed::TILE_GLYPH)),
-            )
+            .child(sidebar_tile(cat, 34.0))
             .child(
                 col()
                     .grow(1.0)
@@ -162,16 +190,10 @@ pub fn window_command_icon(region: [f32; 4], thirds: bool, color: Color) -> El {
 }
 
 fn window_commands(t: &FridayTheme) -> El {
-    let mut grid = col().w_full();
+    let mut grid = col().w_full().padding(6.0).gap(4.0);
     for (chunk_i, chunk) in LAYOUTS.chunks(3).enumerate() {
-        if chunk_i > 0 {
-            grid = grid.child(el().w_full().h(1.0).fill(t.separator));
-        }
-        let mut r = row().w_full();
+        let mut r = row().w_full().gap(4.0);
         for (j, (label, region, keys)) in chunk.iter().enumerate() {
-            if j > 0 {
-                r = r.child(el().w(1.0).h(64.0).fill(t.separator));
-            }
             let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
             let label_s = *label;
             r = r.child(
@@ -181,10 +203,13 @@ fn window_commands(t: &FridayTheme) -> El {
                     .label(*label)
                     .grow(1.0)
                     .w(0.0)
-                    .h(64.0)
-                    .gap(6.0)
+                    .h(72.0)
+                    .gap(8.0)
                     .center()
+                    .radius(8.0)
+                    .continuous_corners()
                     .hover(t.row_hover)
+                    .press(t.row_hover)
                     .on_press(move |s: &mut FridayUiState| {
                         s.hud = Some(HudNotice {
                             message: format!("「{label_s}」を実行（モック）"),
@@ -198,7 +223,7 @@ fn window_commands(t: &FridayTheme) -> El {
                     ))
                     .child(
                         row()
-                            .gap(6.0)
+                            .gap(7.0)
                             .center_y()
                             .child(text(*label).font(typo::subtitle()).color(t.text_primary))
                             .child(keycap_row(&keys, KeycapKind::Hint, t)),
@@ -209,13 +234,9 @@ fn window_commands(t: &FridayTheme) -> El {
     }
     col()
         .w_full()
-        .gap(8.0)
-        .child(caption("コマンド", t).px(4.0))
-        .child(
-            card("wm-commands", t)
-                .clip_rounded(dim::RADIUS_CARD)
-                .child(grid),
-        )
+        .gap(7.0)
+        .child(caption("コマンド", t).px(6.0))
+        .child(card("wm-commands", t).child(grid))
 }
 
 struct Provider {
@@ -289,7 +310,7 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut list = card("ai-providers", t);
     for (i, p) in PROVIDERS.iter().enumerate() {
         if i > 0 {
-            list = list.child(el().w_full().h(1.0).fill(t.separator));
+            list = list.child(inset_divider(t));
         }
         let key: &'static str = match p.id {
             "chatgpt" => "ai.p.chatgpt",
@@ -319,6 +340,7 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
                 .child(
                     el().size(24.0, 24.0)
                         .radius(6.0)
+                        .continuous_corners()
                         .fill(tile_tone_color(p.tone))
                         .center()
                         .child(
@@ -354,10 +376,10 @@ fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
     }
     col()
         .w_full()
-        .gap(8.0)
+        .gap(7.0)
         .child(
             row()
-                .px(4.0)
+                .px(6.0)
                 .gap(8.0)
                 .center_y()
                 .child(caption("プロバイダー", t))
@@ -384,6 +406,9 @@ fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
             .center_y()
             .child(
                 el().size(56.0, 56.0)
+                    .radius(14.0)
+                    .continuous_corners()
+                    .clip_rounded(14.0)
                     .fill(if t.dark { Color::WHITE } else { Color::BLACK })
                     .center()
                     .child(
@@ -399,7 +424,7 @@ fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
                     .gap(4.0)
                     .child(text("Friday").font(typo::brand(22.0)).color(t.text_primary))
                     .child(
-                        text("0.1.0 ・ Native Rust + Rune (wgpu) ・ DirectWrite システムフォント")
+                        text("0.1.0 ・ Native Rust + Rune (wgpu) ・ WindfoilChromium ・ Windows システムフォント")
                             .font(typo::subtitle())
                             .color(t.text_secondary),
                     )

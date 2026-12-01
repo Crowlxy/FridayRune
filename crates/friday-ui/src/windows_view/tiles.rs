@@ -1,8 +1,9 @@
 //! Tile Launcher (720×560): `:( Friday` lockup that swaps to the hovered tile name, pin button
-//! (#D4645C when pinned), browser-style tabs with ✕ / +, 小・標準・大 size selector, tile grid with
-//! a neutral selection ring and dim empty slots (「+ 追加」 on hover/selection), and Ctrl+F search.
+//! (#D4645C when pinned), browser-style tabs with ✕ / +, 小・標準・大 glass size selector, a grid
+//! of tactile rounded tile cards (neutral 1.5px focus ring, recessed empty slots that reveal
+//! 「+ 追加」 on hover/selection), a palette-style status footer, and Ctrl+F search.
 
-use friday_core::models::{FridayWindowKind, TileSize};
+use friday_core::models::{FridayWindowKind, IconHint, TileSize, TileSlot};
 use rune::{
     Color, Cx, El, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
@@ -10,10 +11,18 @@ use rune::{
 use super::surface_window;
 use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
+use crate::keycap::{KeycapKind, keycap};
 use crate::palette::rows::render_icon_sized;
 use crate::state::FridayUiState;
-use crate::tokens::{FridayTheme, dim, fixed, typo};
-use crate::widgets::{glyph, glyph_button, hairline};
+use crate::tokens::{self, FridayTheme, dim, fixed, typo};
+use crate::widgets::{badge, glyph, glyph_button, hairline};
+
+/// The tile window lays the core `TileSize::cell_dims` out at 1.2× so the grid fills the 720×560
+/// window with a calm rhythm instead of floating in an empty void.
+const CELL_SCALE: f32 = 1.2;
+const GRID_GAP: f32 = 12.0;
+const TILE_RADIUS: f32 = 14.0;
+const FOOTER_HEIGHT: f32 = 36.0;
 
 pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
     let mut content = col()
@@ -24,10 +33,14 @@ pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
         .child(tab_strip(s, t))
         .child(hairline(t));
     if s.tile_search_open {
-        content = content.child(search_bar(s, t)).child(search_results(s, t));
+        content = content
+            .child(search_bar(s, t))
+            .child(hairline(t))
+            .child(search_results(s, t));
     } else {
         content = content.child(grid(s, t));
     }
+    content = content.child(hairline(t)).child(footer(s, t));
     let mut root = surface_window("tiles-root", "タイルランチャー", s, t, content);
     if let Some(h) = &s.hud {
         root = root.child(crate::palette::overlays::hud_toast(h, false, t));
@@ -35,29 +48,51 @@ pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
     root
 }
 
+/// The slot the footer and header describe: the hovered one, else the keyboard selection.
+fn focus_slot(s: &FridayUiState) -> (usize, Option<TileSlot>) {
+    let idx = s.tile_hovered_slot.unwrap_or(s.selected_tile_slot);
+    let slot = s
+        .current_tile_tab()
+        .and_then(|tab| tab.slots.get(idx).cloned().flatten());
+    (idx, slot)
+}
+
 fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
-    let hovered = s
-        .tile_hovered_slot
-        .and_then(|i| {
-            s.current_tile_tab()
-                .and_then(|tab| tab.slots.get(i).cloned().flatten())
-        })
-        .map(|slot| slot.name);
+    let hovered = s.tile_hovered_slot.and_then(|i| {
+        s.current_tile_tab()
+            .and_then(|tab| tab.slots.get(i).cloned().flatten())
+    });
     let lockup = match hovered {
-        Some(name) => row().key("tiles-lockup").gap(8.0).center_y().child(
-            text(name)
-                .truncate()
-                .max_w(360.0)
-                .font(typo::brand(18.0))
-                .color(t.text_primary),
-        ),
-        None => row()
+        Some(slot) => row()
             .key("tiles-lockup")
             .gap(8.0)
             .center_y()
+            .min_w(0.0)
+            .child(
+                text(slot.name)
+                    .truncate()
+                    .max_w(360.0)
+                    .font(TextStyle::new(15.0, 600.0).lh(20.0))
+                    .color(t.text_primary),
+            )
+            .child(
+                text(
+                    s.current_tile_tab()
+                        .map(|tab| tab.name.clone())
+                        .unwrap_or_default(),
+                )
+                .truncate()
+                .max_w(160.0)
+                .font(typo::subtitle())
+                .color(t.text_tertiary),
+            ),
+        None => row()
+            .key("tiles-lockup")
+            .gap(7.0)
+            .items_end()
             .child(
                 text(":(")
-                    .font(TextStyle::new(18.0, 700.0).lh(22.0))
+                    .font(TextStyle::new(17.0, 700.0).lh(22.0))
                     .color(t.text_primary),
             )
             .child(text("Friday").font(typo::brand(18.0)).color(t.text_primary)),
@@ -66,8 +101,9 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
         .key("tiles-titlebar")
         .w_full()
         .h(48.0)
-        .px(12.0)
-        .gap(6.0)
+        .pl(16.0)
+        .pr(10.0)
+        .gap(2.0)
         .center_y()
         .window_drag()
         .child(lockup)
@@ -90,6 +126,11 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .focusable(true)
                 .size(28.0, 28.0)
                 .radius(dim::RADIUS_ROW)
+                .fill(if s.tile_pinned {
+                    fixed::PIN_RED.alpha(0.14)
+                } else {
+                    Color::TRANSPARENT
+                })
                 .hover(t.row_hover)
                 .center()
                 .no_window_drag()
@@ -120,7 +161,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut tabs = row()
         .key("tiles-tabs")
         .role("tablist")
-        .gap(2.0)
+        .gap(4.0)
         .center_y()
         .min_w(0.0);
     for (i, tab) in s.backend.tile_tabs.iter().enumerate() {
@@ -133,23 +174,25 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
             .focusable(true)
             .h(30.0)
             .pl(12.0)
-            .pr(4.0)
+            .pr(5.0)
             .gap(6.0)
             .center_y()
             .radius(8.0)
-            .hover(t.row_hover)
+            .continuous_corners()
             .no_window_drag()
             .on_press(move |s: &mut FridayUiState| s.select_tile_tab(i));
-        // The active tab is a REGULAR glass lens; inactive tabs stay flat.
-        if on {
-            tab_el = tab_el.child(glass_layer(
+        // The active tab is a REGULAR glass lens; inactive tabs stay quiet with a gentle hover.
+        tab_el = if on {
+            tab_el.child(glass_layer(
                 "tile-tab-active-glass",
                 Glass::Regular,
                 8.0,
                 t,
                 0.02,
-            ));
-        }
+            ))
+        } else {
+            tab_el.hover(t.row_hover)
+        };
         tabs = tabs.child(
             tab_el
                 .child(
@@ -157,7 +200,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
                         .truncate()
                         .max_w(140.0)
                         .font(if on {
-                            typo::row_title_bold()
+                            typo::row_title_bold().lh(18.0)
                         } else {
                             typo::row_title()
                         })
@@ -167,11 +210,11 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
                     el().key(format!("tile-tab-close-{i}"))
                         .role("button")
                         .label(format!("{} を閉じる", tab.name))
-                        .size(20.0, 20.0)
-                        .radius(4.0)
+                        .size(18.0, 18.0)
+                        .radius(5.0)
                         .hover(t.row_hover)
                         .center()
-                        .opacity(if on { 1.0 } else { 0.6 })
+                        .opacity(if on { 0.9 } else { 0.5 })
                         .on_press(move |s: &mut FridayUiState| s.close_tile_tab(i))
                         .child(glyph(glyphs::DISMISS, 12.0, t.text_secondary)),
                 ),
@@ -186,54 +229,93 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         |s: &mut FridayUiState| s.add_tile_tab(),
     ));
 
+    // One recessed REGULAR glass capsule; only the active segment carries a CLEAR lens.
     let size = s.current_tile_tab().map(|tab| tab.size).unwrap_or_default();
     let mut sizes = row()
         .key("tile-size")
         .role("radiogroup")
         .label("タイルの大きさ")
         .gap(2.0)
-        .padding(2.0)
-        .radius(8.0)
-        .child(glass_layer("tile-size-glass", Glass::Regular, 8.0, t, 0.0));
+        .padding(3.0)
+        .radius(9.0)
+        .continuous_corners()
+        .child(glass_layer("tile-size-glass", Glass::Regular, 9.0, t, 0.0));
     for sz in [TileSize::Small, TileSize::Standard, TileSize::Large] {
         let on = sz == size;
+        let mut seg = el()
+            .key(format!("tile-size-{sz:?}"))
+            .role("radio")
+            .label(sz.label())
+            .checked(on)
+            .focusable(true)
+            .h(24.0)
+            .min_w(38.0)
+            .px(10.0)
+            .radius(6.0)
+            .continuous_corners()
+            .center()
+            .no_window_drag()
+            .press_scale(0.97)
+            .on_press(move |s: &mut FridayUiState| s.set_tile_size(sz));
+        seg = if on {
+            seg.child(glass_layer(
+                "tile-size-active-glass",
+                Glass::Clear,
+                6.0,
+                t,
+                0.10,
+            ))
+        } else {
+            seg.hover(t.row_hover)
+        };
         sizes = sizes.child(
-            el().key(format!("tile-size-{sz:?}"))
-                .role("radio")
-                .label(sz.label())
-                .checked(on)
-                .focusable(true)
-                .h(24.0)
-                .min_w(36.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(if on { t.selection } else { Color::TRANSPARENT })
-                .hover(t.row_hover)
-                .center()
-                .no_window_drag()
-                .on_press(move |s: &mut FridayUiState| s.set_tile_size(sz))
-                .child(if on {
-                    glass_layer("tile-size-active-glass", Glass::Clear, 6.0, t, 0.04)
-                } else {
-                    el()
-                })
-                .child(text(sz.label()).font(typo::row_subtitle()).color(if on {
-                    t.text_primary
-                } else {
-                    t.text_secondary
-                })),
+            seg.child(
+                text(sz.label())
+                    .font(if on {
+                        TextStyle::new(13.0, 600.0).lh(17.0)
+                    } else {
+                        typo::row_subtitle()
+                    })
+                    .color(if on { t.text_primary } else { t.text_secondary }),
+            ),
         );
     }
 
     row()
         .w_full()
-        .h(40.0)
+        .h(42.0)
         .px(10.0)
         .gap(8.0)
         .center_y()
         .child(tabs)
         .child(spacer())
         .child(sizes)
+}
+
+/// Tile icon presented on a consistent optical size: folders use the 24/32 symbol grid, coloured
+/// app/web tiles get a rounder continuous container, file badges keep their paper shape.
+fn tile_icon(icon: &IconHint, size: TileSize, t: &FridayTheme) -> El {
+    let (bx, folder_px) = match size {
+        TileSize::Small => (28.0, 24.0),
+        TileSize::Standard => (36.0, 32.0),
+        TileSize::Large => (44.0, 32.0),
+    };
+    match icon {
+        IconHint::Folder => {
+            el().size(bx, bx)
+                .center()
+                .child(glyph(glyphs::FOLDER, folder_px, fixed::FOLDER_YELLOW))
+        }
+        IconHint::FileExt(_) | IconHint::ImageThumb => render_icon_sized(icon, bx, t),
+        _ => {
+            let r = (bx * 0.24).round();
+            el().size(bx, bx)
+                .radius(r)
+                .continuous_corners()
+                .clip_rounded(r)
+                .child(render_icon_sized(icon, bx, t))
+        }
+    }
 }
 
 fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -245,14 +327,18 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
         );
     };
     let (cw, ch) = tab.size.cell_dims();
-    let gap = 10.0;
+    let (cw, ch) = ((cw * CELL_SCALE).round(), (ch * CELL_SCALE).round());
     let mut g = col()
         .key("tile-grid")
         .role("grid")
         .label(tab.name.as_str())
-        .gap(gap);
+        .gap(GRID_GAP);
+    let (empty_fill, empty_stroke) = (
+        t.card_fill.alpha(t.card_fill.a * 0.45),
+        t.card_stroke.alpha(t.card_stroke.a * 0.55),
+    );
     for r in 0..tab.rows {
-        let mut line = row().gap(gap);
+        let mut line = row().gap(GRID_GAP);
         for c in 0..tab.columns {
             let idx = r * tab.columns + c;
             let slot = tab.slots.get(idx).cloned().flatten();
@@ -264,18 +350,12 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                 .checked(selected)
                 .focusable(true)
                 .size(cw, ch)
-                .radius(dim::RADIUS_CARD)
-                .gap(6.0)
+                .px(6.0)
+                .radius(TILE_RADIUS)
+                .continuous_corners()
+                .gap(7.0)
                 .center()
-                .hover(t.row_hover)
-                .border(
-                    if selected { 2.0 } else { 0.0 },
-                    if selected {
-                        t.neutral_accent
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
+                .press_scale(0.96)
                 .on_press(move |s: &mut FridayUiState| s.activate_tile(idx))
                 .on_hover_change(move |s: &mut FridayUiState, on: bool, _tx: &mut Tx| {
                     if on {
@@ -286,12 +366,31 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                 });
             cell = match slot {
                 Some(slot) => {
-                    let icon = (cw * 0.42).round();
-                    cell.label(slot.name.as_str())
-                        .child(render_icon_sized(&slot.icon, icon, t))
+                    let base = if selected {
+                        // Focused tile: elevated surface + crisp 1.5px neutral ring.
+                        cell.fill(tokens::raised_fill(t).alpha(if t.dark { 0.12 } else { 1.0 }))
+                            .border(1.5, t.neutral_accent)
+                            .shadow(
+                                2.0,
+                                8.0,
+                                Color::BLACK.alpha(if t.dark { 0.28 } else { 0.10 }),
+                            )
+                    } else {
+                        // Light: near-white sheets (System Settings style); Dark: calm lift.
+                        cell.fill(if t.dark {
+                            t.card_fill
+                        } else {
+                            Color::WHITE.alpha(0.66)
+                        })
+                        .border(1.0, t.card_stroke)
+                        .hover(t.row_hover)
+                        .hover_border(t.outline)
+                    };
+                    base.label(slot.name.as_str())
+                        .child(tile_icon(&slot.icon, tab.size, t))
                         .child(
                             text(slot.name.as_str())
-                                .max_w(cw - 8.0)
+                                .max_w(cw - 14.0)
                                 .truncate()
                                 .font(typo::tile_name())
                                 .color(t.text_primary),
@@ -301,16 +400,33 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                     let show_add = selected || hovered;
                     let c = cell
                         .label("空きマス")
-                        .fill(t.card_fill)
-                        .opacity(if show_add { 1.0 } else { 0.3 });
+                        .fill(empty_fill)
+                        .border(
+                            if selected { 1.5 } else { 1.0 },
+                            if selected {
+                                t.neutral_accent
+                            } else {
+                                empty_stroke
+                            },
+                        )
+                        .hover(t.row_hover)
+                        .hover_border(t.outline);
                     if show_add {
                         c.child(
-                            text("+ 追加")
-                                .font(typo::tile_name())
-                                .color(t.text_secondary),
+                            row()
+                                .gap(4.0)
+                                .center_y()
+                                .child(glyph(glyphs::ADD, 12.0, t.text_secondary))
+                                .child(
+                                    text("追加").font(typo::tile_name()).color(t.text_secondary),
+                                ),
                         )
                     } else {
-                        c
+                        c.child(glyph(
+                            glyphs::ADD,
+                            16.0,
+                            t.text_tertiary.alpha(t.text_tertiary.a * 0.55),
+                        ))
                     }
                 }
             };
@@ -323,10 +439,93 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .padding(16.0)
+        .padding(20.0)
         .center()
         .scroll(ScrollSpec::default())
         .child(g)
+}
+
+/// Bottom status footer (36px, Palette DNA): focused tile name + path on the left, keycap hints
+/// on the right.
+fn footer(s: &FridayUiState, t: &FridayTheme) -> El {
+    let mut info = row()
+        .key("tiles-footer-info")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y();
+    if s.tile_search_open {
+        info = info.child(
+            text("すべてのタブから検索")
+                .truncate()
+                .font(typo::subtitle())
+                .color(t.text_tertiary),
+        );
+    } else {
+        match focus_slot(s) {
+            (_, Some(slot)) => {
+                info = info
+                    .child(
+                        text(slot.name)
+                            .truncate()
+                            .max_w(200.0)
+                            .font(TextStyle::new(12.0, 600.0).lh(16.0))
+                            .color(t.text_secondary),
+                    )
+                    .child(
+                        text(slot.path)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(typo::subtitle())
+                            .color(t.text_tertiary),
+                    );
+            }
+            (_, None) => {
+                info = info.child(
+                    text("空きスロット — クリックして追加")
+                        .truncate()
+                        .font(typo::subtitle())
+                        .color(t.text_tertiary),
+                );
+            }
+        }
+    }
+    let hint = |label: &str| {
+        text(label)
+            .font(TextStyle::new(12.0, 500.0).lh(16.0))
+            .color(t.text_secondary)
+    };
+    let (open_label, open_keys): (&str, &[&str]) = if s.tile_search_open {
+        ("閉じる", &["Esc"])
+    } else {
+        ("開く", &["↵"])
+    };
+    let mut open = row().gap(6.0).center_y().child(hint(open_label));
+    for k in open_keys {
+        open = open.child(keycap(k, KeycapKind::Standard, t));
+    }
+    row()
+        .key("tiles-footer")
+        .w_full()
+        .h(FOOTER_HEIGHT)
+        .pl(16.0)
+        .pr(14.0)
+        .gap(10.0)
+        .center_y()
+        .window_drag()
+        .child(info)
+        .child(open)
+        .child(el().w(1.0).h(14.0).fill(t.outline))
+        .child(
+            row().gap(6.0).center_y().child(hint("検索")).child(
+                row()
+                    .gap(3.0)
+                    .center_y()
+                    .child(keycap("Ctrl", KeycapKind::Standard, t))
+                    .child(keycap("F", KeycapKind::Standard, t)),
+            ),
+        )
 }
 
 fn search_bar(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -334,24 +533,37 @@ fn search_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .key("tile-search-bar")
         .role("search")
         .w_full()
-        .h(44.0)
-        .px(16.0)
-        .gap(10.0)
-        .center_y()
-        .child(glyph(glyphs::SEARCH, 16.0, t.text_tertiary))
+        .px(14.0)
+        .py(10.0)
         .child(
-            text_input(&s.tile_search, typo::row_title())
-                .key("tile-search-input")
-                .label("タイルを検索")
-                .single_line()
-                .grow(1.0)
-                .min_w(0.0)
-                .color(t.text_primary)
-                .placeholder("すべてのタブのタイルを検索", t.text_tertiary)
-                .on_edit(|s: &mut FridayUiState| &mut s.tile_search)
-                .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
-                    s.handle_key(ev, tx)
-                }),
+            row()
+                .key("tile-search-field")
+                .w_full()
+                .h(36.0)
+                .pl(12.0)
+                .pr(8.0)
+                .gap(10.0)
+                .center_y()
+                .radius(10.0)
+                .continuous_corners()
+                .fill(tokens::recessed_fill(t))
+                .border(1.0, t.card_stroke)
+                .child(glyph(glyphs::SEARCH, 16.0, t.text_tertiary))
+                .child(
+                    text_input(&s.tile_search, typo::row_title())
+                        .key("tile-search-input")
+                        .label("タイルを検索")
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(t.text_primary)
+                        .placeholder("すべてのタブのタイルを検索", t.text_tertiary)
+                        .on_edit(|s: &mut FridayUiState| &mut s.tile_search)
+                        .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
+                            s.handle_key(ev, tx)
+                        }),
+                )
+                .child(keycap("Esc", KeycapKind::Standard, t)),
         )
 }
 
@@ -364,9 +576,10 @@ fn search_results(s: &FridayUiState, t: &FridayTheme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .px(8.0)
-        .pb(8.0)
+        .py(6.0)
         .gap(1.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .scroll_edge_fade(18.0);
     let mut n = 0;
     for (ti, tab) in s.backend.tile_tabs.iter().enumerate() {
         for (si, slot) in tab.slots.iter().enumerate() {
@@ -383,37 +596,40 @@ fn search_results(s: &FridayUiState, t: &FridayTheme) -> El {
                     .role("option")
                     .label(slot.name.as_str())
                     .w_full()
-                    .h(dim::ROW_HEIGHT)
+                    .h(dim::ROW_HEIGHT + 4.0)
                     .px(10.0)
-                    .gap(10.0)
+                    .gap(12.0)
                     .center_y()
-                    .radius(dim::RADIUS_ROW)
+                    .radius(8.0)
+                    .continuous_corners()
                     .hover(t.row_hover)
                     .on_press(move |s: &mut FridayUiState| {
                         s.select_tile_tab(ti);
                         s.tile_search_open = false;
                         s.activate_tile(si);
                     })
-                    .child(render_icon_sized(&slot.icon, 20.0, t))
+                    .child(tile_icon(&slot.icon, TileSize::Small, t))
                     .child(
-                        text(slot.name.as_str())
-                            .truncate()
-                            .font(typo::row_title())
-                            .color(t.text_primary),
-                    )
-                    .child(
-                        text(slot.path.as_str())
+                        col()
                             .grow(1.0)
                             .min_w(0.0)
-                            .truncate()
-                            .font(typo::row_subtitle())
-                            .color(t.text_tertiary),
+                            .gap(1.0)
+                            .child(
+                                text(slot.name.as_str())
+                                    .w_full()
+                                    .truncate()
+                                    .font(typo::row_title())
+                                    .color(t.text_primary),
+                            )
+                            .child(
+                                text(slot.path.as_str())
+                                    .w_full()
+                                    .truncate()
+                                    .font(typo::preview_info())
+                                    .color(t.text_tertiary),
+                            ),
                     )
-                    .child(
-                        text(tab.name.as_str())
-                            .font(typo::row_trailing())
-                            .color(t.text_secondary),
-                    ),
+                    .child(badge(tab.name.as_str(), t)),
             );
             n += 1;
         }
