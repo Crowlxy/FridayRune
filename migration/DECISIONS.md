@@ -66,3 +66,49 @@
 - **背景** Windows の透明 DirectComposition サーフェスに対して、Rune の動画レイヤーが 2 秒後に不透明化を要求し、`rebind_alpha` の `Ok(false)` のたびに次のフレームを要求していた。
 - **決定** Rune 本体のライブラリを MIT ライセンス付きで `vendor/rune` に固定し、Cargo の Git ソースパッチとして適用する。透明サーフェスは現在のアルファ形式を維持する。不透明ウィンドウの動画レイヤー用遷移と VRR ガードを維持し、適用できなかった遷移は新しいサーフェスの設定まで再試行を抑止する。
 - **常駐方針** `WM_CLIPBOARDUPDATE` で受信し、クリップボードを開けない間だけ有限回再試行する。起動トリムは 2.5 秒経過・インデックス準備済み・実 HWND 非表示を条件とし、以降の非表示時トリムは 15 秒間隔で制限する。評価には Private WS、Private Commit、復帰時ページフォールトを併記する。
+
+## DEC-0009: `rust-anything` による C# 挙動検証方針と 3 エージェントクロス監査
+
+- **日付**: 2026-12-01
+- **背景**: 元プロジェクト `C:\Users\hru00\Desktop\Project\Friday`（.NET 10 / C# + WinUI 3 + Rust `search/`）の挙動を `rust-anything` v5.1.0 でどこまで機械的に検証・移植できるか調査し、`fridayrune` の劣っている点を洗い出して修正・改善する要求を受領。
+- **検証結果（`rust-anything` v5.1.0 の C# 適用範囲と限界）**:
+  - **ドライバ生成の 3 制約**: (1) `Driver.csproj` が `<ImplicitUsings>disable</ImplicitUsings>` を固定出力するため `Directory.Build.props` の暗黙 `using` が失敗、(2) `<ProjectReference>`（`Friday.Search.Interop`）を引き継がない、(3) `<TargetFramework>net10.0</TargetFramework>` 固定のため WinRT (`StoreAppProvider`) がコンパイル不可。元リポジトリ保護（DEC-0002）を厳守しつつ `tmp/friday-ra` の隔離コピー上で `GlobalUsings.cs`・Interop ソース同梱・WinRT 最小スタブにより解消し、Windows GNU + MinGW + .NET 10 環境で `record` → `build` → `diff` → `gate` の完走を実証。
+  - **C# シグネチャの境界**: `out`/`ref`（`TryEvaluate`, `TryConvert`, `TryParse`）、C# `enum`（`CycleMode`, `EscapeInput`, `ColorFormat`, `SearchEngine` 等）、タプル、`DateOnly`/`DateTimeOffset`、引数付きレコード、WinUI/Win32 UI 層は `rust-anything` 側で自動ブリッジ不可。
+  - **採用方針**: 純粋 `public static` 関数群は `rust-anything` の記録＋ゲート（緩和なし・`known-diffs.jsonl` なし）で厳密一致を実証し、`out`/`enum`/状態付きロジックは `Friday.Core.Tests` の xUnit テストケースを直接 Rust テストへ移植して二重保証する。
+- **3 エージェントクロス監査**: Gemini 4 Neon / Codex (`gpt-6.2-sol`, High) / Claude Opus (`claude-opus-5-5`, High) の 3 者で `rust-anything` ゲート再検証（6 ユニット 3,325/3,325 一致＋追加記録 2 ユニット 951 件）、`port.rs` と本番クレート間のドリフト検査、セキュリティ・データ互換・UI/UX クロスレビューを実施し、特定した Critical / High 項目をすべて修正・再検証した。
+
+## DEC-0010: Phase 6 — 中長期パリティ完全化と独立遅延ウィンドウ・実リソース最適化アーキテクチャ
+
+- **日付**: 2026-12-02
+- **背景**: 3 エージェント監査の残余（Medium / Low 項目・中長期ネイティブ機能）をすべて解消すると同時に、稼働中プロセスで確認されていた実 Private Commit・GPU VRAM・連続検索/スクロール時の CPU/GPU 負荷を、`K32EmptyWorkingSet` 頼みではない構造レベルで根本削減する。
+- **決定**:
+  1. **トレイ待機 `.windowless()` ＋ 二次ウィンドウ遅延生成 (`rune::open_window`)**: Settings / Notes / Tile Launcher / Window Switcher を起動時に事前登録せず、UI スレッド単一の `SharedBackendHub` (`Rc<RefCell<RealBackend>>` + 固定スロット `HashMap<FridayWindowKind, Waker>`) を共有する独立ネイティブウィンドウとしてオンデマンド生成・閉鎖時 `release_gpu_when_closed()` 解放する。さらに不透明な Settings / Notes は `RenderPreference::CpuFirst(CpuFallback::Only)` とし GPU VRAM 消費を 0 B とする。Notes ウィンドウの HWND は `register_pasteable_own_window()` に登録し、パレットからの貼り付け先として認識する。
+  2. **検索・UI・描画パイプラインの構造最適化**:
+     - `friday-search`: `PackedAlias` 12 バイト化、`DirTable` / `FlatDirPaths` 連続アリーナ化、スナップショットロード後の `shrink_to_fit()`。
+     - `friday-ui`: Launcher / File Search / Clipboard / Snippets / Tasks 全リストを `El::virtual_rows` 化＋行記述子キャッシュ。`FridayUiState::for_window` で二次ウィンドウ起動時の不要な初期検索を抑止。
+     - `friday-core` / `friday-backend` / `friday-ui`: 非同期プレビュー完了通知を `poll_preview_ready()` として `poll_background()` から分離し、プレビュー完了時に全索引再検索が走る不具合を根絶。
+     - `friday-ui-glass`: スロット別 `set_scissor_rect` カリング＋ミップ段数 6→5 でピクセルシェーダー負荷と VRAM を削減。
+     - `friday-backend`: `Lookup` / `Thumbnails` / `RawInput` を使用時・有効時のみ起動し、非表示時 `release_idle_caches()` で一時キャッシュを解放・アイコンキャッシュを 64 件へ縮小。
+  3. **中長期ネイティブ機能パリティ**:
+     - モニター別 DPI (`GetDpiForMonitor`) ＋ `DWMWA_EXTENDED_FRAME_BOUNDS` 補正＋ 64 件 LRU `WindowActionMemory` サイクル/復元。
+     - Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) による AI CLI プロセスツリー確実終了。
+     - WIC/Shell 実画像プレビュー（ファイル・クリップボード BLOB/ファイル両対応）＋ `PrintWindow(PW_RENDERFULLCONTENT)` ライブウィンドウサムネイル。
+     - イベント駆動 Win32 Raw Input（アイドル時 0% CPU）による `Ctrl×2` タイルランチャー起動＆グローバルスニペットキーワード展開。
+     - Quicklinks / Custom Commands / Snippets CRUD、ロールバック付き設定バックアップインポート、全 9 ホットキーレコーダー、Notes ライブ Markdown 装飾ショートカット、Tile Launcher 編集・移動・タブ管理 UI。
+
+## DEC-0011: Phase 7 — パレット配置記憶・フォルダ掘り下げ・ADR-0170 デスクトップダブルクリック・検索省エネ精度向上・`content:` 非同期化＆全面スケルトン UI・設定/タイル UI 刷新
+
+- **日付**: 2026-12-02
+- **背景**: 実機確認で挙がった UX・品質要件（パレット中央上部配置とドラッグ位置記憶、ランチャー `→` フォルダ展開、検索エンジン省エネ化＋精度向上、設定 UI のテーマ/スライダー/ホットキー操作性改善、タイルランチャー全面改修＋安全なデスクトップダブルクリック起動、`content:` 検索時のフリーズ・クラッシュ解消、全ロード場面の実画面準拠スケルトン UI）を一括で解消する。
+- **決定**:
+  1. **パレット配置と位置記憶 (`friday-core/placement.rs`, `friday-backend/storage.rs`, `friday-app/main.rs`)**: 既定位置をアクティブカーソルモニターの水平中央・作業領域上端 18%（Tinycast / Raycast / 旧 Friday ADR-0012 準拠）とし、低い画面では展開高さが切れないよう自動引き上げ。ドラッグ移動時はモニターデバイス名ごとの相対 DIP 座標を `%LOCALAPPDATA%\Friday\palette-positions.json` へアトミック保存し（Home 吸着で上書き解除、44 DIP 可視判定で画面外復帰防止）、設定 › 一般の「パレット位置をリセット」で即座に既定へ戻す。
+  2. **通常パレット `→` フォルダ展開＆パンくず (`friday-ui`, `friday-backend`)**: Launcher / File Search 双方で末尾キャレット時の `→`（および `Tab`）で選択フォルダへ入り、`←`（先頭キャレット）・`Shift+Tab`・空欄 `Backspace`・`Esc` で 1 段ずつ戻って最上位から元のランチャー検索語・選択状態へ復帰する。未索引フォルダも実ディレクトリ走査へフォールバックし、ヘッダーにクリック可能な階層パンくずを表示する。
+  3. **デスクトップダブルクリック起動（ADR-0170 厳格準拠・`WH_MOUSE_LL` 禁止、`friday-backend/raw_input.rs`）**: ウイルス対策ソフト誤検知の要因となる `WH_MOUSE_LL` グローバルフックを一切使わず、既存の Raw Input メッセージスレッドへマウス Raw Input（`RIDEV_INPUTSINK`）を設定連動で登録・解除。移動・ホイール・解放は固定スタックバッファで即座に読み捨て、主ボタン押下（`SM_SWAPBUTTON` 対応・タッチパッド `hDevice == 0` 許容・負座標符号拡張・32 bit 時刻ラップ対応）のみ判定し、アイコン上除外を単一実行 UI Automation (`IUIAutomation::ElementFromPoint`) で非同期検証してクリック座標付近へタイルランチャーを開く。
+  4. **検索エンジン省エネ化＆精度向上 (`friday-search`)**: 数字 `0..9`・非 ASCII（日本語漢字/かな）の `char_bit` に決定的 Bloom ビットを追加して文字列非参照で 90%+ を足切り、SIMD `memchr::memchr2` でパス走査を高速化、`shared_quality`/`shared_words` を 4B センチネル圧縮、8,192 件未満（ランチャー等）は単一スレッド経路で Rayon 起床を抑止、複数語クエリに `TopCandidates` 足切りを追加。さらにファイル名幹・語境界一致（例: `readme` → `readme.md`）をセル内加点して検索精度を向上。
+  5. **`content:` フリーズ＆クラッシュ根絶＋全ロード画面スケルトン UI (`friday-search`, `friday-backend`, `friday-ui`)**:
+     - `RealBackend::search_files` の `content:` 検索を `CancellableLookup`（`AtomicU64` エポック即時中断・最大 4 並列リーダー・サイズクランプ）で完全非同期化し、即時 `SearchStatus::LoadingContent` を返却。
+     - Unicode 小文字化バイト長変化（`İ`, `K` 等）で境界外スライスを起こし得たハイライト処理を `find_utf8_byte_matches` ＋ UI 側 `is_char_boundary` ガードで根絶。
+     - ファイル検索（本文検索・フォルダ読込）・非同期プレビュー（`PreviewContent::Loading`）・ランチャー初回索引・AI 初回トークン待ちの全ロード画面に、実画面レイアウト準拠のシマー・スケルトン UI を適用。
+  6. **設定 UI・タイルランチャー全面改修 (`friday-ui`)**:
+     - 設定: ミニウィンドウ付きテーマカード、適用中表示付き配色カード、ドラッグ＋クリック対応アクリル/輝度スライダー、リアルタイム修飾キー表示＋プリセット＋ワンクリック解除/既定復元付きホットキーレコーダー。
+     - タイルランチャー（DESIGN §10 準拠）: ホバー名切替ロゴ＋赤頭画鋲＋`⋯` メニュー＋ブラウザ型タブ（最大 64 タブ、`✕` 重ね表示、`<`/`>` 送り）＋枠線なし 32px アイコン格子＋下端固定 `Ctrl+F` 検索＋窓内グラスダイアログ。マスの大きさ（小・標準・大）は「マスの数と大きさ」ダイアログへ統合し即時反映（登録済みが欠ける縮小は拒否）、`Delete` はキャンセル既定の確認ダイアログ、成功メッセージは出さずエラーのみ画面下フローティング表示、新規タブ（`Ctrl+T`）は設定の既定サイズに従い `Ctrl+,` でタイル設定を開く。

@@ -10,8 +10,8 @@ use std::time::UNIX_EPOCH;
 
 use friday_core::calculator::try_parse_color;
 use friday_core::models::{
-    ClipboardEntry, ClipboardTypeFilter, FolderChildPreview, InfoRow, MatchRange, PreviewContent,
-    PreviewData, SnippetEntry,
+    ClipboardEntry, ClipboardTypeFilter, FolderChildPreview, IconBitmap, InfoRow, MatchRange,
+    PreviewContent, PreviewData, SnippetEntry,
 };
 
 use crate::paths::{FridayPaths, format_bytes, format_relative_time, now_unix};
@@ -56,10 +56,7 @@ pub fn build_file_preview(
         .map(|d| format_relative_time(d.as_secs() as i64, now).0)
         .unwrap_or_else(|| "—".to_owned());
 
-    let parent_display = path
-        .parent()
-        .map(|p| paths.shorten_display(&p.to_string_lossy()))
-        .unwrap_or_else(|| paths.shorten_display(path_str));
+    let parent_display = paths.parent_display(path_str).unwrap_or_default();
 
     if meta.is_dir() {
         let mut children = Vec::new();
@@ -146,14 +143,13 @@ pub fn build_file_preview(
     ];
 
     if is_image_ext(&ext) {
+        let content = image_content(
+            crate::icons::decode_image_file(path_str),
+            format!("{} ({})", ext.to_uppercase(), format_bytes(meta.len())),
+        );
         return PreviewData {
             title,
-            content: PreviewContent::ImageMock {
-                caption: format!("{} ({})", ext.to_uppercase(), format_bytes(meta.len())),
-                width: 0,
-                height: 0,
-                accent_bars: vec![0.42, 0.78, 0.56, 0.90, 0.64],
-            },
+            content,
             info,
         };
     }
@@ -195,6 +191,18 @@ pub fn build_file_preview(
 
 /// Builds a preview for a clipboard history entry.
 pub fn build_clipboard_preview(entry: &ClipboardEntry) -> PreviewData {
+    let bitmap = if entry.kind == ClipboardTypeFilter::Image && !entry.full_text.trim().is_empty() {
+        crate::icons::decode_image_file(entry.full_text.trim())
+    } else {
+        None
+    };
+    build_clipboard_preview_with_image(entry, bitmap)
+}
+
+pub(crate) fn build_clipboard_preview_with_image(
+    entry: &ClipboardEntry,
+    bitmap: Option<IconBitmap>,
+) -> PreviewData {
     let info = vec![
         InfoRow {
             label: "種類".to_owned(),
@@ -231,12 +239,7 @@ pub fn build_clipboard_preview(entry: &ClipboardEntry) -> PreviewData {
                 }
             }
         }
-        ClipboardTypeFilter::Image => PreviewContent::ImageMock {
-            caption: entry.title.clone(),
-            width: 0,
-            height: 0,
-            accent_bars: vec![0.35, 0.72, 0.88, 0.54, 0.65],
-        },
+        ClipboardTypeFilter::Image => image_content(bitmap, entry.title.clone()),
         ClipboardTypeFilter::File if entry.file_missing => PreviewContent::MissingFile {
             message: format!("元のファイルが見つかりません:\n{}", entry.full_text),
         },
@@ -282,10 +285,43 @@ pub fn build_snippet_preview(entry: &SnippetEntry) -> PreviewData {
     }
 }
 
+fn image_content(bitmap: Option<IconBitmap>, caption: String) -> PreviewContent {
+    if let Some(bitmap) = bitmap {
+        PreviewContent::Image {
+            width: bitmap.width,
+            height: bitmap.height,
+            bitmap,
+            caption,
+        }
+    } else {
+        PreviewContent::MissingFile {
+            message: "画像のプレビューを作成できません".to_owned(),
+        }
+    }
+}
+
+pub(crate) fn is_image_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| is_image_ext(&ext.to_ascii_lowercase()))
+}
+
 fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ico" | "svg" | "tif" | "tiff" | "avif"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "ico"
+            | "svg"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "heic"
     )
 }
 
@@ -319,33 +355,8 @@ fn read_text_preview(path: &Path) -> Option<String> {
 }
 
 fn find_utf8_matches(hay: &str, needle: &str) -> Vec<MatchRange> {
-    let q = needle.trim();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let lower_hay = hay.to_lowercase();
-    let lower_q = q.to_lowercase();
-    if lower_hay.len() == hay.len() {
-        for (start, m) in lower_hay.match_indices(&lower_q) {
-            out.push(MatchRange {
-                start,
-                end: start + m.len(),
-            });
-            if out.len() >= 64 {
-                break;
-            }
-        }
-    } else {
-        for (start, m) in hay.match_indices(q) {
-            out.push(MatchRange {
-                start,
-                end: start + m.len(),
-            });
-            if out.len() >= 64 {
-                break;
-            }
-        }
-    }
-    out
+    friday_search::content::find_utf8_byte_matches(hay, needle, 64)
+        .into_iter()
+        .map(|(start, end)| MatchRange { start, end })
+        .collect()
 }

@@ -7,6 +7,7 @@ use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Resolved roaming (`%APPDATA%\Friday`) and local (`%LOCALAPPDATA%\Friday`) data directories.
@@ -66,6 +67,10 @@ impl FridayPaths {
         self.roaming.join("tiles.json")
     }
 
+    pub fn palette_positions_path(&self) -> PathBuf {
+        self.local.join("palette-positions.json")
+    }
+
     pub fn snippets_json(&self) -> PathBuf {
         self.roaming.join("snippets.json")
     }
@@ -105,23 +110,64 @@ impl FridayPaths {
         if let Some(home) = &self.home {
             let home_str = home.to_string_lossy();
             let home_trimmed = home_str.trim_end_matches(['\\', '/']);
-            if !home_trimmed.is_empty()
-                && path
-                    .get(..home_trimmed.len())
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(home_trimmed))
-            {
-                let rest = &path[home_trimmed.len()..];
-                if rest.is_empty() || rest.starts_with(['\\', '/']) {
-                    return format!("~{rest}");
-                }
+            if let Some(rest) = home_relative(path, home_trimmed) {
+                return format!("~{rest}");
             }
         }
         path.to_owned()
     }
+
+    pub fn parent_display(&self, path: &str) -> Option<String> {
+        let trimmed = path.trim_end_matches(['\\', '/']);
+        let (parent, _) = trimmed.rsplit_once(['\\', '/'])?;
+        let unc_root = trimmed.starts_with("\\\\") && trimmed.matches(['\\', '/']).count() <= 3;
+        if parent.is_empty() || unc_root {
+            return None;
+        }
+        if parent.len() == 2 && parent.ends_with(':') {
+            return Some(format!("{parent}\\"));
+        }
+        Some(self.shorten_display(parent))
+    }
+}
+
+fn ordinal_eq_ignore_case_char(a: char, b: char) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(&b);
+    }
+    if a.is_ascii() || b.is_ascii() {
+        return false;
+    }
+    let mut au = a.to_uppercase();
+    let mut bu = b.to_uppercase();
+    match (au.next(), au.next(), bu.next(), bu.next()) {
+        (Some(x), None, Some(y), None) => x == y,
+        _ => false,
+    }
+}
+
+fn home_relative<'a>(path: &'a str, home: &str) -> Option<&'a str> {
+    if home.is_empty() {
+        return None;
+    }
+    let mut s_chars = path.char_indices();
+    for p_ch in home.chars() {
+        let (_, s_ch) = s_chars.next()?;
+        if !ordinal_eq_ignore_case_char(s_ch, p_ch) {
+            return None;
+        }
+    }
+    let boundary = s_chars.next().map_or(path.len(), |(idx, _)| idx);
+    let rest = &path[boundary..];
+    (rest.is_empty() || rest.starts_with(['\\', '/'])).then_some(rest)
 }
 
 /// Writes `bytes` atomically via a sibling temporary file + replace.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -133,7 +179,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".to_owned());
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{stamp}", std::process::id()));
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{stamp}.{sequence}",
+        std::process::id()
+    ));
     let result = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);

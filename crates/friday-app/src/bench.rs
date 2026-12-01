@@ -1,12 +1,14 @@
 use std::cell::Cell;
 use std::env;
+use std::io::BufRead;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use friday_core::bench::{self as trace, Detail};
+use friday_core::models::{FridayWindowKind, PaletteMode};
 use friday_ui::FridayUiState;
-use rune::{App, AppHandle, FrameOutcome};
+use rune::{App, AppHandle, FrameOutcome, Key, KeyEvent, Mods};
 
 static VISIBLE: AtomicBool = AtomicBool::new(false);
 
@@ -27,6 +29,10 @@ pub fn start() {
     if let Some(path) = env::var_os("FRIDAY_BENCH_LOG").filter(|path| !path.is_empty()) {
         trace::start(path.into(), origin, origin_us);
     }
+}
+
+pub fn force_start_hidden() -> bool {
+    env::var("FRIDAY_BENCH_START_HIDDEN").as_deref() == Ok("1")
 }
 
 #[cfg(windows)]
@@ -66,8 +72,74 @@ pub fn configure_exit(handle: &AppHandle<FridayUiState>) {
     if env::var("FRIDAY_BENCH_EXIT_ON_STDIN").as_deref() == Ok("1") {
         let handle = handle.clone();
         std::thread::spawn(move || {
-            if std::io::stdin().read_line(&mut String::new()).is_ok() {
-                handle.quit();
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let cmd = line.trim();
+                if cmd.is_empty() || cmd == "quit" {
+                    handle.quit();
+                    break;
+                }
+                if cmd == "open-launcher" {
+                    let h = handle.clone();
+                    handle.update_urgent(move |s, tx| {
+                        s.open_window(FridayWindowKind::Palette);
+                        s.push_mode(PaletteMode::Launcher);
+                        s.window_visible = true;
+                        h.open();
+                        tx.focus_when_shown("search-input", true);
+                    });
+                } else if cmd == "open-files" {
+                    let h = handle.clone();
+                    handle.update_urgent(move |s, tx| {
+                        s.open_window(FridayWindowKind::Palette);
+                        s.push_mode(PaletteMode::FileSearch);
+                        s.window_visible = true;
+                        h.open();
+                        tx.focus_when_shown("search-input", true);
+                    });
+                } else if let Some(q) = cmd.strip_prefix("query ") {
+                    let q = q.to_owned();
+                    handle.update_urgent(move |s, tx| {
+                        s.set_query(&q);
+                        s.selected = 0;
+                        s.popover_open = false;
+                        s.refresh_results();
+                        friday_ui::keys::reveal_selection(s, tx);
+                    });
+                } else if cmd == "down" {
+                    handle.update_urgent(move |s, tx| {
+                        let ev = KeyEvent {
+                            key: Key::Down,
+                            mods: Mods::default(),
+                        };
+                        let _ = s.handle_key(&ev, tx);
+                    });
+                } else if cmd == "up" {
+                    handle.update_urgent(move |s, tx| {
+                        let ev = KeyEvent {
+                            key: Key::Up,
+                            mods: Mods::default(),
+                        };
+                        let _ = s.handle_key(&ev, tx);
+                    });
+                } else if cmd == "open-settings" {
+                    handle.update_urgent(move |_s, _tx| {
+                        crate::open_independent_window_on_ui(FridayWindowKind::Settings, None);
+                    });
+                } else if cmd == "close-settings" {
+                    handle.update_urgent(move |_s, _tx| {
+                        crate::close_secondary_on_ui(FridayWindowKind::Settings);
+                    });
+                } else if cmd == "hide" {
+                    let h = handle.clone();
+                    handle.update_urgent(move |s, _tx| {
+                        s.close_transients();
+                        s.commit_note_if_open();
+                        s.release_idle_caches();
+                        s.window_visible = false;
+                        h.hide();
+                    });
+                }
             }
         });
     }

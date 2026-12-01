@@ -6,7 +6,7 @@ use friday_core::models::TileTone;
 use friday_core::settings::FridaySettings;
 
 use crate::glyphs;
-use crate::state::{AcrylicParam, SettingsCategory};
+use crate::state::{AcrylicParam, HotkeyTarget, SettingsCategory};
 
 pub type BoolField = fn(&mut FridaySettings) -> &mut bool;
 
@@ -22,7 +22,24 @@ macro_rules! field {
 /// Bespoke controls rendered by `controls::custom_control`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Custom {
-    Hotkey,
+    /// Shortcut Recorder for one global hotkey (`FridaySettings::*_hotkey`).
+    Hotkey(HotkeyTarget),
+    /// `FridaySettings::window_cycle_mode` (`WindowCycleMode::ALL`).
+    CycleMode,
+    /// Configured Quicklinks (`quicklinks`): name, link, enable switch, delete.
+    QuicklinkList,
+    /// 「Quicklink を追加…」 inline form (`save_quicklink`).
+    AddQuicklink,
+    /// Configured Commands (`custom_commands`): name, command line, enable state, delete.
+    CommandList,
+    /// 「Command を追加…」 inline form (`save_custom_command`).
+    AddCommand,
+    /// Snippet library (`search_snippets("")`): name, keyword, enable switch, delete.
+    SnippetList,
+    /// 「スニペットを追加…」 inline form (`save_snippet`).
+    AddSnippet,
+    /// 「ファイルから読み込む」 path field + button (`import_backup`).
+    ImportBackup,
     WindowMode,
     InterfaceSize,
     Theme,
@@ -52,6 +69,8 @@ pub enum Custom {
     ExportBackup,
     /// About 「設定ファイル」 → 開く (`open_data_folder`).
     OpenDataFolder,
+    /// 「パレット位置をリセット」 (`FridayBackend::reset_palette_positions`).
+    ResetPalettePositions,
 }
 
 pub enum Control {
@@ -408,21 +427,15 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                 &[
                     r(
                         "登録済み",
-                        "Cargo Release Build",
-                        "cargo build --release ・ C:\\dev\\fridayrune",
-                        Button("Command を編集します（モック）"),
-                    ),
-                    r(
-                        "登録済み",
-                        "ログを開く",
-                        "notepad %LOCALAPPDATA%\\Friday\\logs",
-                        Button("Command を編集します（モック）"),
+                        "登録済みの Commands",
+                        "",
+                        Control::Custom(self::Custom::CommandList),
                     ),
                     r(
                         "登録済み",
                         "Command を追加…",
                         "",
-                        Button("Command の追加ダイアログ（Phase 3）"),
+                        Control::Custom(self::Custom::AddCommand),
                     ),
                 ]
             }
@@ -432,21 +445,15 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                 &[
                     r(
                         "登録済み",
-                        "社内ポータルで検索",
-                        "https://portal.example.com/search?q={引数}",
-                        Button("Quicklink を編集します（モック）"),
-                    ),
-                    r(
-                        "登録済み",
-                        "営業部フォルダ",
-                        "W:\\営業部",
-                        Button("Quicklink を編集します（モック）"),
+                        "登録済みの Quicklinks",
+                        "",
+                        Control::Custom(self::Custom::QuicklinkList),
                     ),
                     r(
                         "登録済み",
                         "Quicklink を追加…",
                         "",
-                        Button("Quicklink の追加ダイアログ（Phase 3）"),
+                        Control::Custom(self::Custom::AddQuicklink),
                     ),
                 ]
             }
@@ -503,9 +510,27 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r(
                         "開き方",
+                        "デスクトップの空き領域をダブルクリックで表示",
+                        "グローバルフックを使わない安全な Raw Input で検出",
+                        Bool(field!(tile_desktop_double_click)),
+                    ),
+                    r(
+                        "開き方",
+                        "カーソル位置を中心に開く",
+                        "",
+                        Bool(field!(tile_open_at_cursor)),
+                    ),
+                    r(
+                        "開き方",
                         "マウスが窓から出たら隠す",
                         "画鋲で留めると隠れなくなります。",
                         Bool(field!(tile_auto_hide)),
+                    ),
+                    r(
+                        "開き方",
+                        "タイルランチャーを開く",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Tiles)),
                     ),
                     r(
                         "マス",
@@ -525,7 +550,19 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "コピーしたテキストや画像を記録します。",
                         Bool(field!(clipboard_enabled)),
                     ),
+                    r(
+                        "",
+                        "Enter でコピーのみ行う（貼り付けない）",
+                        "オフのときは Enter や Ctrl+数字で元のアプリへ直接貼り付けます。",
+                        Bool(field!(clipboard_default_copy)),
+                    ),
                     r("", "ランチャーに表示", "", Mock("clip.launcher", true)),
+                    r(
+                        "ショートカット",
+                        "クリップボード履歴を開く",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Clipboard)),
+                    ),
                     r(
                         "保存",
                         "保存期間",
@@ -565,16 +602,28 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r("", "ランチャーに表示", "", Mock("snip.launcher", true)),
                     r(
+                        "ショートカット",
+                        "スニペットを開く",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Snippets)),
+                    ),
+                    r(
                         "展開",
                         "キーワードで展開する",
-                        "入力中のキーワードを定型文に置き換えます。",
-                        Mock("snip.expand", true),
+                        "どのアプリでも、入力中のキーワードを定型文に置き換えます。",
+                        Bool(field!(snippets_global_expand)),
+                    ),
+                    r(
+                        "ライブラリ",
+                        "登録済みのスニペット",
+                        "",
+                        Control::Custom(self::Custom::SnippetList),
                     ),
                     r(
                         "ライブラリ",
                         "スニペットを追加…",
                         "",
-                        Button("スニペットの追加ダイアログ（Phase 3）"),
+                        Control::Custom(self::Custom::AddSnippet),
                     ),
                 ]
             }
@@ -582,6 +631,12 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
         C::FileSearch => {
             const {
                 &[
+                    r(
+                        "ショートカット",
+                        "ファイル検索を開く",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::FileSearch)),
+                    ),
                     r(
                         "インデックス",
                         "インデックスの状態",
@@ -633,9 +688,9 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r(
                         "配置",
-                        "同じ操作の繰り返しで幅を切り替える",
-                        "1/2 → 1/3 → 2/3 の順に変えます。",
-                        Mock("wm.cycle", true),
+                        "同じ操作を繰り返したとき",
+                        "幅を切り替える: 1/2 → 1/3 → 2/3 ・ ディスプレイを巡る: 隣の画面へ移します。",
+                        Control::Custom(self::Custom::CycleMode),
                     ),
                 ]
             }
@@ -649,7 +704,12 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "開いているウィンドウをサムネイルで見ながら切り替えます。",
                         Bool(field!(navigation_enabled)),
                     ),
-                    r("ショートカット", "ウィンドウ切り替え", "", Value("Alt+Tab")),
+                    r(
+                        "ショートカット",
+                        "ウィンドウ切り替え",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Switcher)),
+                    ),
                     r(
                         "表示",
                         "最小化したウィンドウを含める",
@@ -669,6 +729,18 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         Bool(field!(notes_enabled)),
                     ),
                     r("", "ランチャーに表示", "", Mock("notes.launcher", true)),
+                    r(
+                        "ショートカット",
+                        "Notes を開く",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Notes)),
+                    ),
+                    r(
+                        "ショートカット",
+                        "タスクを開く",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Tasks)),
+                    ),
                     r(
                         "保存先",
                         "ノートのフォルダ",
@@ -734,7 +806,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "AI Actions",
                         "AI Actions のショートカット",
                         "",
-                        Value("Ctrl+Shift+Space"),
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Ai)),
                     ),
                 ]
             }
@@ -774,9 +846,9 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r(
                         "読み込み",
-                        "ファイルから読み込む…",
-                        "",
-                        Button("読み込みダイアログ（Phase 3）"),
+                        "ファイルから読み込む",
+                        "書き出したバックアップファイル（.fridaybackup / friday-backup.json）のパス",
+                        Control::Custom(self::Custom::ImportBackup),
                     ),
                 ]
             }
@@ -785,12 +857,12 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
     }
 }
 
-static GENERAL: [RowSpec; 14] = [
+static GENERAL: [RowSpec; 15] = [
     r(
         "ショートカット",
         "Friday を開く",
         "",
-        Control::Custom(Custom::Hotkey),
+        Control::Custom(Custom::Hotkey(HotkeyTarget::Palette)),
     ),
     r(
         "起動",
@@ -828,6 +900,12 @@ static GENERAL: [RowSpec; 14] = [
         "パレットをドラッグで移動する",
         "",
         Control::Bool(field!(palette_draggable)),
+    ),
+    r(
+        "外観",
+        "パレット位置をリセット",
+        "ドラッグで動かした位置を既定（画面中央の上寄り）に戻します。",
+        Control::Custom(Custom::ResetPalettePositions),
     ),
     r(
         "外観",

@@ -147,6 +147,27 @@ impl SurfaceMaterial {
     }
 }
 
+/// Repeated window-snap cycle behavior (matching `Friday.Core.WindowManagement.CycleMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WindowCycleMode {
+    Off,
+    #[default]
+    Sizes,
+    Displays,
+}
+
+impl WindowCycleMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Sizes, Self::Displays];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "繰り返さない",
+            Self::Sizes => "幅を切り替える",
+            Self::Displays => "ディスプレイを巡る",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FridaySettings {
     pub theme: ThemeMode,
@@ -169,6 +190,10 @@ pub struct FridaySettings {
     pub switcher_hotkey: String,
     #[serde(default)]
     pub tile_hotkey: String,
+    #[serde(default)]
+    pub tasks_hotkey: String,
+    #[serde(default)]
+    pub ai_hotkey: String,
     pub start_with_windows: bool,
     pub palette_draggable: bool,
     pub pop_to_root_seconds: u32,
@@ -176,10 +201,23 @@ pub struct FridaySettings {
     pub clipboard_enabled: bool,
     #[serde(default = "default_clipboard_retention_days")]
     pub clipboard_retention_days: u32,
+    /// When `true`, Enter / Ctrl+1..0 in Clipboard mode copies only instead of pasting
+    /// (matching Friday's `clipboard.defaultAction == "copy"`).
+    #[serde(default)]
+    pub clipboard_default_copy: bool,
     pub snippets_enabled: bool,
+    #[serde(default = "default_true")]
+    pub snippets_global_expand: bool,
     pub notes_enabled: bool,
     pub tile_launcher_enabled: bool,
     pub tile_double_ctrl: bool,
+    /// Open Tile Launcher when double-clicking empty desktop space via Win32 Raw Input (ADR-0170).
+    #[serde(default = "default_true")]
+    pub tile_desktop_double_click: bool,
+    /// Open Tile Launcher centered around the cursor when triggered via Ctrl×2 (default true;
+    /// desktop double-click always opens near the cursor).
+    #[serde(default = "default_true")]
+    pub tile_open_at_cursor: bool,
     pub tile_auto_hide: bool,
     pub calculator_units: bool,
     pub calculator_grouping: bool,
@@ -189,6 +227,8 @@ pub struct FridaySettings {
     pub window_management_enabled: bool,
     #[serde(default = "default_window_gap")]
     pub window_gap: i32,
+    #[serde(default)]
+    pub window_cycle_mode: WindowCycleMode,
     pub navigation_enabled: bool,
     pub ai_enabled: bool,
     #[serde(default)]
@@ -196,6 +236,10 @@ pub struct FridaySettings {
     #[serde(default = "default_web_search_engine")]
     pub web_search_engine: String,
     pub shared_definitions_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_clipboard_retention_days() -> u32 {
@@ -228,16 +272,22 @@ impl Default for FridaySettings {
             notes_hotkey: String::new(),
             switcher_hotkey: String::new(),
             tile_hotkey: String::new(),
+            tasks_hotkey: String::new(),
+            ai_hotkey: String::new(),
             start_with_windows: true,
             palette_draggable: false,
             pop_to_root_seconds: 15,
             reduced_motion: false,
             clipboard_enabled: true,
             clipboard_retention_days: default_clipboard_retention_days(),
+            clipboard_default_copy: false,
             snippets_enabled: true,
+            snippets_global_expand: true,
             notes_enabled: true,
             tile_launcher_enabled: true,
             tile_double_ctrl: false,
+            tile_desktop_double_click: true,
+            tile_open_at_cursor: true,
             tile_auto_hide: true,
             calculator_units: true,
             calculator_grouping: true,
@@ -246,6 +296,7 @@ impl Default for FridaySettings {
             system_actions_confirm: true,
             window_management_enabled: true,
             window_gap: default_window_gap(),
+            window_cycle_mode: WindowCycleMode::Sizes,
             navigation_enabled: true,
             ai_enabled: true,
             ai_default_provider: String::new(),

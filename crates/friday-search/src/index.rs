@@ -136,20 +136,51 @@ fn scope_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// `path` が `scope` そのものか、その配下か。
-/// 差分の取り込みでは全件について呼ぶので、当たらないものは直後の区切りと範囲の末尾の 1 バイトで先に外す。
+/// 差分の取り込みでは全件について呼ぶので、ASCII 同士は直後の区切りと末尾 1 バイトで先に外す。
+/// 非 ASCII を含む場合は Windows パス仕様（Unicode OrdinalIgnoreCase 相当）で比較する。
 pub fn within(path: &str, scope: &str) -> bool {
-    let (p, s) = (path.as_bytes(), scope.as_bytes());
-    let Some(&last) = s.last() else {
+    if scope.is_empty() {
         return false;
-    };
-    p.len() >= s.len()
-        && (p.len() == s.len() || is_separator(p[s.len()]))
-        && scope_key(p[s.len() - 1]) == scope_key(last)
-        && (p[..s.len()] == *s
-            || p[..s.len()]
-                .iter()
-                .zip(s)
-                .all(|(&x, &y)| scope_key(x) == scope_key(y)))
+    }
+    if path.is_ascii() && scope.is_ascii() {
+        let (p, s) = (path.as_bytes(), scope.as_bytes());
+        let last = s[s.len() - 1];
+        return p.len() >= s.len()
+            && (p.len() == s.len() || is_separator(p[s.len()]))
+            && scope_key(p[s.len() - 1]) == scope_key(last)
+            && (p[..s.len()] == *s
+                || p[..s.len()]
+                    .iter()
+                    .zip(s)
+                    .all(|(&x, &y)| scope_key(x) == scope_key(y)));
+    }
+    let mut p_chars = path.chars();
+    for sc in scope.chars() {
+        let Some(pc) = p_chars.next() else {
+            return false;
+        };
+        if !same_path_char(pc, sc) {
+            return false;
+        }
+    }
+    match p_chars.next() {
+        None => true,
+        Some('\\' | '/') => true,
+        Some(_) => false,
+    }
+}
+
+fn same_path_char(a: char, b: char) -> bool {
+    if a == b {
+        return true;
+    }
+    if matches!(a, '\\' | '/') && matches!(b, '\\' | '/') {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(&b);
+    }
+    a.to_uppercase().eq(b.to_uppercase()) || a.to_lowercase().eq(b.to_lowercase())
 }
 
 /// 範囲の一覧を、ほかの範囲の配下にあるものを除いて並べ替える。末尾の区切りは外す。
@@ -351,17 +382,85 @@ pub const NO_PARENT: u32 = u32::MAX;
 /// 走査の結果で「前回の表に対応する行が無い」ことを表す番号。
 pub const NO_PREV: u32 = u32::MAX;
 
-/// ディレクトリ表の 1 行。
+/// ディレクトリ表の 1 行（24 バイト、個別文字列確保ゼロ）。
 ///
 /// 親が小さい番号になるように並べる（走査の結果は前順なので自然にそうなる）。
-/// 親の無い行（`NO_PARENT`）の `suffix` は完全なパス。
-#[derive(Debug, Clone)]
+/// 文字列実体は [`DirTable::texts`] の単一連続領域に詰め、数万ディレクトリの個別 `malloc` を廃止する。
+#[derive(Debug, Clone, Copy)]
 struct DirInfo {
-    parent: u32,
-    /// 読んだときのディレクトリの更新時刻（1970 年からのナノ秒）。0 は「覚えていない」
     mtime: i64,
-    /// 親のパスに続く部分。末尾は区切り文字（`System32\`）
-    suffix: Box<str>,
+    parent: u32,
+    suffix_off: u32,
+    suffix_len: u32,
+}
+
+/// ソース 1 つ分のコンパクトなディレクトリ表（全行の `suffix` を単一 `String` アリーナに格納）。
+#[derive(Debug, Clone, Default)]
+struct DirTable {
+    entries: Vec<DirInfo>,
+    texts: String,
+}
+
+impl DirTable {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_capacity(entries: usize, text_bytes: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(entries),
+            texts: String::with_capacity(text_bytes),
+        }
+    }
+
+    fn reserve_exact(&mut self, additional_entries: usize, additional_bytes: usize) {
+        self.entries.reserve_exact(additional_entries);
+        self.texts.reserve_exact(additional_bytes);
+    }
+
+    #[inline]
+    fn push(&mut self, parent: u32, mtime: i64, suffix: &str) -> u32 {
+        let id = self.entries.len() as u32;
+        let suffix_off = self.texts.len() as u32;
+        self.texts.push_str(suffix);
+        self.entries.push(DirInfo {
+            mtime,
+            parent,
+            suffix_off,
+            suffix_len: suffix.len() as u32,
+        });
+        id
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<&DirInfo> {
+        self.entries.get(idx)
+    }
+
+    #[inline]
+    fn suffix(&self, idx: usize) -> &str {
+        let info = &self.entries[idx];
+        &self.texts[info.suffix_off as usize..info.suffix_off as usize + info.suffix_len as usize]
+    }
+
+    fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+        self.texts.shrink_to_fit();
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<DirInfo>() + self.texts.capacity()
+    }
 }
 
 /// 走査が返すディレクトリ 1 つ分（走査の結果とスナップショットの保存形ではない。後者は `SnapshotDir`）。
@@ -612,7 +711,7 @@ pub const MAX_INCREMENTAL_RUNS: u32 = 48;
 /// 表は `Arc` で共有するので、走査を始めるときにコピーしない。
 #[derive(Debug)]
 pub struct PrevTree {
-    dirs: Arc<Vec<DirInfo>>,
+    dirs: Arc<DirTable>,
     root: u32,
     /// 行ごとの子ディレクトリの一覧（`list[first[d]..first[d + 1]]`）
     first: Vec<u32>,
@@ -620,10 +719,10 @@ pub struct PrevTree {
 }
 
 impl PrevTree {
-    fn new(dirs: Arc<Vec<DirInfo>>, root: u32) -> Self {
+    fn new(dirs: Arc<DirTable>, root: u32) -> Self {
         let n = dirs.len();
         let mut first = vec![0u32; n + 1];
-        for dir in dirs.iter() {
+        for dir in &dirs.entries {
             if dir.parent != NO_PARENT {
                 first[dir.parent as usize + 1] += 1;
             }
@@ -633,7 +732,7 @@ impl PrevTree {
         }
         let mut cursor = first.clone();
         let mut list = vec![0u32; first[n] as usize];
-        for (i, dir) in dirs.iter().enumerate() {
+        for (i, dir) in dirs.entries.iter().enumerate() {
             if dir.parent != NO_PARENT {
                 let slot = &mut cursor[dir.parent as usize];
                 list[*slot as usize] = i as u32;
@@ -655,12 +754,12 @@ impl PrevTree {
 
     /// 行の更新時刻。0 は覚えていない。
     pub fn mtime(&self, dir: u32) -> i64 {
-        self.dirs[dir as usize].mtime
+        self.dirs.entries[dir as usize].mtime
     }
 
     /// 行の「親のパスに続く部分」。
     pub fn suffix(&self, dir: u32) -> &str {
-        &self.dirs[dir as usize].suffix
+        self.dirs.suffix(dir as usize)
     }
 
     /// 行の子ディレクトリの行。
@@ -818,7 +917,7 @@ impl Entry {
 #[derive(Debug)]
 struct SourceData {
     name: String,
-    dirs: Arc<Vec<DirInfo>>,
+    dirs: Arc<DirTable>,
     /// 走査のルートの行。走査で作った表でなければ `NO_PARENT`
     root: u32,
     /// ディレクトリの形に分けられない項目
@@ -837,7 +936,7 @@ impl SourceData {
     fn new(name: &str) -> Self {
         Self {
             name: name.to_owned(),
-            dirs: Arc::new(Vec::new()),
+            dirs: Arc::new(DirTable::new()),
             root: NO_PARENT,
             detached: Vec::new(),
             full_crawl_unix: 0,
@@ -849,17 +948,17 @@ impl SourceData {
 }
 
 /// 行 `dir` の完全なパスを `buf` の末尾に足す。
-fn push_dir_path(dirs: &[DirInfo], dir: u32, buf: &mut String) {
+fn push_dir_path(dirs: &DirTable, dir: u32, buf: &mut String) {
     // 深さはふつう 10 に満たない。スタックの配列で足りる間は確保しない
     let mut stack: [&str; 24] = [""; 24];
     let mut depth = 0;
     let mut cur = dir;
     loop {
-        let info = &dirs[cur as usize];
+        let info = &dirs.entries[cur as usize];
         if depth == stack.len() {
             return push_dir_path_deep(dirs, dir, buf);
         }
-        stack[depth] = &info.suffix;
+        stack[depth] = dirs.suffix(cur as usize);
         depth += 1;
         if info.parent == NO_PARENT {
             break;
@@ -871,12 +970,12 @@ fn push_dir_path(dirs: &[DirInfo], dir: u32, buf: &mut String) {
     }
 }
 
-fn push_dir_path_deep(dirs: &[DirInfo], dir: u32, buf: &mut String) {
+fn push_dir_path_deep(dirs: &DirTable, dir: u32, buf: &mut String) {
     let mut parts: Vec<&str> = Vec::new();
     let mut cur = dir;
     loop {
-        let info = &dirs[cur as usize];
-        parts.push(&info.suffix);
+        let info = &dirs.entries[cur as usize];
+        parts.push(dirs.suffix(cur as usize));
         if info.parent == NO_PARENT {
             break;
         }
@@ -887,22 +986,47 @@ fn push_dir_path_deep(dirs: &[DirInfo], dir: u32, buf: &mut String) {
     }
 }
 
-/// 全行の完全なパス。親が先に並んでいるので 1 回の走査で作れる。
-fn dir_paths(dirs: &[DirInfo]) -> Vec<Box<str>> {
-    let mut paths: Vec<Box<str>> = Vec::with_capacity(dirs.len());
-    for info in dirs {
-        let path: Box<str> = if info.parent == NO_PARENT {
-            info.suffix.clone()
-        } else {
-            let parent = &paths[info.parent as usize];
-            let mut s = String::with_capacity(parent.len() + info.suffix.len());
-            s.push_str(parent);
-            s.push_str(&info.suffix);
-            s.into_boxed_str()
-        };
-        paths.push(path);
+/// 全行の完全なパスを単一の連続 `String` アリーナに構築（61k 回の個別 `Box<str>` 確保を 1 回へ削減）。
+struct FlatDirPaths {
+    buf: String,
+    spans: Vec<(u32, u32)>,
+}
+
+impl FlatDirPaths {
+    #[inline]
+    fn get(&self, dir: usize) -> &str {
+        let (off, len) = self.spans[dir];
+        &self.buf[off as usize..off as usize + len as usize]
     }
-    paths
+}
+
+fn dir_paths(dirs: &DirTable) -> FlatDirPaths {
+    let mut spans: Vec<(u32, u32)> = Vec::with_capacity(dirs.len());
+    let mut buf = String::with_capacity(dirs.texts.len().saturating_mul(4));
+    for (idx, info) in dirs.entries.iter().enumerate() {
+        let off = buf.len() as u32;
+        if info.parent != NO_PARENT {
+            let (poff, plen) = spans[info.parent as usize];
+            let p_start = poff as usize;
+            let p_end = p_start + plen as usize;
+            // Reserve before copying from self-slice to avoid overlapping borrow
+            let suffix = dirs.suffix(idx);
+            buf.reserve(plen as usize + suffix.len());
+            // Copy parent slice from `buf` via bytes safely using range copy
+            let old_len = buf.len();
+            // SAFETY: `p_start..p_end` is a valid UTF-8 prefix already inside `buf`.
+            // Use `extend_from_within` on underlying Vec<u8> for zero extra allocation.
+            let vec = unsafe { buf.as_mut_vec() };
+            vec.extend_from_within(p_start..p_end);
+            debug_assert_eq!(vec.len(), old_len + plen as usize);
+            buf.push_str(suffix);
+        } else {
+            buf.push_str(dirs.suffix(idx));
+        }
+        let len = (buf.len() as u32) - off;
+        spans.push((off, len));
+    }
+    FlatDirPaths { buf, spans }
 }
 
 /// 2 つの断片をつなげた文字列同士を、つなげずに辞書順（バイト順）で比べる。
@@ -935,7 +1059,7 @@ fn cmp_cat2(a: [&str; 2], b: [&str; 2]) -> Ordering {
 /// 投入の前に組み立てておく項目・ディレクトリ表・エイリアス。I/O もロックも要らないので、走査したスレッドで作る。
 #[derive(Debug)]
 pub struct PreparedItems {
-    dirs: Vec<DirInfo>,
+    dirs: DirTable,
     /// ディレクトリのパスから行を引く（`push_item` で足した行だけ）
     dir_ids: HashMap<Box<str>, u32>,
     detached: Vec<Item>,
@@ -954,7 +1078,7 @@ pub struct PreparedItems {
 impl PreparedItems {
     fn empty() -> Self {
         Self {
-            dirs: Vec::new(),
+            dirs: DirTable::new(),
             dir_ids: HashMap::new(),
             detached: Vec::new(),
             entries: Vec::new(),
@@ -996,7 +1120,10 @@ impl PreparedItems {
         prepared.fingerprint = source.fingerprint;
         prepared.full_crawl_unix = source.full_crawl_unix;
         prepared.incremental_runs = source.incremental_runs;
-        prepared.dirs.reserve_exact(source.dirs.len());
+        let dir_text_bytes: usize = source.dirs.iter().map(|d| d.suffix.len()).sum();
+        prepared
+            .dirs
+            .reserve_exact(source.dirs.len(), dir_text_bytes);
         let total: usize = source.dirs.iter().map(|d| d.children.len()).sum();
         prepared
             .entries
@@ -1010,11 +1137,7 @@ impl PreparedItems {
             let mut dir_children: Vec<Vec<(Box<str>, ItemKind)>> =
                 Vec::with_capacity(source.dirs.len());
             for node in source.dirs {
-                prepared.dirs.push(DirInfo {
-                    parent: node.parent,
-                    mtime: node.mtime,
-                    suffix: node.suffix,
-                });
+                prepared.dirs.push(node.parent, node.mtime, &node.suffix);
                 dir_children.push(node.children);
             }
             struct PreparedChunk {
@@ -1100,11 +1223,7 @@ impl PreparedItems {
                 .texts
                 .reserve_exact(leaf_bytes(source.dirs.iter().flat_map(|d| d.children.iter())) * 2);
             for (dir, node) in source.dirs.into_iter().enumerate() {
-                prepared.dirs.push(DirInfo {
-                    parent: node.parent,
-                    mtime: node.mtime,
-                    suffix: node.suffix,
-                });
+                prepared.dirs.push(node.parent, node.mtime, &node.suffix);
                 for (leaf, kind) in node.children {
                     prepared.push_scanned(dir as u32, &leaf, kind);
                 }
@@ -1114,6 +1233,7 @@ impl PreparedItems {
             prepared.push_item(item);
         }
         prepared.texts.shrink_to(prepared.texts.len() + TEXT_SLACK);
+        prepared.dirs.shrink_to_fit();
         prepared.dir_ids = HashMap::new();
         Some(prepared)
     }
@@ -1154,13 +1274,8 @@ impl PreparedItems {
         if let Some(&id) = self.dir_ids.get(dir) {
             return id;
         }
-        let id = self.dirs.len() as u32;
+        let id = self.dirs.push(NO_PARENT, 0, dir);
         self.dir_ids.insert(dir.into(), id);
-        self.dirs.push(DirInfo {
-            parent: NO_PARENT,
-            mtime: 0,
-            suffix: dir.into(),
-        });
         id
     }
 
@@ -1231,7 +1346,7 @@ fn leaf_bytes<'a>(children: impl Iterator<Item = &'a (Box<str>, ItemKind)>) -> u
 #[derive(Debug)]
 pub struct PreparedCrawl {
     /// 新しい表（前順）
-    dirs: Vec<DirInfo>,
+    dirs: DirTable,
     /// 新しい表の各行に対応する前回の表の行
     prev: Vec<u32>,
     /// 読み直したディレクトリのうち、前回の表にもあったもの（その行の項目は入れ替わる）
@@ -1267,7 +1382,8 @@ impl PreparedCrawl {
             .iter()
             .map(|n| n.children.as_ref().map_or(0, CrawlChildren::len))
             .sum();
-        let mut dirs = Vec::with_capacity(nodes.len());
+        let dir_text_bytes: usize = nodes.iter().map(|n| n.suffix.len()).sum();
+        let mut dirs = DirTable::with_capacity(nodes.len(), dir_text_bytes);
         let mut prev = Vec::with_capacity(nodes.len());
         let mut reread_prev = Vec::new();
         // 項目・エイリアス・文字列の積み方は、投入の下ごしらえ（`PreparedItems`）と同じ
@@ -1289,11 +1405,7 @@ impl PreparedCrawl {
             built.texts.capacity(),
         );
         for (dir, node) in nodes.into_iter().enumerate() {
-            dirs.push(DirInfo {
-                parent: node.parent,
-                mtime: node.mtime,
-                suffix: node.suffix,
-            });
+            dirs.push(node.parent, node.mtime, &node.suffix);
             prev.push(node.prev);
             let Some(children) = node.children else {
                 continue;
@@ -1394,7 +1506,7 @@ impl Default for Index {
 
 /// 内容検索の間だけ持つ小さい写し。長い親パスは既存の不変なディレクトリ表を共有する。
 pub struct ContentCandidates {
-    dirs: Vec<Arc<Vec<DirInfo>>>,
+    dirs: Vec<Arc<DirTable>>,
     names: String,
     entries: Vec<(u16, u32, u32, u32, bool)>,
 }
@@ -1586,7 +1698,7 @@ impl Index {
             || data.incremental_runs >= MAX_INCREMENTAL_RUNS
             || data.fingerprint != fingerprint
             || data.root == NO_PARENT
-            || data.dirs.iter().all(|d| d.mtime == 0)
+            || data.dirs.entries.iter().all(|d| d.mtime == 0)
         {
             return full;
         }
@@ -1722,7 +1834,7 @@ impl Index {
 
         // 1. ディレクトリごとに「範囲の中か」「範囲の親か」を決める（親が範囲の中なら配下も範囲の中）
         let data = &self.sources[sid as usize];
-        let dirs: &[DirInfo] = &data.dirs;
+        let dirs: &DirTable = &data.dirs;
         const OUTSIDE: u8 = 0;
         const INSIDE: u8 = 1;
         const PARENT: u8 = 2;
@@ -1730,7 +1842,7 @@ impl Index {
         // 範囲の中・親のディレクトリのパス → 行（新しく入る項目の行を探すのに使う）
         let mut known: HashMap<String, u32> = HashMap::new();
         let mut buf = String::new();
-        for (d, info) in dirs.iter().enumerate() {
+        for (d, info) in dirs.entries.iter().enumerate() {
             let inside = info.parent != NO_PARENT && state[info.parent as usize] == INSIDE;
             if inside {
                 state[d] = INSIDE;
@@ -1805,7 +1917,7 @@ impl Index {
             data.generation += 1;
             let table = Arc::make_mut(&mut data.dirs);
             for d in cleared {
-                table[d as usize].mtime = 0;
+                table.entries[d as usize].mtime = 0;
             }
             return removed;
         }
@@ -1825,16 +1937,16 @@ impl Index {
         data.generation += 1;
         let table = Arc::make_mut(&mut data.dirs);
         for d in cleared {
-            table[d as usize].mtime = 0;
+            table.entries[d as usize].mtime = 0;
         }
         let mut local_to_row: Vec<u32> = Vec::with_capacity(new_dirs.len());
-        for info in new_dirs {
-            let row = match known.get(&*info.suffix) {
+        for (idx, info) in new_dirs.entries.iter().enumerate() {
+            let suffix = new_dirs.suffix(idx);
+            let row = match known.get(suffix) {
                 Some(&row) => row,
                 None => {
-                    let row = table.len() as u32;
-                    known.insert(info.suffix.to_string(), row);
-                    table.push(info);
+                    let row = table.push(info.parent, info.mtime, suffix);
+                    known.insert(suffix.to_owned(), row);
                     row
                 }
             };
@@ -1884,10 +1996,11 @@ impl Index {
             if entry.is_detached() {
                 return false;
             }
-            let Some(info) = prepared.dirs.get(entry.dir as usize) else {
+            if prepared.dirs.get(entry.dir as usize).is_none() {
                 return false;
-            };
-            let Some(&row) = known.get(&*info.suffix) else {
+            }
+            let suffix = prepared.dirs.suffix(entry.dir as usize);
+            let Some(&row) = known.get(suffix) else {
                 return false;
             };
             new_keys.push((row, entry.leaf(&prepared.texts), entry.kind as u8));
@@ -2190,8 +2303,8 @@ impl Index {
                             return false;
                         }
                         let previous = &self.aliases_of(representative as usize)[0];
-                        previous.role == alias.role
-                            && previous.looseness == alias.looseness
+                        previous.role() == alias.role()
+                            && previous.looseness() == alias.looseness()
                             && previous.text(&self.texts) == alias.text(&self.texts)
                     }) {
                         *slot = group as u32;
@@ -2207,8 +2320,8 @@ impl Index {
                         (
                             (
                                 alias.text(&self.texts),
-                                alias.role as u8,
-                                alias.looseness as u8,
+                                alias.role() as u8,
+                                alias.looseness() as u8,
                             ),
                             group as u32,
                         )
@@ -2218,8 +2331,8 @@ impl Index {
                     if let [alias] = self.aliases_of(pos)
                         && let Some(&group) = keys.get(&(
                             alias.text(&self.texts),
-                            alias.role as u8,
-                            alias.looseness as u8,
+                            alias.role() as u8,
+                            alias.looseness() as u8,
                         ))
                     {
                         *slot = group;
@@ -2291,8 +2404,8 @@ impl Index {
     }
 
     fn rebuild_by_id(&mut self) {
-        // 並べ替えの比較ごとにパスを組み立てると遅いので、ディレクトリの完全なパスを一時的に作る
-        let tables: Vec<Vec<Box<str>>> = self.sources.iter().map(|s| dir_paths(&s.dirs)).collect();
+        // 並べ替えの比較ごとにパスを組み立てると遅いので、単一連続アリーナで完全なパスを作る
+        let tables: Vec<FlatDirPaths> = self.sources.iter().map(|s| dir_paths(&s.dirs)).collect();
         let mut by_id: Vec<u32> = (0..self.entries.len() as u32).collect();
         by_id.par_sort_unstable_by(|&a, &b| {
             cmp_cat2(
@@ -2304,7 +2417,7 @@ impl Index {
     }
 
     /// 項目の ID を 2 つの断片で返す（`tables` はソースごとの全行の完全なパス）。
-    fn id_parts<'a>(&'a self, tables: &'a [Vec<Box<str>>], pos: usize) -> [&'a str; 2] {
+    fn id_parts<'a>(&'a self, tables: &'a [FlatDirPaths], pos: usize) -> [&'a str; 2] {
         let entry = &self.entries[pos];
         let source = entry.source as usize;
         if entry.is_detached() {
@@ -2313,7 +2426,10 @@ impl Index {
                 "",
             ]
         } else {
-            [&tables[source][entry.dir as usize], entry.leaf(&self.texts)]
+            [
+                tables[source].get(entry.dir as usize),
+                entry.leaf(&self.texts),
+            ]
         }
     }
 
@@ -2345,14 +2461,7 @@ impl Index {
                         .sum::<usize>()
             })
             .sum();
-        let dirs: usize = self
-            .sources
-            .iter()
-            .map(|s| {
-                s.dirs.capacity() * size_of::<DirInfo>()
-                    + s.dirs.iter().map(|d| d.suffix.len()).sum::<usize>()
-            })
-            .sum();
+        let dirs: usize = self.sources.iter().map(|s| s.dirs.heap_bytes()).sum();
         vec![
             (
                 "duplicate_aliases",
@@ -2445,8 +2554,8 @@ impl Index {
                 };
                 let key = (
                     alias.text(&self.texts),
-                    alias.role as u8,
-                    alias.looseness as u8,
+                    alias.role() as u8,
+                    alias.looseness() as u8,
                 );
                 if let Some(&previous) = first.get(&key) {
                     let group = if entries[previous] == u32::MAX {
@@ -2715,11 +2824,13 @@ impl Index {
                 root: data.root,
                 dirs: data
                     .dirs
+                    .entries
                     .iter()
+                    .enumerate()
                     .zip(children)
-                    .map(|(info, children)| SnapshotDir {
+                    .map(|((idx, info), children)| SnapshotDir {
                         parent: info.parent,
-                        suffix: info.suffix.clone(),
+                        suffix: data.dirs.suffix(idx).into(),
                         mtime: info.mtime,
                         children,
                     })
@@ -2752,6 +2863,12 @@ impl Index {
             let is_last = idx + 1 == total_sources;
             self.replace_source_prepared_inner(&name, prepared, is_last);
         }
+        // Release transient over-allocation after bulk snapshot load.
+        self.entries.shrink_to_fit();
+        self.alias_flat.shrink_to_fit();
+        self.alias_start.shrink_to_fit();
+        self.by_id.shrink_to_fit();
+        self.texts.shrink_to(self.texts.len() + TEXT_SLACK);
         n
     }
 
@@ -3410,13 +3527,13 @@ mod tests {
                 .filter(|a| a.text(texts) == "excel")
                 .collect();
             assert_eq!(excel.len(), 1, "表示名と重なる別名は正規化してまとめる");
-            assert_eq!(excel[0].role, Role::UserAlias);
+            assert_eq!(excel[0].role(), Role::UserAlias);
             let custom: Vec<_> = aliases
                 .iter()
                 .filter(|a| a.text(texts) == "けいさん")
                 .collect();
             assert_eq!(custom.len(), 1, "同じ別名は繰り返し持たない");
-            assert_eq!(custom[0].role, Role::UserAlias);
+            assert_eq!(custom[0].role(), Role::UserAlias);
             assert!(aliases.iter().all(|a| !a.is_empty()));
             assert_eq!(
                 index.to_snapshot().sources.len(),
@@ -3428,6 +3545,9 @@ mod tests {
 
     #[test]
     fn a_scope_covers_itself_and_what_is_under_it() {
+        assert!(within(r"C:\Users\µ\docs\a.txt", r"C:\Users\Μ"));
+        assert!(within(r"C:\Docs\Été\notes.md", r"C:\docs\été"));
+        assert!(!within(r"C:\Docs\Été2\notes.md", r"C:\docs\été"));
         assert!(within(r"C:\a", r"C:\a"));
         assert!(within(r"C:\a\b.txt", r"C:\a"));
         assert!(within(r"c:\A\b.txt", r"C:\a"), "大文字小文字は区別しない");

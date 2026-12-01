@@ -180,12 +180,16 @@ fn main() {
         index.load_snapshot(snapshot);
         let load_ms = t2.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "snapshot: {} items ({:.2} MB file), read={read_ms:.2}ms decode={decode_ms:.2}ms load={load_ms:.2}ms total={:.2}ms, heap={:.2}MB",
+            "snapshot: {} items ({:.2} MB file), read={read_ms:.2}ms decode={decode_ms:.2}ms load={load_ms:.2}ms total={:.2}ms, heap={:.2}MB, dirs={}",
             index.len(),
             bytes.len() as f64 / 1e6,
             t0.elapsed().as_secs_f64() * 1000.0,
-            mb(LIVE.load(Ordering::Relaxed))
+            mb(LIVE.load(Ordering::Relaxed)),
+            index.dir_rows()
         );
+        for (name, size) in index.memory_breakdown() {
+            println!("  breakdown {name:20}: {:7.2} MB", mb(size));
+        }
         #[cfg(feature = "profile")]
         for (label, ms) in friday_search::profile::take() {
             if ms > 0.0 {

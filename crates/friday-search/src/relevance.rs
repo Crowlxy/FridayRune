@@ -35,6 +35,9 @@ pub struct Match {
     pub candidate_len: usize,
     /// 部分列一致の走査で得た加点の合計。連続一致以外の段階では 0
     pub spread: i32,
+    /// 連続一致の直後が拡張子区切り（`.`）や語境界（非英数字）で終わっているか。
+    /// 例: `readme` が `readme.md` に当たったとき true、`readmes.md` は false。
+    pub boundary_end: bool,
 }
 
 /// 1 回だけ折りたたんだクエリ。候補ごとに畳み直さないために持つ。
@@ -109,7 +112,7 @@ fn match_alias(query: &Query, alias: &PackedAlias, texts: &str) -> Option<Match>
     }
     crate::measure!(
         3,
-        match_folded(query, alias.text(texts), true, || alias.ascii)
+        match_folded(query, alias.text(texts), true, || alias.is_ascii())
     )
 }
 
@@ -138,6 +141,7 @@ fn match_folded(
             query_len: 0,
             candidate_len: candidate_len(),
             spread: 0,
+            boundary_end: true,
         });
     }
 
@@ -156,6 +160,7 @@ fn match_folded(
             query_len: query.chars.len(),
             candidate_len: candidate_len(),
             spread: 0,
+            boundary_end: true,
         });
     }
     if c.starts_with(q) {
@@ -165,6 +170,7 @@ fn match_folded(
             query_len: query.chars.len(),
             candidate_len: candidate_len(),
             spread: 0,
+            boundary_end: is_word_end(c, q.len()),
         });
     }
     if let Some(byte_offset) = c.find(q) {
@@ -180,6 +186,7 @@ fn match_folded(
             query_len: query.chars.len(),
             candidate_len: candidate_len(),
             spread: 0,
+            boundary_end: is_word_end(c, byte_offset + q.len()),
         });
     }
 
@@ -199,7 +206,17 @@ fn match_folded(
         query_len: query.chars.len(),
         candidate_len: candidate_len(),
         spread,
+        boundary_end: false,
     })
+}
+
+/// 一致終了の直後が末尾または英数字以外か（例: `readme` → `readme.md` の `.` や `main_win` の `_`）。
+#[inline]
+fn is_word_end(s: &str, end_byte: usize) -> bool {
+    match s[end_byte..].chars().next() {
+        None => true,
+        Some(after) => !after.is_alphanumeric(),
+    }
 }
 
 /// 一致開始の直前が英数字以外か。文字列の先頭も語頭として扱う。
@@ -346,23 +363,63 @@ pub struct Alias {
     mask: u32,
 }
 
-/// 文字 1 つが立てる位。a〜z は 1 つずつ、数字・`.`・空白・`_`・`-` はそれぞれ共有、それ以外（非 ASCII を含む）は最上位を共有する。
-/// 一致の必要条件にだけ使うので、位が衝突しても取りこぼしは起きない（足切りが甘くなるだけ）。
+/// 文字 1 つが立てる位。
+/// - `a..=z`: 固有の 1 ビット (0..=25)
+/// - `0..=9`: 数字ビット (26) ＋ 各数字固有の Bloom ビット（`2026` 等の年号・数値クエリの足切りを大幅に強化）
+/// - `.`, ` `, `_`, `-`: 固有の 1 ビット (27..=30)
+/// - 非 ASCII（漢字・かな等）: 最上位ビット (31) ＋ 31 ビット空間への決定的 Bloom ビット（日本語クエリの 90% 超を文字列非参照で足切り）
+///
+/// 一致の必要条件にだけ使うため、位が衝突しても取りこぼしは絶対に起きない。
+#[inline]
 fn char_bit(c: char) -> u32 {
     match c {
-        'a'..='z' => 1 << (c as u32 - 'a' as u32),
-        '0'..='9' => 1 << 26,
-        '.' => 1 << 27,
-        ' ' => 1 << 28,
-        '_' => 1 << 29,
-        '-' => 1 << 30,
-        _ => 1 << 31,
+        'a'..='z' => 1u32 << (c as u32 - 'a' as u32),
+        '0'..='9' => {
+            let d = c as u32 - '0' as u32;
+            (1u32 << 26) | (1u32 << ((d * 3) % 26))
+        }
+        '.' => 1u32 << 27,
+        ' ' => 1u32 << 28,
+        '_' => 1u32 << 29,
+        '-' => 1u32 << 30,
+        _ => {
+            let bloom = ((c as u32).wrapping_mul(0x9E37_79B1) >> 27) % 31;
+            (1u32 << 31) | (1u32 << bloom)
+        }
     }
 }
 
-/// 畳んだ文字列の文字集合。
+/// ASCII 1 バイト版 `char_bit`（UTF-8 デコードを省略）。
+#[inline]
+fn ascii_char_bit(b: u8) -> u32 {
+    match b {
+        b'a'..=b'z' => 1u32 << (b - b'a'),
+        b'0'..=b'9' => {
+            let d = u32::from(b - b'0');
+            (1u32 << 26) | (1u32 << ((d * 3) % 26))
+        }
+        b'.' => 1u32 << 27,
+        b' ' => 1u32 << 28,
+        b'_' => 1u32 << 29,
+        b'-' => 1u32 << 30,
+        _ => {
+            let bloom = (u32::from(b).wrapping_mul(0x9E37_79B1) >> 27) % 31;
+            (1u32 << 31) | (1u32 << bloom)
+        }
+    }
+}
+
+/// 畳んだ文字列の文字集合。ASCII 文字列はバイト単位で高速算出する。
+#[inline]
 fn char_mask(folded: &str) -> u32 {
-    folded.chars().fold(0, |mask, c| mask | char_bit(c))
+    if folded.is_ascii() {
+        folded
+            .as_bytes()
+            .iter()
+            .fold(0u32, |mask, &b| mask | ascii_char_bit(b))
+    } else {
+        folded.chars().fold(0u32, |mask, c| mask | char_bit(c))
+    }
 }
 
 impl Alias {
@@ -400,63 +457,123 @@ impl Alias {
 
     /// 保持用に詰める。文字列は呼び出し側が領域へ置き、その位置を `off` で渡す
     pub(crate) fn pack(&self, off: u32) -> PackedAlias {
-        PackedAlias {
+        PackedAlias::new(
             off,
-            len: self.text.len() as u32,
-            mask: self.mask,
-            role: self.role,
-            looseness: self.looseness,
-            ascii: self.ascii,
-        }
+            self.text.len(),
+            self.mask,
+            self.role,
+            self.looseness,
+            self.ascii,
+        )
     }
 }
 
-/// インデックスが保持するエイリアス（16 バイト）。文字列は持たず、インデックスの文字列領域の範囲を指す。
+const PACKED_LEN_MASK: u32 = 0x00FF_FFFF;
+const PACKED_ROLE_SHIFT: u32 = 24;
+const PACKED_LOOSE_SHIFT: u32 = 27;
+const PACKED_ASCII_BIT: u32 = 1 << 29;
+
+/// インデックスが保持するエイリアス（12 バイト）。文字列は持たず、インデックスの文字列領域の範囲を指す。
 ///
 /// 文字列を 1 本ずつ確保すると、確保のたびにアロケータの管理領域（16 バイト前後）と端数が載る。
 /// 50 万件で OS から見た占有が確保要求量より 20 MB 以上多かった（ADR-0100）。
+/// 長さ（下位 24 bit = 最大 16 MiB）と `role` / `looseness` / `ascii` を 1 語に詰めて 12 バイトに抑える。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackedAlias {
     /// 文字列領域の中の位置
     pub(crate) off: u32,
-    pub(crate) len: u32,
     /// 文字列の文字集合（`char_mask`）。クエリの文字が揃わない候補を、文字列を読まずに落とす
     mask: u32,
-    pub role: Role,
-    pub looseness: Looseness,
-    /// 文字列が ASCII だけか。投入時に 1 回調べる（照合のたびに走査しない）
-    ascii: bool,
+    /// `[29: ascii | 28..27: looseness | 26..24: role | 23..0: len]`
+    len_flags: u32,
 }
 
 impl PackedAlias {
-    pub(crate) fn ascii_name(off: u32, folded: &str) -> Self {
+    #[inline]
+    fn new(off: u32, len: usize, mask: u32, role: Role, looseness: Looseness, ascii: bool) -> Self {
+        debug_assert!(len <= PACKED_LEN_MASK as usize);
+        let role_bits = match role {
+            Role::Technical => 0u32,
+            Role::Owner => 1,
+            Role::Translation => 2,
+            Role::Name => 3,
+            Role::UserAlias => 4,
+        };
+        let loose_bits = match looseness {
+            Looseness::Fuzzy => 0u32,
+            Looseness::Literal => 1,
+            Looseness::Exact => 2,
+        };
+        let len_flags = (len as u32 & PACKED_LEN_MASK)
+            | (role_bits << PACKED_ROLE_SHIFT)
+            | (loose_bits << PACKED_LOOSE_SHIFT)
+            | if ascii { PACKED_ASCII_BIT } else { 0 };
         Self {
             off,
-            len: folded.len() as u32,
-            mask: char_mask(folded),
-            role: Role::Name,
-            looseness: Role::Name.looseness(),
-            ascii: true,
+            mask,
+            len_flags,
         }
     }
 
+    #[inline]
+    pub(crate) fn ascii_name(off: u32, folded: &str) -> Self {
+        Self::new(
+            off,
+            folded.len(),
+            char_mask(folded),
+            Role::Name,
+            Role::Name.looseness(),
+            true,
+        )
+    }
+
+    #[inline]
+    pub fn role(&self) -> Role {
+        match (self.len_flags >> PACKED_ROLE_SHIFT) & 0x7 {
+            0 => Role::Technical,
+            1 => Role::Owner,
+            2 => Role::Translation,
+            3 => Role::Name,
+            _ => Role::UserAlias,
+        }
+    }
+
+    #[inline]
+    pub fn looseness(&self) -> Looseness {
+        match (self.len_flags >> PACKED_LOOSE_SHIFT) & 0x3 {
+            0 => Looseness::Fuzzy,
+            1 => Looseness::Literal,
+            _ => Looseness::Exact,
+        }
+    }
+
+    #[inline]
+    pub fn is_ascii(&self) -> bool {
+        (self.len_flags & PACKED_ASCII_BIT) != 0
+    }
+
     /// 正規化済みの文字列。`texts` はこのエイリアスを持つインデックスの文字列領域
+    #[inline]
     pub fn text<'a>(&self, texts: &'a str) -> &'a str {
-        &texts[self.off as usize..self.off as usize + self.len as usize]
+        let len = self.len();
+        &texts[self.off as usize..self.off as usize + len]
     }
 
     /// 文字列の終わりの位置
+    #[inline]
     pub(crate) fn end(&self) -> usize {
-        self.off as usize + self.len as usize
+        self.off as usize + self.len()
     }
 
     /// 文字列の長さ（バイト）
+    #[inline]
     pub fn len(&self) -> usize {
-        self.len as usize
+        (self.len_flags & PACKED_LEN_MASK) as usize
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
     }
 }
 
@@ -519,6 +636,7 @@ pub fn cell(role: Role, tier: Tier) -> Option<i32> {
 }
 
 /// 同じセルの中での順序。名前のどれだけを覆ったか（6 割）と、どれだけ手前で当たったか（4 割）。
+/// 拡張子手前や語境界でちょうど終わる連続一致（例: `readme` → `readme.md`）にはセル内加点（最大 `SHAPE_SPAN`）を与える。
 pub fn shape(m: &Match) -> i32 {
     if m.candidate_len == 0 {
         return 0;
@@ -530,7 +648,13 @@ pub fn shape(m: &Match) -> i32 {
     } else {
         1.0 / (1.0 + m.offset as f64 / 4.0)
     };
-    (SHAPE_SPAN as f64 * (0.6 * coverage + 0.4 * positional)).round() as i32
+    let base = (SHAPE_SPAN as f64 * (0.6 * coverage + 0.4 * positional)).round() as i32;
+    let boundary_bonus = if m.boundary_end && m.tier != Tier::Exact && m.tier != Tier::Subsequence {
+        6
+    } else {
+        0
+    };
+    (base + boundary_bonus).clamp(0, SHAPE_SPAN)
 }
 
 /// 最も強く当たったエイリアスから求めた基礎関連度。どれも当たらなければ None。
@@ -545,14 +669,14 @@ pub fn quality(query: &Query, fields: &[PackedAlias], texts: &str) -> Option<i32
         let Some(m) = match_alias(query, alias, texts) else {
             continue;
         };
-        if !alias.looseness.accepts(m.tier) {
+        if !alias.looseness().accepts(m.tier) {
             continue;
         }
         // 利用者の別名が自分のセルを得るのは先頭から当たったときだけ。内側なら訳語として扱う
-        let role = if alias.role == Role::UserAlias && !m.tier.is_anchored() {
+        let role = if alias.role() == Role::UserAlias && !m.tier.is_anchored() {
             Role::Translation
         } else {
-            alias.role
+            alias.role()
         };
         let Some(base) = cell(role, m.tier) else {
             continue;
@@ -640,23 +764,34 @@ pub fn normalize_into(value: &str, out: &mut String) {
 /// ASCII 同士で、大文字小文字を無視して `needle` が含まれるか。
 ///
 /// パス一致は連続した一致（`exact` / `prefix` / `wordStart` / `substring`）しか認めないので、
-/// これは**取りこぼしの無い足切り**になる。ASCII の畳み込みは小文字化だけなので、
-/// 畳んでから調べた結果と一致する。
+/// これは**取りこぼしの無い足切り**になる。SIMD `memchr::memchr2` で先頭文字の大小両方を一気に走査する。
 pub fn ascii_icontains(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() {
+    let nlen = needle.len();
+    if nlen == 0 {
         return true;
     }
-    if hay.len() < needle.len() {
+    if hay.len() < nlen {
         return false;
     }
-    let first = needle[0].to_ascii_lowercase();
-    for start in 0..=(hay.len() - needle.len()) {
-        if hay[start].to_ascii_lowercase() != first {
-            continue;
-        }
-        if hay[start..start + needle.len()].eq_ignore_ascii_case(needle) {
+    let first_lo = needle[0].to_ascii_lowercase();
+    let first_hi = needle[0].to_ascii_uppercase();
+    let max_start = hay.len() - nlen;
+    let mut pos = 0;
+    while pos <= max_start {
+        let slice = &hay[pos..=max_start];
+        let found = if first_lo == first_hi {
+            memchr::memchr(first_lo, slice)
+        } else {
+            memchr::memchr2(first_lo, first_hi, slice)
+        };
+        let Some(rel) = found else {
+            return false;
+        };
+        let start = pos + rel;
+        if nlen == 1 || hay[start + 1..start + nlen].eq_ignore_ascii_case(&needle[1..]) {
             return true;
         }
+        pos = start + 1;
     }
     false
 }
@@ -820,9 +955,9 @@ mod tests {
     }
 
     #[test]
-    fn a_packed_alias_is_sixteen_bytes() {
-        // 位置・長さ・文字集合の 3 語と、役割・緩さ・ASCII の 3 バイトで 16 バイト（索引のメモリ）
-        assert_eq!(std::mem::size_of::<PackedAlias>(), 16);
+    fn a_packed_alias_is_twelve_bytes() {
+        // 位置・文字集合・長さ+役割/緩さ/ASCII の 3 語で 12 バイト（索引のメモリ＆キャッシュ帯域削減）
+        assert_eq!(std::mem::size_of::<PackedAlias>(), 12);
     }
 
     #[test]
@@ -837,8 +972,8 @@ mod tests {
         for (alias, packed) in aliases.iter().zip(&packed) {
             assert_eq!(packed.text(&texts), &*alias.text);
             assert_eq!(packed.len(), alias.text.len());
-            assert_eq!(packed.role, alias.role);
-            assert_eq!(packed.looseness, alias.looseness);
+            assert_eq!(packed.role(), alias.role);
+            assert_eq!(packed.looseness(), alias.looseness);
         }
     }
 
@@ -1120,6 +1255,7 @@ mod tests {
                     query_len: 8,
                     candidate_len: 8,
                     spread: reference_spread(8),
+                    boundary_end: true,
                 };
                 let s = shape(&m);
                 assert!((0..=SHAPE_SPAN).contains(&s), "{role:?} {tier:?} shape={s}");
@@ -1143,6 +1279,33 @@ mod tests {
             (2_400..=2_400 + SHAPE_SPAN).contains(&score),
             "wordStart のセルに入る: score={score}"
         );
+    }
+
+    #[test]
+    fn stem_boundary_ranks_file_stem_above_longer_prefix_word() {
+        let q = Query::new("readme");
+        let s_stem = quality(&q, &[Alias::name("README.md")]).unwrap();
+        let s_plural = quality(&q, &[Alias::name("readmes.md")]).unwrap();
+        let s_digit = quality(&q, &[Alias::name("readme1.c")]).unwrap();
+        assert!(
+            s_stem > s_plural && s_stem > s_digit,
+            "stem={s_stem} should beat plural={s_plural} and digit={s_digit}"
+        );
+    }
+
+    #[test]
+    fn bloom_char_mask_differentiates_japanese_and_digits_soundly() {
+        let m_mitsumori = char_mask(&normalize("見積書_2026.pdf"));
+        let q_mitsumori = Query::new("見積");
+        let q_2026 = Query::new("2026");
+        let q_other_jp = Query::new("議事録");
+        let q_other_year = Query::new("1999");
+        // Soundness: every true match passes the mask.
+        assert_eq!(m_mitsumori & q_mitsumori.need, q_mitsumori.need);
+        assert_eq!(m_mitsumori & q_2026.need, q_2026.need);
+        // Selectivity: distinct Japanese/digit strings differ in bloom bits.
+        assert_ne!(q_mitsumori.need, q_other_jp.need);
+        assert_ne!(q_2026.need, q_other_year.need);
     }
 
     #[test]

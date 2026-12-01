@@ -310,6 +310,42 @@ pub struct NoteDocument {
     pub updated_label: String,
 }
 
+impl NoteDocument {
+    /// Display title matching `NoteTitle.DisplayTitle`: unnamed notes (`"無題"`, `"無題 2"`, ...)
+    /// derive their visible label from the first non-empty Markdown line without renaming the file.
+    pub fn display_title(&self) -> String {
+        crate::note_title::note_display_title(&self.title, &self.body)
+    }
+}
+
+/// Configured Quicklink entry editable in Settings › Quicklinks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuicklinkEntry {
+    pub id: String,
+    pub name: String,
+    pub link: String,
+    #[serde(default = "default_true_model")]
+    pub enabled: bool,
+}
+
+/// Configured Custom Command entry editable in Settings › Commands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCommandEntry {
+    pub id: String,
+    pub name: String,
+    pub file: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(default)]
+    pub working_directory: String,
+    #[serde(default = "default_true_model")]
+    pub enabled: bool,
+}
+
+fn default_true_model() -> bool {
+    true
+}
+
 /// Preview metadata key-value row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InfoRow {
@@ -326,7 +362,7 @@ pub struct FolderChildPreview {
 }
 
 /// Preview content for right-hand pane in File Search / Clipboard / Snippets.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum PreviewContent {
     None,
     Loading,
@@ -338,6 +374,13 @@ pub enum PreviewContent {
     Folder {
         items: Vec<FolderChildPreview>,
         remaining_count: usize,
+    },
+    /// Decoded real image preview (files and clipboard images) rendered via `rune::Pixels`.
+    Image {
+        bitmap: IconBitmap,
+        caption: String,
+        width: u32,
+        height: u32,
     },
     ImageMock {
         caption: String,
@@ -357,7 +400,7 @@ pub enum PreviewContent {
 }
 
 /// Full preview payload.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PreviewData {
     pub title: String,
     pub content: PreviewContent,

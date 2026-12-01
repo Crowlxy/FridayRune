@@ -1666,6 +1666,39 @@ impl FridayBackend for MockBackend {
     fn set_simulate_share_disconnected(&mut self, enabled: bool) {
         self.simulate_share_disconnected = enabled;
     }
+
+    fn expand_snippet(
+        &self,
+        id: &ItemId,
+        values: &std::collections::HashMap<String, String>,
+    ) -> Option<crate::template::SnippetExpansion> {
+        let snip = self.snippets.iter().find(|s| &s.id == id)?;
+        let to_ref = |s: &SnippetEntry| crate::template::SnippetRef {
+            id: s.id.0.clone(),
+            name: s.name.clone(),
+            text: s.template.clone(),
+            keyword: s.keyword.clone(),
+            enabled: true,
+            is_shared: s.shared,
+        };
+        let lib: Vec<crate::template::SnippetRef> = self.snippets.iter().map(to_ref).collect();
+        let target = to_ref(snip);
+        let ctx = crate::template::SnippetContext {
+            clipboard_history: self.clipboard.iter().map(|c| c.full_text.clone()).collect(),
+            selection: String::new(),
+            now: crate::template::LocalDateTime {
+                year: 2026,
+                month: 12,
+                day: 1,
+                hour: 10,
+                minute: 30,
+                second: 0,
+            },
+            locale: "ja-JP".to_owned(),
+            fixed_uuid: None,
+        };
+        Some(crate::template::snippet_expand(&target, &lib, &ctx, values))
+    }
 }
 
 #[cfg(test)]

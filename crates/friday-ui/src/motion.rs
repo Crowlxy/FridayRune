@@ -21,15 +21,15 @@ pub struct DampedSpring {
 const REST_DISTANCE: f32 = 0.4;
 const REST_SPEED: f32 = 4.0;
 
-/// Expanding (64px → 475px): snappy Apple/Raycast-grade spring with ~3.8% organic overshoot (~15.8px)
-/// and a single smooth rebound back to 475px.
-pub const EXPAND_PERIOD: f32 = 0.34;
-pub const EXPAND_DAMPING: f32 = 0.72;
+/// Expanding (64px → 475px): Friday `PaletteExpansion.cs` / `friday_core::navigation::expansion_spring_f64`
+/// (period 0.4 s, ζ 0.8): a ~1.5 % overshoot (~6px) and one smooth rebound back to 475px.
+pub const EXPAND_PERIOD: f32 = 0.4;
+pub const EXPAND_DAMPING: f32 = 0.8;
 
-/// Collapsing (475px → 64px): crisp, decisive tuck-away with minimal ~1.1% cushion so the 64px
-/// search header never squishes.
-pub const COLLAPSE_PERIOD: f32 = 0.28;
-pub const COLLAPSE_DAMPING: f32 = 0.82;
+/// Collapsing (475px → 64px): the same Friday spring, so a reversal mid-flight keeps one curve;
+/// its ~6px cushion stays inside the 64px search header.
+pub const COLLAPSE_PERIOD: f32 = 0.4;
+pub const COLLAPSE_DAMPING: f32 = 0.8;
 
 impl DampedSpring {
     /// Constructs a spring at rest on `value` with explicit `period` (s) and damping ratio `ζ`.
@@ -112,6 +112,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn palette_spring_uses_core_parameters() {
+        let s = DampedSpring::palette_expansion(64.0);
+        assert_eq!((s.period, s.damping), (0.4, 0.8));
+        let mut s = DampedSpring::palette_expansion(0.0);
+        s.retarget_palette(1.0);
+        s.step(0.1);
+        let want = friday_core::navigation::expansion_spring_f64(0.1) as f32;
+        assert!((s.value - want).abs() < 1e-4, "{} vs {want}", s.value);
+    }
+
+    #[test]
     fn matches_core_expansion_curve() {
         let mut s = DampedSpring::new(0.0, 0.4, 0.8);
         s.set_target(1.0);
@@ -145,7 +156,7 @@ mod tests {
             assert!(steps < 600, "spring never settled");
         }
         assert!(
-            max_h > 485.0 && max_h < 475.0 + 24.0,
+            max_h > 479.0 && max_h < 475.0 + 24.0,
             "expected organic overshoot inside 24px headroom, got {max_h}"
         );
         assert_eq!(s.value, 475.0);

@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use friday_core::calculator::try_parse_color;
-use friday_core::models::{ClipboardEntry, ClipboardTypeFilter, ItemId};
+use friday_core::models::{ClipboardEntry, ClipboardTypeFilter, IconBitmap, ItemId};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Wake;
@@ -67,7 +67,13 @@ impl ClipboardStore {
 
     /// Checks the sequence before opening the clipboard, including after a change notification.
     /// Returns `true` if a new clipboard entry was captured.
-    pub fn poll_system_clipboard(&mut self, enabled: bool) -> bool {
+    pub fn poll_system_clipboard(
+        &mut self,
+        enabled: bool,
+        exclude_passwords: bool,
+        excluded_apps: &[String],
+        excluded_titles: &[String],
+    ) -> bool {
         if !enabled {
             return false;
         }
@@ -81,7 +87,9 @@ impl ClipboardStore {
         if seq == 0 || seq == self.last_seq {
             return false;
         }
-        let Ok(text) = win32::read_clipboard_text() else {
+        let Ok(capture) =
+            win32::read_clipboard(exclude_passwords, excluded_apps, excluded_titles, true)
+        else {
             #[cfg(windows)]
             if let Some(listener) = &self.listener {
                 listener.retry();
@@ -89,17 +97,86 @@ impl ClipboardStore {
             return false;
         };
         self.last_seq = seq;
-        let Some(text) = text.filter(|text| !text.trim().is_empty()) else {
-            return false;
+        match capture {
+            Some((win32::ClipboardCapture::Text(text), source_app)) => {
+                self.record_text(text, source_app);
+                true
+            }
+            Some((win32::ClipboardCapture::Image(bytes), source_app)) => {
+                self.record_image(&bytes, &source_app).unwrap_or(false)
+            }
+            None => false,
+        }
+    }
+
+    fn record_image(&mut self, bytes: &[u8], source_app: &str) -> rusqlite::Result<bool> {
+        let Some(conn) = &mut self.conn else {
+            return Ok(false);
         };
-        self.record_text(text, "Windows".to_owned());
-        true
+        let now = now_unix() as f64;
+        let id = format!("clip-image-{:016x}", simple_hash(bytes));
+        let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+        if !png && !has_items_blob(conn) {
+            conn.execute("ALTER TABLE items ADD COLUMN blob BLOB", [])?;
+        }
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO items(id, kind, created_at, source_app) VALUES (?1, 'image', ?2, ?3)
+             ON CONFLICT(id) DO UPDATE SET created_at = excluded.created_at, source_app = excluded.source_app",
+            params![id, now, source_app],
+        )?;
+        if png {
+            tx.execute(
+                "INSERT OR REPLACE INTO item_images(item_id, png) VALUES (?1, ?2)",
+                params![id, bytes],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE items SET blob = ?2 WHERE id = ?1",
+                params![id, bytes],
+            )?;
+        }
+        tx.commit()?;
+        self.reload_from_db();
+        Ok(true)
+    }
+
+    /// Prunes non-pinned entries older than `retention_days` (if > 0).
+    pub fn prune_expired(&mut self, retention_days: u32) -> usize {
+        if retention_days == 0 {
+            return 0;
+        }
+        let cutoff = (now_unix() - i64::from(retention_days) * 86_400) as f64;
+        let deleted = if let Some(conn) = &self.conn {
+            conn.execute(
+                "DELETE FROM items WHERE pinned_at IS NULL AND created_at < ?1",
+                params![cutoff],
+            )
+            .unwrap_or(0)
+        } else {
+            0
+        };
+        if deleted > 0 {
+            self.reload_from_db();
+        }
+        deleted
     }
 
     /// Copies `text` to the Windows clipboard without duplicating it on the next poll.
     pub fn write_to_system_clipboard(&mut self, text: &str) -> Result<(), String> {
         self.last_seq = win32::write_clipboard_text(text)?;
         Ok(())
+    }
+
+    /// Copies `text` to the Windows clipboard with privacy markers so expanded snippets
+    /// are excluded from Win+V history and Cloud Clipboard (matching Friday `ClipboardAccess`).
+    pub fn write_private_to_system_clipboard(&mut self, text: &str) -> Result<(), String> {
+        self.last_seq = win32::write_clipboard_text_private(text)?;
+        Ok(())
+    }
+
+    pub(crate) fn last_write_sequence(&self) -> u32 {
+        self.last_seq
     }
 
     /// Inserts or promotes a clipboard text item into SQLite and in-memory cache.
@@ -279,9 +356,77 @@ fn open_or_create(path: &Path) -> rusqlite::Result<Connection> {
             source_app TEXT,
             pinned_at REAL
         );
-        CREATE INDEX IF NOT EXISTS items_created_at ON items(created_at);",
+        CREATE INDEX IF NOT EXISTS items_created_at ON items(created_at);
+        CREATE TABLE IF NOT EXISTS item_images(item_id TEXT NOT NULL UNIQUE, png BLOB NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS items_image_ad AFTER DELETE ON items BEGIN
+            DELETE FROM item_images WHERE item_id = old.id;
+        END;",
     )?;
     Ok(conn)
+}
+
+fn has_items_blob(conn: &Connection) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'blob')",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+pub(crate) fn preview_image(db: &Path, id: &ItemId, fallback_path: &str) -> Option<IconBitmap> {
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
+    if let Some(conn) = &conn {
+        let limit = win32::MAX_CLIPBOARD_IMAGE_BYTES as u64;
+        let blob = |sql: &str| {
+            conn.query_row(sql, params![id.0, limit], |row| row.get::<_, Vec<u8>>(0))
+                .ok()
+        };
+        let bytes = blob("SELECT png FROM item_images WHERE item_id = ?1 AND length(png) <= ?2")
+            .or_else(|| blob("SELECT blob FROM items WHERE id = ?1 AND length(blob) <= ?2"));
+        if let Some(bitmap) = bytes.as_deref().and_then(crate::icons::decode_image_bytes) {
+            return Some(bitmap);
+        }
+        let path: Option<String> = conn
+            .query_row(
+                "SELECT image_path FROM items WHERE id = ?1",
+                [&id.0],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        if let Some(path) = path.filter(|path| !path.is_empty()) {
+            let path = Path::new(&path);
+            let path = if path.is_absolute() {
+                path.to_owned()
+            } else {
+                db.parent()?.join(path)
+            };
+            if let Some(bitmap) = crate::icons::decode_image_file(&path.to_string_lossy()) {
+                return Some(bitmap);
+            }
+        }
+    }
+    (!fallback_path.trim().is_empty())
+        .then(|| crate::icons::decode_image_file(fallback_path.trim()))
+        .flatten()
+}
+
+#[cfg(windows)]
+pub(crate) fn snippet_clipboard_history(db: &Path) -> Vec<String> {
+    let Ok(conn) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return Vec::new();
+    };
+    let Ok(mut statement) = conn.prepare(
+        "SELECT text FROM items WHERE text IS NOT NULL ORDER BY (pinned_at IS NOT NULL) DESC,
+            COALESCE(pinned_at, created_at) DESC, created_at DESC LIMIT 500",
+    ) else {
+        return Vec::new();
+    };
+    statement
+        .query_map([], |row| row.get(0))
+        .map_or_else(|_| Vec::new(), |rows| rows.flatten().collect())
 }
 
 fn map_kind(raw: &str, text: &str) -> (ClipboardTypeFilter, Option<[u8; 4]>) {
@@ -333,4 +478,30 @@ fn simple_hash(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     h
+}
+
+#[cfg(all(windows, test))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_stored_blob_and_legacy_file_path() {
+        let root = crate::tests::temp_root("clipboard-images");
+        let db = root.join("clipboard.db");
+        let mut store = ClipboardStore::open(db.clone());
+        let bmp = crate::icons::test_bmp(2, 1);
+        assert!(store.record_image(&bmp, "test").unwrap());
+        let id = &store.entries()[0].id;
+        let bitmap = preview_image(&db, id, "").unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (2, 1));
+        assert_eq!(&bitmap.rgba[..4], &[219, 110, 15, 255]);
+        fs::write(root.join("legacy.bmp"), bmp).unwrap();
+        store.conn.as_ref().unwrap().execute(
+            "INSERT INTO items(id, kind, image_path, created_at) VALUES ('legacy', 'image', 'legacy.bmp', 0)",
+            [],
+        ).unwrap();
+        assert!(preview_image(&db, &ItemId::from("legacy"), "").is_some());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

@@ -1,13 +1,15 @@
 //! File Search / Clipboard / Snippets split pane (ADR-0019 / 0026 / 0029): 290px list, 1px divider,
 //! right preview (16:9 stage + 「情報」 table), content-search skeleton, and rich preview variants.
 
+use std::rc::Rc;
+
 use friday_core::models::{
-    ClipboardTypeFilter, IconHint, ItemKind, MatchRange, PaletteMode, PreviewContent, PreviewData,
-    SearchStatus,
+    ClipboardEntry, ClipboardTypeFilter, IconBitmap, IconHint, ItemKind, MatchRange, PaletteMode,
+    PreviewContent, PreviewData, SearchStatus,
 };
 use rune::{
-    Color, El, GrowthSpec, LoopSpec, ScrollFade, ScrollSpec, Span, TextStyle, col, el, rich, row,
-    spacer, text,
+    Color, El, GrowthSpec, LoopSpec, ScrollFade, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
+    rich, row, spacer, text,
 };
 
 use super::rows::{
@@ -42,7 +44,14 @@ pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
         .scroll_margin(dim::LIST_SCROLL_MARGIN);
 
     match s.mode {
-        PaletteMode::FileSearch if loading => left = skeleton_list(left, t),
+        PaletteMode::FileSearch if loading => {
+            let title = s
+                .search_page
+                .status_notice
+                .as_deref()
+                .unwrap_or("本文を検索しています…");
+            left = skeleton_list(left, title, t);
+        }
         PaletteMode::FileSearch => left = file_list(left, s, t),
         PaletteMode::Clipboard => left = clipboard_list(left, s, t),
         PaletteMode::Snippets => left = snippet_list(left, s, t),
@@ -89,7 +98,7 @@ fn empty_state(s: &FridayUiState, t: &FridayTheme) -> El {
 
 fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
     let header = match (&s.folder_drilldown, s.query.text.trim()) {
-        (Some(folder), _) => folder.clone(),
+        (Some(folder), _) => crate::state::folder_display_name(folder).to_owned(),
         (None, q) if q.starts_with("content:") => "本文の一致".to_owned(),
         (None, q) if !q.is_empty() => "検索結果".to_owned(),
         _ => "最近使った項目".to_owned(),
@@ -107,7 +116,9 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
             dim::ROW_HEIGHT,
             |_s: &FridayUiState, idx| format!("row-{idx}").into(),
             move |s: &FridayUiState, idx| {
-                let item = &s.search_page.items[idx];
+                let Some(item) = s.search_page.items.get(idx) else {
+                    return el();
+                };
                 // Folders are prefixed with their parent name (secondary) unless we're inside a folder.
                 let prefix = (item.kind == ItemKind::Folder && s.folder_drilldown.is_none())
                     .then(|| item.location.as_deref().and_then(|l| l.rsplit('\\').next()))
@@ -133,137 +144,324 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
                 )
             },
         )
-        .virtual_rows_version((s.generation, s.selected, t.dark))
+        // Keys are index-based: they change only with the result set, never with the selection.
+        .virtual_rows_version(s.generation)
+        .virtual_overscan(0.5, 0.25)
         .virtual_selected_row(selected_key.as_deref());
     left.child(vlist)
 }
 
-fn clipboard_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
-    let mut last_group = String::new();
-    for (idx, entry) in s.clipboard_items.iter().enumerate() {
-        let group = if entry.pinned {
-            "ピン留め".to_owned()
-        } else {
-            entry.date_group.clone()
-        };
-        if group != last_group {
-            left = left.child(section_header(&group, last_group.is_empty(), t));
-            last_group = group;
-        }
-        // Ctrl held: show Ctrl+1…0 instant-paste keycaps on the first ten rows.
-        let trailing = (s.ctrl_held && idx < 10).then(|| {
-            let digit = if idx == 9 {
-                "0".to_owned()
-            } else {
-                (idx + 1).to_string()
-            };
-            row()
-                .key(format!("clip-shortcut-{idx}"))
-                .gap(3.0)
-                .child(keycap("Ctrl", KeycapKind::Standard, t))
-                .child(keycap(&digit, KeycapKind::Standard, t))
-        });
-        let trailing = trailing.or_else(|| {
-            entry
-                .pinned
-                .then(|| glyph(glyphs::PIN, 12.0, t.text_tertiary))
-        });
-        left = left.child(list_row(
-            ListRow {
-                title: &entry.title,
-                prefix: None,
-                ranges: &[],
-                trailing,
-                icon: render_icon(&clipboard_icon(entry), t),
-            },
-            idx == s.selected,
-            idx,
-            t,
-        ));
-    }
-    left
+/// One entry of the flat Clipboard list: a date-group header or a clip row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClipRowDesc {
+    /// Group header named after `clipboard_items[row]` (pinned → 「ピン留め」, else its date group).
+    Header { row: usize, first: bool },
+    /// `clipboard_items[row]`.
+    Row(usize),
 }
 
-fn snippet_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
-    left = left.child(section_header("スニペット", true, t));
-    for (idx, snip) in s.snippet_items.iter().enumerate() {
-        let trailing = if snip.shared {
-            Some(badge("共有", t))
-        } else {
-            snip.keyword.as_deref().map(|k| {
-                text(k)
-                    .max_w(90.0)
-                    .truncate()
-                    .font(typo::row_trailing())
-                    .color(t.text_tertiary)
-            })
-        };
-        let icon = IconHint::Glyph {
-            codepoint: '\u{F2F0}',
-            tone: None,
-        };
-        left = left.child(list_row(
-            ListRow {
-                title: &snip.name,
-                prefix: None,
-                ranges: &[],
-                trailing,
-                icon: render_icon(&icon, t),
-            },
-            idx == s.selected,
-            idx,
-            t,
-        ));
+fn clip_group(entry: &ClipboardEntry) -> &str {
+    if entry.pinned {
+        "ピン留め"
+    } else {
+        &entry.date_group
     }
-    left
+}
+
+/// Flat Clipboard rows (index-only): a header wherever the group changes, then each clip.
+pub fn build_clip_rows(items: &[ClipboardEntry]) -> Vec<ClipRowDesc> {
+    let mut out = Vec::with_capacity(items.len() + 4);
+    let mut last: Option<&str> = None;
+    for (i, entry) in items.iter().enumerate() {
+        let group = clip_group(entry);
+        if last != Some(group) {
+            out.push(ClipRowDesc::Header {
+                row: i,
+                first: last.is_none(),
+            });
+            last = Some(group);
+        }
+        out.push(ClipRowDesc::Row(i));
+    }
+    out
+}
+
+fn clipboard_list(left: El, s: &FridayUiState, t: &FridayTheme) -> El {
+    let descs: Rc<[ClipRowDesc]> = build_clip_rows(&s.clipboard_items).into();
+    // Header positions shift when a clip is pinned at the same count: version by the layout.
+    let version = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        descs.hash(&mut h);
+        h.finish()
+    };
+    let theme = *t;
+    let key_descs = descs.clone();
+    let selected_key = s.selected_row_key().map(|(_, k)| k);
+    left.child(
+        col()
+            .key("clip-virtual-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                descs.len(),
+                dim::ROW_HEIGHT,
+                move |_s: &FridayUiState, i| match key_descs.get(i) {
+                    Some(ClipRowDesc::Row(idx)) => format!("split-row-{idx}").into(),
+                    _ => format!("clip-section-{i}").into(),
+                },
+                move |s: &FridayUiState, i| match descs.get(i) {
+                    Some(ClipRowDesc::Header { row, first }) => match s.clipboard_items.get(*row) {
+                        Some(entry) => section_header(clip_group(entry), *first, &theme),
+                        None => el(),
+                    },
+                    Some(ClipRowDesc::Row(idx)) => clipboard_row(s, *idx, &theme),
+                    None => el(),
+                },
+            )
+            .virtual_rows_version(version)
+            .virtual_overscan(0.5, 0.25)
+            .virtual_selected_row(selected_key.as_deref()),
+    )
+}
+
+fn clipboard_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
+    let Some(entry) = s.clipboard_items.get(idx) else {
+        return el();
+    };
+    // Ctrl held: Ctrl+1…0 instant-paste keycaps on the first ten pinned clips
+    // (Friday `ClipboardRules` number slots belong to the pinned shelf).
+    let slot = s.clipboard_slot_of_row(idx).filter(|_| s.ctrl_held);
+    let trailing = slot.map(|slot| {
+        let digit = if slot == 9 {
+            "0".to_owned()
+        } else {
+            (slot + 1).to_string()
+        };
+        row()
+            .key(format!("clip-shortcut-{idx}"))
+            .gap(3.0)
+            .child(keycap("Ctrl", KeycapKind::Standard, t))
+            .child(keycap(&digit, KeycapKind::Standard, t))
+    });
+    let trailing = trailing.or_else(|| {
+        entry
+            .pinned
+            .then(|| glyph(glyphs::PIN, 12.0, t.text_tertiary))
+    });
+    list_row(
+        ListRow {
+            title: &entry.title,
+            prefix: None,
+            ranges: &[],
+            trailing,
+            icon: render_icon(&clipboard_icon(entry), t),
+        },
+        idx == s.selected,
+        idx,
+        t,
+    )
+}
+
+fn snippet_list(left: El, s: &FridayUiState, t: &FridayTheme) -> El {
+    let theme = *t;
+    let selected_key = s.selected_row_key().map(|(_, k)| k);
+    left.child(section_header("スニペット", true, t)).child(
+        col()
+            .key("snippet-virtual-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.snippet_items.len(),
+                dim::ROW_HEIGHT,
+                |_s: &FridayUiState, i| format!("split-row-{i}").into(),
+                move |s: &FridayUiState, i| snippet_row(s, i, &theme),
+            )
+            .virtual_rows_version(s.snippet_items.len())
+            .virtual_overscan(0.5, 0.25)
+            .virtual_selected_row(selected_key.as_deref()),
+    )
+}
+
+fn snippet_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
+    let Some(snip) = s.snippet_items.get(idx) else {
+        return el();
+    };
+    let trailing = if snip.shared {
+        Some(badge("共有", t))
+    } else {
+        snip.keyword.as_deref().map(|k| {
+            text(k)
+                .max_w(90.0)
+                .truncate()
+                .font(typo::row_trailing())
+                .color(t.text_tertiary)
+        })
+    };
+    let icon = IconHint::Glyph {
+        codepoint: '\u{F2F0}',
+        tone: None,
+    };
+    list_row(
+        ListRow {
+            title: &snip.name,
+            prefix: None,
+            ranges: &[],
+            trailing,
+            icon: render_icon(&icon, t),
+        },
+        idx == s.selected,
+        idx,
+        t,
+    )
 }
 
 /// Opacity wave for skeleton bars: 50–100 %, ~3.6 s sine, phase from (x + y) / 1600 (DESIGN §8).
 /// Rune holds the calm first pose under Reduce Motion (`cx.reduced_motion`).
-fn wave(x: f32, y: f32) -> LoopSpec {
+pub(crate) fn skeleton_wave(x: f32, y: f32) -> LoopSpec {
     let period = 3.6;
     let phase = f64::from(((x + y) / 1600.0).fract()) * period;
     LoopSpec::opacity(period, phase, 0.5, 1.0)
 }
 
-fn skeleton_list(mut left: El, t: &FridayTheme) -> El {
-    left = left.child(section_header("本文を検索しています…", true, t));
+fn skeleton_list(mut left: El, heading: &str, t: &FridayTheme) -> El {
+    left = left.child(section_header(heading, true, t));
+    const TITLE_WIDTHS: [f32; 9] = [0.64, 0.78, 0.52, 0.71, 0.48, 0.82, 0.58, 0.67, 0.54];
+    const SUB_WIDTHS: [f32; 9] = [0.44, 0.56, 0.36, 0.49, 0.34, 0.58, 0.42, 0.46, 0.38];
     for i in 0..9 {
-        let frac = 0.40 + ((i * 23) % 50) as f32 / 100.0;
-        let y = 40.0 + i as f32 * dim::ROW_HEIGHT;
+        let y = 36.0 + i as f32 * dim::ROW_HEIGHT;
+        let mut r = row()
+            .key(format!("skel-{i}"))
+            .role("presentation")
+            .w_full()
+            .h(dim::ROW_HEIGHT)
+            .px(8.0)
+            .gap(10.0)
+            .radius(dim::RADIUS_ROW)
+            .center_y();
+        if i == 0 {
+            r = r.fill(t.selection.alpha(t.selection.a * 0.6));
+        }
         left = left.child(
-            row()
-                .key(format!("skel-{i}"))
-                .role("presentation")
-                .w_full()
-                .h(dim::ROW_HEIGHT)
-                .px(8.0)
-                .gap(10.0)
-                .center_y()
-                .child(
-                    el().key(format!("skel-icon-{i}"))
-                        .size(24.0, 24.0)
-                        .radius(6.0)
-                        .fill(t.skeleton_bar)
-                        .looping(wave(16.0, y)),
-                )
-                .child(
-                    el().grow(1.0).h(12.0).child(
+            r.child(
+                el().key(format!("skel-icon-{i}"))
+                    .size(24.0, 24.0)
+                    .radius(6.0)
+                    .fill(t.skeleton_bar)
+                    .looping(skeleton_wave(16.0, y)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .justify_center()
+                    .child(
                         el().key(format!("skel-bar-{i}"))
-                            .w_frac(frac)
-                            .h(12.0)
+                            .w_frac(TITLE_WIDTHS[i])
+                            .h(11.0)
                             .radius(4.0)
                             .fill(t.skeleton_bar)
-                            .looping(wave(60.0, y)),
+                            .looping(skeleton_wave(60.0, y)),
+                    )
+                    .child(
+                        el().key(format!("skel-sub-{i}"))
+                            .w_frac(SUB_WIDTHS[i])
+                            .h(8.0)
+                            .radius(3.0)
+                            .fill(t.skeleton_bar.alpha(t.skeleton_bar.a * 0.65))
+                            .looping(skeleton_wave(96.0, y + 10.0)),
                     ),
-                ),
+            ),
         );
     }
     left
 }
 
+fn skeleton_stage_card(t: &FridayTheme, large: bool) -> El {
+    let mut inner = col()
+        .w_full()
+        .h_full()
+        .padding(14.0)
+        .gap(9.0)
+        .justify_center();
+    let lines: &[f32] = if large {
+        &[0.42, 0.88, 0.76, 0.92, 0.64, 0.84, 0.50]
+    } else {
+        &[0.45, 0.86, 0.72, 0.90, 0.56]
+    };
+    for (i, &w) in lines.iter().enumerate() {
+        let y = 60.0 + i as f32 * 22.0;
+        let h = if i == 0 { 12.0 } else { 9.0 };
+        inner = inner.child(
+            el().key(format!("skel-stage-line-{i}"))
+                .w_frac(w)
+                .h(h)
+                .radius(4.0)
+                .fill(t.skeleton_bar.alpha(if i == 0 {
+                    t.skeleton_bar.a
+                } else {
+                    t.skeleton_bar.a * 0.72
+                }))
+                .looping(skeleton_wave(360.0, y)),
+        );
+    }
+    let mut card = el()
+        .key("skel-stage")
+        .w_full()
+        .aspect_ratio(16.0 / 9.0)
+        .radius(dim::RADIUS_CARD)
+        .continuous_corners()
+        .fill(t.skeleton_stage)
+        .child(inner);
+    if !large {
+        card = card.border(1.0, t.card_stroke);
+    }
+    card
+}
+
+fn skeleton_info_rows(t: &FridayTheme) -> El {
+    let mut info = col().key("skel-info-group").w_full().gap(0.0).child(
+        row().w_full().pb(6.0).center_y().child(
+            text("情報")
+                .font(typo::preview_info())
+                .color(t.text_tertiary),
+        ),
+    );
+    const VAL_WIDTHS: [f32; 4] = [110.0, 74.0, 136.0, 162.0];
+    for (i, &vw) in VAL_WIDTHS.iter().enumerate() {
+        let y = 290.0 + i as f32 * 28.0;
+        if i > 0 {
+            info = info.child(el().w_full().h(1.0).fill(t.separator));
+        }
+        info = info.child(
+            row()
+                .key(format!("skel-info-{i}"))
+                .w_full()
+                .h(26.0)
+                .center_y()
+                .justify_between()
+                .child(
+                    el().w(52.0)
+                        .h(9.0)
+                        .radius(4.0)
+                        .fill(t.skeleton_bar.alpha(t.skeleton_bar.a * 0.75))
+                        .looping(skeleton_wave(320.0, y)),
+                )
+                .child(
+                    el().w(vw)
+                        .h(9.0)
+                        .radius(4.0)
+                        .fill(t.skeleton_bar)
+                        .looping(skeleton_wave(560.0, y)),
+                ),
+        );
+    }
+    info
+}
+
 fn skeleton_preview(t: &FridayTheme) -> El {
-    let mut pane = col()
+    col()
         .key("preview-pane")
         .role("presentation")
         .label("プレビューを読み込み中")
@@ -271,46 +469,9 @@ fn skeleton_preview(t: &FridayTheme) -> El {
         .h_full()
         .min_h(0.0)
         .padding(14.0)
-        .gap(10.0)
-        .child(
-            el().key("skel-stage")
-                .w_full()
-                .aspect_ratio(16.0 / 9.0)
-                .radius(dim::RADIUS_CARD)
-                .fill(t.skeleton_stage)
-                .looping(wave(400.0, 60.0)),
-        )
-        .child(
-            text("情報")
-                .font(typo::preview_info())
-                .color(t.text_tertiary),
-        );
-    for i in 0..5 {
-        let y = 300.0 + i as f32 * 26.0;
-        pane = pane.child(
-            row()
-                .key(format!("skel-info-{i}"))
-                .w_full()
-                .h(18.0)
-                .center_y()
-                .justify_between()
-                .child(
-                    el().w(56.0)
-                        .h(9.0)
-                        .radius(4.0)
-                        .fill(t.skeleton_bar)
-                        .looping(wave(320.0, y)),
-                )
-                .child(
-                    el().w(96.0 + (i as f32 * 21.0) % 80.0)
-                        .h(9.0)
-                        .radius(4.0)
-                        .fill(t.skeleton_bar)
-                        .looping(wave(600.0, y)),
-                ),
-        );
-    }
-    pane
+        .gap(12.0)
+        .child(skeleton_stage_card(t, false))
+        .child(skeleton_info_rows(t))
 }
 
 /// Right preview pane (also reused enlarged by Quick Look with `large = true`).
@@ -331,7 +492,15 @@ pub fn preview_pane(p: &PreviewData, s: &FridayUiState, t: &FridayTheme, large: 
         .gap(12.0)
         .scroll(ScrollSpec::default());
 
-    pane = pane.child(preview_stage(&p.content, s, t, large));
+    // Snippets show the live expansion (dates, clipboard, nested snippets, typed arguments)
+    // rather than the raw template; the template still drives the 差し込み chips below.
+    let expanded = snippet_live_preview(s, &p.content);
+    pane = pane.child(preview_stage(
+        expanded.as_ref().unwrap_or(&p.content),
+        s,
+        t,
+        large,
+    ));
 
     if s.mode == PaletteMode::Snippets
         && let PreviewContent::Text { content, .. } = &p.content
@@ -407,8 +576,27 @@ pub fn preview_pane(p: &PreviewData, s: &FridayUiState, t: &FridayTheme, large: 
             );
         }
         pane = pane.child(info);
+    } else if matches!(p.content, PreviewContent::Loading) && !large {
+        pane = pane.child(skeleton_info_rows(t));
     }
     pane
+}
+
+/// The selected snippet's expansion as preview text (`None` outside Snippets, for non-text
+/// previews, or when the backend cannot expand it).
+fn snippet_live_preview(s: &FridayUiState, content: &PreviewContent) -> Option<PreviewContent> {
+    if s.mode != PaletteMode::Snippets || !matches!(content, PreviewContent::Text { .. }) {
+        return None;
+    }
+    let snip = s.snippet_items.get(s.selected)?;
+    let expansion = s
+        .backend
+        .expand_snippet(&snip.id, &s.typed_argument_values())?;
+    Some(PreviewContent::Text {
+        content: expansion.text,
+        matches: Vec::new(),
+        active_match: 0,
+    })
 }
 
 /// `{name}` / `{name:choice}` placeholders inside a snippet template.
@@ -498,13 +686,10 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             let body = if win.matches.is_empty() {
                 text(win.text).w_full().font(mono).color(t.text_primary)
             } else {
-                rich(
-                    win.text,
-                    match_spans(win.text.len(), &win.matches, win.active, t),
-                )
-                .w_full()
-                .font(mono)
-                .color(t.text_primary)
+                rich(win.text, match_spans(win.text, &win.matches, win.active, t))
+                    .w_full()
+                    .font(mono)
+                    .color(t.text_primary)
             };
             let body = if win.cut_before || win.cut_after {
                 let ellipsis = || text("…").font(mono).color(t.text_tertiary);
@@ -605,14 +790,7 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                         .radius(dim::RADIUS_THUMB)
                         .hover(t.row_hover)
                         .on_press(move |s: &mut FridayUiState| {
-                            if is_dir {
-                                s.enter_folder(&name);
-                            } else {
-                                s.hud = Some(friday_core::models::HudNotice {
-                                    message: format!("{name} を開きました（モック）"),
-                                    is_error: false,
-                                });
-                            }
+                            s.activate_folder_child(&name, is_dir);
                         })
                         .child(icon)
                         .child(
@@ -648,7 +826,13 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                         .color(t.text_tertiary),
                 ),
         ),
-        PreviewContent::Loading => stage_card(t, true).fill(t.skeleton_stage),
+        PreviewContent::Image {
+            bitmap,
+            caption,
+            width,
+            height,
+        } => image_preview(s, bitmap, caption, (*width, *height), t, large),
+        PreviewContent::Loading => skeleton_stage_card(t, large),
         PreviewContent::None => {
             let label = if s.mode == PaletteMode::Clipboard
                 && s.clipboard_filter != ClipboardTypeFilter::All
@@ -664,6 +848,49 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             )
         }
     }
+}
+
+/// `trace_name` of a decoded preview image (lets tests find it in the element tree).
+pub const PREVIEW_IMAGE_TRACE: &str = "preview-image-pixels";
+
+/// A real decoded image (`PreviewContent::Image`): drawn whole at its own aspect ratio
+/// (`SurfaceFit::Fit`, letterboxed in the stage), with its pixel size as a corner badge. Quick
+/// Look (`large`) shows the same texture on the bigger, frameless stage.
+fn image_preview(
+    s: &FridayUiState,
+    bitmap: &IconBitmap,
+    caption: &str,
+    (width, height): (u32, u32),
+    t: &FridayTheme,
+    large: bool,
+) -> El {
+    let picture = match s.preview_image_pixels(bitmap) {
+        Some(px) => el()
+            .key("preview-image")
+            .role("img")
+            .label(caption)
+            .trace_name(PREVIEW_IMAGE_TRACE)
+            .w_full()
+            .h_full()
+            .pixels_fit(&px, SurfaceFit::Fit),
+        None => text("画像を表示できません")
+            .key("preview-image-error")
+            .font(typo::row_subtitle())
+            .color(t.text_tertiary),
+    };
+    let (w, h) = if width > 0 && height > 0 {
+        (width, height)
+    } else {
+        (bitmap.width, bitmap.height)
+    };
+    stage_card(t, large)
+        .padding(if large { 0.0 } else { 8.0 })
+        .child(picture)
+        .child(
+            badge(&format!("{w} × {h}"), t)
+                .key("preview-image-dims")
+                .pin(None, None, Some(10.0), Some(10.0)),
+        )
 }
 
 /// Lines / bytes of a text preview the split pane lays out (its card shows ~18 lines), and
@@ -743,11 +970,16 @@ pub fn text_window<'a>(
     }
 }
 
-fn match_spans(len: usize, matches: &[MatchRange], active: usize, t: &FridayTheme) -> Vec<Span> {
+fn match_spans(text: &str, matches: &[MatchRange], active: usize, t: &FridayTheme) -> Vec<Span> {
     matches
         .iter()
         .enumerate()
-        .filter(|(_, m)| m.end <= len && m.start < m.end)
+        .filter(|(_, m)| {
+            m.end <= text.len()
+                && m.start < m.end
+                && text.is_char_boundary(m.start)
+                && text.is_char_boundary(m.end)
+        })
         .map(|(i, m)| {
             let bg = if i == active {
                 t.content_active_match

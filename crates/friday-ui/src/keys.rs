@@ -7,10 +7,11 @@ use friday_core::models::{FridayWindowKind, HudNotice, PaletteMode};
 use friday_core::navigation::{
     EscapeContext, EscapeOutcome, evaluate_empty_backspace, evaluate_escape,
 };
+use friday_core::window_layout::{window_switch_index_of_number, window_switch_step};
 use rune::{Key, KeyEvent, Tx};
 
 use crate::palette::overlays::LEFT_MENU_ITEMS;
-use crate::state::FridayUiState;
+use crate::state::{FridayUiState, NoteFormat, TileDialog};
 
 /// The character of a Ctrl/Cmd chord (`Ctrl+K` → `'k'`), in either form Rune delivers it.
 pub fn command_char(ev: &KeyEvent) -> Option<char> {
@@ -37,6 +38,16 @@ fn plain_text(ev: &KeyEvent) -> Option<&str> {
 pub fn handle_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let cmd = command_char(ev);
 
+    // The shortcut recorder owns every chord, Ctrl+, and Alt+1..5 included.
+    if s.active_window == FridayWindowKind::Settings && s.recording_hotkey {
+        return settings_key(s, ev, cmd, tx);
+    }
+
+    // Tile Launcher: Ctrl+, opens Settings on its own category.
+    if cmd == Some(',') && s.active_window == FridayWindowKind::TileLauncher {
+        s.open_tile_settings();
+        return true;
+    }
     // Global: Ctrl+, toggles Settings; Alt+1..5 switches preview windows.
     if cmd == Some(',') {
         let target = if s.active_window == FridayWindowKind::Settings {
@@ -92,7 +103,9 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     if let Some(dlg) = s.confirm_dialog.clone() {
         match ev.key {
             Key::Escape => s.confirm_dialog = None,
-            Key::Enter => s.run_action(&dlg.pending_action_id, &dlg.pending_target_id, true),
+            Key::Enter => {
+                s.run_action(&dlg.pending_action_id, &dlg.pending_target_id, true);
+            }
             _ => {}
         }
         return true;
@@ -101,6 +114,30 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         s.hud = None;
     }
 
+    // Shift+Esc: straight back to the Launcher root from any depth (Friday `PaletteEscape`).
+    if ev.mods.shift && ev.key == Key::Escape {
+        s.return_to_root();
+        tx.focus("search-input", false);
+        return true;
+    }
+
+    let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    match cmd {
+        // Ctrl+Shift+C: copy the selected item's path.
+        Some('c')
+            if ev.mods.shift
+                && matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch) =>
+        {
+            run_shortcut_action(s, &["Ctrl", "Shift", "C"], &["copy-path", "copy_path"]);
+            return true;
+        }
+        // Ctrl+.: pin / unpin the selected clip.
+        Some('.') if s.mode == PaletteMode::Clipboard => {
+            run_shortcut_action(s, &["Ctrl", "."], &["pin"]);
+            return true;
+        }
+        _ => {}
+    }
     match cmd {
         Some('k') => {
             if s.popover_open {
@@ -123,20 +160,17 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             s.toggle_show_completed();
             return true;
         }
+        // Ctrl+1…9, 0: paste pinned clip 1…10 (Friday `ClipboardRules` number slots).
         Some(c @ '0'..='9') if s.mode == PaletteMode::Clipboard => {
-            let idx = if c == '0' {
+            let slot = if c == '0' {
                 9
             } else {
                 c as usize - '1' as usize
             };
-            s.paste_clipboard_index(idx);
+            s.paste_pinned_slot(slot);
             return true;
         }
         _ => {}
-    }
-    if ev.mods.shift && ev.key == Key::Escape && s.mode != PaletteMode::Launcher {
-        s.push_mode(PaletteMode::Launcher);
-        return true;
     }
 
     // Ctrl+K popover: typing filters, arrows move, Enter runs.
@@ -198,6 +232,58 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
+    // Ctrl+Enter: the alternate action (reveal / copy only / continue calculation). Claimed
+    // here so the field's plain Enter never runs too.
+    if ev.key == Key::Enter && ctrl && !ev.mods.shift && !ev.mods.alt {
+        s.activate_alternate_tx(tx);
+        return true;
+    }
+    // Ctrl+Shift+Enter on the calculator card: copy 「式 = 答え」. An error card copies nothing
+    // and keeps the palette open (its message is never a result).
+    if ev.key == Key::Enter
+        && ctrl
+        && ev.mods.shift
+        && !ev.mods.alt
+        && let Some(card) = s.selected_calc_card().cloned()
+    {
+        if card.is_error {
+            s.set_hud(card.answer, true);
+        } else {
+            let target = friday_core::models::ItemId::from("calc:current");
+            s.run_action(crate::state::CALC_COPY_EXPRESSION, &target, false);
+        }
+        return true;
+    }
+
+    // Clipboard Ctrl+Shift+Delete: confirm, then clear every unpinned entry.
+    if ev.key == Key::Delete
+        && ctrl
+        && ev.mods.shift
+        && !ev.mods.alt
+        && s.mode == PaletteMode::Clipboard
+    {
+        s.request_clear_clipboard_history();
+        return true;
+    }
+
+    // Ctrl+Delete (without Shift): move to the trash / delete the selected clip.
+    if ev.key == Key::Delete
+        && ctrl
+        && !ev.mods.shift
+        && !ev.mods.alt
+        && matches!(
+            s.mode,
+            PaletteMode::Launcher | PaletteMode::FileSearch | PaletteMode::Clipboard
+        )
+    {
+        run_shortcut_action(
+            s,
+            &["Ctrl", "Del"],
+            &["trash", "delete-clip", "delete_clip"],
+        );
+        return true;
+    }
+
     // Inline arguments: Tab / Shift+Tab cycle search → arg0 → … → search.
     if ev.key == Key::Tab && !s.active_args.is_empty() {
         let n = s.active_args.len();
@@ -252,13 +338,56 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     // Folder drill-in (Tab on a folder row in File Search).
-    if ev.key == Key::Tab && !ev.mods.shift && s.mode == PaletteMode::FileSearch {
-        if let Some(item) = s.selected_search_item()
-            && item.kind == friday_core::models::ItemKind::Folder
-        {
-            let name = item.title.clone();
-            s.enter_folder(&name);
+    if ev.key == Key::Tab && s.mode == PaletteMode::FileSearch {
+        if ev.mods.shift {
+            // Shift+Tab climbs back out one level (Friday ADR-0019).
+            if s.folder_drilldown.is_some() {
+                s.leave_folder();
+            }
+        } else {
+            s.enter_selected_folder();
         }
+        return true;
+    }
+    // Launcher: Tab on a folder row opens it in File Search (Friday `TryEnterFolder`); any
+    // other row keeps Tab's Quick AI below.
+    if ev.key == Key::Tab
+        && !ev.mods.shift
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && s.mode == PaletteMode::Launcher
+        && !s.query.is_composing()
+        && s.selected_folder_path().is_some()
+    {
+        s.enter_selected_folder();
+        return true;
+    }
+
+    // → at the end of the query (no selection) enters the selected folder; ← at its start climbs
+    // out of the folder. Anywhere else both keys move the caret as usual (and IME clause
+    // navigation is never taken).
+    let plain_arrow = !ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt && !ev.mods.cmd;
+    let caret = (s.query.anchor == s.query.focus).then_some(s.query.focus);
+    if plain_arrow
+        && s.focused_arg.is_none()
+        && !s.query.is_composing()
+        && matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch)
+    {
+        if ev.key == Key::Right
+            && caret == Some(s.query.text.len())
+            && s.selected_folder_path().is_some()
+        {
+            return s.enter_selected_folder();
+        }
+        if ev.key == Key::Left && caret == Some(0) && s.folder_drilldown.is_some() {
+            s.leave_folder();
+            return true;
+        }
+    }
+
+    // Tasks: Tab opens the selected task's source note.
+    if ev.key == Key::Tab && !ev.mods.shift && s.mode == PaletteMode::Tasks {
+        s.open_task_note(s.selected);
         return true;
     }
 
@@ -293,7 +422,7 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         Key::Home if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, 0),
         Key::End if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, count - 1),
         Key::Enter => {
-            s.activate_selected();
+            s.activate_selected_tx(tx);
             true
         }
         // Esc stops an in-flight AI answer first; a typed follow-up is still cleared before that.
@@ -353,6 +482,34 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 }
 
+/// Runs the selected item's action bound to `keys` in its Ctrl+K list (backends spell ids
+/// differently: `copy-path` / `copy_path`), else the first listed action among `fallbacks`.
+/// Nothing runs when the item offers neither (e.g. `trash` for a file that no longer exists).
+fn run_shortcut_action(s: &mut FridayUiState, keys: &[&str], fallbacks: &[&str]) -> bool {
+    let Some(id) = s.selected_item_id() else {
+        return false;
+    };
+    let actions = s
+        .card_actions()
+        .unwrap_or_else(|| s.backend.actions_for(s.mode, &id));
+    let norm = |k: &str| match k {
+        "↵" | "Enter" => "enter".to_owned(),
+        "Delete" => "del".to_owned(),
+        other => other.to_lowercase(),
+    };
+    let bound = actions.iter().find(|a| {
+        a.shortcut.len() == keys.len()
+            && a.shortcut.iter().zip(keys).all(|(a, b)| norm(a) == norm(b))
+    });
+    let action = bound
+        .or_else(|| actions.iter().find(|a| fallbacks.contains(&a.id.as_str())))
+        .map(|a| a.id.clone());
+    match action {
+        Some(action) => s.run_action(&action, &id, false),
+        None => false,
+    }
+}
+
 /// Rows PageUp / PageDown step: one viewport of 38pt rows in the 369pt body, less one row
 /// kept for context (as a Windows list view pages).
 pub const PAGE_ROWS: usize = 8;
@@ -388,9 +545,26 @@ pub fn reveal_selection(s: &FridayUiState, tx: &mut Tx) {
 
 fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
     if s.recording_hotkey {
-        if ev.key == Key::Escape {
-            s.recording_hotkey = false;
-            return true;
+        match ev.key {
+            // Esc cancels; the saved chord stays.
+            Key::Escape => {
+                s.cancel_hotkey_recording();
+                return true;
+            }
+            // Ctrl / Alt / Shift / Win alone: the live preview shows what is held so far.
+            Key::Modifier { .. } => {
+                s.hotkey_held_mods = ev.mods;
+                return true;
+            }
+            // Backspace / Delete with nothing held: 解除 (unbind), as recorders do.
+            Key::Backspace | Key::Delete
+                if !(ev.mods.ctrl || ev.mods.alt || ev.mods.shift || ev.mods.logo) =>
+            {
+                let target = s.hotkey_target;
+                s.clear_hotkey(target);
+                return true;
+            }
+            _ => {}
         }
         let key_name = match &ev.key {
             Key::Command(c) => Some(c.to_ascii_uppercase().to_string()),
@@ -417,9 +591,8 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
                 parts.push("Win".to_owned());
             }
             parts.push(k);
-            s.backend.settings_mut().palette_hotkey = parts.join("+");
-            s.notify_settings_changed();
-            s.recording_hotkey = false;
+            let target = s.hotkey_target;
+            s.assign_hotkey(target, &parts.join("+"));
         }
         return true;
     }
@@ -441,7 +614,9 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
         }
     }
     if ev.key == Key::Escape {
-        if s.folder_input_open {
+        if s.settings_form.is_some() {
+            s.settings_form = None;
+        } else if s.folder_input_open {
             s.toggle_folder_input();
         } else if !s.settings_search.text.is_empty() {
             s.settings_search.clear();
@@ -478,6 +653,22 @@ fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
             });
             return true;
         }
+        // Markdown formatting: wrap the selection (or a placeholder) in place.
+        Some(c) if !ev.mods.alt => {
+            let shift = ev.mods.shift;
+            let applied = match (c, shift) {
+                ('b', false) => s.apply_note_format(NoteFormat::Bold),
+                ('i', false) => s.apply_note_format(NoteFormat::Italic),
+                ('e', false) => s.apply_note_format(NoteFormat::Code),
+                ('k', false) => s.apply_note_format(NoteFormat::Link),
+                ('x', true) => s.apply_note_format(NoteFormat::Strike),
+                ('h', true) => s.apply_note_format(NoteFormat::Heading(1)),
+                _ => false,
+            };
+            if applied {
+                return true;
+            }
+        }
         _ => {}
     }
     if ev.key == Key::Escape {
@@ -495,6 +686,68 @@ fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
 }
 
 fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
+    // The add / edit form and the tab rename own the keyboard: Esc closes them, Enter submits
+    // through the fields' own `on_submit`, everything else types.
+    if s.tile_editor.is_some() {
+        if ev.key == Key::Escape {
+            s.tile_editor = None;
+            return true;
+        }
+        return false;
+    }
+    if s.tile_tab_rename.is_some() {
+        if ev.key == Key::Escape {
+            s.tile_tab_rename = None;
+            return true;
+        }
+        return false;
+    }
+    // In-window dialogs are modal: nothing reaches the grid or tabs behind them.
+    if let Some(dialog) = s.tile_dialog {
+        match (dialog, &ev.key) {
+            (_, Key::Escape) => s.cancel_tile_dialog(),
+            // Destructive confirmations default to キャンセル: Enter never deletes.
+            (
+                TileDialog::ConfirmDeleteTile { .. } | TileDialog::ConfirmCloseTab { .. },
+                Key::Enter,
+            )
+            | (TileDialog::GridSize, Key::Enter) => s.cancel_tile_dialog(),
+            (TileDialog::MoveTile { .. }, Key::Enter) => {
+                s.apply_tile_move();
+            }
+            (TileDialog::MoveTile { .. }, Key::Left) => s.step_tile_move_target(-1, 0),
+            (TileDialog::MoveTile { .. }, Key::Right) => s.step_tile_move_target(1, 0),
+            (TileDialog::MoveTile { .. }, Key::Up) => s.step_tile_move_target(0, -1),
+            (TileDialog::MoveTile { .. }, Key::Down) => s.step_tile_move_target(0, 1),
+            (TileDialog::GridSize, Key::Left) => {
+                s.step_tile_grid(-1, 0);
+            }
+            (TileDialog::GridSize, Key::Right) => {
+                s.step_tile_grid(1, 0);
+            }
+            (TileDialog::GridSize, Key::Up) => {
+                s.step_tile_grid(0, -1);
+            }
+            (TileDialog::GridSize, Key::Down) => {
+                s.step_tile_grid(0, 1);
+            }
+            _ => {}
+        }
+        return true;
+    }
+    if s.tile_context.is_some() || s.tile_menu_open {
+        if ev.key == Key::Escape {
+            s.tile_context = None;
+            s.tile_menu_open = false;
+            return true;
+        }
+        s.tile_context = None;
+        s.tile_menu_open = false;
+    }
+    if s.tile_move_from.is_some() && ev.key == Key::Escape {
+        s.tile_move_from = None;
+        return true;
+    }
     if cmd == Some('f') {
         s.tile_search_open = !s.tile_search_open;
         if s.tile_search_open {
@@ -503,6 +756,7 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         return true;
     }
     if ev.key == Key::Escape {
+        // Esc ends the search first, then hides the window.
         if s.tile_search_open {
             s.tile_search_open = false;
             s.tile_search.clear();
@@ -512,13 +766,50 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         return true;
     }
     if s.tile_search_open {
+        if ev.key == Key::Enter {
+            if let Some((tab, slot)) = crate::windows_view::tiles::tile_search_hits(s)
+                .first()
+                .copied()
+            {
+                s.select_tile_tab(tab);
+                s.tile_search_open = false;
+                s.tile_search.clear();
+                s.activate_tile(slot);
+            }
+            return true;
+        }
         return false;
     }
     let Some((cols, rows)) = s.current_tile_tab().map(|t| (t.columns, t.rows)) else {
         return false;
     };
     let total = cols * rows;
+    if total == 0 {
+        return false;
+    }
     let cur = s.selected_tile_slot.min(total.saturating_sub(1));
+    match ev.key {
+        // 登録を解除 asks first (Cancel is the default button).
+        Key::Delete => {
+            s.request_delete_tile(cur);
+            return true;
+        }
+        Key::Function(2) => {
+            s.open_tile_editor(cur);
+            return true;
+        }
+        _ => {}
+    }
+    if cmd == Some('e') {
+        s.open_tile_editor(cur);
+        return true;
+    }
+    if cmd == Some('t') {
+        s.add_tile_tab();
+        return true;
+    }
+    // Ctrl+←→↑↓ moves the selected tile one cell (swapping with what is there).
+    let ctrl = ev.mods.ctrl || ev.mods.cmd;
     let next = match ev.key {
         Key::Right => (cur + 1) % total,
         Key::Left => (cur + total - 1) % total,
@@ -540,6 +831,10 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         }
         _ => return false,
     };
+    if ctrl && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down) {
+        s.move_tile(cur, next);
+        return true;
+    }
     s.selected_tile_slot = next;
     true
 }
@@ -553,24 +848,23 @@ fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent) -> bool {
         return false;
     }
     let cur = s.switcher_selected.min(n - 1);
+    // 1…9, 0 activate the numbered card directly (Friday `WindowSwitch`).
+    if let Some(digit) = plain_text(ev).and_then(|t| {
+        let mut chars = t.chars();
+        chars.next().filter(|_| chars.next().is_none())
+    }) && let Some(idx) = window_switch_index_of_number(digit, n)
+    {
+        s.activate_switcher_window(idx);
+        return true;
+    }
     s.switcher_selected = match ev.key {
-        Key::Tab if ev.mods.shift => (cur + n - 1) % n,
-        Key::Tab | Key::Right => (cur + 1) % n,
-        Key::Left => (cur + n - 1) % n,
+        Key::Tab if ev.mods.shift => window_switch_step(cur, -1, n),
+        Key::Tab | Key::Right => window_switch_step(cur, 1, n),
+        Key::Left => window_switch_step(cur, -1, n),
         Key::Down => (cur + SWITCHER_COLUMNS).min(n - 1),
         Key::Up => cur.saturating_sub(SWITCHER_COLUMNS),
         Key::Enter => {
-            let win = s.backend.switcher_windows()[cur].clone();
-            s.open_window(FridayWindowKind::Palette);
-            if win.id.starts_with("hwnd:") {
-                s.run_action("open", &friday_core::models::ItemId(win.id), false);
-                s.hide_requested = true;
-            } else {
-                s.hud = Some(HudNotice {
-                    message: format!("「{}」へ切り替えました", win.title),
-                    is_error: false,
-                });
-            }
+            s.activate_switcher_window(cur);
             return true;
         }
         Key::Escape => {

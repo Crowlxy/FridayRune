@@ -520,82 +520,36 @@ pub fn system_actions_catalog() -> Vec<(SearchItem, Vec<String>)> {
         .collect()
 }
 
-/// Real Window Management snap commands.
+/// All 33 Friday Window Management commands (exact parity with `Friday.Core.WindowManagement.WindowCommands`).
 pub fn window_commands_catalog() -> Vec<(SearchItem, Vec<String>)> {
-    const CMDS: &[(&str, &str, &str, &[&str])] = &[
-        (
-            "win:left",
-            "ウィンドウを左半分に配置",
-            "left",
-            &["left half", "左半分", "snap left"],
-        ),
-        (
-            "win:right",
-            "ウィンドウを右半分に配置",
-            "right",
-            &["right half", "右半分", "snap right"],
-        ),
-        (
-            "win:maximize",
-            "ウィンドウを最大化",
-            "maximize",
-            &["maximize", "最大化"],
-        ),
-        (
-            "win:center",
-            "ウィンドウを中央に配置",
-            "center",
-            &["center", "中央"],
-        ),
-        (
-            "win:top",
-            "ウィンドウを上半分に配置",
-            "top",
-            &["top half", "上半分"],
-        ),
-        (
-            "win:bottom",
-            "ウィンドウを下半分に配置",
-            "bottom",
-            &["bottom half", "下半分"],
-        ),
-        (
-            "win:top-left",
-            "ウィンドウを左上に配置",
-            "top-left",
-            &["top left", "左上"],
-        ),
-        (
-            "win:top-right",
-            "ウィンドウを右上に配置",
-            "top-right",
-            &["top right", "右上"],
-        ),
-        (
-            "win:bottom-left",
-            "ウィンドウを左下に配置",
-            "bottom-left",
-            &["bottom left", "左下"],
-        ),
-        (
-            "win:bottom-right",
-            "ウィンドウを右下に配置",
-            "bottom-right",
-            &["bottom right", "右下"],
-        ),
-    ];
-
-    CMDS.iter()
-        .map(|(id, title, layout, aliases)| {
+    friday_core::window_layout::ALL_WINDOW_COMMANDS
+        .iter()
+        .map(|cmd| {
+            let mut aliases = vec![
+                cmd.short_id.replace('-', " "),
+                cmd.short_id.to_owned(),
+                cmd.title.to_owned(),
+                cmd.group.to_owned(),
+            ];
+            match cmd.short_id {
+                "left-half" => aliases.extend(["snap left".to_owned(), "左".to_owned()]),
+                "right-half" => aliases.extend(["snap right".to_owned(), "右".to_owned()]),
+                "top-half" => aliases.extend(["snap top".to_owned(), "上".to_owned()]),
+                "bottom-half" => aliases.extend(["snap bottom".to_owned(), "下".to_owned()]),
+                "maximize" => aliases.push("max".to_owned()),
+                "next-display" => aliases.push("monitor".to_owned()),
+                "previous-display" => aliases.push("monitor".to_owned()),
+                _ => {}
+            }
             (
                 SearchItem {
-                    id: ItemId::from(*id),
+                    id: ItemId::from(cmd.id),
                     kind: ItemKind::WindowCommand,
-                    title: (*title).to_owned(),
-                    location: Some("ウィンドウ管理".to_owned()),
-                    target_path: (*layout).to_owned(),
+                    title: format!("ウィンドウ: {}", cmd.title),
+                    location: Some(format!("ウィンドウ管理 · {}", cmd.group)),
+                    target_path: cmd.short_id.to_owned(),
                     section: "ウィンドウ管理".to_owned(),
-                    icon: IconHint::WindowLayout((*layout).to_owned()),
+                    icon: IconHint::WindowLayout(cmd.short_id.to_owned()),
                     pinned: false,
                     primary_action_label: "配置".to_owned(),
                     match_ranges: Vec::new(),
@@ -603,39 +557,56 @@ pub fn window_commands_catalog() -> Vec<(SearchItem, Vec<String>)> {
                     opens_mode: None,
                     opens_window: None,
                 },
-                aliases.iter().map(|s| (*s).to_owned()).collect(),
+                aliases,
             )
         })
         .collect()
 }
 
-/// Parses `{argument}` or `{name}` placeholders from Quicklinks/Snippets into `ArgumentSpec`.
+/// Parses Friday Quicklink / Snippet placeholders into typed `ArgumentSpec` values
+/// (using `friday_core::template::snippet_arguments` and `quicklink_arguments`, so built-in
+/// tokens like `{date}`, `{time}`, `{clipboard}`, `{uuid}`, `{cursor}` are never misclassified
+/// as user-prompted arguments, and `options="..."` choices are preserved).
 pub fn parse_placeholders(template: &str) -> Vec<ArgumentSpec> {
-    let mut specs = Vec::new();
-    let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find('}') else {
-            break;
-        };
-        let raw = after[..close].trim();
-        if !raw.is_empty()
-            && !raw.eq_ignore_ascii_case("clipboard")
-            && !raw.eq_ignore_ascii_case("date")
-        {
-            let name = raw.to_owned();
-            if !specs.iter().any(|s: &ArgumentSpec| s.name == name) {
-                specs.push(ArgumentSpec {
-                    placeholder: format!("{name} を入力"),
-                    name,
-                    required: true,
-                    choices: Vec::new(),
-                });
-            }
-        }
-        rest = &after[close + 1..];
+    let snippet_ref = friday_core::template::SnippetRef {
+        id: "_parse".to_owned(),
+        name: String::new(),
+        text: template.to_owned(),
+        keyword: None,
+        enabled: true,
+        is_shared: false,
+    };
+    let snippet_args = friday_core::template::snippet_arguments(&snippet_ref, &[]);
+    if !snippet_args.is_empty() {
+        return snippet_args
+            .into_iter()
+            .map(|a| {
+                let display = a.display_name().to_owned();
+                ArgumentSpec {
+                    placeholder: format!("{display} を入力"),
+                    name: a.name,
+                    required: a.default.is_none(),
+                    choices: a.options,
+                }
+            })
+            .collect();
     }
-    specs
+    let ql_args = friday_core::template::quicklink_arguments(template);
+    if !ql_args.is_empty() {
+        return ql_args
+            .into_iter()
+            .map(|a| {
+                let display = a.display_name().to_owned();
+                ArgumentSpec {
+                    placeholder: format!("{display} を入力"),
+                    name: a.name,
+                    required: a.default.is_none(),
+                    choices: Vec::new(),
+                }
+            })
+            .collect();
+    }
+    Vec::new()
 }
 
 /// Builds a concise icon hint for a file/folder path.

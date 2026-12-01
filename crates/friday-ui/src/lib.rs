@@ -16,9 +16,13 @@ pub mod widgets;
 pub mod windows_view;
 
 #[cfg(test)]
+mod audit_ui_tests;
+#[cfg(test)]
 mod icon_tests;
 #[cfg(test)]
 mod idle_tests;
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod phase5_tests;
 #[cfg(test)]
@@ -33,8 +37,9 @@ pub use state::FridayUiState;
 use friday_core::models::FridayWindowKind;
 use rune::{Cx, El, WindowBackdrop};
 
-/// Root Rune view dispatching the active Friday surface (Palette / Settings / Notes / Tiles / Switcher).
-pub fn root_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
+/// Friday theme for the current settings and system appearance; also applies Reduce Motion to
+/// the window (`cx.reduced_motion`). Every per-window view resolves it the same way.
+pub fn window_theme(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> tokens::FridayTheme {
     let st = state.backend.settings();
     cx.reduced_motion(st.reduced_motion);
     let dark = st.is_dark(cx.system_dark());
@@ -42,11 +47,48 @@ pub fn root_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
     // Live Acrylic needs an eligible Windows 11 surface with Transparency effects on.
     theme.acrylic_live =
         cx.window_backdrop_supported(WindowBackdrop::Acrylic) && !cx.system_reduced_transparency();
+    theme
+}
+
+/// Main palette window view (a native window hosting only the palette).
+pub fn palette_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
+    let theme = window_theme(state, cx);
+    palette::view(state, &theme, cx)
+}
+
+/// Settings window view.
+pub fn settings_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
+    let theme = window_theme(state, cx);
+    settings_view::view(state, &theme, cx)
+}
+
+/// Notes window view.
+pub fn notes_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
+    let theme = window_theme(state, cx);
+    windows_view::notes_view(state, &theme, cx)
+}
+
+/// Tile Launcher window view.
+pub fn tiles_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
+    let theme = window_theme(state, cx);
+    windows_view::tiles_view(state, &theme, cx)
+}
+
+/// Window Switcher window view.
+pub fn switcher_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
+    let theme = window_theme(state, cx);
+    windows_view::switcher_view(state, &theme, cx)
+}
+
+/// Root Rune view dispatching the active Friday surface (Palette / Settings / Notes / Tiles /
+/// Switcher) to its per-window view, so a single-window host and headless `--scene` snapshots
+/// render exactly what an independent native window for that surface would.
+pub fn root_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
     match state.active_window {
-        FridayWindowKind::Palette => palette::view(state, &theme, cx),
-        FridayWindowKind::Settings => settings_view::view(state, &theme, cx),
-        FridayWindowKind::Notes => windows_view::notes_view(state, &theme, cx),
-        FridayWindowKind::TileLauncher => windows_view::tiles_view(state, &theme, cx),
-        FridayWindowKind::WindowSwitcher => windows_view::switcher_view(state, &theme, cx),
+        FridayWindowKind::Palette => palette_view(state, cx),
+        FridayWindowKind::Settings => settings_view(state, cx),
+        FridayWindowKind::Notes => notes_view(state, cx),
+        FridayWindowKind::TileLauncher => tiles_view(state, cx),
+        FridayWindowKind::WindowSwitcher => switcher_view(state, cx),
     }
 }

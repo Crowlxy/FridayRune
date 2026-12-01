@@ -2,9 +2,10 @@
 //! implementations (Phase 3-5) and deterministic Phase 2 mocks (`crate::mock`).
 
 use crate::models::{
-    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
-    IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewData, SearchPage,
-    SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
+    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter,
+    CustomCommandEntry, FileTypeFilter, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument,
+    PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem,
+    TaskEntry, TileTab,
 };
 use crate::settings::FridaySettings;
 
@@ -101,16 +102,73 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     }
 
     /// Persist settings changes atomically to disk (and update live runtime bindings).
-    fn notify_settings_changed(&mut self) {}
+    /// Returns `Err` when persistence fails (e.g. corrupt `settings.json` protection or I/O error)
+    /// so the UI can surface the error instead of silently losing settings edits.
+    fn notify_settings_changed(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
-    /// Persist an edited note document atomically to disk.
-    fn notify_note_saved(&mut self, _index: usize) {}
+    /// Persist an edited note document atomically to disk. Returns `Err` if persistence failed
+    /// so the UI can preserve `note_dirty` and notify the user.
+    fn notify_note_saved(&mut self, _index: usize) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Persist modified tile launcher tabs atomically to disk.
     fn notify_tiles_changed(&mut self) {}
 
     /// Refresh live desktop windows before displaying the Window Switcher.
     fn refresh_switcher_windows(&mut self) {}
+
+    /// Non-blocking lookup for a captured live desktop window thumbnail (straight-alpha sRGB RGBA8)
+    /// for Window Switcher cards.
+    fn resolve_window_thumbnail(
+        &self,
+        _window_id: &str,
+        _max_width: u32,
+        _max_height: u32,
+    ) -> Option<IconBitmap> {
+        None
+    }
+
+    /// Non-blocking poll reporting whether a background window thumbnail finished.
+    fn poll_thumbnails_ready(&mut self) -> bool {
+        false
+    }
+
+    /// Non-blocking poll reporting whether an asynchronous file or clipboard preview finished
+    /// (requires only `refresh_preview`, never re-running a full index search).
+    fn poll_preview_ready(&mut self) -> bool {
+        false
+    }
+
+    /// Non-blocking poll reporting whether a global Raw Input `Ctrl` double-tap requested
+    /// toggling the Tile Launcher window.
+    fn poll_raw_input_tile_trigger(&mut self) -> bool {
+        false
+    }
+
+    /// Non-blocking poll reporting whether a Raw Input double-click on empty desktop space
+    /// (ADR-0170 — no `WH_MOUSE_LL` hook) requested opening the Tile Launcher at physical `(x, y)`.
+    fn poll_desktop_double_click(&mut self) -> Option<(i32, i32)> {
+        None
+    }
+
+    /// Clears saved per-display dragged palette positions (`palette-positions.json`) so the
+    /// Palette returns to its default centered-top placement (18% from work-area top).
+    fn reset_palette_positions(&mut self) -> Result<String, String> {
+        Ok("パレットの位置を既定（画面中央上部）に戻しました".to_owned())
+    }
+
+    /// Returns whether a filesystem folder exists (used by Launcher `→` folder drill-in so missing
+    /// directories report an immediate HUD notice instead of entering an empty view).
+    fn folder_exists(&self, _path: &str) -> bool {
+        true
+    }
+
+    /// Shrinks or drops transient backend caches (icon LRU, preview cache, content search cache)
+    /// while all windows are hidden to keep idle RAM / Private Commit minimal.
+    fn release_idle_caches(&mut self) {}
 
     /// Optional status text when the background search index is still warming up.
     fn index_status_hint(&self) -> Option<String> {
@@ -173,5 +231,84 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Exports settings, tiles, and snippets as an atomic JSON backup file and returns its path.
     fn export_backup(&self) -> Result<String, String> {
         Ok("設定を書き出しました".to_owned())
+    }
+
+    /// Imports settings, tiles, and snippets from a `.fridaybackup` / `friday-backup.json` file.
+    fn import_backup(&mut self, _path: &str) -> Result<String, String> {
+        Ok("バックアップから復元しました".to_owned())
+    }
+
+    /// Configured Quicklinks exposed to Settings › Quicklinks.
+    fn quicklinks(&self) -> Vec<QuicklinkEntry> {
+        Vec::new()
+    }
+
+    /// Adds or updates a Quicklink and persists `settings.json` / refreshes search catalog.
+    fn save_quicklink(&mut self, _entry: QuicklinkEntry) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Removes a Quicklink by id and persists.
+    fn delete_quicklink(&mut self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Configured Custom Commands exposed to Settings › Commands.
+    fn custom_commands(&self) -> Vec<CustomCommandEntry> {
+        Vec::new()
+    }
+
+    /// Adds or updates a Custom Command and persists.
+    fn save_custom_command(&mut self, _entry: CustomCommandEntry) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Removes a Custom Command by id and persists.
+    fn delete_custom_command(&mut self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Returns every snippet (including disabled entries) for Settings › Snippets management.
+    fn all_snippets(&self) -> Vec<SnippetEntry> {
+        self.search_snippets("")
+    }
+
+    /// Adds or updates a Snippet and persists `snippets.json`.
+    fn save_snippet(&mut self, _entry: SnippetEntry) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Deletes a Snippet by id and persists `snippets.json`.
+    fn delete_snippet(&mut self, _id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Toggles a Snippet's enabled flag and persists `snippets.json`.
+    fn set_snippet_enabled(&mut self, _id: &str, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Snapshots the current non-Friday foreground window (HWND + app name) right before Friday
+    /// steals focus, so clipboard/snippet paste and window management target the right app.
+    fn remember_foreground_window(&mut self) {}
+
+    /// Display name of the remembered foreground target application (for "貼り付け" footer/menu).
+    fn paste_target_name(&self) -> Option<String> {
+        None
+    }
+
+    /// Expands a snippet template using live local date/time, clipboard history, nested snippet
+    /// references, pipe modifiers, and any user-supplied argument values.
+    fn expand_snippet(
+        &self,
+        _id: &ItemId,
+        _values: &std::collections::HashMap<String, String>,
+    ) -> Option<crate::template::SnippetExpansion> {
+        None
+    }
+
+    /// Opens the Notes Markdown directory in Explorer.
+    fn open_notes_folder(&self) -> Result<String, String> {
+        Ok("ノートフォルダを開きました".to_owned())
     }
 }

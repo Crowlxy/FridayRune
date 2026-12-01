@@ -180,13 +180,14 @@ impl WorkspaceService for SpyBackend {
 }
 
 impl FridayBackend for SpyBackend {
-    fn notify_settings_changed(&mut self) {
+    fn notify_settings_changed(&mut self) -> Result<(), String> {
         let st = self.inner.settings();
         let entry = format!(
             "settings gap={} keep={} engine={}",
             st.window_gap, st.clipboard_retention_days, st.web_search_engine
         );
         self.push(entry);
+        Ok(())
     }
 
     fn index_status(&self) -> IndexStatus {
@@ -346,10 +347,16 @@ impl Ui {
     /// Scrolls the element into view, then clicks its centre.
     fn click(&mut self, key: &str) {
         self.settle();
+        // Settings draws its 48px titlebar over the scrolled page: a row under it is hidden.
+        let top = if self.state().active_window == FridayWindowKind::Settings {
+            48.0
+        } else {
+            0.0
+        };
         let mut sign = 1.0;
         for _ in 0..40 {
             let r = self.rect(key);
-            if r[1] >= 0.0 && r[1] + r[3] <= 475.0 {
+            if r[1] >= top && r[1] + r[3] <= 475.0 {
                 break;
             }
             let dy = if r[1] + r[3] > 475.0 { -120.0 } else { 120.0 } * sign;
@@ -362,7 +369,7 @@ impl Ui {
         }
         let r = self.rect(key);
         assert!(
-            r[1] >= 0.0 && r[1] + r[3] <= 475.0,
+            r[1] >= top && r[1] + r[3] <= 475.0,
             "{key} not scrolled into view: {r:?}"
         );
         let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);

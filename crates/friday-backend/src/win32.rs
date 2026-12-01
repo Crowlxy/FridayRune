@@ -5,6 +5,277 @@
 
 use friday_core::models::{SwitcherWindowItem, TileTone};
 
+#[cfg(any(windows, test))]
+fn clipboard_is_private(excluded: bool, history_permission: Option<Option<u32>>) -> bool {
+    excluded || matches!(history_permission, Some(None | Some(0)))
+}
+
+#[cfg(any(windows, test))]
+const MAX_CLIPBOARD_TEXT_UNITS: usize = 32_000;
+
+#[cfg(any(windows, test))]
+fn clipboard_text_within_limit(units: &[u16]) -> Option<String> {
+    let bounded = &units[..units.len().min(MAX_CLIPBOARD_TEXT_UNITS + 1)];
+    let end = bounded
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(bounded.len());
+    (end <= MAX_CLIPBOARD_TEXT_UNITS).then(|| String::from_utf16_lossy(&bounded[..end]))
+}
+
+#[cfg(any(windows, test))]
+fn is_password_manager(app: &str) -> bool {
+    [
+        "1password",
+        "keepass",
+        "keepassxc",
+        "bitwarden",
+        "enpass",
+        "dashlane",
+        "lastpass",
+        "roboform",
+        "nordpass",
+        "protonpass",
+    ]
+    .iter()
+    .any(|stem| app.eq_ignore_ascii_case(stem))
+}
+
+#[cfg(any(windows, test))]
+fn matches_excluded_app(app: &str, excluded_apps: &[String]) -> bool {
+    if app.is_empty() || excluded_apps.is_empty() {
+        return false;
+    }
+    excluded_apps.iter().any(|entry| {
+        let stem = entry
+            .trim()
+            .trim_end_matches(".exe")
+            .trim_end_matches(".EXE");
+        !stem.is_empty() && app.eq_ignore_ascii_case(stem)
+    })
+}
+
+#[cfg(any(windows, test))]
+fn matches_excluded_title(title: &str, excluded_titles: &[String]) -> bool {
+    if title.is_empty() || excluded_titles.is_empty() {
+        return false;
+    }
+    let lower = title.to_lowercase();
+    excluded_titles.iter().any(|needle| {
+        let n = needle.trim();
+        !n.is_empty() && lower.contains(&n.to_lowercase())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_reverses_asymmetric_dwm_frame_margins() {
+        use friday_core::window_layout::PixelRect;
+        let outer = PixelRect::new(10, 20, 1010, 810);
+        let frame = PixelRect::new(17, 20, 1001, 798);
+        let target = PixelRect::new(-1920, 12, -960, 1020);
+        assert_eq!(
+            outer_for_visible(target, outer, frame),
+            PixelRect::new(-1927, 12, -951, 1032)
+        );
+    }
+
+    #[test]
+    fn clipboard_dib_conversion_accounts_for_headers_and_requires_all_pixels() {
+        let mut dib = vec![0; 44];
+        dib[..4].copy_from_slice(&40u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1u32.to_le_bytes());
+        dib[8..12].copy_from_slice(&(-1i32).to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&24u16.to_le_bytes());
+        let bmp = bmp_from_dib(&dib).unwrap();
+        assert_eq!(&bmp[..2], b"BM");
+        assert_eq!(&bmp[10..14], &54u32.to_le_bytes());
+        assert_eq!(&bmp[14..], &dib);
+        assert!(bmp_from_dib(&dib[..43]).is_none());
+    }
+
+    #[test]
+    fn clipboard_exclusion_and_history_permission_are_fail_closed() {
+        assert!(clipboard_is_private(true, Some(Some(1))));
+        assert!(clipboard_is_private(false, Some(Some(0))));
+        assert!(clipboard_is_private(false, Some(None)));
+        assert!(!clipboard_is_private(false, Some(Some(1))));
+        assert!(!clipboard_is_private(false, None));
+        assert!(matches_excluded_app(
+            "MyVault",
+            &["myvault.exe".to_owned(), "Other".to_owned()]
+        ));
+        assert!(!matches_excluded_app(
+            "Notepad",
+            &["myvault.exe".to_owned()]
+        ));
+        assert!(matches_excluded_title(
+            "Sign in - Secret Vault",
+            &["secret vault".to_owned()]
+        ));
+        assert!(!matches_excluded_title(
+            "Document.txt",
+            &["secret vault".to_owned()]
+        ));
+    }
+
+    #[test]
+    fn password_manager_detection_matches_executable_stems_case_insensitively() {
+        for app in [
+            "1Password",
+            "KeePass",
+            "KeePassXC",
+            "BITWARDEN",
+            "Enpass",
+            "Dashlane",
+            "LastPass",
+            "RoboForm",
+            "NordPass",
+            "ProtonPass",
+        ] {
+            assert!(is_password_manager(app));
+        }
+        assert!(!is_password_manager("bitwarden-helper"));
+        assert!(!is_password_manager("notepad"));
+    }
+
+    #[test]
+    fn clipboard_text_limit_rejects_oversize_content_without_truncating() {
+        let mut text: Vec<_> = "😀"
+            .repeat(MAX_CLIPBOARD_TEXT_UNITS / 2)
+            .encode_utf16()
+            .collect();
+        text.extend([0, u16::from(b'a')]);
+        assert_eq!(
+            clipboard_text_within_limit(&text)
+                .unwrap()
+                .encode_utf16()
+                .count(),
+            MAX_CLIPBOARD_TEXT_UNITS
+        );
+        text[MAX_CLIPBOARD_TEXT_UNITS] = u16::from(b'a');
+        assert_eq!(clipboard_text_within_limit(&text), None);
+    }
+}
+
+#[cfg(windows)]
+const MODIFIER_VKS: [i32; 8] = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C];
+
+fn command_working_directory(directory: Option<&str>) -> Result<Option<&std::path::Path>, String> {
+    directory
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(|directory| {
+            let path = std::path::Path::new(directory);
+            if path.is_dir() {
+                Ok(path)
+            } else {
+                Err(format!(
+                    "作業フォルダーが見つからないか、ディレクトリではありません: {directory}"
+                ))
+            }
+        })
+        .transpose()
+}
+
+#[cfg(any(windows, test))]
+fn outer_for_visible(
+    target: friday_core::window_layout::PixelRect,
+    outer: friday_core::window_layout::PixelRect,
+    visible: friday_core::window_layout::PixelRect,
+) -> friday_core::window_layout::PixelRect {
+    friday_core::window_layout::PixelRect::new(
+        target.left - (visible.left - outer.left),
+        target.top - (visible.top - outer.top),
+        target.right + (outer.right - visible.right),
+        target.bottom + (outer.bottom - visible.bottom),
+    )
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) enum ClipboardCapture {
+    Text(String),
+    Image(Vec<u8>),
+}
+
+pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+
+#[cfg(any(windows, test))]
+fn bmp_from_dib(dib: &[u8]) -> Option<Vec<u8>> {
+    let word = |offset| {
+        Some(u16::from_le_bytes(
+            dib.get(offset..offset + 2)?.try_into().ok()?,
+        ))
+    };
+    let dword = |offset| {
+        Some(u32::from_le_bytes(
+            dib.get(offset..offset + 4)?.try_into().ok()?,
+        ))
+    };
+    let header = dword(0)? as usize;
+    if !matches!(header, 40 | 52 | 56 | 108 | 124) || dib.len() < header || word(12)? != 1 {
+        return None;
+    }
+    let bits = word(14)?;
+    if !matches!(bits, 1 | 4 | 8 | 16 | 24 | 32) {
+        return None;
+    }
+    let compression = dword(16)?;
+    if !matches!(compression, 0 | 1 | 2 | 3 | 6) {
+        return None;
+    }
+    let masks = match (header, compression) {
+        (40, 3) => 12,
+        (40, 6) => 16,
+        _ => 0,
+    };
+    let colors = match dword(32)? {
+        0 if bits <= 8 => 1usize << bits,
+        count => usize::try_from(count).ok()?,
+    };
+    let pixel_offset = header
+        .checked_add(masks)?
+        .checked_add(colors.checked_mul(4)?)?;
+    let width = dword(4)? as i32;
+    let height = (dword(8)? as i32).unsigned_abs();
+    if width <= 0
+        || height == 0
+        || width as u64 * u64::from(height) > 100_000_000
+        || pixel_offset >= dib.len()
+    {
+        return None;
+    }
+    if matches!(compression, 0 | 3 | 6) {
+        let row_bytes = (width as u64 * u64::from(bits)).div_ceil(32) * 4;
+        if ((dib.len() - pixel_offset) as u64) < row_bytes * u64::from(height) {
+            return None;
+        }
+    }
+    let size = dib.len().checked_add(14)?;
+    if size > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    let mut bmp = Vec::with_capacity(size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(size as u32).to_le_bytes());
+    bmp.extend_from_slice(&[0; 4]);
+    bmp.extend_from_slice(&((pixel_offset + 14) as u32).to_le_bytes());
+    bmp.extend_from_slice(dib);
+    Some(bmp)
+}
+
+#[derive(Default)]
+pub(crate) struct WindowManagement {
+    #[cfg(windows)]
+    memory: friday_core::window_layout::WindowActionMemory<isize>,
+    #[cfg(windows)]
+    partitions: std::collections::VecDeque<(isize, &'static str)>,
+}
+
 /// Native Win32 window info for Window Switcher & Window Management.
 #[derive(Clone, Debug)]
 pub struct NativeWindow {
@@ -18,7 +289,11 @@ pub struct NativeWindow {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::NativeWindow;
+    use super::{MODIFIER_VKS, NativeWindow, WindowManagement, command_working_directory};
+    use friday_core::window_layout::{
+        CycleMode, PixelRect, WindowAction, WindowEdge, WindowLayoutRequest, WorkArea,
+        calculate_window_layout, cycle_length, find_window_command,
+    };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::process::Command;
@@ -31,17 +306,25 @@ mod imp {
     type Bool = i32;
 
     const SW_SHOWNORMAL: i32 = 1;
+    const SW_MINIMIZE: i32 = 6;
     const SW_RESTORE: i32 = 9;
     const SW_MAXIMIZE: i32 = 3;
+    const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const VK_CONTROL: u16 = 0x11;
+    const VK_V: u16 = 0x56;
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
     const HWND_MESSAGE: Hwnd = -3;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const DWMWA_CLOAKED: u32 = 14;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOOWNERZORDER: u32 = 0x0200;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const FO_DELETE: u32 = 0x0003;
@@ -72,6 +355,44 @@ mod imp {
         rc_monitor: Rect,
         rc_work: Rect,
         dw_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeybdInput {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union InputUnion {
+        ki: KeybdInput,
+        // MOUSEINPUT is 32 bytes on x64 (24 on x86); pad union to match Windows `INPUT`.
+        _pad: [usize; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Input {
+        r#type: u32,
+        u: InputUnion,
     }
 
     #[repr(C)]
@@ -128,9 +449,14 @@ mod imp {
         fn GetClipboardSequenceNumber() -> u32;
         fn OpenClipboard(hwnd_new_owner: Hwnd) -> Bool;
         fn CloseClipboard() -> Bool;
+        fn GetClipboardOwner() -> Hwnd;
+        fn RegisterClipboardFormatW(format: *const u16) -> u32;
+        fn IsClipboardFormatAvailable(format: u32) -> Bool;
         fn EmptyClipboard() -> Bool;
         fn GetClipboardData(u_format: u32) -> Handle;
         fn SetClipboardData(u_format: u32, h_mem: Handle) -> Handle;
+        fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
         fn CreateWindowExW(
             ex_style: u32,
             class_name: *const u16,
@@ -151,6 +477,9 @@ mod imp {
             l_param: isize,
         ) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn IsWindow(hwnd: Hwnd) -> Bool;
+        fn IsZoomed(hwnd: Hwnd) -> Bool;
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
         fn IsIconic(hwnd: Hwnd) -> Bool;
         fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
@@ -162,6 +491,13 @@ mod imp {
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
         fn MonitorFromWindow(hwnd: Hwnd, dw_flags: u32) -> Hmonitor;
         fn GetMonitorInfoW(h_monitor: Hmonitor, lpmi: *mut MonitorInfo) -> Bool;
+        fn EnumDisplayMonitors(
+            hdc: Handle,
+            lprc_clip: *const Rect,
+            lpfn_enum: unsafe extern "system" fn(Hmonitor, Handle, *mut Rect, isize) -> Bool,
+            dw_data: isize,
+        ) -> Bool;
+        fn SendInput(c_inputs: u32, p_inputs: *const Input, cb_size: i32) -> u32;
         fn SetWindowPos(
             hwnd: Hwnd,
             hwnd_insert_after: Hwnd,
@@ -175,6 +511,16 @@ mod imp {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn CompareStringOrdinal(
+            a: *const u16,
+            a_len: i32,
+            b: *const u16,
+            b_len: i32,
+            ignore_case: Bool,
+        ) -> i32;
+        fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
+        fn GetProcAddress(module: Handle, name: *const u8) -> *const std::ffi::c_void;
+        fn GetLocalTime(lp_system_time: *mut SystemTime);
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> Handle;
         fn GlobalLock(h_mem: Handle) -> *mut u8;
         fn GlobalUnlock(h_mem: Handle) -> Bool;
@@ -214,16 +560,26 @@ mod imp {
     }
 
     pub fn shell_open(target: &str) -> Result<(), String> {
+        shell_open_with(target, None, None)
+    }
+
+    pub fn shell_open_with(
+        target: &str,
+        args: Option<&str>,
+        working_directory: Option<&str>,
+    ) -> Result<(), String> {
         let verb = to_wide_null("open");
         let file = to_wide_null(target);
-        // SAFETY: `verb` and `file` are valid NUL-terminated UTF-16 buffers alive across the call.
+        let args = args.map(to_wide_null);
+        let directory = working_directory.map(to_wide_null);
+        // SAFETY: Each pointer is null or a live, NUL-terminated UTF-16 buffer.
         let rc = unsafe {
             ShellExecuteW(
                 0,
                 verb.as_ptr(),
                 file.as_ptr(),
-                ptr::null(),
-                ptr::null(),
+                args.as_ref().map_or(ptr::null(), Vec::as_ptr),
+                directory.as_ref().map_or(ptr::null(), Vec::as_ptr),
                 SW_SHOWNORMAL,
             )
         };
@@ -232,6 +588,50 @@ mod imp {
         } else {
             Err(format!("開けませんでした (ShellExecuteW code {rc})"))
         }
+    }
+
+    pub(crate) fn launch_custom_command(
+        target: &str,
+        args: Option<&str>,
+        directory: Option<&str>,
+    ) -> Result<(), String> {
+        use std::os::windows::process::CommandExt;
+        let directory = command_working_directory(directory)?;
+        if std::path::Path::new(target).extension().is_none_or(|ext| {
+            ["exe", "com", "cmd", "bat"]
+                .iter()
+                .any(|kind| ext.eq_ignore_ascii_case(kind))
+        }) {
+            let mut command = Command::new(target);
+            if let Some(args) = args {
+                command.raw_arg(args);
+            }
+            if let Some(directory) = directory {
+                command.current_dir(directory);
+            }
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            match command.creation_flags(CREATE_BREAKAWAY_FROM_JOB).spawn() {
+                Ok(_) => return Ok(()),
+                // A host job can deny breakaway. Try normal Shell activation in that case
+                // and for executable names that only exist in Shell's App Paths.
+                Err(error) if matches!(error.raw_os_error(), Some(2 | 5)) => {}
+                Err(error) => return Err(format!("コマンドを起動できません: {target}: {error}")),
+            }
+        }
+        shell_open_with(target, args, directory.and_then(std::path::Path::to_str))
+    }
+
+    pub fn eq_ordinal_ignore_case(a: &str, b: &str) -> bool {
+        if a.is_ascii() && b.is_ascii() {
+            return a.eq_ignore_ascii_case(b);
+        }
+        let a: Vec<_> = a.encode_utf16().collect();
+        let b: Vec<_> = b.encode_utf16().collect();
+        let (Ok(a_len), Ok(b_len)) = (i32::try_from(a.len()), i32::try_from(b.len())) else {
+            return false;
+        };
+        // SAFETY: Both pointers refer to UTF-16 buffers with the specified lengths.
+        unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == 2 }
     }
 
     pub fn shell_open_as_admin(target: &str) -> Result<(), String> {
@@ -370,34 +770,282 @@ mod imp {
         unsafe { GetClipboardSequenceNumber() }
     }
 
-    pub fn read_clipboard_text() -> std::io::Result<Option<String>> {
-        // SAFETY: Balanced `OpenClipboard` / `CloseClipboard`, with `GlobalLock` / `GlobalUnlock`.
+    fn window_title(hwnd: Hwnd) -> String {
+        if hwnd == 0 {
+            return String::new();
+        }
+        // SAFETY: Read-only Win32 window title query.
         unsafe {
-            if OpenClipboard(0) == 0 {
-                return Err(std::io::Error::last_os_error());
+            let len = GetWindowTextLengthW(hwnd);
+            if len <= 0 {
+                return String::new();
             }
-            let handle = GetClipboardData(CF_UNICODETEXT);
-            let result = if handle != 0 {
-                let ptr = GlobalLock(handle) as *const u16;
-                if !ptr.is_null() {
-                    let units = (GlobalSize(handle) / size_of::<u16>()).min(1_000_000);
-                    let slice = std::slice::from_raw_parts(ptr, units);
-                    let end = slice.iter().position(|&unit| unit == 0).unwrap_or(units);
-                    let text = String::from_utf16_lossy(&slice[..end]);
-                    let _ = GlobalUnlock(handle);
-                    Some(text)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let _ = CloseClipboard();
-            Ok(result)
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if got <= 0 {
+                return String::new();
+            }
+            String::from_utf16_lossy(&buf[..got as usize])
         }
     }
 
+    fn window_class_name(hwnd: Hwnd) -> String {
+        if hwnd == 0 {
+            return String::new();
+        }
+        let mut buf = [0u16; 128];
+        // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
+        let got = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if got <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..got as usize])
+    }
+
+    /// Rejects shell surfaces (taskbar, desktop, tray overflow) and tool windows so we never
+    /// snap the taskbar/desktop or record them as paste targets (matching Friday `CanManageWindow`).
+    fn is_manageable_window(hwnd: Hwnd) -> bool {
+        if hwnd == 0 {
+            return false;
+        }
+        // SAFETY: Read-only Win32 window style & class queries.
+        unsafe {
+            if IsWindowVisible(hwnd) == 0 {
+                return false;
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+                return false;
+            }
+        }
+        let class = window_class_name(hwnd);
+        !matches!(
+            class.as_str(),
+            "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "NotifyIconOverflowWindow"
+                | "Progman"
+                | "WorkerW"
+                | "Windows.UI.Core.CoreWindow"
+        )
+    }
+
+    pub fn read_clipboard_text(
+        exclude_passwords: bool,
+        excluded_apps: &[String],
+        excluded_titles: &[String],
+    ) -> std::io::Result<Option<(String, String)>> {
+        Ok(
+            read_clipboard(exclude_passwords, excluded_apps, excluded_titles, false)?.and_then(
+                |(content, source)| {
+                    if let super::ClipboardCapture::Text(text) = content {
+                        Some((text, source))
+                    } else {
+                        None
+                    }
+                },
+            ),
+        )
+    }
+
+    pub(crate) fn read_clipboard(
+        exclude_passwords: bool,
+        excluded_apps: &[String],
+        excluded_titles: &[String],
+        images: bool,
+    ) -> std::io::Result<Option<(super::ClipboardCapture, String)>> {
+        struct OpenClipboardGuard;
+        impl Drop for OpenClipboardGuard {
+            fn drop(&mut self) {
+                // SAFETY: This guard is created only after opening the clipboard on this thread.
+                unsafe { CloseClipboard() };
+            }
+        }
+
+        static FORMATS: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
+        let &(exclusion, viewer_ignore, permission) = FORMATS.get_or_init(|| {
+            let exclusion = to_wide_null("ExcludeClipboardContentFromMonitorProcessing");
+            let viewer_ignore = to_wide_null("Clipboard Viewer Ignore");
+            let permission = to_wide_null("CanIncludeInClipboardHistory");
+            // SAFETY: Format names are valid, NUL-terminated UTF-16 buffers.
+            unsafe {
+                (
+                    RegisterClipboardFormatW(exclusion.as_ptr()),
+                    RegisterClipboardFormatW(viewer_ignore.as_ptr()),
+                    RegisterClipboardFormatW(permission.as_ptr()),
+                )
+            }
+        });
+        if exclusion == 0 || viewer_ignore == 0 || permission == 0 {
+            return Ok(None);
+        }
+        // SAFETY: Zero opens the clipboard for this thread without a window owner.
+        if unsafe { OpenClipboard(0) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let _clipboard = OpenClipboardGuard;
+        // SAFETY: The format IDs were registered successfully and the clipboard is open.
+        let (excluded, has_permission) = unsafe {
+            (
+                IsClipboardFormatAvailable(exclusion) != 0
+                    || IsClipboardFormatAvailable(viewer_ignore) != 0,
+                IsClipboardFormatAvailable(permission) != 0,
+            )
+        };
+        if super::clipboard_is_private(
+            excluded,
+            (!excluded && has_permission).then(|| {
+                with_clipboard_data(permission, |data, bytes| {
+                    if bytes < size_of::<u32>() {
+                        return None;
+                    }
+                    // SAFETY: This locked buffer contains at least one DWORD.
+                    Some(unsafe { data.cast::<u32>().read_unaligned() })
+                })
+                .flatten()
+            }),
+        ) {
+            return Ok(None);
+        }
+
+        // SAFETY: Both functions only read the current window handles.
+        let (owner, foreground) = unsafe { (GetClipboardOwner(), GetForegroundWindow()) };
+        let (owner_app, owner_path) = process_info_for_hwnd(owner);
+        let (foreground_app, foreground_path) = if foreground == owner {
+            (owner_app.clone(), owner_path.clone())
+        } else {
+            process_info_for_hwnd(foreground)
+        };
+        if exclude_passwords
+            && (super::is_password_manager(&owner_app)
+                || super::is_password_manager(&foreground_app))
+        {
+            return Ok(None);
+        }
+        if super::matches_excluded_app(&owner_app, excluded_apps)
+            || super::matches_excluded_app(&foreground_app, excluded_apps)
+        {
+            return Ok(None);
+        }
+        if !excluded_titles.is_empty() {
+            let fg_title = window_title(foreground);
+            let owner_title = if owner == foreground {
+                String::new()
+            } else {
+                window_title(owner)
+            };
+            if super::matches_excluded_title(&fg_title, excluded_titles)
+                || super::matches_excluded_title(&owner_title, excluded_titles)
+            {
+                return Ok(None);
+            }
+        }
+        let mut foreground_pid = 0;
+        // SAFETY: The foreground handle is observed above, and the PID buffer is writable.
+        unsafe {
+            GetWindowThreadProcessId(foreground, &mut foreground_pid);
+        }
+        let source = if foreground_path.is_some() && foreground_pid != std::process::id() {
+            foreground_app
+        } else if owner_path.is_some() {
+            owner_app
+        } else {
+            "Windows".to_owned()
+        };
+        let text = with_clipboard_data(CF_UNICODETEXT, |data, bytes| {
+            let units = (bytes / size_of::<u16>()).min(super::MAX_CLIPBOARD_TEXT_UNITS + 1);
+            // SAFETY: Win32 returns aligned global memory and units are bounded by its size.
+            let text = unsafe { std::slice::from_raw_parts(data.cast::<u16>(), units) };
+            super::clipboard_text_within_limit(text)
+        });
+        if let Some(value) = text {
+            match value {
+                Some(text) if !images || !text.trim().is_empty() => {
+                    return Ok(Some((super::ClipboardCapture::Text(text), source)));
+                }
+                None => return Ok(None), // An oversized text capture is not replaced with image history.
+                _ => {}
+            }
+        }
+        if !images {
+            return Ok(None);
+        }
+        static PNG_FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        let png = *PNG_FORMAT.get_or_init(|| {
+            // SAFETY: to_wide_null provides a valid clipboard format string.
+            unsafe { RegisterClipboardFormatW(to_wide_null("PNG").as_ptr()) }
+        });
+        let image = [png, 17, 8]
+            .into_iter()
+            .filter(|&format| format != 0)
+            .find_map(|format| {
+                with_clipboard_data(format, |data, bytes| {
+                    if bytes == 0 || bytes > super::MAX_CLIPBOARD_IMAGE_BYTES {
+                        return None;
+                    }
+                    // SAFETY: Clipboard holds the locked global memory for exactly these bytes.
+                    let bytes = unsafe { std::slice::from_raw_parts(data, bytes) };
+                    if format == png {
+                        bytes
+                            .starts_with(b"\x89PNG\r\n\x1a\n")
+                            .then(|| bytes.to_vec())
+                    } else {
+                        super::bmp_from_dib(bytes)
+                    }
+                })
+                .flatten()
+            });
+        Ok(image.map(|bytes| (super::ClipboardCapture::Image(bytes), source)))
+    }
+
+    fn with_clipboard_data<T>(format: u32, read: impl FnOnce(*const u8, usize) -> T) -> Option<T> {
+        // SAFETY: The caller holds the open-clipboard guard while borrowing the data handle.
+        let handle = unsafe { GetClipboardData(format) };
+        if handle == 0 {
+            return None;
+        }
+        // SAFETY: These formats store data in an HGLOBAL owned by the clipboard.
+        let (data, size) = unsafe { (GlobalLock(handle), GlobalSize(handle)) };
+        if data.is_null() {
+            return None;
+        }
+        let result = read(data, size);
+        // SAFETY: Balances the successful GlobalLock while the clipboard is still open.
+        unsafe { GlobalUnlock(handle) };
+        Some(result)
+    }
+
     pub fn write_clipboard_text(text: &str) -> Result<u32, String> {
+        write_clipboard_text_inner(text, false)
+    }
+
+    /// Writes `text` to the clipboard with Windows privacy exclusion markers
+    /// (`ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory = 0`,
+    /// `CanUploadToCloudClipboard = 0`), used when pasting expanded snippets (matching Friday).
+    pub fn write_clipboard_text_private(text: &str) -> Result<u32, String> {
+        write_clipboard_text_inner(text, true)
+    }
+
+    fn alloc_dword_global(val: u32) -> Handle {
+        // SAFETY: Allocates 4 bytes of moveable global memory and writes a u32 value.
+        unsafe {
+            let h = GlobalAlloc(GMEM_MOVEABLE, size_of::<u32>());
+            if h == 0 {
+                return 0;
+            }
+            let p = GlobalLock(h);
+            if p.is_null() {
+                let _ = GlobalFree(h);
+                return 0;
+            }
+            p.cast::<u32>().write_unaligned(val);
+            let _ = GlobalUnlock(h);
+            h
+        }
+    }
+
+    fn write_clipboard_text_inner(text: &str, private: bool) -> Result<u32, String> {
+        static PRIVATE_FORMATS: std::sync::OnceLock<(u32, u32, u32)> = std::sync::OnceLock::new();
         let wide: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0)).collect();
         let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
         // SAFETY: Allocates moveable global memory, copies NUL-terminated UTF-16, and transfers
@@ -429,9 +1077,35 @@ mod imp {
                 0,
                 ptr::null(),
             );
+            let mut transferred = false;
             let sequence = if owner != 0 && OpenClipboard(owner) != 0 {
-                let written = EmptyClipboard() != 0 && SetClipboardData(CF_UNICODETEXT, hmem) != 0;
-                let sequence = written.then(|| GetClipboardSequenceNumber());
+                transferred = EmptyClipboard() != 0 && SetClipboardData(CF_UNICODETEXT, hmem) != 0;
+                let mut protected = true;
+                if transferred && private {
+                    let &(excl, hist, cloud) = PRIVATE_FORMATS.get_or_init(|| {
+                        let e = to_wide_null("ExcludeClipboardContentFromMonitorProcessing");
+                        let h = to_wide_null("CanIncludeInClipboardHistory");
+                        let c = to_wide_null("CanUploadToCloudClipboard");
+                        (
+                            RegisterClipboardFormatW(e.as_ptr()),
+                            RegisterClipboardFormatW(h.as_ptr()),
+                            RegisterClipboardFormatW(c.as_ptr()),
+                        )
+                    });
+                    for (fmt, val) in [(excl, 1u32), (hist, 0u32), (cloud, 0u32)] {
+                        let h = if fmt == 0 { 0 } else { alloc_dword_global(val) };
+                        if h == 0 {
+                            protected = false;
+                        } else if SetClipboardData(fmt, h) == 0 {
+                            let _ = GlobalFree(h);
+                            protected = false;
+                        }
+                    }
+                    if !protected {
+                        let _ = EmptyClipboard();
+                    }
+                }
+                let sequence = (transferred && protected).then(|| GetClipboardSequenceNumber());
                 let _ = CloseClipboard();
                 sequence
             } else {
@@ -441,7 +1115,9 @@ mod imp {
                 let _ = DestroyWindow(owner);
             }
             sequence.ok_or_else(|| {
-                let _ = GlobalFree(hmem);
+                if !transferred {
+                    let _ = GlobalFree(hmem);
+                }
                 "クリップボードへ書き込めませんでした".to_owned()
             })
         }
@@ -552,6 +1228,382 @@ mod imp {
         ctx.out
     }
 
+    pub fn local_date_time() -> friday_core::template::LocalDateTime {
+        let mut st = SystemTime::default();
+        // SAFETY: `st` is a valid mutable `SYSTEMTIME` struct.
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        friday_core::template::LocalDateTime {
+            year: i32::from(st.year),
+            month: st.month as u8,
+            day: st.day as u8,
+            hour: st.hour as u8,
+            minute: st.minute as u8,
+            second: st.second as u8,
+        }
+    }
+
+    static PASTEABLE_OWN_HWND: std::sync::atomic::AtomicIsize =
+        std::sync::atomic::AtomicIsize::new(0);
+
+    /// Registers an independent Friday window HWND (such as the detached Notes editor) that is
+    /// allowed to receive clipboard/snippet paste from the Palette when it was the foreground
+    /// window before the Palette opened. Pass `0` to clear when the window closes.
+    pub fn register_pasteable_own_window(hwnd: isize) {
+        PASTEABLE_OWN_HWND.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Returns `(hwnd, app_name)` of the current foreground window if it is a manageable
+    /// non-Friday application window (or the registered Friday Notes window).
+    pub fn foreground_window() -> Option<(isize, String)> {
+        let self_pid = std::process::id();
+        // SAFETY: Read-only foreground window query.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg == 0 || !is_manageable_window(fg) {
+            return None;
+        }
+        let mut pid = 0u32;
+        // SAFETY: Valid pointer `pid`.
+        unsafe {
+            let _ = GetWindowThreadProcessId(fg, &mut pid);
+        }
+        if pid == 0 {
+            return None;
+        }
+        if pid == self_pid {
+            let own_pasteable = PASTEABLE_OWN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+            if own_pasteable != 0 && fg == own_pasteable {
+                return Some((fg, "Notes".to_owned()));
+            }
+            return None;
+        }
+        let (app_name, _) = process_info_for_hwnd(fg);
+        Some((fg, app_name))
+    }
+
+    fn keyboard_input(vk: u16, flags: u32) -> Input {
+        Input {
+            r#type: INPUT_KEYBOARD,
+            u: InputUnion {
+                ki: KeybdInput {
+                    w_vk: vk,
+                    w_scan: 0,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
+
+    fn paste_keystrokes() -> [Input; 4] {
+        [
+            keyboard_input(VK_CONTROL, 0),
+            keyboard_input(VK_V, 0),
+            keyboard_input(VK_V, KEYEVENTF_KEYUP),
+            keyboard_input(VK_CONTROL, KEYEVENTF_KEYUP),
+        ]
+    }
+
+    fn send_keys(inputs: &[Input]) -> Result<(), String> {
+        // SAFETY: The slice contains initialized INPUT structures with the correct ABI.
+        let sent = unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                std::mem::size_of::<Input>() as i32,
+            )
+        };
+        if sent == inputs.len() as u32 {
+            Ok(())
+        } else {
+            Err("貼り付けキーを送信できませんでした".to_owned())
+        }
+    }
+
+    /// Sends a synthetic Ctrl+V to the current foreground window.
+    pub fn send_ctrl_v() -> Result<(), String> {
+        send_keys(&paste_keystrokes())
+    }
+
+    pub(crate) fn replace_keyword_checked(
+        delete_count: usize,
+        expected_seq: u32,
+    ) -> Result<(), String> {
+        const VK_BACK: u16 = 8;
+        let mut inputs = Vec::with_capacity(delete_count * 2 + 4);
+        for _ in 0..delete_count {
+            inputs.extend([
+                keyboard_input(VK_BACK, 0),
+                keyboard_input(VK_BACK, KEYEVENTF_KEYUP),
+            ]);
+        }
+        inputs.extend(paste_keystrokes());
+        verify_clipboard_sequence(expected_seq)?;
+        send_keys(&inputs)
+    }
+
+    pub(crate) fn snippet_target_allowed(hwnd: Hwnd, control: Hwnd, excluded: &[String]) -> bool {
+        let (app, path) = process_info_for_hwnd(hwnd);
+        path.is_some()
+            && is_manageable_window(hwnd)
+            && !super::is_password_manager(&app)
+            && !super::matches_excluded_app(&app, excluded)
+            && snippet_target_allowed_style(control)
+    }
+
+    pub(crate) fn snippet_target_allowed_style(control: Hwnd) -> bool {
+        const GWL_STYLE: i32 = -16;
+        const ES_PASSWORD: isize = 0x20;
+        !window_class_name(control).eq_ignore_ascii_case("Edit")
+            // SAFETY: Read-only query of the native edit control's style.
+            || unsafe { GetWindowLongPtrW(control, GWL_STYLE) & ES_PASSWORD == 0 }
+    }
+
+    pub fn paste_into_window(target_hwnd: Option<isize>) -> Result<(), String> {
+        paste_into_window_checked(target_hwnd, clipboard_sequence_number())
+    }
+
+    /// Each delay gives activation and the user's shortcut modifiers time to settle.
+    pub fn paste_into_window_checked(
+        target_hwnd: Option<isize>,
+        expected_seq: u32,
+    ) -> Result<(), String> {
+        let Some(hwnd) = target_hwnd else {
+            return Ok(());
+        };
+        if hwnd == 0 || !is_manageable_window(hwnd) {
+            return Err("貼り付け先のウィンドウが見つかりません".to_owned());
+        }
+        activate_window(hwnd)?;
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        for _ in 0..8 {
+            if !modifiers_pressed() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: GetForegroundWindow only reads the current foreground HWND.
+        if unsafe { GetForegroundWindow() } != hwnd {
+            return Err("貼り付け先のウィンドウにフォーカスがありません".to_owned());
+        }
+        if modifiers_pressed() {
+            return Err("修飾キーが押されたままです".to_owned());
+        }
+        verify_clipboard_sequence(expected_seq)?;
+        send_ctrl_v()
+    }
+
+    pub(crate) fn modifiers_pressed() -> bool {
+        MODIFIER_VKS.iter().any(|&vk| {
+            // SAFETY: A valid modifier VK is a read-only GetAsyncKeyState query.
+            unsafe { GetAsyncKeyState(vk) < 0 }
+        })
+    }
+
+    pub(crate) fn verify_clipboard_sequence(expected_seq: u32) -> Result<(), String> {
+        if expected_seq != 0 && clipboard_sequence_number() == expected_seq {
+            Ok(())
+        } else {
+            Err("クリップボードが変更されたため貼り付けを中止しました".to_owned())
+        }
+    }
+
+    struct PerMonitorDpi(isize);
+
+    impl PerMonitorDpi {
+        fn enter() -> Self {
+            // SAFETY: -4 is the predefined per-monitor v2 DPI context. This changes only the calling thread.
+            Self(unsafe { SetThreadDpiAwarenessContext(-4) })
+        }
+    }
+
+    impl Drop for PerMonitorDpi {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                // SAFETY: Restores the previous context on the same thread.
+                unsafe {
+                    SetThreadDpiAwarenessContext(self.0);
+                }
+            }
+        }
+    }
+
+    fn monitor_dpi(monitor: Hmonitor) -> i32 {
+        type GetDpiForMonitor = unsafe extern "system" fn(Hmonitor, i32, *mut u32, *mut u32) -> i32;
+        static DPI_FUNCTION: std::sync::OnceLock<Option<GetDpiForMonitor>> =
+            std::sync::OnceLock::new();
+        let function = DPI_FUNCTION.get_or_init(|| {
+            // SAFETY: Loads the system copy only. Keep the module loaded for the lifetime of the cached function.
+            let module = unsafe { LoadLibraryExW(to_wide_null("shcore.dll").as_ptr(), 0, 0x800) };
+            if module == 0 {
+                return None;
+            }
+            // SAFETY: The exact export has the GetDpiForMonitor signature and the module stays loaded.
+            let address = unsafe { GetProcAddress(module, c"GetDpiForMonitor".as_ptr().cast()) };
+            if address.is_null() {
+                return None;
+            }
+            // SAFETY: Non-null address of the named GetDpiForMonitor export.
+            Some(unsafe {
+                std::mem::transmute::<*const std::ffi::c_void, GetDpiForMonitor>(address)
+            })
+        });
+        let mut x = 0;
+        let mut y = 0;
+        if let Some(function) = function {
+            // SAFETY: The OS validates the HMONITOR and the DPI output pointers are valid.
+            if unsafe { function(monitor, 0, &mut x, &mut y) } == 0 && x > 0 {
+                return i32::try_from(x).unwrap_or(96);
+            }
+        }
+        96
+    }
+
+    fn monitor_work_area(monitor: Hmonitor) -> Option<WorkArea> {
+        let mut info = MonitorInfo {
+            cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+            rc_monitor: Rect::default(),
+            rc_work: Rect::default(),
+            dw_flags: 0,
+        };
+        // SAFETY: The output MonitorInfo is initialized with the required structure size.
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return None;
+        }
+        let r = info.rc_work;
+        Some(WorkArea {
+            bounds: PixelRect::new(r.left, r.top, r.right, r.bottom),
+            dpi: monitor_dpi(monitor),
+        })
+    }
+
+    pub(crate) fn window_frames(hwnd: Hwnd) -> Option<(PixelRect, PixelRect)> {
+        let _dpi = PerMonitorDpi::enter();
+        let mut rect = Rect::default();
+        let mut frame = Rect::default();
+        // SAFETY: The OS validates the HWND and both output buffers have the correct size.
+        let (outer_ok, frame_result) = unsafe {
+            (
+                GetWindowRect(hwnd, &mut rect),
+                DwmGetWindowAttribute(
+                    hwnd,
+                    DWMWA_EXTENDED_FRAME_BOUNDS,
+                    (&mut frame as *mut Rect).cast(),
+                    std::mem::size_of::<Rect>() as u32,
+                ),
+            )
+        };
+        if outer_ok == 0 {
+            return None;
+        }
+        let outer = PixelRect::new(rect.left, rect.top, rect.right, rect.bottom);
+        let visible = if frame_result >= 0 && frame.right > frame.left && frame.bottom > frame.top {
+            PixelRect::new(frame.left, frame.top, frame.right, frame.bottom)
+        } else {
+            outer
+        };
+        Some((outer, visible))
+    }
+
+    fn current_monitor(hwnd: Hwnd) -> Hmonitor {
+        // SAFETY: MonitorFromWindow validates the HWND and returns a borrowed monitor handle.
+        unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
+    }
+
+    fn place_visible_bounds(
+        hwnd: Hwnd,
+        target: PixelRect,
+        anchor: WindowEdge,
+    ) -> Result<(), String> {
+        let frames =
+            || window_frames(hwnd).ok_or_else(|| "ウィンドウの位置を取得できません".to_owned());
+        let set = |bounds: PixelRect, extra: u32| {
+            // SAFETY: All geometry is by value, and Windows validates the target window handle.
+            if unsafe {
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    bounds.left,
+                    bounds.top,
+                    bounds.width().max(1),
+                    bounds.height().max(1),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | extra,
+                )
+            } == 0
+            {
+                return Err(format!(
+                    "ウィンドウを配置できませんでした: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        };
+        let monitor = current_monitor(hwnd);
+        let (outer, visible) = frames()?;
+        set(super::outer_for_visible(target, outer, visible), 0)?;
+        let moved_to = current_monitor(hwnd);
+        if moved_to != monitor && monitor_dpi(monitor) != monitor_dpi(moved_to) {
+            let (outer, visible) = frames()?;
+            set(super::outer_for_visible(target, outer, visible), 0)?;
+        }
+        // Minimum window sizes can leave the opposite edge past its intended anchor.
+        if let Some((outer, visible)) = window_frames(hwnd) {
+            let dx = if anchor == WindowEdge::Right {
+                target.right - visible.right
+            } else {
+                target.left - visible.left
+            };
+            let dy = if anchor == WindowEdge::Bottom {
+                target.bottom - visible.bottom
+            } else {
+                target.top - visible.top
+            };
+            if dx.abs() > 2 || dy.abs() > 2 {
+                set(
+                    PixelRect::new(
+                        outer.left + dx,
+                        outer.top + dy,
+                        outer.right + dx,
+                        outer.bottom + dy,
+                    ),
+                    SWP_NOSIZE,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn enumerate_monitors() -> Vec<(Hmonitor, friday_core::window_layout::WorkArea)> {
+        unsafe extern "system" fn mon_proc(
+            hmon: Hmonitor,
+            _hdc: Handle,
+            _rect: *mut Rect,
+            lparam: isize,
+        ) -> Bool {
+            // SAFETY: `lparam` points to the `Vec` owned on the stack of `enumerate_monitors`.
+            let out = unsafe {
+                &mut *(lparam as *mut Vec<(Hmonitor, friday_core::window_layout::WorkArea)>)
+            };
+            if let Some(area) = monitor_work_area(hmon) {
+                out.push((hmon, area));
+            }
+            1
+        }
+        let mut out = Vec::new();
+        // SAFETY: `EnumDisplayMonitors` invokes `mon_proc` synchronously while `out` is alive.
+        unsafe {
+            let _ = EnumDisplayMonitors(
+                0,
+                ptr::null(),
+                mon_proc,
+                (&mut out as *mut Vec<(Hmonitor, friday_core::window_layout::WorkArea)>) as isize,
+            );
+        }
+        out
+    }
+
     pub fn activate_window(hwnd: isize) -> Result<(), String> {
         if hwnd == 0 {
             return Err("対象ウィンドウが見つかりません".to_owned());
@@ -561,21 +1613,47 @@ mod imp {
             if IsIconic(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(hwnd);
         }
-        Ok(())
+        set_foreground(hwnd)
+    }
+
+    fn set_foreground(hwnd: Hwnd) -> Result<(), String> {
+        // SAFETY: The HWND is passed as an integer handle and the APIs validate it.
+        if unsafe { GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd) != 0 } {
+            Ok(())
+        } else {
+            Err("ウィンドウを前面に切り替えられませんでした".to_owned())
+        }
     }
 
     /// Snaps the best target non-Friday window (`target_hwnd` or current foreground/topmost)
-    /// into a Windows monitor work-area layout.
+    /// using `friday_core::window_layout::calculate_window_layout` across all 33 Friday commands
+    /// (plus legacy `win:*` aliases).
     pub fn snap_window(target_hwnd: Option<isize>, layout: &str, gap: i32) -> Result<(), String> {
+        snap_window_with_memory(
+            target_hwnd,
+            layout,
+            gap,
+            CycleMode::Off,
+            &mut WindowManagement::default(),
+        )
+    }
+
+    pub(crate) fn snap_window_with_memory(
+        target_hwnd: Option<isize>,
+        layout: &str,
+        gap: i32,
+        cycle: CycleMode,
+        state: &mut WindowManagement,
+    ) -> Result<(), String> {
+        let _dpi = PerMonitorDpi::enter();
         let self_pid = std::process::id();
         let hwnd = target_hwnd
-            .filter(|&h| h != 0)
+            .filter(|&h| h != 0 && is_manageable_window(h))
             .or_else(|| {
                 // SAFETY: Read-only foreground window query.
                 let fg = unsafe { GetForegroundWindow() };
-                if fg != 0 {
+                if fg != 0 && is_manageable_window(fg) {
                     let mut pid = 0u32;
                     // SAFETY: Valid pointer `pid`.
                     unsafe {
@@ -589,63 +1667,241 @@ mod imp {
             })
             .ok_or_else(|| "配置できるウィンドウが見つかりません".to_owned())?;
 
-        // SAFETY: Queries monitor work area and applies `ShowWindow` / `SetWindowPos` to `hwnd`.
+        // Map legacy short names from `win:*` (`left`, `right`, `top`, `bottom`, `max`, `thirds`)
+        // to canonical Friday command IDs.
+        let command_id = match layout {
+            "left" => "friday:window:left-half",
+            "right" => "friday:window:right-half",
+            "top" => "friday:window:top-half",
+            "bottom" => "friday:window:bottom-half",
+            "top-left" => "friday:window:top-left-quarter",
+            "top-right" => "friday:window:top-right-quarter",
+            "bottom-left" => "friday:window:bottom-left-quarter",
+            "bottom-right" => "friday:window:bottom-right-quarter",
+            "thirds" => "friday:window:center-third",
+            "max" => "friday:window:maximize",
+            other => other,
+        };
+
+        let is_window = |hwnd| {
+            // SAFETY: IsWindow accepts any HWND value and has no side effects.
+            unsafe { IsWindow(hwnd) != 0 }
+        };
+        state.memory.prune(|&hwnd| is_window(hwnd));
+        state.partitions.retain(|&(hwnd, _)| is_window(hwnd));
+        // SAFETY: The APIs query and restore only the identified top-level window.
         unsafe {
-            if layout == "maximize" {
-                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
-                let _ = SetForegroundWindow(hwnd);
+            if IsIconic(hwnd) != 0 && command_id != "friday:window:minimize" {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+        let monitor = current_monitor(hwnd);
+        let mut monitors = enumerate_monitors();
+        if monitors.is_empty() {
+            let area = monitor_work_area(monitor)
+                .ok_or_else(|| "ディスプレイ情報を取得できませんでした".to_owned())?;
+            monitors.push((monitor, area));
+        }
+        let current_idx = monitors
+            .iter()
+            .position(|(h, _)| *h == monitor)
+            .unwrap_or(0);
+        let displays: Vec<_> = monitors.iter().map(|&(_, area)| area).collect();
+        let (_, visible) =
+            window_frames(hwnd).ok_or_else(|| "ウィンドウの位置を取得できません".to_owned())?;
+        let now = std::time::Instant::now();
+        let length = cycle_length(command_id, cycle, displays.len());
+        let decision = state
+            .memory
+            .decide(&hwnd, visible, command_id, current_idx, length, now);
+        let display_move = matches!(
+            command_id,
+            "friday:window:next-display" | "friday:window:previous-display"
+        );
+        let prior_partition = state
+            .memory
+            .last_partition_command(&hwnd, visible)
+            .or_else(|| {
+                state
+                    .partitions
+                    .iter()
+                    .find(|(window, _)| *window == hwnd && decision.can_restore)
+                    .map(|(_, command)| *command)
+            });
+        let mut request = WindowLayoutRequest {
+            displays: &displays,
+            visible_bounds: visible,
+            command_id,
+            gap_dip: gap,
+            cycle,
+            stage: decision.stage,
+            current_display_index: current_idx,
+            last_partition_command_id: prior_partition,
+            origin_display_index: Some(decision.origin_display_index),
+        };
+        let mut plan = calculate_window_layout(&request).map_err(str::to_owned)?;
+        match plan.action {
+            WindowAction::Maximize => {
+                // SAFETY: ShowWindow requests a state change on the validated HWND.
+                unsafe {
+                    ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+            WindowAction::Minimize => {
+                // SAFETY: ShowWindow requests a state change on the validated HWND.
+                unsafe {
+                    ShowWindow(hwnd, SW_MINIMIZE);
+                }
                 return Ok(());
             }
-            if IsIconic(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
-            }
-            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MonitorInfo {
-                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
-                rc_monitor: Rect::default(),
-                rc_work: Rect::default(),
-                dw_flags: 0,
-            };
-            if GetMonitorInfoW(mon, &mut mi) == 0 {
-                return Err("ディスプレイ情報を取得できませんでした".to_owned());
-            }
-            let work = mi.rc_work;
-            let g = gap.max(0);
-            let w = (work.right - work.left - g * 2).max(200);
-            let h = (work.bottom - work.top - g * 2).max(200);
-            let half_w = (w - g) / 2;
-            let half_h = (h - g) / 2;
-            let x0 = work.left + g;
-            let y0 = work.top + g;
-
-            let (x, y, cx, cy) = match layout {
-                "left" => (x0, y0, half_w, h),
-                "right" => (x0 + half_w + g, y0, w - half_w - g, h),
-                "top" => (x0, y0, w, half_h),
-                "bottom" => (x0, y0 + half_h + g, w, h - half_h - g),
-                "top-left" => (x0, y0, half_w, half_h),
-                "top-right" => (x0 + half_w + g, y0, w - half_w - g, half_h),
-                "bottom-left" => (x0, y0 + half_h + g, half_w, h - half_h - g),
-                "bottom-right" => (
-                    x0 + half_w + g,
-                    y0 + half_h + g,
-                    w - half_w - g,
-                    h - half_h - g,
-                ),
-                "thirds" => (x0, y0, (w - g * 2) / 3, h),
-                "center" => {
-                    let cw = (w * 72) / 100;
-                    let ch = (h * 78) / 100;
-                    (x0 + (w - cw) / 2, y0 + (h - ch) / 2, cw, ch)
+            WindowAction::Restore => {
+                // SAFETY: ShowWindow restores the validated HWND before any placement.
+                unsafe {
+                    ShowWindow(hwnd, SW_RESTORE);
                 }
-                _ => (x0, y0, w, h),
-            };
-            let _ = SetWindowPos(hwnd, 0, x, y, cx, cy, SWP_NOZORDER | SWP_NOACTIVATE);
-            let _ = SetForegroundWindow(hwnd);
+                if decision.can_restore {
+                    place_visible_bounds(hwnd, decision.restore_bounds, WindowEdge::None)?;
+                }
+                state.memory.remove(&hwnd);
+                state.partitions.retain(|&(window, _)| window != hwnd);
+                let _ = set_foreground(hwnd);
+                return Ok(());
+            }
+            WindowAction::Place => {
+                // SAFETY: IsZoomed only queries the validated HWND.
+                if unsafe { IsZoomed(hwnd) } != 0 {
+                    // SAFETY: ShowWindow restores the validated HWND to normal margins.
+                    unsafe {
+                        ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    if let Some((_, restored)) = window_frames(hwnd) {
+                        request.visible_bounds = restored;
+                        plan = calculate_window_layout(&request).map_err(str::to_owned)?;
+                    }
+                }
+                place_visible_bounds(hwnd, plan.bounds, plan.anchor)?;
+            }
+            WindowAction::None => return Ok(()),
         }
+        if let Some((_, observed)) = window_frames(hwnd) {
+            let actual_monitor = current_monitor(hwnd);
+            let display = monitors
+                .iter()
+                .position(|&(monitor, _)| monitor == actual_monitor)
+                .unwrap_or(plan.display_index);
+            state
+                .memory
+                .commit(hwnd, observed, command_id, display, decision, now);
+            let partition = find_window_command(command_id)
+                .filter(|command| command.is_partition)
+                .map(|command| command.id);
+            if !display_move || !decision.can_restore {
+                state.partitions.retain(|&(window, _)| window != hwnd);
+            }
+            if let Some(partition) = partition {
+                if state.partitions.len() == 64 {
+                    state.partitions.pop_front();
+                }
+                state.partitions.push_back((hwnd, partition));
+            }
+        }
+        let _ = set_foreground(hwnd);
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn captures_real_print_window_pixels() {
+        struct TestWindow(Hwnd);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                // SAFETY: Destroys the test window on the thread that owns it.
+                unsafe {
+                    DestroyWindow(self.0);
+                }
+            }
+        }
+        let class = to_wide_null("STATIC");
+        let _dpi = PerMonitorDpi::enter();
+        // SAFETY: The system STATIC class creates an off-screen tool window without activation.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as u32,
+                class.as_ptr(),
+                ptr::null(),
+                0x9000_0006,
+                -30000,
+                -30000,
+                160,
+                100,
+                0,
+                0,
+                0,
+                ptr::null(),
+            )
+        };
+        assert_ne!(hwnd, 0);
+        let window = TestWindow(hwnd);
+        let image = crate::icons::capture_window_thumbnail(window.0, 80, 80).unwrap();
+        assert_eq!((image.width, image.height), (80, 50));
+        assert_eq!(image.rgba.len(), 80 * 50 * 4);
+        assert!(
+            image
+                .rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|pixel| pixel[3] == 255)
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn monitor_dpi_and_observed_placement_feed_the_next_cycle_stage() {
+        let _dpi = PerMonitorDpi::enter();
+        assert_eq!(monitor_dpi(0), 96);
+        for (monitor, area) in enumerate_monitors() {
+            assert_eq!(area.dpi, monitor_dpi(monitor));
+            assert!(area.dpi > 0);
+        }
+        let displays = [WorkArea {
+            bounds: PixelRect::new(0, 0, 1920, 1080),
+            dpi: 144,
+        }];
+        let initial = PixelRect::new(200, 100, 1600, 900);
+        let now = std::time::Instant::now();
+        let mut management = WindowManagement::default();
+        let command = "friday:window:left-half";
+        let cycle = CycleMode::Sizes;
+        let length = cycle_length(command, cycle, displays.len());
+        let first = management
+            .memory
+            .decide(&42, initial, command, 0, length, now);
+        let plan = calculate_window_layout(&WindowLayoutRequest {
+            displays: &displays,
+            visible_bounds: initial,
+            command_id: command,
+            gap_dip: 8,
+            cycle,
+            stage: first.stage,
+            current_display_index: 0,
+            last_partition_command_id: None,
+            origin_display_index: Some(first.origin_display_index),
+        })
+        .unwrap();
+        assert_eq!(plan.bounds.left, 12);
+        management
+            .memory
+            .commit(42, plan.bounds, command, plan.display_index, first, now);
+        let next = management
+            .memory
+            .decide(&42, plan.bounds, command, 0, length, now);
+        assert_eq!(next.stage, 1);
+        assert_eq!(next.restore_bounds, initial);
+        assert_eq!(
+            management.memory.last_partition_command(&42, plan.bounds),
+            Some(command)
+        );
     }
 
     /// Synchronizes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\Friday` with the current
@@ -718,6 +1974,27 @@ mod imp {
     pub fn shell_open(_target: &str) -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())
     }
+    pub fn shell_open_with(
+        target: &str,
+        _args: Option<&str>,
+        _directory: Option<&str>,
+    ) -> Result<(), String> {
+        shell_open(target)
+    }
+    pub(crate) fn launch_custom_command(
+        target: &str,
+        args: Option<&str>,
+        directory: Option<&str>,
+    ) -> Result<(), String> {
+        super::command_working_directory(directory)?;
+        shell_open_with(target, args, directory)
+    }
+    pub fn eq_ordinal_ignore_case(a: &str, b: &str) -> bool {
+        a.chars()
+            .zip(b.chars())
+            .all(|(a, b)| a.to_uppercase().eq(b.to_uppercase()))
+            && a.chars().count() == b.chars().count()
+    }
     pub fn shell_open_as_admin(_target: &str) -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())
     }
@@ -748,14 +2025,57 @@ mod imp {
     pub fn clipboard_sequence_number() -> u32 {
         0
     }
-    pub fn read_clipboard_text() -> std::io::Result<Option<String>> {
+    pub fn read_clipboard_text(
+        _exclude_passwords: bool,
+        _excluded_apps: &[String],
+        _excluded_titles: &[String],
+    ) -> std::io::Result<Option<(String, String)>> {
+        Ok(None)
+    }
+    pub(crate) fn read_clipboard(
+        _exclude_passwords: bool,
+        _excluded_apps: &[String],
+        _excluded_titles: &[String],
+        _images: bool,
+    ) -> std::io::Result<Option<(super::ClipboardCapture, String)>> {
         Ok(None)
     }
     pub fn write_clipboard_text(_text: &str) -> Result<u32, String> {
         Ok(0)
     }
+    pub fn write_clipboard_text_private(_text: &str) -> Result<u32, String> {
+        Ok(0)
+    }
     pub fn enumerate_windows() -> Vec<NativeWindow> {
         Vec::new()
+    }
+    pub fn local_date_time() -> friday_core::template::LocalDateTime {
+        friday_core::template::LocalDateTime::from_unix_with_offset(crate::paths::now_unix(), 0)
+    }
+    pub fn register_pasteable_own_window(_hwnd: isize) {}
+    pub fn foreground_window() -> Option<(isize, String)> {
+        None
+    }
+    pub fn send_ctrl_v() -> Result<(), String> {
+        Ok(())
+    }
+    pub fn paste_into_window(_target_hwnd: Option<isize>) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn paste_into_window_checked(
+        target_hwnd: Option<isize>,
+        _expected_seq: u32,
+    ) -> Result<(), String> {
+        paste_into_window(target_hwnd)
+    }
+    pub(crate) fn snap_window_with_memory(
+        target_hwnd: Option<isize>,
+        layout: &str,
+        gap: i32,
+        _cycle: friday_core::window_layout::CycleMode,
+        _state: &mut super::WindowManagement,
+    ) -> Result<(), String> {
+        snap_window(target_hwnd, layout, gap)
     }
     pub fn activate_window(_hwnd: isize) -> Result<(), String> {
         Ok(())
@@ -792,11 +2112,9 @@ pub fn to_switcher_items(windows: &[NativeWindow]) -> Vec<SwitcherWindowItem> {
             let ratio = ((w.width as f32 / w.height.max(1) as f32) * 100.0)
                 .clamp(90.0, 210.0)
                 .round() as u16;
-            let badge_key = if idx < 9 {
-                format!("{}", idx + 1)
-            } else {
-                String::new()
-            };
+            let badge_key = friday_core::window_layout::window_switch_number_key(idx)
+                .map(|c| c.to_string())
+                .unwrap_or_default();
             let tone = tone_for_app(&w.app_name).unwrap_or(TONES[idx % TONES.len()]);
             SwitcherWindowItem {
                 id: format!("hwnd:{}", w.hwnd),

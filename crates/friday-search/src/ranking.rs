@@ -225,7 +225,7 @@ fn path_word_name_quality(
     aliases
         .iter()
         // 頭文字（完全一致だけを受け入れる）は名前の文字列ではない
-        .filter(|a| a.role == Role::Name && a.looseness != Looseness::Exact)
+        .filter(|a| a.role() == Role::Name && a.looseness() != Looseness::Exact)
         .flat_map(|a| {
             let text = a.text(texts);
             prepared
@@ -408,6 +408,13 @@ impl TopCandidates {
     }
 }
 
+/// 並列検索へ切り替える件数しきい値。これ未満（ランチャー項目や小規模フォルダ等）は
+/// 単一スレッドで走査し、Rayon スレッドプールの起床による消費電力・遅延を避ける。
+const PARALLEL_THRESHOLD: usize = 8_192;
+
+/// `shared_quality` / `shared_words` の未一致センチネル（`Option<i32>` の 8B ではなく 4B に圧縮）。
+const NO_QUALITY: i32 = i32::MIN;
+
 /// クエリに対する上位 `limit` 件を返す。空クエリは学習実績とお気に入りだけで並べる。
 ///
 /// 全件のスコアを並列に計算し、(index, score) だけをソートしてから上位 `limit` 件の
@@ -492,38 +499,56 @@ pub fn search_cancellable(
 
     #[cfg(feature = "profile")]
     let scan_span = crate::profile::Span::new(1);
+    let use_parallel = index.len() >= PARALLEL_THRESHOLD;
     let mut scored: Vec<(usize, i32)> = if parsed.text.is_empty() {
         // クエリが無いと学習表は何も返さない。項目単位の実績とお気に入りで並べる
         if parsed.filtered {
             let keep = limit.saturating_mul(2).max(1);
-            (0..index.len())
-                .into_par_iter()
-                .with_min_len(4096)
-                .try_fold(
-                    || (TopCandidates::new(keep), SubjectScratch::default()),
-                    |(mut top, mut scratch), i| {
-                        if i % 4096 == 0 && cancelled() {
-                            return None;
-                        }
-                        if matches_filter(i) && matches_expr(i, &mut scratch) {
-                            top.push(
-                                (i, usage_score(usages.get(i), now_unix, &params.recent)),
-                                &order,
-                            );
-                        }
-                        Some((top, scratch))
-                    },
-                )
-                .map(|part| part.map(|(top, _)| top.items))
-                .try_reduce(Vec::new, |mut all, mut part| {
-                    all.append(&mut part);
-                    if all.len() > keep {
-                        all.select_nth_unstable_by(keep - 1, &order);
-                        all.truncate(keep);
+            if !use_parallel {
+                let mut top = TopCandidates::new(keep);
+                let mut scratch = SubjectScratch::default();
+                for i in 0..index.len() {
+                    if i % 4096 == 0 && cancelled() {
+                        return None;
                     }
-                    Some(all)
-                })
-                .unwrap_or_default()
+                    if matches_filter(i) && matches_expr(i, &mut scratch) {
+                        top.push(
+                            (i, usage_score(usages.get(i), now_unix, &params.recent)),
+                            &order,
+                        );
+                    }
+                }
+                top.items
+            } else {
+                (0..index.len())
+                    .into_par_iter()
+                    .with_min_len(4096)
+                    .try_fold(
+                        || (TopCandidates::new(keep), SubjectScratch::default()),
+                        |(mut top, mut scratch), i| {
+                            if i % 4096 == 0 && cancelled() {
+                                return None;
+                            }
+                            if matches_filter(i) && matches_expr(i, &mut scratch) {
+                                top.push(
+                                    (i, usage_score(usages.get(i), now_unix, &params.recent)),
+                                    &order,
+                                );
+                            }
+                            Some((top, scratch))
+                        },
+                    )
+                    .map(|part| part.map(|(top, _)| top.items))
+                    .try_reduce(Vec::new, |mut all, mut part| {
+                        all.append(&mut part);
+                        if all.len() > keep {
+                            all.select_nth_unstable_by(keep - 1, &order);
+                            all.truncate(keep);
+                        }
+                        Some(all)
+                    })
+                    .unwrap_or_default()
+            }
         } else {
             // 実績の無い項目の点は 0 なので、実績のある項目だけを見ればよい
             usages
@@ -547,28 +572,30 @@ pub fn search_cancellable(
                     .iter()
                     .all(|kind| matches!(kind, ItemKind::File | ItemKind::Folder))))
             && !match_path
-            && index.len() >= 4096)
+            && use_parallel)
             .then(|| {
                 let groups = index.duplicate_aliases();
                 // 種類だけの絞り込みは、重複が少なければ直接照合する。
                 if parsed.filtered && groups.shared_count * 4 < index.len() {
                     return None;
                 }
-                let qualities: Vec<_> = crate::measure!(
+                let qualities: Vec<i32> = crate::measure!(
                     4,
                     groups
                         .representatives
                         .par_iter()
+                        .with_min_len(1024)
                         .map(|&i| {
-                            (i != u32::MAX)
-                                .then(|| {
-                                    relevance::quality(
-                                        &prepared.query,
-                                        index.aliases_of(i as usize),
-                                        texts,
-                                    )
-                                })
-                                .flatten()
+                            if i == u32::MAX {
+                                NO_QUALITY
+                            } else {
+                                relevance::quality(
+                                    &prepared.query,
+                                    index.aliases_of(i as usize),
+                                    texts,
+                                )
+                                .unwrap_or(NO_QUALITY)
+                            }
                         })
                         .collect()
                 );
@@ -582,18 +609,20 @@ pub fn search_cancellable(
                     groups
                         .representatives
                         .par_iter()
+                        .with_min_len(1024)
                         .map(|&i| {
-                            (i != u32::MAX)
-                                .then(|| {
-                                    path_word_name_quality(
-                                        &prepared,
-                                        index.aliases_of(i as usize),
-                                        texts,
-                                    )
-                                })
-                                .flatten()
+                            if i == u32::MAX {
+                                NO_QUALITY
+                            } else {
+                                path_word_name_quality(
+                                    &prepared,
+                                    index.aliases_of(i as usize),
+                                    texts,
+                                )
+                                .unwrap_or(NO_QUALITY)
+                            }
                         })
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<i32>>()
                 })
             })
             .flatten();
@@ -601,7 +630,8 @@ pub fn search_cancellable(
             if let Some((groups, qualities)) = &shared_quality {
                 let group = groups.entries[i];
                 if group != u32::MAX {
-                    return qualities[group as usize];
+                    let q = qualities[group as usize];
+                    return (q != NO_QUALITY).then_some(q);
                 }
             }
             relevance::quality(&prepared.query, index.aliases_of(i), texts)
@@ -619,163 +649,277 @@ pub fn search_cancellable(
         if match_path {
             // 全体の選抜と同じ 2*limit 件を残し、パス用のバッファを部分ごとに使い回す。
             let keep = limit.saturating_mul(2).max(1);
-            (0..index.len())
-                .into_par_iter()
-                .with_min_len(4096)
-                .try_fold(
-                    || {
-                        (
-                            TopCandidates::new(keep),
-                            String::new(),
-                            String::new(),
-                            ParentPath::default(),
-                            SubjectScratch::default(),
-                        )
-                    },
-                    |(mut top, mut buf, mut path, mut parent, mut scratch), i| {
-                        if i % 4096 == 0 && cancelled() {
-                            return None;
-                        }
-                        if (!parsed.filtered || matches_filter(i))
-                            && let Some(quality) =
-                                parent.quality(&prepared, index, i, &mut path, &mut buf)
-                            && quality.saturating_add(MAX_USAGE) >= top.cutoff
-                            && matches_expr(i, &mut scratch)
-                        {
-                            top.push(
-                                (i, total(quality, usages.get(i), lookup(i), params)),
-                                &order,
-                            );
-                        }
-                        Some((top, buf, path, parent, scratch))
-                    },
-                )
-                .map(|part| part.map(|(top, ..)| top.items))
-                .try_reduce(Vec::new, |mut all, mut part| {
-                    all.append(&mut part);
-                    if all.len() > keep {
-                        all.select_nth_unstable_by(keep - 1, &order);
-                        all.truncate(keep);
+            if !use_parallel {
+                let mut top = TopCandidates::new(keep);
+                let mut buf = String::new();
+                let mut path = String::new();
+                let mut parent = ParentPath::default();
+                let mut scratch = SubjectScratch::default();
+                for i in 0..index.len() {
+                    if i % 4096 == 0 && cancelled() {
+                        return None;
                     }
-                    Some(all)
-                })
-                .unwrap_or_default()
+                    if (!parsed.filtered || matches_filter(i))
+                        && let Some(quality) =
+                            parent.quality(&prepared, index, i, &mut path, &mut buf)
+                        && quality.saturating_add(MAX_USAGE) >= top.cutoff
+                        && matches_expr(i, &mut scratch)
+                    {
+                        top.push(
+                            (i, total(quality, usages.get(i), lookup(i), params)),
+                            &order,
+                        );
+                    }
+                }
+                top.items
+            } else {
+                (0..index.len())
+                    .into_par_iter()
+                    .with_min_len(4096)
+                    .try_fold(
+                        || {
+                            (
+                                TopCandidates::new(keep),
+                                String::new(),
+                                String::new(),
+                                ParentPath::default(),
+                                SubjectScratch::default(),
+                            )
+                        },
+                        |(mut top, mut buf, mut path, mut parent, mut scratch), i| {
+                            if i % 4096 == 0 && cancelled() {
+                                return None;
+                            }
+                            if (!parsed.filtered || matches_filter(i))
+                                && let Some(quality) =
+                                    parent.quality(&prepared, index, i, &mut path, &mut buf)
+                                && quality.saturating_add(MAX_USAGE) >= top.cutoff
+                                && matches_expr(i, &mut scratch)
+                            {
+                                top.push(
+                                    (i, total(quality, usages.get(i), lookup(i), params)),
+                                    &order,
+                                );
+                            }
+                            Some((top, buf, path, parent, scratch))
+                        },
+                    )
+                    .map(|part| part.map(|(top, ..)| top.items))
+                    .try_reduce(Vec::new, |mut all, mut part| {
+                        all.append(&mut part);
+                        if all.len() > keep {
+                            all.select_nth_unstable_by(keep - 1, &order);
+                            all.truncate(keep);
+                        }
+                        Some(all)
+                    })
+                    .unwrap_or_default()
+            }
         } else if prepared.has_path_words() {
             // 2 語以上のクエリ。エイリアスに加えて、語ごとにパスへ当てる（一部のパスで引く）。
-            // パスは名前に語が当たった項目だけが組み立てる。1 語のクエリはこの経路を通らない
-            (0..index.len())
-                .into_par_iter()
-                .map_init(
-                    || {
-                        (
-                            String::new(),
-                            String::new(),
-                            ParentPath::default(),
-                            SubjectScratch::default(),
+            // パスは名前に語が当たった項目だけが組み立てる。TopCandidates で上位のみ保持しメモリと CPU を抑える。
+            let keep = limit.saturating_mul(2).max(1);
+            let score_word_item = |i: usize,
+                                   buf: &mut String,
+                                   path: &mut String,
+                                   parent: &mut ParentPath,
+                                   scratch: &mut SubjectScratch,
+                                   cutoff: i32| {
+                if parsed.filtered && !matches_filter(i) {
+                    return None;
+                }
+                let by_alias = quality_at(i);
+                let group = shared_quality
+                    .as_ref()
+                    .map_or(u32::MAX, |(groups, _)| groups.entries[i]);
+                let by_path = if let Some(words) = &shared_words
+                    && group != u32::MAX
+                {
+                    let q = words[group as usize];
+                    if q != NO_QUALITY {
+                        path_words_from_name(
+                            &prepared,
+                            q,
+                            index.kind_at(i),
+                            |b| parent.path_into(index, i, b),
+                            path,
+                            buf,
                         )
-                    },
-                    |(buf, path, parent, scratch), i| {
-                        if cancelled() {
-                            return None;
-                        }
-                        if parsed.filtered && !matches_filter(i) {
-                            return None;
-                        }
-                        let by_alias = quality_at(i);
-                        let group = shared_quality
-                            .as_ref()
-                            .map_or(u32::MAX, |(groups, _)| groups.entries[i]);
-                        let by_path = if let Some(words) = &shared_words
-                            && group != u32::MAX
-                        {
-                            words[group as usize].and_then(|quality| {
-                                path_words_from_name(
-                                    &prepared,
-                                    quality,
-                                    index.kind_at(i),
-                                    |b| parent.path_into(index, i, b),
-                                    path,
-                                    buf,
-                                )
-                            })
-                        } else {
-                            path_words_quality(
-                                &prepared,
-                                index.aliases_of(i),
-                                texts,
-                                index.kind_at(i),
-                                |b| parent.path_into(index, i, b),
-                                path,
-                                buf,
+                    } else {
+                        None
+                    }
+                } else {
+                    path_words_quality(
+                        &prepared,
+                        index.aliases_of(i),
+                        texts,
+                        index.kind_at(i),
+                        |b| parent.path_into(index, i, b),
+                        path,
+                        buf,
+                    )
+                };
+                let quality = by_alias.max(by_path)?;
+                if quality.saturating_add(MAX_USAGE) < cutoff || !matches_expr(i, scratch) {
+                    return None;
+                }
+                Some((i, total(quality, usages.get(i), lookup(i), params)))
+            };
+            if !use_parallel {
+                let mut top = TopCandidates::new(keep);
+                let mut buf = String::new();
+                let mut path = String::new();
+                let mut parent = ParentPath::default();
+                let mut scratch = SubjectScratch::default();
+                for i in 0..index.len() {
+                    if i % 4096 == 0 && cancelled() {
+                        return None;
+                    }
+                    if let Some(hit) = score_word_item(
+                        i,
+                        &mut buf,
+                        &mut path,
+                        &mut parent,
+                        &mut scratch,
+                        top.cutoff,
+                    ) {
+                        top.push(hit, &order);
+                    }
+                }
+                top.items
+            } else {
+                (0..index.len())
+                    .into_par_iter()
+                    .with_min_len(4096)
+                    .try_fold(
+                        || {
+                            (
+                                TopCandidates::new(keep),
+                                String::new(),
+                                String::new(),
+                                ParentPath::default(),
+                                SubjectScratch::default(),
                             )
-                        };
-                        by_alias
-                            .max(by_path)
-                            .filter(|_| matches_expr(i, scratch))
-                            .map(|quality| (i, total(quality, usages.get(i), lookup(i), params)))
-                    },
-                )
-                .flatten()
-                .collect()
+                        },
+                        |(mut top, mut buf, mut path, mut parent, mut scratch), i| {
+                            if i % 4096 == 0 && cancelled() {
+                                return None;
+                            }
+                            if let Some(hit) = score_word_item(
+                                i,
+                                &mut buf,
+                                &mut path,
+                                &mut parent,
+                                &mut scratch,
+                                top.cutoff,
+                            ) {
+                                top.push(hit, &order);
+                            }
+                            Some((top, buf, path, parent, scratch))
+                        },
+                    )
+                    .map(|part| part.map(|(top, ..)| top.items))
+                    .try_reduce(Vec::new, |mut all, mut part| {
+                        all.append(&mut part);
+                        if all.len() > keep {
+                            all.select_nth_unstable_by(keep - 1, &order);
+                            all.truncate(keep);
+                        }
+                        Some(all)
+                    })
+                    .unwrap_or_default()
+            }
         } else if parsed.filtered {
             // 各部分で全体の 2*limit 件を残せば、従来の全体選抜で残る候補を捨てない。
             // 重なる登録範囲で同じ ID が返る場合も、最後の重複排除まで候補を保つ。
             let keep = limit.saturating_mul(2).max(1);
-            (0..index.len())
-                .into_par_iter()
-                .with_min_len(4096)
-                .fold(
-                    || (TopCandidates::new(keep), SubjectScratch::default()),
-                    |(mut top, mut scratch), i| {
-                        if matches_filter(i)
-                            && let Some(quality) = quality_at(i)
-                            && quality.saturating_add(MAX_USAGE) >= top.cutoff
-                            && matches_expr(i, &mut scratch)
-                        {
-                            top.push(
-                                (i, total(quality, usages.get(i), lookup(i), params)),
-                                &order,
-                            );
-                        }
-                        (top, scratch)
-                    },
-                )
-                .map(|(top, _)| top.items)
-                .reduce(Vec::new, |mut all, mut part| {
-                    all.append(&mut part);
-                    if shared_quality.is_some() && all.len() > keep {
-                        all.select_nth_unstable_by(keep - 1, &order);
-                        all.truncate(keep);
+            if !use_parallel {
+                let mut top = TopCandidates::new(keep);
+                let mut scratch = SubjectScratch::default();
+                for i in 0..index.len() {
+                    if matches_filter(i)
+                        && let Some(quality) = quality_at(i)
+                        && quality.saturating_add(MAX_USAGE) >= top.cutoff
+                        && matches_expr(i, &mut scratch)
+                    {
+                        top.push(
+                            (i, total(quality, usages.get(i), lookup(i), params)),
+                            &order,
+                        );
                     }
-                    all
-                })
+                }
+                top.items
+            } else {
+                (0..index.len())
+                    .into_par_iter()
+                    .with_min_len(4096)
+                    .fold(
+                        || (TopCandidates::new(keep), SubjectScratch::default()),
+                        |(mut top, mut scratch), i| {
+                            if matches_filter(i)
+                                && let Some(quality) = quality_at(i)
+                                && quality.saturating_add(MAX_USAGE) >= top.cutoff
+                                && matches_expr(i, &mut scratch)
+                            {
+                                top.push(
+                                    (i, total(quality, usages.get(i), lookup(i), params)),
+                                    &order,
+                                );
+                            }
+                            (top, scratch)
+                        },
+                    )
+                    .map(|(top, _)| top.items)
+                    .reduce(Vec::new, |mut all, mut part| {
+                        all.append(&mut part);
+                        if shared_quality.is_some() && all.len() > keep {
+                            all.select_nth_unstable_by(keep - 1, &order);
+                            all.truncate(keep);
+                        }
+                        all
+                    })
+            }
         } else {
             // 通常のクエリ。エイリアスだけを見る。
-            // **ここが熱い経路**なので、余計な配列を zip せず `filter_map` のまま保つ
-            // 当たりが多いクエリ（部分列で 2 割に当たるなど）で全件を集めないよう、スレッドごとに上位だけを持つ
+            // **ここが熱い経路**なので、余計な配列を zip せず `TopCandidates` で上位だけを持つ
             let keep = limit.max(1);
-            (0..index.len())
-                .into_par_iter()
-                .with_min_len(4096)
-                .fold(
-                    || TopCandidates::new(keep),
-                    |mut top, i| {
-                        if let Some(quality) = quality_at(i)
-                            && quality.saturating_add(MAX_USAGE) >= top.cutoff
-                        {
-                            top.push(
-                                (i, total(quality, usages.get(i), lookup(i), params)),
-                                &order,
-                            );
-                        }
-                        top
-                    },
-                )
-                .map(|top| top.items)
-                .reduce(Vec::new, |mut all, mut part| {
-                    all.append(&mut part);
-                    all
-                })
+            if !use_parallel {
+                let mut top = TopCandidates::new(keep);
+                for i in 0..index.len() {
+                    if let Some(quality) = quality_at(i)
+                        && quality.saturating_add(MAX_USAGE) >= top.cutoff
+                    {
+                        top.push(
+                            (i, total(quality, usages.get(i), lookup(i), params)),
+                            &order,
+                        );
+                    }
+                }
+                top.items
+            } else {
+                (0..index.len())
+                    .into_par_iter()
+                    .with_min_len(4096)
+                    .fold(
+                        || TopCandidates::new(keep),
+                        |mut top, i| {
+                            if let Some(quality) = quality_at(i)
+                                && quality.saturating_add(MAX_USAGE) >= top.cutoff
+                            {
+                                top.push(
+                                    (i, total(quality, usages.get(i), lookup(i), params)),
+                                    &order,
+                                );
+                            }
+                            top
+                        },
+                    )
+                    .map(|top| top.items)
+                    .reduce(Vec::new, |mut all, mut part| {
+                        all.append(&mut part);
+                        all
+                    })
+            }
         }
     };
 

@@ -234,7 +234,7 @@ fn secondary_windows_render_their_chrome() {
         "tiles-pin",
         "tile-tab-add",
         "tile-grid",
-        "tile-size-Standard",
+        "tiles-menu",
     ] {
         assert!(ui.has(k), "tiles: {k}");
     }
@@ -243,6 +243,9 @@ fn secondary_windows_render_their_chrome() {
     let tabs = ui.state().backend.tile_tabs().len();
     ui.click("tile-tab-add");
     assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
+    // The 小・標準・大 density lives in the 「マスの数と大きさ…」 dialog (DESIGN §10).
+    ui.with(|s| s.open_tile_grid_dialog());
+    assert!(ui.has("tile-size-Standard"));
     ui.click("tile-size-Large");
     assert_eq!(
         ui.state().current_tile_tab().map(|t| t.size),
@@ -372,10 +375,37 @@ fn clipboard_ctrl_digit_and_keycaps() {
     let mut ui = Ui::new();
     ui.mode(PaletteMode::Clipboard);
     ui.with(|s| s.ctrl_held = true);
+    // Number keys belong to the pinned shelf only (Friday `ClipboardRules`): the mock has one
+    // pinned clip, listed first, so only row 0 carries a keycap.
+    let pinned = ui
+        .state()
+        .clipboard_items
+        .iter()
+        .filter(|c| c.pinned)
+        .count();
+    assert_eq!(pinned, 1, "mock seeds exactly one pinned clip");
+    assert!(ui.state().clipboard_items[0].pinned);
     assert!(ui.has("clip-shortcut-0"));
+    assert!(!ui.has("clip-shortcut-1"), "unpinned rows have no number");
+    ui.with(|s| s.selected = 2);
     ui.ctrl('2');
-    assert_eq!(ui.state().selected, 1);
+    assert_eq!(
+        ui.state().selected,
+        2,
+        "no second pinned clip: Ctrl+2 does nothing"
+    );
+    assert!(!ui.state().hide_requested);
+    ui.ctrl('1');
+    assert_eq!(
+        ui.state().selected,
+        0,
+        "Ctrl+1 pastes the first pinned clip"
+    );
     assert!(ui.state().hud.is_some(), "paste reports a HUD");
+    assert!(
+        ui.state().hide_requested,
+        "a successful paste dismisses the palette"
+    );
 }
 
 #[test]
@@ -639,6 +669,8 @@ fn cards_pills_and_toolbars_are_regular_glass() {
     ui.settle();
     let active = ui.state().active_tile_tab;
     assert!(glass_marks_inside(&ui, &format!("tile-tab-{active}")).contains(&MARK_GLASS_REGULAR));
+    ui.with(|s| s.open_tile_grid_dialog());
+    ui.settle();
     let size = glass_marks_inside(&ui, "tile-size");
     assert!(size.contains(&MARK_GLASS_REGULAR));
     assert!(
@@ -1043,7 +1075,7 @@ fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
         max_h = max_h.max(anim_frame(&mut ui, now));
     }
     assert!(
-        max_h > dim::PANEL_HEIGHT + 8.0
+        max_h > dim::PANEL_HEIGHT + 4.0
             && max_h <= dim::PANEL_HEIGHT + dim::SPRING_OVERSHOOT_HEADROOM,
         "expanding spring visibly overshoots past 475 within headroom, got {max_h}"
     );

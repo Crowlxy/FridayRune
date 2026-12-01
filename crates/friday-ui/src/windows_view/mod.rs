@@ -7,7 +7,7 @@ mod switcher;
 pub(crate) mod tiles;
 
 pub use notes::notes_view;
-pub use switcher::switcher_view;
+pub use switcher::{WINDOW_THUMB_TRACE, switcher_view};
 pub use tiles::tiles_view;
 
 use rune::{El, Transition, el};

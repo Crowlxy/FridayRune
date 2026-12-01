@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use friday_core::models::FileTypeFilter;
-use friday_search::{index::ItemKind, ranking::Hit};
+use friday_search::index::{Index, Item, ItemKind};
+use friday_search::ranking::{Hit, RankingParams, search};
 
-use crate::{Wake, matches_file_type_filter};
+use crate::{
+    Wake, build_file_search_query, matches_file_type_filter, now_unix, split_content_query,
+};
 
 const LIMIT: usize = 200;
 
@@ -14,6 +18,21 @@ const LIMIT: usize = 200;
 pub(crate) struct DirectPath {
     path: PathBuf,
     list_only: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum BrowseRequest {
+    Path(DirectPath, FileTypeFilter),
+    Folder(PathBuf, String, FileTypeFilter),
+}
+
+impl BrowseRequest {
+    pub(crate) fn browse(&self) -> Vec<Hit> {
+        match self {
+            Self::Path(path, filter) => path.browse(*filter),
+            Self::Folder(folder, query, filter) => search_folder(folder, query, *filter),
+        }
+    }
 }
 
 impl DirectPath {
@@ -94,20 +113,66 @@ fn list(dir: &Path, prefix: &str, filter: FileTypeFilter) -> Vec<Hit> {
         if !folded.starts_with(prefix) {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
+        let Some(item) = entry_hit(entry, name.clone()) else {
             continue;
         };
-        let path = entry.path();
-        let is_dir = kind.is_dir() || (kind.is_symlink() && path.is_dir());
-        let item = hit(&path, name.clone(), is_dir);
         if matches_file_type_filter(&item, filter) {
-            best.insert((!is_dir, folded, name), item);
+            best.insert((item.kind != ItemKind::Folder, folded, name), item);
             if best.len() > LIMIT {
                 best.pop_last();
             }
         }
     }
     best.into_values().collect()
+}
+
+fn search_folder(folder: &Path, query: &str, filter: FileTypeFilter) -> Vec<Hit> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut index = Index::new();
+    index.replace_all(
+        entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                entry_hit(entry, name)
+            })
+            .filter(|hit| matches_file_type_filter(hit, filter))
+            .map(|hit| Item::at_path(hit.kind, hit.path))
+            .collect(),
+    );
+    let content = split_content_query(query).filter(|(_, needle)| !needle.is_empty());
+    let name_query = content.map_or(query, |(name, _)| name);
+    let effective = if name_query.is_empty() {
+        "kind:file,folder".to_owned()
+    } else {
+        build_file_search_query(name_query, filter, None)
+    };
+    let limit = if content.is_some() { 50_000 } else { LIMIT };
+    let hits = search(
+        &index,
+        &effective,
+        now_unix(),
+        limit,
+        &RankingParams::default(),
+    );
+    if let Some((_, needle)) = content {
+        let candidates = hits.into_iter().filter_map(|hit| {
+            (hit.kind == ItemKind::File && friday_search::content::supports(&hit.name))
+                .then(|| (Item::at_path(hit.kind, hit.path), false))
+        });
+        friday_search::content::search(candidates, needle, 120, || false)
+    } else {
+        hits
+    }
+}
+
+fn entry_hit(entry: fs::DirEntry, name: String) -> Option<Hit> {
+    let kind = entry.file_type().ok()?;
+    let path = entry.path();
+    let is_dir = kind.is_dir() || (kind.is_symlink() && path.is_dir());
+    Some(hit(&path, name, is_dir))
 }
 
 fn hit(path: &Path, name: String, is_dir: bool) -> Hit {
@@ -134,6 +199,7 @@ pub(crate) struct Lookup<K, V> {
 
 struct LookupState<K, V> {
     running: bool,
+    generation: u64,
     requested: Option<K>,
     completed: Option<Arc<V>>,
 }
@@ -143,6 +209,7 @@ impl<K: Clone + Eq + Send + 'static, V: Send + Sync + 'static> Lookup<K, V> {
         Self {
             state: Arc::new(Mutex::new(LookupState {
                 running: false,
+                generation: 0,
                 requested: None,
                 completed: None,
             })),
@@ -157,6 +224,7 @@ impl<K: Clone + Eq + Send + 'static, V: Send + Sync + 'static> Lookup<K, V> {
         }
         state.requested = Some(key);
         state.completed = None;
+        state.generation = state.generation.wrapping_add(1);
         if state.running {
             return Ok(None);
         }
@@ -173,10 +241,11 @@ impl<K: Clone + Eq + Send + 'static, V: Send + Sync + 'static> Lookup<K, V> {
                         state.running = false;
                         return;
                     };
+                    let generation = state.generation;
                     drop(state);
                     let result = work(&key);
                     let mut state = shared.lock().unwrap();
-                    if state.requested.as_ref() == Some(&key) {
+                    if state.generation == generation {
                         state.completed = Some(Arc::new(result));
                         state.running = false;
                         drop(state);
@@ -197,10 +266,100 @@ impl<K: Clone + Eq + Send + 'static, V: Send + Sync + 'static> Lookup<K, V> {
         let mut state = self.state.lock().unwrap();
         state.requested = None;
         state.completed = None;
+        state.generation = state.generation.wrapping_add(1);
     }
 
     pub(crate) fn is_requested(&self) -> bool {
         self.state.lock().unwrap().requested.is_some()
+    }
+}
+
+type CancellableWork<K, V> = Arc<dyn Fn(&K, &(dyn Fn() -> bool + Sync)) -> V + Send + Sync>;
+
+/// Single-flight background lookup with cooperative cancellation (`AtomicU64` epoch) so heavy
+/// operations like full-text `content:` search never block the UI thread and abort immediately
+/// when the user types/pastes a new query or hides the palette.
+pub(crate) struct CancellableLookup<K, V> {
+    state: Arc<Mutex<LookupState<K, V>>>,
+    epoch: Arc<AtomicU64>,
+    work: CancellableWork<K, V>,
+}
+
+impl<K: Clone + Eq + Send + 'static, V: Send + Sync + 'static> CancellableLookup<K, V> {
+    pub(crate) fn new(
+        work: impl Fn(&K, &(dyn Fn() -> bool + Sync)) -> V + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            state: Arc::new(Mutex::new(LookupState {
+                running: false,
+                generation: 0,
+                requested: None,
+                completed: None,
+            })),
+            epoch: Arc::new(AtomicU64::new(0)),
+            work: Arc::new(work),
+        }
+    }
+
+    pub(crate) fn get(&self, key: K, wake: &Wake) -> std::io::Result<Option<Arc<V>>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.requested.as_ref() == Some(&key) {
+            return Ok(state.completed.clone());
+        }
+        state.requested = Some(key);
+        state.completed = None;
+        let next_gen = state.generation.wrapping_add(1);
+        state.generation = next_gen;
+        self.epoch.store(next_gen, Ordering::Release);
+        if state.running {
+            return Ok(None);
+        }
+        state.running = true;
+        let shared = Arc::clone(&self.state);
+        let epoch = Arc::clone(&self.epoch);
+        let wake = Arc::clone(wake);
+        let work = Arc::clone(&self.work);
+        let started = std::thread::Builder::new()
+            .name("friday-content-search".into())
+            .spawn(move || {
+                loop {
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(key) = state.requested.clone() else {
+                        state.running = false;
+                        return;
+                    };
+                    let generation = state.generation;
+                    drop(state);
+                    let cancelled = || epoch.load(Ordering::Acquire) != generation;
+                    let result = work(&key, &cancelled);
+                    let mut state = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.generation == generation {
+                        state.completed = Some(Arc::new(result));
+                        state.running = false;
+                        drop(state);
+                        wake();
+                        return;
+                    }
+                }
+            });
+        if let Err(error) = started {
+            state.running = false;
+            state.requested = None;
+            return Err(error);
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.requested.is_none() && state.completed.is_none() {
+            return;
+        }
+        state.requested = None;
+        state.completed = None;
+        let next_gen = state.generation.wrapping_add(1);
+        state.generation = next_gen;
+        self.epoch.store(next_gen, Ordering::Release);
     }
 }
 

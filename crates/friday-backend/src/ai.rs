@@ -6,11 +6,13 @@
 //! one-shot `wake` callback only when new text or completion arrives.
 
 use std::env;
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -21,6 +23,8 @@ use serde_json::{Map, Value};
 use crate::win32;
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
+
+const CONVERSATION_INSTRUCTION: &str = "道具を使わず、この会話に書かれた文だけで答えてください。";
 
 /// Parsed provider configuration loaded from `settings.json` (`ai` object).
 #[derive(Clone, Debug)]
@@ -183,6 +187,18 @@ impl AiConfig {
         }
     }
 
+    fn provider_enabled(&self, id: &str) -> bool {
+        match id {
+            "ollama" => self.ollama_enabled,
+            "claude" => self.claude_enabled,
+            "codex" => self.codex_enabled,
+            "gemini" => self.gemini_enabled,
+            "chatgpt" => self.chatgpt_enabled,
+            "copilot" => self.copilot_enabled,
+            _ => false,
+        }
+    }
+
     pub fn summaries(&self) -> Vec<AiProviderSummary> {
         let claude_cli = resolve_cli("claude", &self.claude_executable);
         let codex_cli = resolve_cli("codex", &self.codex_executable);
@@ -318,7 +334,13 @@ impl AiRunner {
     }
 
     /// Starts a non-blocking AI turn using explicit `@provider` routing or the configured default.
-    pub fn start_turn(&mut self, cfg: &AiConfig, raw_prompt: &str, turns: &mut Vec<AiTurn>) {
+    pub fn start_turn(
+        &mut self,
+        ai_enabled: bool,
+        cfg: &AiConfig,
+        raw_prompt: &str,
+        turns: &mut Vec<AiTurn>,
+    ) {
         let trimmed = raw_prompt.trim();
         if trimmed.is_empty() {
             return;
@@ -330,24 +352,43 @@ impl AiRunner {
         let provider = explicit_provider
             .map(str::to_owned)
             .unwrap_or_else(|| cfg.effective_default());
+        let display_provider = if provider.is_empty() {
+            "Friday AI".to_owned()
+        } else {
+            provider_display_name(&provider, cfg)
+        };
 
-        if provider.is_empty() {
+        if prompt.chars().count() > 32_000 {
             turns.push(AiTurn {
                 question: trimmed.to_owned(),
-                answer_markdown: "AI プロバイダーが有効になっていません。\n\n設定 → AI から Ollama / Claude / Codex / ChatGPT / Gemini を有効にするか、`@ollama 質問` のように指定してください。".to_owned(),
-                provider: "Friday AI".to_owned(),
+                answer_markdown: "質問が長すぎます（上限 32,000 文字）。".to_owned(),
+                provider: display_provider,
+                status: AiTurnStatus::Error,
+            });
+            return;
+        }
+
+        if !ai_enabled || !cfg.provider_enabled(&provider) {
+            let answer_markdown = if !ai_enabled {
+                "AI は無効です。設定の AI で有効にしてください。".to_owned()
+            } else if provider.is_empty() {
+                "AI プロバイダーが有効になっていません。設定の AI で有効にしてください。".to_owned()
+            } else {
+                format!("{display_provider} は無効か利用できません。設定の AI を確認してください。")
+            };
+            turns.push(AiTurn {
+                question: trimmed.to_owned(),
+                answer_markdown,
+                provider: display_provider,
                 status: AiTurnStatus::Error,
             });
             return;
         }
 
         let turn_index = turns.len();
-        let display_provider = provider_display_name(&provider, cfg);
 
-        // Browser-backed providers open immediately in the system browser.
-        if matches!(provider.as_str(), "chatgpt" | "copilot")
-            || (provider == "gemini" && resolve_cli("gemini", &cfg.gemini_executable).is_none())
-        {
+        // Browser-backed providers open immediately in the system browser (matching Friday `AiBrowserHandoff`).
+        if matches!(provider.as_str(), "chatgpt" | "copilot" | "gemini") {
             let url = browser_ai_url(&provider, prompt);
             let (answer, status) = match win32::shell_open(&url) {
                 Ok(()) => (
@@ -468,6 +509,12 @@ impl AiRunner {
     }
 }
 
+impl Drop for AiRunner {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
 /// Splits optional leading `@provider <prompt>` routing syntax.
 pub(crate) fn split_provider_mention(input: &str) -> (Option<&'static str>, &str) {
     let trimmed = input.trim();
@@ -563,31 +610,15 @@ fn run_ollama(
     cancel: &AtomicBool,
     publish: &dyn Fn(&str, AiTurnStatus),
 ) {
-    let Some((host, port, base_path)) = parse_http_endpoint(&cfg.ollama_endpoint) else {
+    let Some(endpoint) = parse_http_endpoint(&cfg.ollama_endpoint) else {
         publish(
-            &format!(
-                "Ollama のエンドポイントが不正です: `{}`",
-                cfg.ollama_endpoint
-            ),
+            "Ollama の接続先には、この PC の HTTP アドレス (localhost、127.0.0.1、[::1]) を指定してください。",
             AiTurnStatus::Error,
         );
         return;
     };
 
-    let addr_str = format!("{host}:{port}");
-    let Ok(mut addrs) = addr_str.to_socket_addrs() else {
-        publish(
-            &format!("Ollama ホストを解決できませんでした: `{addr_str}`"),
-            AiTurnStatus::Error,
-        );
-        return;
-    };
-    let Some(sock) = addrs.next() else {
-        publish("Ollama ホストが見つかりません。", AiTurnStatus::Error);
-        return;
-    };
-
-    let Ok(mut stream) = TcpStream::connect_timeout(&sock, Duration::from_secs(3)) else {
+    let Ok(mut stream) = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)) else {
         publish(
             &format!(
                 "Ollama (`{}`) に接続できませんでした。Ollama が起動しているか確認してください。",
@@ -608,13 +639,13 @@ fn run_ollama(
     let body = serde_json::json!({
         "model": model,
         "prompt": prompt,
+        "system": CONVERSATION_INSTRUCTION,
         "stream": true
     })
     .to_string();
 
-    let path = format!("{}/api/generate", base_path.trim_end_matches('/'));
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /api/generate HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     if let Err(err) = stream.write_all(req.as_bytes()) {
@@ -628,27 +659,38 @@ fn run_ollama(
         publish("Ollama から応答がありませんでした。", AiTurnStatus::Error);
         return;
     }
-    let http_ok = status_line.contains(" 200 ");
+    let http_ok = status_line.split_ascii_whitespace().nth(1) == Some("200");
     let mut chunked = false;
+    let mut content_length = None;
     loop {
         let mut hdr = String::new();
         match reader.read_line(&mut hdr) {
-            Ok(0) | Err(_) => break,
+            Ok(0) | Err(_) => {
+                publish(
+                    "Ollama の HTTP 応答が途中で途切れました。",
+                    AiTurnStatus::Error,
+                );
+                return;
+            }
             Ok(_) => {
                 if hdr == "\r\n" || hdr == "\n" {
                     break;
                 }
-                if hdr.to_ascii_lowercase().starts_with("transfer-encoding:")
-                    && hdr.to_ascii_lowercase().contains("chunked")
-                {
-                    chunked = true;
+                if let Some((name, value)) = hdr.split_once(':') {
+                    if name.eq_ignore_ascii_case("transfer-encoding") {
+                        chunked |= value
+                            .split(',')
+                            .any(|part| part.trim().eq_ignore_ascii_case("chunked"));
+                    } else if name.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse::<u64>().ok();
+                    }
                 }
             }
         }
     }
     if !http_ok {
         let mut err_body = String::new();
-        let _ = reader.read_to_string(&mut err_body);
+        let _ = reader.take(8192).read_to_string(&mut err_body);
         publish(
             &format!(
                 "Ollama エラー ({}): {}",
@@ -660,6 +702,26 @@ fn run_ollama(
         return;
     }
 
+    if chunked {
+        let decoded = ChunkedBody {
+            reader,
+            remaining: 0,
+            needs_crlf: false,
+            finished: false,
+        };
+        stream_ollama_response(BufReader::new(decoded), cancel, publish);
+    } else if let Some(length) = content_length {
+        stream_ollama_response(BufReader::new(reader.take(length)), cancel, publish);
+    } else {
+        stream_ollama_response(reader, cancel, publish);
+    }
+}
+
+fn stream_ollama_response(
+    mut reader: impl BufRead,
+    cancel: &AtomicBool,
+    publish: &dyn Fn(&str, AiTurnStatus),
+) {
     let mut acc = String::new();
     let mut line = String::new();
     loop {
@@ -668,90 +730,152 @@ fn run_ollama(
             return;
         }
         line.clear();
-        let read_res = if chunked {
-            read_chunked_line(&mut reader, &mut line)
-        } else {
-            reader.read_line(&mut line).map(|n| n > 0)
-        };
-        match read_res {
-            Ok(true) => {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
+        let read = reader.read_line(&mut line);
+        if cancel.load(Ordering::Acquire) {
+            publish(&acc, AiTurnStatus::Stopped);
+            return;
+        }
+        let error = match read {
+            Err(err) => format!("Ollama 受信エラー: {err}"),
+            Ok(0) => "Ollama の応答が完了前に途切れました。".to_owned(),
+            Ok(_) if !line.ends_with('\n') => "Ollama の応答が行の途中で途切れました。".to_owned(),
+            Ok(_) if line.trim().is_empty() => continue,
+            Ok(_) => match serde_json::from_str::<Value>(&line) {
+                Ok(value)
+                    if value
+                        .get("remote_host")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || value
+                            .get("remote_model")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty()) =>
+                {
+                    "Ollama のクラウドモデルは利用できません（ローカルモデルのみ許可されています）。"
+                        .to_owned()
                 }
-                if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-                    if let Some(piece) = val.get("response").and_then(Value::as_str)
+                Ok(value) if value.get("error").is_some() => {
+                    format!(
+                        "Ollama エラー: {}",
+                        value["error"]
+                            .as_str()
+                            .unwrap_or("応答を確認できませんでした。")
+                    )
+                }
+                Ok(value) if value.get("done").and_then(Value::as_bool).is_some() => {
+                    if let Some(piece) = value.get("response").and_then(Value::as_str)
                         && !piece.is_empty()
                     {
                         acc.push_str(piece);
                         publish(&acc, AiTurnStatus::Streaming);
                     }
-                    if val.get("done").and_then(Value::as_bool) == Some(true) {
-                        break;
+                    if value["done"] == true {
+                        publish(
+                            if acc.is_empty() {
+                                "応答が空でした。"
+                            } else {
+                                &acc
+                            },
+                            AiTurnStatus::Done,
+                        );
+                        return;
                     }
+                    continue;
                 }
-            }
-            Ok(false) => break,
-            Err(err) => {
-                if acc.is_empty() {
-                    publish(&format!("Ollama 受信エラー: {err}"), AiTurnStatus::Error);
-                } else {
-                    publish(&acc, AiTurnStatus::Done);
-                }
-                return;
-            }
-        }
-    }
-    if acc.is_empty() {
-        publish("応答が空でした。", AiTurnStatus::Done);
-    } else {
-        publish(&acc, AiTurnStatus::Done);
-    }
-}
-
-fn read_chunked_line<R: BufRead>(reader: &mut R, out: &mut String) -> std::io::Result<bool> {
-    loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line)?;
-        if n == 0 {
-            return Ok(false);
-        }
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        if hex.is_empty() {
-            continue;
-        }
-        let Ok(size) = usize::from_str_radix(hex, 16) else {
-            // Fall back to treating line as raw NDJSON if server didn't strictly chunk.
-            out.push_str(&size_line);
-            return Ok(true);
+                _ => "Ollama の応答形式が不正です。".to_owned(),
+            },
         };
-        if size == 0 {
-            return Ok(false);
+        if !acc.is_empty() {
+            acc.push_str("\n\n");
         }
-        let mut buf = vec![0u8; size];
-        reader.read_exact(&mut buf)?;
-        // Consume trailing CRLF after chunk payload.
-        let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf);
-        out.push_str(&String::from_utf8_lossy(&buf));
-        return Ok(true);
+        acc.push_str(&error);
+        publish(&acc, AiTurnStatus::Error);
+        return;
     }
 }
 
-fn parse_http_endpoint(endpoint: &str) -> Option<(String, u16, String)> {
-    let rest = endpoint.trim().strip_prefix("http://")?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_owned(), p.parse::<u16>().ok()?),
-        None => (authority.to_owned(), 80),
-    };
-    if host.is_empty() {
+struct ChunkedBody<R> {
+    reader: R,
+    remaining: usize,
+    needs_crlf: bool,
+    finished: bool,
+}
+
+impl<R: BufRead> Read for ChunkedBody<R> {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::io::{Error, ErrorKind};
+
+        if self.finished || out.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            if self.needs_crlf {
+                let mut crlf = [0; 2];
+                self.reader.read_exact(&mut crlf)?;
+                if crlf != *b"\r\n" {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "invalid chunk separator",
+                    ));
+                }
+            }
+            let mut header = String::new();
+            if self.reader.by_ref().take(1024).read_line(&mut header)? == 0 {
+                return Err(Error::new(ErrorKind::UnexpectedEof, "missing chunk size"));
+            }
+            let size_line = header
+                .strip_suffix("\r\n")
+                .ok_or_else(|| Error::new(ErrorKind::InvalidData, "invalid chunk header"))?;
+            let hex = size_line
+                .split_once(';')
+                .map_or(size_line, |(size, _)| size);
+            self.remaining = usize::from_str_radix(hex, 16)
+                .map_err(|err| Error::new(ErrorKind::InvalidData, err))?;
+            if self.remaining == 0 {
+                self.finished = true;
+                return Ok(0);
+            }
+            self.needs_crlf = true;
+        }
+        let limit = self.remaining.min(out.len());
+        let read = self.reader.read(&mut out[..limit])?;
+        if read == 0 {
+            return Err(Error::new(ErrorKind::UnexpectedEof, "truncated chunk body"));
+        }
+        self.remaining -= read;
+        Ok(read)
+    }
+}
+
+fn parse_http_endpoint(endpoint: &str) -> Option<SocketAddr> {
+    let (scheme, rest) = endpoint.trim().split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") {
         return None;
     }
-    Some((host, port, path.to_owned()))
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    let (host, port) = if let Some(tail) = authority.strip_prefix("[::1]") {
+        (
+            "[::1]",
+            if tail.is_empty() {
+                "80"
+            } else {
+                tail.strip_prefix(':')?
+            },
+        )
+    } else {
+        authority.split_once(':').unwrap_or((authority, "80"))
+    };
+    if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse().ok().filter(|&port| port != 0)?;
+    if host == "[::1]" {
+        Some(SocketAddr::from((Ipv6Addr::LOCALHOST, port)))
+    } else if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" {
+        Some(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+    } else {
+        None
+    }
 }
 
 fn run_cli(
@@ -772,78 +896,175 @@ fn run_cli(
         return;
     };
 
-    let mut cmd = Command::new(&exe);
-    match kind {
-        "claude" => {
-            cmd.arg("-p").arg(prompt);
-            if !model.is_empty() {
-                cmd.arg("--model").arg(model);
-            }
-        }
-        "codex" => {
-            cmd.arg("exec").arg(prompt);
-            if !model.is_empty() {
-                cmd.arg("--model").arg(model);
-            }
-        }
-        "gemini" => {
-            cmd.arg("-p").arg(prompt);
-        }
-        _ => {
-            cmd.arg(prompt);
-        }
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            publish(
-                &format!("`{kind}` の起動に失敗しました: {err}"),
-                AiTurnStatus::Error,
-            );
-            return;
-        }
-    };
-
     let mut acc = String::new();
-    if let Some(stdout) = child.stdout.take() {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = [0u8; 512];
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                let _ = child.kill();
-                let _ = child.wait();
-                publish(&acc, AiTurnStatus::Stopped);
-                return;
+    let structured = matches!(kind, "claude" | "codex");
+    let result = (|| {
+        let work = structured
+            .then(CliWorkDir::create)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let exe = std::path::absolute(exe).map_err(|e| e.to_string())?;
+        let command = || {
+            let mut cmd = Command::new(&exe);
+            if let Some(work) = &work {
+                cmd.current_dir(&work.0);
             }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    acc.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    publish(&acc, AiTurnStatus::Streaming);
+            cmd
+        };
+        let mut cmd = command();
+        let input = match kind {
+            "claude" => {
+                cmd.args([
+                    "-p",
+                    "--safe-mode",
+                    "--tools",
+                    "",
+                    "--disallowedTools",
+                    "*",
+                    "--max-turns",
+                    "1",
+                    "--permission-mode",
+                    "dontAsk",
+                    "--permission-prompts",
+                    "none",
+                    "--no-session-persistence",
+                    "--setting-sources",
+                    "",
+                    "--disable-slash-commands",
+                    "--no-chrome",
+                    "--input-format",
+                    "stream-json",
+                    "--output-format",
+                    "stream-json",
+                    "--verbose",
+                    "--include-partial-messages",
+                    "--system-prompt",
+                    CONVERSATION_INSTRUCTION,
+                ])
+                .env("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "1")
+                .env("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
+                Some(format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "type": "user", "message": { "role": "user", "content": prompt },
+                        "parent_tool_use_id": null, "session_id": ""
+                    })
+                ))
+            }
+            "codex" => {
+                let mut features = String::new();
+                let Some((status, _)) =
+                    drive_cli(command().args(["features", "list"]), None, cancel, |line| {
+                        features.push_str(line);
+                        Ok(())
+                    })?
+                else {
+                    return Ok(None);
+                };
+                let supported: std::collections::HashSet<_> = features
+                    .lines()
+                    .filter_map(|line| {
+                        let parts: Vec<_> = line.split_whitespace().collect();
+                        (parts.len() >= 3 && !parts.contains(&"removed")).then(|| parts[0])
+                    })
+                    .collect();
+                if !status.success()
+                    || !supported.contains("shell_tool")
+                    || !supported.contains("hooks")
+                {
+                    return Err("Codex CLI の安全設定を確認できませんでした。対応する版を使用してください。".to_owned());
                 }
-                Err(_) => break,
+                cmd.args([
+                    "exec",
+                    "--ignore-user-config",
+                    "--ignore-rules",
+                    "--sandbox",
+                    "read-only",
+                    "--skip-git-repo-check",
+                    "--ephemeral",
+                    "--color",
+                    "never",
+                    "--json",
+                ]);
+                for config in [
+                    "model_provider=\"openai\"",
+                    "forced_login_method=\"chatgpt\"",
+                    "approval_policy=\"never\"",
+                    "sandbox_mode=\"read-only\"",
+                    "web_search=\"disabled\"",
+                    "project_doc_max_bytes=0",
+                    "mcp_servers={}",
+                    "check_for_update_on_startup=false",
+                    "analytics.enabled=false",
+                ] {
+                    cmd.args(["-c", config]);
+                }
+                cmd.arg("-c").arg(format!(
+                    "developer_instructions=\"{CONVERSATION_INSTRUCTION}\""
+                ));
+                for feature in [
+                    "shell_tool",
+                    "unified_exec",
+                    "hooks",
+                    "memories",
+                    "plugins",
+                    "apps",
+                    "browser_use",
+                    "browser_use_external",
+                    "computer_use",
+                    "image_generation",
+                    "multi_agent",
+                    "multi_agent_v2",
+                    "view_image",
+                    "in_app_browser",
+                    "code_mode_host",
+                    "skill_mcp_dependency_install",
+                    "skill_search",
+                ] {
+                    if supported.contains(feature) {
+                        cmd.args(["--disable", feature]);
+                    }
+                }
+                Some(prompt.to_owned())
             }
+            _ => {
+                cmd.arg("-p").arg(prompt);
+                None
+            }
+        };
+        if structured && !model.is_empty() {
+            cmd.args(["--model", model]);
         }
-    }
+        if kind == "codex" {
+            cmd.arg("-");
+        }
+        let mut completed = !structured;
+        let status = drive_cli(&mut cmd, input, cancel, |line| {
+            let previous = acc.len();
+            if !structured {
+                acc.push_str(line);
+            } else if !line.trim().is_empty() {
+                handle_cli_event(kind, line, &mut acc, &mut completed)?;
+            }
+            if acc.len() != previous && (!structured || !completed) {
+                publish(&acc, AiTurnStatus::Streaming);
+            }
+            Ok(())
+        })?;
+        match status {
+            None => Ok(None),
+            Some((status, _)) if status.success() && completed => Ok(Some(())),
+            Some((status, _)) if status.success() => Err("応答が完了前に途切れました。".to_owned()),
+            Some((status, stderr)) if stderr.trim().is_empty() => {
+                Err(format!("終了コード {:?} で失敗しました。", status.code()))
+            }
+            Some((_, stderr)) => Err(stderr.trim().to_owned()),
+        }
+    })();
 
-    let status = child.wait();
-    if cancel.load(Ordering::Acquire) {
-        publish(&acc, AiTurnStatus::Stopped);
-        return;
-    }
-    match status {
-        Ok(s) if s.success() => {
+    match result {
+        Ok(None) => publish(&acc, AiTurnStatus::Stopped),
+        Ok(Some(())) => {
             let trimmed = acc.trim();
             publish(
                 if trimmed.is_empty() {
@@ -854,21 +1075,338 @@ fn run_cli(
                 AiTurnStatus::Done,
             );
         }
-        Ok(s) => {
-            let mut err_txt = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut err_txt);
-            }
-            let detail = err_txt.trim();
-            let msg = if detail.is_empty() {
-                format!("`{kind}` が終了コード {:?} で失敗しました。", s.code())
-            } else {
-                format!("`{kind}` エラー: {detail}")
-            };
-            publish(&msg, AiTurnStatus::Error);
-        }
-        Err(err) => publish(&format!("`{kind}` 実行エラー: {err}"), AiTurnStatus::Error),
+        Err(error) => publish(&format!("`{kind}` エラー: {error}"), AiTurnStatus::Error),
     }
+}
+
+fn handle_cli_event(
+    kind: &str,
+    line: &str,
+    acc: &mut String,
+    completed: &mut bool,
+) -> Result<(), String> {
+    let protocol_error =
+        || "AI の応答を確認できませんでした。CLI の版と設定を確認してください。".to_owned();
+    let tool_error = || "AI が道具を使おうとしたため停止しました。".to_owned();
+    let frame = serde_json::from_str::<Value>(line).map_err(|_| protocol_error())?;
+    let event_type = frame["type"].as_str().ok_or_else(protocol_error)?;
+    if kind == "claude" {
+        let is_tool =
+            |value: &Value| matches!(value["type"].as_str(), Some("tool_use" | "server_tool_use"));
+        match event_type {
+            "system"
+                if ["tools", "mcp_servers"]
+                    .iter()
+                    .any(|key| frame[key].as_array().is_some_and(|list| !list.is_empty())) =>
+            {
+                return Err(tool_error());
+            }
+            "stream_event" => {
+                let event = &frame["event"];
+                if is_tool(&event["content_block"]) {
+                    return Err(tool_error());
+                }
+                if event["delta"]["type"] == "text_delta" {
+                    acc.push_str(event["delta"]["text"].as_str().unwrap_or_default());
+                }
+            }
+            "assistant" => {
+                if let Some(blocks) = frame["message"]["content"].as_array() {
+                    if blocks.iter().any(is_tool) {
+                        return Err(tool_error());
+                    }
+                    if acc.is_empty() {
+                        for block in blocks.iter().filter(|block| block["type"] == "text") {
+                            acc.push_str(block["text"].as_str().unwrap_or_default());
+                        }
+                    }
+                }
+            }
+            "result" if frame["is_error"] == false => {
+                if let Some(answer) = frame["result"].as_str().filter(|answer| !answer.is_empty()) {
+                    answer.clone_into(acc);
+                }
+                *completed = true;
+            }
+            "result" | "error" => return Err(protocol_error()),
+            "control_request" => return Err(tool_error()),
+            _ => {}
+        }
+    } else {
+        if let Some(item) = frame.get("item") {
+            match item["type"].as_str() {
+                Some("agent_message") if event_type == "item.completed" => {
+                    if !acc.is_empty() {
+                        acc.push_str("\n\n");
+                    }
+                    acc.push_str(item["text"].as_str().unwrap_or_default());
+                }
+                Some("agent_message" | "reasoning" | "userMessage") => {}
+                _ => return Err(tool_error()),
+            }
+        }
+        match event_type {
+            "turn.completed" => *completed = true,
+            "turn.failed" | "error" => return Err(protocol_error()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct CliWorkDir(PathBuf);
+
+impl CliWorkDir {
+    fn create() -> std::io::Result<Self> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(std::io::Error::other)?
+            .as_nanos();
+        let path = env::temp_dir().join(format!("friday-ai-{}-{stamp}", std::process::id()));
+        fs::create_dir(&path)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for CliWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+#[cfg(windows)]
+mod cli_job {
+    use std::ffi::c_void;
+    use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+    use std::os::windows::process::CommandExt;
+    use std::process::{Child, Command};
+    use std::ptr;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimits {
+        per_process_time: i64,
+        per_job_time: i64,
+        flags: u32,
+        minimum_working_set: usize,
+        maximum_working_set: usize,
+        active_processes: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimits {
+        basic: BasicLimits,
+        io_counters: [u64; 6],
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory: usize,
+        peak_job_memory: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attributes: *const c_void, name: *const u16) -> RawHandle;
+        fn SetInformationJobObject(
+            job: RawHandle,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: RawHandle) -> i32;
+        fn RtlNtStatusToDosError(status: i32) -> u32;
+    }
+
+    pub(super) fn spawn(command: &mut Command) -> io::Result<(Child, OwnedHandle)> {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+        const EXTENDED_LIMIT_INFORMATION: i32 = 9;
+
+        // SAFETY: Null arguments create an anonymous, non-inheritable job.
+        let job = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if job.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: A successful CreateJobObjectW gives us a unique handle to own.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let limits = ExtendedLimits {
+            basic: BasicLimits {
+                flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: The live job handle and C-layout limits match the information class.
+        if unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                EXTENDED_LIMIT_INFORMATION,
+                (&raw const limits).cast(),
+                std::mem::size_of::<ExtendedLimits>() as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // Assign before the suspended process can launch a child outside the job.
+        let mut child = command
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()?;
+        // SAFETY: Both owned handles remain live for the operation.
+        let assigned =
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) };
+        if assigned == 0 {
+            let error = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        // SAFETY: The owned full-access process handle targets only this suspended child.
+        let status = unsafe { NtResumeProcess(child.as_raw_handle()) };
+        if status < 0 {
+            // SAFETY: Converts the returned NTSTATUS with no pointer arguments.
+            let error =
+                io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32);
+            drop(job);
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok((child, job))
+    }
+}
+
+fn drive_cli(
+    cmd: &mut Command,
+    input: Option<String>,
+    cancel: &AtomicBool,
+    mut on_line: impl FnMut(&str) -> Result<(), String>,
+) -> Result<Option<(ExitStatus, String)>, String> {
+    enum Output {
+        Line(String),
+        Stderr(String),
+        Error(std::io::Error),
+    }
+
+    if cancel.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // Strip sensitive API-key environment variables from AI CLI subprocesses (matching Friday `AiPolicy`).
+    for (key, _) in env::vars() {
+        let upper = key.to_ascii_uppercase();
+        if upper.starts_with("ANTHROPIC_")
+            || upper.starts_with("OPENAI_")
+            || upper.starts_with("GEMINI_")
+            || upper.starts_with("AZURE_OPENAI_")
+            || upper == "GOOGLE_API_KEY"
+        {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(windows)]
+    let (mut child, job) =
+        cli_job::spawn(cmd).map_err(|error| format!("CLI の開始に失敗しました: {error}"))?;
+    #[cfg(windows)]
+    let mut job = Some(job);
+    #[cfg(not(windows))]
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let (send, receive) = mpsc::sync_channel(16);
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        let send = send.clone();
+        thread::spawn(move || {
+            if let Err(e) = stdin.write_all(input.as_bytes())
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                let _ = send.send(Output::Error(e));
+            }
+        });
+    }
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_sender = send.clone();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut limited = stderr.take(16_384);
+        let _ = limited.read_to_end(&mut bytes);
+        let _ = std::io::copy(&mut limited.into_inner(), &mut std::io::sink());
+        let _ = stderr_sender.send(Output::Stderr(String::from_utf8_lossy(&bytes).into_owned()));
+    });
+    let stdout = child.stdout.take().expect("piped stdout");
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            let message = match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) => break,
+                Ok(_) => Output::Line(String::from_utf8_lossy(&bytes).into_owned()),
+                Err(e) => {
+                    let _ = send.send(Output::Error(e));
+                    break;
+                }
+            };
+            if send.send(message).is_err() {
+                break;
+            }
+        }
+    });
+
+    let poll = Duration::from_millis(50);
+    let mut stderr = String::new();
+    let mut status = None;
+    let result = loop {
+        if cancel.load(Ordering::Acquire) {
+            break Ok(None);
+        }
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(Some(exit)) => {
+                    status = Some(exit);
+                    #[cfg(windows)]
+                    drop(job.take());
+                }
+                Ok(None) => {}
+                Err(error) => break Err(error.to_string()),
+            }
+        }
+        match receive.recv_timeout(poll) {
+            Ok(Output::Line(line)) => {
+                if let Err(error) = on_line(&line) {
+                    break Err(error);
+                }
+            }
+            Ok(Output::Stderr(message)) => stderr = message,
+            Ok(Output::Error(error)) => break Err(error.to_string()),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(status) = status {
+                    return Ok(Some((status, stderr)));
+                }
+                thread::sleep(poll);
+            }
+        }
+    };
+    #[cfg(windows)]
+    drop(job.take());
+    #[cfg(not(windows))]
+    let _ = child.kill();
+    let _ = child.wait();
+    result
 }
 
 #[cfg(test)]
@@ -889,17 +1427,292 @@ mod tests {
         assert_eq!(split_provider_mention("@ollama"), (None, "@ollama"));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn parses_http_endpoint_with_port_and_base_path() {
-        assert_eq!(
-            parse_http_endpoint("http://127.0.0.1:11434"),
-            Some(("127.0.0.1".to_owned(), 11434, String::new()))
+    fn job_fixture() {
+        match env::var("FRIDAY_BACKEND_JOB_TEST").as_deref() {
+            Ok("parent") => {
+                let mut descendant = Command::new(env::current_exe().unwrap())
+                    .args(["--exact", "ai::tests::job_fixture", "--nocapture"])
+                    .env("FRIDAY_BACKEND_JOB_TEST", "descendant")
+                    .stdout(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                println!("descendant:{}", descendant.id());
+                std::io::stdout().flush().unwrap();
+                let _ = descendant.wait();
+            }
+            Ok("descendant") => thread::sleep(Duration::from_secs(60)),
+            _ => {}
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn job_close_terminates_the_entire_spawned_process_tree() {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn WaitForSingleObject(handle: RawHandle, timeout: u32) -> u32;
+        }
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", "ai::tests::job_fixture", "--nocapture"])
+            .env("FRIDAY_BACKEND_JOB_TEST", "parent")
+            .stdout(Stdio::piped());
+        let (mut child, job) = cli_job::spawn(&mut command).unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, receive) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Some(pid) = line.strip_prefix("descendant:") {
+                    let _ = send.send(pid.parse::<u32>().unwrap());
+                    return;
+                }
+            }
+        });
+        let pid = receive.recv_timeout(Duration::from_secs(5)).unwrap();
+        // SAFETY: Requests only synchronization rights to the observed descendant process.
+        let raw = unsafe { OpenProcess(0x0010_0000, 0, pid) } as RawHandle;
+        assert!(!raw.is_null());
+        // SAFETY: OpenProcess returned a live owned handle.
+        let descendant = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: The process handle remains live and zero is a non-blocking wait.
+        let before = unsafe { WaitForSingleObject(descendant.as_raw_handle(), 0) };
+        assert_eq!(before, 258);
+        assert!(child.try_wait().unwrap().is_none());
+        drop(job);
+        child.wait().unwrap();
+        // SAFETY: The process handle remains live across the bounded wait.
+        let after = unsafe { WaitForSingleObject(descendant.as_raw_handle(), 5000) };
+        assert_eq!(after, 0);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn ollama_accepts_only_explicit_http_loopback_endpoints() {
+        for (input, addr) in [
+            ("http://127.0.0.1:11434", "127.0.0.1:11434"),
+            ("HTTP://LocalHost:8080/", "127.0.0.1:8080"),
+            ("http://[::1]:11434", "[::1]:11434"),
+            ("http://[::1]/", "[::1]:80"),
+        ] {
+            assert_eq!(parse_http_endpoint(input), Some(addr.parse().unwrap()));
+        }
+        for input in [
+            "https://localhost",
+            "http://::1/",
+            "http://192.0.2.1",
+            "http://127.0.0.2",
+            "http://127.1",
+            "http://localhost.example",
+            "http://localhost@192.0.2.1",
+            "http://localhost:80/v1",
+            "http://127.0.0.1?",
+            "http://localhost#",
+            "http://[::1%2]",
+            "http://localhost:0",
+        ] {
+            assert_eq!(parse_http_endpoint(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn ollama_decodes_multiple_lines_and_split_utf8_across_http_chunks() {
+        let body = "{\"response\":\"日\",\"done\":false}\n{\"response\":\"本\",\"done\":false}\n{\"done\":true}\n";
+        let split = body.find('日').unwrap() + 1;
+        let mut wire = Vec::new();
+        for chunk in [&body.as_bytes()[..split], &body.as_bytes()[split..]] {
+            write!(wire, "{:X};extension=yes\r\n", chunk.len()).unwrap();
+            wire.extend_from_slice(chunk);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let decoded = ChunkedBody {
+            reader: wire.as_slice(),
+            remaining: 0,
+            needs_crlf: false,
+            finished: false,
+        };
+        let updates = std::cell::RefCell::new(Vec::new());
+        stream_ollama_response(
+            BufReader::new(decoded),
+            &AtomicBool::new(false),
+            &|text, status| {
+                updates.borrow_mut().push((text.to_owned(), status));
+            },
         );
         assert_eq!(
-            parse_http_endpoint("http://localhost:8080/v1"),
-            Some(("localhost".to_owned(), 8080, "/v1".to_owned()))
+            updates.into_inner(),
+            [
+                ("日".to_owned(), AiTurnStatus::Streaming),
+                ("日本".to_owned(), AiTurnStatus::Streaming),
+                ("日本".to_owned(), AiTurnStatus::Done),
+            ]
         );
-        assert_eq!(parse_http_endpoint("https://example.com"), None);
+    }
+
+    #[test]
+    fn ollama_preserves_partial_answer_and_reports_premature_end() {
+        let first = b"{\"response\":\"partial\",\"done\":false}\n";
+        let mut wire = format!("{:X}\r\n", first.len()).into_bytes();
+        wire.extend_from_slice(first);
+        wire.extend_from_slice(b"\r\n10\r\n{\"done");
+        let truncated = ChunkedBody {
+            reader: wire.as_slice(),
+            remaining: 0,
+            needs_crlf: false,
+            finished: false,
+        };
+        for reader in [
+            Box::new(first.as_slice()) as Box<dyn BufRead>,
+            Box::new(BufReader::new(truncated)),
+        ] {
+            let updates = std::cell::RefCell::new(Vec::new());
+            stream_ollama_response(reader, &AtomicBool::new(false), &|text, status| {
+                updates.borrow_mut().push((text.to_owned(), status))
+            });
+            let updates = updates.into_inner();
+            assert_eq!(updates[0], ("partial".to_owned(), AiTurnStatus::Streaming));
+            assert_eq!(updates[1].1, AiTurnStatus::Error);
+            assert!(updates[1].0.starts_with("partial\n\nOllama"));
+        }
+    }
+
+    #[test]
+    fn ai_turns_reject_disabled_global_and_provider_settings() {
+        let mut runner = AiRunner::new(None);
+        let cfg = AiConfig {
+            default_provider: "ollama".to_owned(),
+            chatgpt_enabled: true,
+            ..AiConfig::default()
+        };
+        let mut turns = Vec::new();
+        runner.start_turn(false, &cfg, "@chatgpt example", &mut turns);
+        runner.start_turn(true, &cfg, "@copilot example", &mut turns);
+        runner.start_turn(true, &cfg, "example", &mut turns);
+        assert_eq!(turns.len(), 3);
+        assert!(turns.iter().all(|turn| turn.status == AiTurnStatus::Error));
+        assert!(turns[0].answer_markdown.contains("AI は無効"));
+        assert!(turns[1].answer_markdown.contains("Copilot は無効"));
+        assert!(
+            turns[2]
+                .answer_markdown
+                .contains("Ollama (llama3.1) は無効")
+        );
+        assert!(!runner.poll_updates(&mut turns));
+    }
+
+    #[test]
+    fn safe_cli_streams_render_reply_text_and_reject_tool_events() {
+        let mut answer = String::new();
+        let mut completed = false;
+        handle_cli_event(
+            "claude",
+            r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"一部"}}}"#,
+            &mut answer,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(answer, "一部");
+        assert!(!completed);
+        handle_cli_event(
+            "claude",
+            r#"{"type":"result","is_error":false,"result":"全文"}"#,
+            &mut answer,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(answer, "全文");
+        assert!(completed);
+
+        answer.clear();
+        completed = false;
+        handle_cli_event(
+            "codex",
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"返答"}}"#,
+            &mut answer,
+            &mut completed,
+        )
+        .unwrap();
+        assert_eq!(answer, "返答");
+        assert!(
+            handle_cli_event(
+                "codex",
+                r#"{"type":"item.started","item":{"type":"command_execution"}}"#,
+                &mut answer,
+                &mut completed
+            )
+            .is_err()
+        );
+        assert!(!completed);
+        handle_cli_event(
+            "codex",
+            r#"{"type":"turn.completed"}"#,
+            &mut answer,
+            &mut completed,
+        )
+        .unwrap();
+        assert!(completed);
+    }
+
+    #[test]
+    fn cli_drains_stderr_and_cancels_while_waiting_for_stdout() {
+        const CHILD_MODE: &str = "FRIDAY_BACKEND_TEST_CLI_CHILD";
+        match env::var(CHILD_MODE).as_deref() {
+            Ok("stderr") => {
+                std::io::stderr()
+                    .lock()
+                    .write_all(&vec![b'e'; 256 * 1024])
+                    .unwrap();
+                println!("stdout after stderr");
+                return;
+            }
+            Ok("silent") => {
+                println!("ready to cancel");
+                thread::sleep(Duration::from_secs(3));
+                return;
+            }
+            _ => {}
+        }
+        let child = |mode| {
+            let mut cmd = Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "ai::tests::cli_drains_stderr_and_cancels_while_waiting_for_stdout",
+                "--nocapture",
+            ])
+            .env(CHILD_MODE, mode);
+            cmd
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let deadline = Arc::clone(&cancel);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(10));
+            deadline.store(true, Ordering::Release);
+        });
+        let mut output = String::new();
+        let (status, errors) = drive_cli(&mut child("stderr"), None, &cancel, |line| {
+            output.push_str(line);
+            Ok(())
+        })
+        .unwrap()
+        .expect("the child should finish without timing out");
+        assert!(status.success());
+        assert_eq!(errors.len(), 16_384);
+        assert!(output.contains("stdout after stderr"));
+
+        let start = std::time::Instant::now();
+        let stopped = drive_cli(&mut child("silent"), None, &cancel, |line| {
+            if line.contains("ready to cancel") {
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(stopped.is_none());
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     #[test]
@@ -931,5 +1744,33 @@ mod tests {
         assert_eq!(raw["ai"]["defaultProvider"], "claude");
         assert_eq!(raw["ai"]["providers"]["claude"]["enabled"], true);
         assert_eq!(raw["ai"]["providers"]["ollama"]["model"], "qwen2.5");
+    }
+
+    #[test]
+    fn ollama_rejects_remote_cloud_model_responses_and_oversized_prompts() {
+        let cancel = AtomicBool::new(false);
+        let updates = Mutex::new(Vec::new());
+        let body =
+            "{\"response\":\"hi\",\"remote_host\":\"https://cloud.example\",\"done\":true}\n";
+        stream_ollama_response(std::io::Cursor::new(body), &cancel, &|text, status| {
+            updates.lock().unwrap().push((text.to_owned(), status));
+        });
+        let updates = updates.lock().unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].1, AiTurnStatus::Error);
+        assert!(updates[0].0.contains("クラウドモデル"));
+
+        let mut runner = AiRunner::new(None);
+        let cfg = AiConfig {
+            ollama_enabled: true,
+            default_provider: "ollama".to_owned(),
+            ..AiConfig::default()
+        };
+        let mut turns = Vec::new();
+        let long_prompt = "あ".repeat(32_001);
+        runner.start_turn(true, &cfg, &long_prompt, &mut turns);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].status, AiTurnStatus::Error);
+        assert!(turns[0].answer_markdown.contains("32,000"));
     }
 }

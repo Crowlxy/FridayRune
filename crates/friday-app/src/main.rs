@@ -1,41 +1,62 @@
 //! Friday Native Rust + Rune application entry point.
 //!
-//! Lean Windows-native desktop architecture:
-//! - Pure native Rust `friday-search` (in-process rlib, zero FFI/JSON overhead) + `friday-backend`
-//! - Windows 11 native Acrylic (`windows-system-material`) and clean Opaque mode
+//! Lean Windows-native multi-window desktop architecture:
+//! - Pure native Rust `friday-search` (in-process rlib) + single shared `RealBackend` hub
+//! - True zero-cost resident standby: starts `windowless()` when tray is available (0 DX12
+//!   swapchain / 0 GPU VRAM until first invocation) and spawns independent secondary native
+//!   windows lazily via `rune::open_window(...)` ONLY when requested:
+//!   - Main Palette: borderless, transparent, Windows 11 Acrylic, `always_on_top`, `tool_window`
+//!   - Settings & Notes: independent non-topmost normal windows (visible in Taskbar & Alt+Tab,
+//!     `CpuFirst::Only` + `release_gpu_when_closed` = 0 GPU VRAM; Notes stays open beside
+//!     Palette and accepts direct paste from Palette!)
+//!   - Tile Launcher & Window Switcher: independent floating translucent windows
+//!     (`release_gpu_when_closed` = 0 GPU VRAM once closed)
 //! - Windows native system fonts (`Segoe UI Variable Text`, `Yu Gothic UI`) with Rune's
-//!   `WindfoilChromium` TrueType-hinted rasterizer so CJK text stays crisp at 100%–125% DPI
-//! - Rune native `single_instance`, `Tray` icon & menu, global hotkeys (`Alt+Space` etc.),
-//!   `App::keep_running()`, 4 MiB D3D12 suballocation blocks + ADR-0130 `K32EmptyWorkingSet`
+//!   `WindfoilChromium` TrueType-hinted rasterizer
+//! - Global hotkeys (all 9 configurable features), Raw Input double-Ctrl tile trigger & global
+//!   snippet expansion, 4 MiB D3D12 suballocation blocks, idle cache release + `K32EmptyWorkingSet`
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![deny(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use friday_backend::{RealBackend, paths::FridayPaths};
+use friday_backend::{RealBackend, paths::FridayPaths, win32};
 #[cfg(feature = "bench")]
 use friday_core::bench::{self as trace, Detail};
 #[cfg(feature = "bench")]
 mod bench;
 use friday_core::models::{FridayWindowKind, PaletteMode};
+use friday_core::placement::{
+    MINIMUM_VISIBLE_DIP, PALETTE_TOP_MARGIN_FRACTION, PalettePosition, SNAP_DISTANCE_DIP,
+    ScreenPoint, anchor_in_work_area, center_y, is_restorable, offset_in_work_area, palette_home,
+    place_around_cursor,
+};
 use friday_core::settings::{
     DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
 };
 use friday_ui::state::SettingsCategory;
 use friday_ui::tokens::dim;
-use friday_ui::{FridayUiState, root_view};
+use friday_ui::{
+    FridayUiState, notes_view, palette_view, root_view, settings_view, switcher_view, tiles_view,
+};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut, ShortcutId,
-    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
-    WindowsWindowOptions,
+    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut,
+    ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
+    WindowSpec, WindowsWindowOptions,
 };
 
 #[cfg(windows)]
 mod activation;
+mod shared_backend;
+
+use shared_backend::SharedBackendHub;
 
 // Lightweight custom fonts only (~0.49 MB total); CJK UI text uses Windows system fonts.
 const FONT_MONO: &[u8] = include_bytes!("../../../assets/fonts/FridayMono/FridayMono-Regular.ttf");
@@ -51,16 +72,28 @@ const FONT_SYM_24: &[u8] =
 const FONT_SYM_32: &[u8] =
     include_bytes!("../../../assets/fonts/FridaySymbols/FridaySymbols-32.ttf");
 
+const FRIDAY_FONTS: &[&[u8]] = &[
+    FONT_MONO,
+    FONT_CUT,
+    FONT_SYM_12,
+    FONT_SYM_16,
+    FONT_SYM_20,
+    FONT_SYM_24,
+    FONT_SYM_32,
+];
+
+const FRIDAY_FAMILIES: (&str, &str) = (
+    "Segoe UI Variable Text, Segoe UI Variable, Yu Gothic UI, Meiryo UI, Segoe UI",
+    "Friday Mono, Yu Gothic UI, Meiryo UI",
+);
+
 /// Minimum interval between `K32EmptyWorkingSet` trims so rapid focus switches never thrash pages.
 const TRIM_COOLDOWN: Duration = Duration::from_secs(15);
-/// Give startup GPU and index work a chance to finish before trimming scratch pages.
+/// Give startup index load a chance to finish before trimming scratch pages.
 const STARTUP_TRIM_DELAY: Duration = Duration::from_millis(2500);
-/// Ignore transient Win32 focus-loss events right after an explicit hotkey / tray show (e.g.
-/// releasing the `Alt` key of `Alt+Space` or DWM uncloak) so the freshly opened palette never
-/// hides itself before the user sees it.
+/// Ignore transient Win32 focus-loss events right after an explicit hotkey / tray show.
 const SHOW_FOCUS_GRACE: Duration = Duration::from_millis(200);
-/// Returns unused physical pages (startup shader compiler & init scratch buffers) to Windows
-/// without freeing committed allocations (parity with Friday ADR-0130 `Win32.TrimWorkingSet`).
+
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 fn trim_working_set_now() -> i32 {
@@ -78,34 +111,65 @@ fn trim_working_set_now() -> i32 {
     0
 }
 
+#[derive(Default)]
+struct OpenSecondaryWindows {
+    hub: Option<Rc<SharedBackendHub>>,
+    settings: Option<(AppHandle<FridayUiState>, WindowHandle)>,
+    notes: Option<(AppHandle<FridayUiState>, WindowHandle)>,
+    tiles: Option<(AppHandle<FridayUiState>, WindowHandle)>,
+    switcher: Option<(AppHandle<FridayUiState>, WindowHandle)>,
+}
+
+thread_local! {
+    /// UI-thread registry of lazily spawned secondary native windows.
+    /// Zero secondary `FridayUiState` / `Runtime` / GPU objects exist at startup!
+    static UI_WINDOWS: RefCell<OpenSecondaryWindows> = RefCell::new(OpenSecondaryWindows::default());
+}
+
 struct LiveWindowBridge {
     headless: bool,
     #[cfg(feature = "bench")]
     disable_ws_trim: bool,
     started_at: Instant,
+    settings_rev: Mutex<Option<Arc<AtomicU64>>>,
+    position_reset_rev: Mutex<Option<Arc<AtomicU64>>>,
+    last_position_reset_rev: AtomicU64,
+    palette_positions: Mutex<BTreeMap<String, PalettePosition>>,
+    last_placed_origin: Mutex<Option<(i32, i32)>>,
     app_handle: Mutex<Option<AppHandle<FridayUiState>>>,
     window: Mutex<Option<WindowHandle>>,
-    tray: Mutex<Option<std::sync::Arc<Tray>>>,
+    tray: Mutex<Option<Arc<Tray>>>,
     registered_shortcuts: Mutex<Vec<ShortcutId>>,
+    last_hotkey_revision: AtomicU64,
     last_hotkey_signature: Mutex<String>,
     had_shortcut_conflict: AtomicBool,
     last_window_size: Mutex<(f32, f32)>,
     startup_trim_done: Mutex<bool>,
+    pending_hide_trim: AtomicBool,
     last_trim_at: Mutex<Option<Instant>>,
     last_shown_at: Mutex<Option<Instant>>,
     last_hidden_at: Mutex<Option<Instant>>,
     ever_focused: AtomicBool,
     focused_now: AtomicBool,
     activate_on_show: AtomicBool,
+    secondary_open_count: AtomicU64,
+    tiles_shown_at: Mutex<Option<Instant>>,
+    switcher_shown_at: Mutex<Option<Instant>>,
 }
 
 static WINDOW_BRIDGE: OnceLock<LiveWindowBridge> = OnceLock::new();
+
+fn any_secondary_visible() -> bool {
+    WINDOW_BRIDGE
+        .get()
+        .is_some_and(|b| b.secondary_open_count.load(Ordering::Relaxed) > 0)
+}
 
 fn maybe_trim_working_set(force_startup: bool, _reason: &'static str) {
     let Some(bridge) = WINDOW_BRIDGE.get() else {
         return;
     };
-    if bridge.headless || native_window_visible(bridge) {
+    if bridge.headless || native_window_visible(bridge) || any_secondary_visible() {
         return;
     }
     #[cfg(feature = "bench")]
@@ -148,13 +212,441 @@ fn hide_live_window() {
     }
 }
 
+/// Places the primary Palette window on the active cursor monitor: restores a valid saved
+/// per-display dragged position from `palette-positions.json`, or falls back to the default
+/// centered-top Home anchor (horizontally centered, 18% down from the work area top).
+fn place_palette_window(window: &WindowHandle) {
+    #[cfg(windows)]
+    {
+        let Some(bridge) = WINDOW_BRIDGE.get() else {
+            return;
+        };
+        if bridge.headless {
+            return;
+        }
+        let Some(mon) = activation::monitor_at_cursor() else {
+            return;
+        };
+        let width_px = f64::from(dim::PANEL_WIDTH) * mon.scale;
+        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * mon.scale;
+        let header_h_px = f64::from(dim::HEADER_HEIGHT) * mon.scale;
+        let home = palette_home(
+            mon.work_area,
+            width_px,
+            PALETTE_TOP_MARGIN_FRACTION,
+            expanded_h_px,
+        );
+        let key = mon.device_name.to_ascii_uppercase();
+        let stored = bridge
+            .palette_positions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&key).copied());
+        let anchor = stored
+            .map(|pos| {
+                if pos.centered {
+                    ScreenPoint::new(home.x, center_y(mon.work_area, expanded_h_px))
+                } else {
+                    anchor_in_work_area(
+                        ScreenPoint::new(pos.x * mon.scale, pos.y * mon.scale),
+                        mon.work_area,
+                    )
+                }
+            })
+            .filter(|&pt| {
+                is_restorable(
+                    pt,
+                    width_px,
+                    header_h_px,
+                    mon.work_area,
+                    MINIMUM_VISIBLE_DIP * mon.scale,
+                )
+            })
+            .unwrap_or(home);
+        let x = anchor.x.round() as i32;
+        let y = anchor.y.round() as i32;
+        activation::set_window_origin(window, x, y);
+        if let Ok(mut last) = bridge.last_placed_origin.lock() {
+            *last = Some((x, y));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+    }
+}
+
+/// Observes whether the user dragged the Palette window (when `palette_draggable` is enabled)
+/// and persists the relative per-monitor position to `%LOCALAPPDATA%\Friday\palette-positions.json`.
+fn capture_dragged_palette_position(s: &FridayUiState) {
+    #[cfg(windows)]
+    {
+        if !s.backend.settings().palette_draggable {
+            return;
+        }
+        let Some(bridge) = WINDOW_BRIDGE.get() else {
+            return;
+        };
+        if bridge.headless {
+            return;
+        }
+        let Some(window) = bridge.window.lock().ok().and_then(|w| w.clone()) else {
+            return;
+        };
+        let Some(rect) = activation::window_rect(&window) else {
+            return;
+        };
+        let cur = (rect.x.round() as i32, rect.y.round() as i32);
+        let moved = bridge.last_placed_origin.lock().ok().is_some_and(|prev| {
+            prev.is_some_and(|(px, py)| (cur.0 - px).abs() >= 2 || (cur.1 - py).abs() >= 2)
+        });
+        if !moved {
+            return;
+        }
+        let Some(mon) = activation::monitor_for_window(&window) else {
+            return;
+        };
+        let width_px = rect.width.max(f64::from(dim::PANEL_WIDTH) * mon.scale);
+        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * mon.scale;
+        let home = palette_home(
+            mon.work_area,
+            width_px,
+            PALETTE_TOP_MARGIN_FRACTION,
+            expanded_h_px,
+        );
+        let snap_px = SNAP_DISTANCE_DIP * mon.scale;
+        let key = mon.device_name.to_ascii_uppercase();
+        let near_center_x = (rect.x - home.x).abs() <= snap_px;
+        let near_home = near_center_x && (rect.y - home.y).abs() <= snap_px;
+        let cy = center_y(mon.work_area, expanded_h_px);
+        let near_center_y = near_center_x && (rect.y - cy).abs() <= snap_px;
+        let offset = offset_in_work_area(ScreenPoint::new(rect.x, rect.y), mon.work_area);
+
+        let snapshot = if let Ok(mut map) = bridge.palette_positions.lock() {
+            if near_home {
+                map.remove(&key);
+            } else if near_center_y {
+                map.insert(
+                    key,
+                    PalettePosition {
+                        x: offset.x / mon.scale,
+                        y: offset.y / mon.scale,
+                        centered: true,
+                    },
+                );
+            } else {
+                map.insert(
+                    key,
+                    PalettePosition {
+                        x: offset.x / mon.scale,
+                        y: offset.y / mon.scale,
+                        centered: false,
+                    },
+                );
+            }
+            Some(map.clone())
+        } else {
+            None
+        };
+        if let Ok(mut last) = bridge.last_placed_origin.lock() {
+            *last = Some(cur);
+        }
+        if let Some(map) = snapshot {
+            UI_WINDOWS.with(|cell| {
+                if let Some(hub) = cell.borrow().hub.as_ref() {
+                    hub.save_palette_positions(&map);
+                }
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = s;
+    }
+}
+
+/// Positions the Tile Launcher window either centered around `cursor_hint` / the live cursor
+/// (clamped inside the monitor work area) or centered in the active monitor.
+fn place_tiles_window(window: &WindowHandle, cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
+    #[cfg(windows)]
+    {
+        let mon = cursor_hint
+            .and_then(|(x, y)| activation::monitor_at_point(x, y))
+            .or_else(activation::monitor_at_cursor);
+        let Some(mon) = mon else {
+            return;
+        };
+        let w_px = f64::from(dim::TILE_WINDOW_WIDTH) * mon.scale;
+        let h_px = f64::from(dim::TILE_WINDOW_HEIGHT) * mon.scale;
+        let pt = if at_cursor {
+            let cursor = cursor_hint
+                .map(|(x, y)| ScreenPoint::new(f64::from(x), f64::from(y)))
+                .or_else(activation::cursor_pos)
+                .unwrap_or_else(|| {
+                    ScreenPoint::new(
+                        mon.work_area.x + mon.work_area.width / 2.0,
+                        mon.work_area.y + mon.work_area.height / 2.0,
+                    )
+                });
+            place_around_cursor(cursor, w_px, h_px, mon.work_area, 12.0 * mon.scale)
+        } else {
+            ScreenPoint::new(
+                mon.work_area.x + ((mon.work_area.width - w_px) / 2.0).floor(),
+                center_y(mon.work_area, h_px),
+            )
+        };
+        activation::set_window_origin(window, pt.x.round() as i32, pt.y.round() as i32);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, cursor_hint, at_cursor);
+    }
+}
+
+fn sync_secondary_count(reg: &OpenSecondaryWindows) {
+    let count = u64::from(reg.settings.is_some())
+        + u64::from(reg.notes.is_some())
+        + u64::from(reg.tiles.is_some())
+        + u64::from(reg.switcher.is_some());
+    if let Some(b) = WINDOW_BRIDGE.get() {
+        b.secondary_open_count.store(count, Ordering::Relaxed);
+    }
+}
+
+/// Lazily spawns or focuses an independent native secondary window on the UI thread.
+fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<SettingsCategory>) {
+    UI_WINDOWS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        let Some(hub) = reg.hub.as_ref().map(Rc::clone) else {
+            return;
+        };
+        match kind {
+            FridayWindowKind::Settings => {
+                if let Some((app_h, win_h)) = reg.settings.as_ref()
+                    && app_h.is_visible()
+                {
+                    if let Some(tab) = settings_tab {
+                        app_h.update(move |s, _| {
+                            s.navigate_settings(tab);
+                        });
+                    }
+                    win_h.focus();
+                    return;
+                }
+                let (spec, app_h) = make_settings_window(&hub, settings_tab);
+                let win_h = rune::open_window(spec);
+                let w = app_h.clone();
+                hub.set_waker(FridayWindowKind::Settings, move || {
+                    if w.is_visible() {
+                        w.wake();
+                    }
+                });
+                reg.settings = Some((app_h, win_h));
+                sync_secondary_count(&reg);
+            }
+            FridayWindowKind::Notes => {
+                if let Some((app_h, win_h)) = reg.notes.as_ref()
+                    && app_h.is_visible()
+                {
+                    win_h.focus();
+                    return;
+                }
+                let (spec, app_h) = make_notes_window(&hub);
+                let win_h = rune::open_window(spec);
+                let w = app_h.clone();
+                hub.set_waker(FridayWindowKind::Notes, move || {
+                    if w.is_visible() {
+                        w.wake();
+                    }
+                });
+                reg.notes = Some((app_h, win_h));
+                sync_secondary_count(&reg);
+            }
+            FridayWindowKind::TileLauncher => {
+                if let Some(bridge) = WINDOW_BRIDGE.get()
+                    && let Ok(mut t) = bridge.tiles_shown_at.lock()
+                {
+                    *t = Some(Instant::now());
+                }
+                if let Some((app_h, win_h)) = reg.tiles.as_ref()
+                    && app_h.is_visible()
+                {
+                    win_h.focus();
+                    return;
+                }
+                let (spec, app_h) = make_tiles_window(&hub, None, false);
+                let win_h = rune::open_window(spec);
+                let w = app_h.clone();
+                hub.set_waker(FridayWindowKind::TileLauncher, move || {
+                    if w.is_visible() {
+                        w.wake();
+                    }
+                });
+                reg.tiles = Some((app_h, win_h));
+                sync_secondary_count(&reg);
+            }
+            FridayWindowKind::WindowSwitcher => {
+                if let Some(bridge) = WINDOW_BRIDGE.get()
+                    && let Ok(mut t) = bridge.switcher_shown_at.lock()
+                {
+                    *t = Some(Instant::now());
+                }
+                if let Some((app_h, win_h)) = reg.switcher.as_ref()
+                    && app_h.is_visible()
+                {
+                    win_h.focus();
+                    return;
+                }
+                let (spec, app_h) = make_switcher_window(&hub);
+                let win_h = rune::open_window(spec);
+                let w = app_h.clone();
+                hub.set_waker(FridayWindowKind::WindowSwitcher, move || {
+                    if w.is_visible() {
+                        w.wake();
+                    }
+                });
+                reg.switcher = Some((app_h, win_h));
+                sync_secondary_count(&reg);
+            }
+            FridayWindowKind::Palette => {}
+        }
+    });
+}
+
+fn close_secondary_on_ui(kind: FridayWindowKind) {
+    UI_WINDOWS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        let slot = match kind {
+            FridayWindowKind::Settings => reg.settings.take(),
+            FridayWindowKind::Notes => reg.notes.take(),
+            FridayWindowKind::TileLauncher => reg.tiles.take(),
+            FridayWindowKind::WindowSwitcher => reg.switcher.take(),
+            FridayWindowKind::Palette => None,
+        };
+        if let Some(hub) = reg.hub.as_ref() {
+            hub.remove_waker(kind);
+        }
+        sync_secondary_count(&reg);
+        if let Some((app_h, _)) = slot {
+            app_h.close();
+        }
+    });
+    maybe_trim_working_set(false, "secondary_close");
+}
+
+fn open_tiles_window_on_ui(cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
+    UI_WINDOWS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        let Some(hub) = reg.hub.as_ref().map(Rc::clone) else {
+            return;
+        };
+        if let Some(bridge) = WINDOW_BRIDGE.get()
+            && let Ok(mut t) = bridge.tiles_shown_at.lock()
+        {
+            *t = Some(Instant::now());
+        }
+        if let Some((app_h, win_h)) = reg.tiles.as_ref()
+            && app_h.is_visible()
+        {
+            place_tiles_window(win_h, cursor_hint, at_cursor);
+            #[cfg(windows)]
+            activation::bring_to_front(win_h);
+            #[cfg(not(windows))]
+            win_h.focus();
+            return;
+        }
+        let (spec, app_h) = make_tiles_window(&hub, cursor_hint, at_cursor);
+        let win_h = rune::open_window(spec);
+        let w = app_h.clone();
+        hub.set_waker(FridayWindowKind::TileLauncher, move || {
+            if w.is_visible() {
+                w.wake();
+            }
+        });
+        reg.tiles = Some((app_h, win_h));
+        sync_secondary_count(&reg);
+    });
+}
+
+fn toggle_independent_tiles_on_ui(at_cursor: bool) {
+    let is_open = UI_WINDOWS.with(|cell| {
+        cell.borrow()
+            .tiles
+            .as_ref()
+            .is_some_and(|(h, _)| h.is_visible())
+    });
+    if is_open {
+        close_secondary_on_ui(FridayWindowKind::TileLauncher);
+    } else {
+        open_tiles_window_on_ui(None, at_cursor);
+    }
+}
+
+fn toggle_independent_notes_on_ui() {
+    let is_open = UI_WINDOWS.with(|cell| {
+        cell.borrow()
+            .notes
+            .as_ref()
+            .is_some_and(|(h, _)| h.is_visible())
+    });
+    if is_open {
+        UI_WINDOWS.with(|cell| {
+            if let Some((_, win_h)) = cell.borrow().notes.as_ref() {
+                win_h.focus();
+            }
+        });
+    } else {
+        open_independent_window_on_ui(FridayWindowKind::Notes, None);
+    }
+}
+
+/// Thread-safe helper for tray callbacks (dispatches onto the UI thread via primary AppHandle).
+fn open_independent_window_from_any_thread(
+    handle: &AppHandle<FridayUiState>,
+    kind: FridayWindowKind,
+) {
+    handle.update_urgent(move |_, _| {
+        open_independent_window_on_ui(kind, None);
+    });
+}
+
+/// If a palette action asked to open Settings/Notes/Tiles/Switcher, route it to a lazily spawned
+/// independent native window and keep the primary window strictly on Palette.
+fn route_palette_window_switch(s: &mut FridayUiState) -> bool {
+    if WINDOW_BRIDGE.get().is_none_or(|b| b.headless) {
+        return false;
+    }
+    if s.active_window == FridayWindowKind::Palette {
+        return false;
+    }
+    let target = s.active_window;
+    let tab = (target == FridayWindowKind::Settings).then_some(s.settings_tab);
+    s.active_window = FridayWindowKind::Palette;
+    s.close_transients();
+    s.window_visible = false;
+    s.release_idle_caches();
+    hide_live_window();
+    open_independent_window_on_ui(target, tab);
+    true
+}
+
 fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let handled = s.handle_key(ev, tx);
+    if route_palette_window_switch(s) {
+        return true;
+    }
     if s.take_hide_request() {
+        s.commit_note_if_open();
         s.window_visible = false;
         hide_live_window();
     }
     handled
+}
+
+/// Quit (tray 「Friday を終了」, logoff, shutdown): keep what was typed in Notes.
+fn on_quit(s: &mut FridayUiState, _tx: &mut Tx) {
+    capture_dragged_palette_position(s);
+    s.commit_note_if_open();
 }
 
 fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
@@ -166,7 +658,11 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if s.poll_backend() {
         dirty = true;
     }
+    if route_palette_window_switch(s) {
+        dirty = true;
+    }
     if s.take_hide_request() {
+        s.commit_note_if_open();
         s.window_visible = false;
         hide_live_window();
     }
@@ -176,21 +672,68 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if bridge.headless {
         return dirty;
     }
-    // Re-register global hotkeys immediately when the user edits a shortcut in Settings.
-    let sig = hotkey_signature(s.backend.settings());
-    let should_rebind = bridge
-        .last_hotkey_signature
+
+    // Raw Input global double-Ctrl trigger -> lazily toggle the independent Tile Launcher window.
+    if s.backend.poll_raw_input_tile_trigger() {
+        toggle_independent_tiles_on_ui(s.backend.settings().tile_open_at_cursor);
+    }
+
+    // Raw Input empty-desktop double-click (ADR-0170) -> open Tile Launcher right around the click.
+    if let Some((cx, cy)) = s.backend.poll_desktop_double_click() {
+        open_tiles_window_on_ui(Some((cx, cy)), true);
+    }
+
+    // Settings › 一般 「パレット位置をリセット」: clear in-memory cache and snap back to Home.
+    let reset_rev = bridge
+        .position_reset_rev
         .lock()
         .ok()
-        .is_some_and(|last| !last.is_empty() && *last != sig);
-    if should_rebind && let Some(app_handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone())
-    {
-        let tray = bridge.tray.lock().ok().and_then(|t| t.clone());
-        register_configured_shortcuts(&app_handle, tray.as_deref(), s.backend.settings());
+        .and_then(|h| h.as_ref().map(|rev| rev.load(Ordering::Acquire)))
+        .unwrap_or(0);
+    if reset_rev != bridge.last_position_reset_rev.load(Ordering::Acquire) {
+        bridge
+            .last_position_reset_rev
+            .store(reset_rev, Ordering::Release);
+        if let Ok(mut map) = bridge.palette_positions.lock() {
+            map.clear();
+        }
+        if let Ok(win) = bridge.window.lock()
+            && let Some(handle) = win.as_ref()
+        {
+            place_palette_window(handle);
+        }
     }
-    // Resize native window for window-kind switches, Compact 64px rest height, and temporary
-    // +24px spring overshoot headroom (resized once on flight start and once on settle — zero
-    // per-frame Win32 resize jank).
+
+    if s.window_visible {
+        capture_dragged_palette_position(s);
+    }
+
+    // Zero-allocation hotkey change detection via shared settings revision counter.
+    let current_rev = bridge
+        .settings_rev
+        .lock()
+        .ok()
+        .and_then(|h| h.as_ref().map(|rev| rev.load(Ordering::Acquire)))
+        .unwrap_or(0);
+    let prev_rev = bridge.last_hotkey_revision.load(Ordering::Acquire);
+    if current_rev != 0 && current_rev != prev_rev {
+        bridge
+            .last_hotkey_revision
+            .store(current_rev, Ordering::Release);
+        let sig = hotkey_signature(s.backend.settings());
+        let changed = bridge
+            .last_hotkey_signature
+            .lock()
+            .ok()
+            .is_some_and(|last| !last.is_empty() && *last != sig);
+        if changed && let Some(app_handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone()) {
+            let tray = bridge.tray.lock().ok().and_then(|t| t.clone());
+            register_configured_shortcuts(&app_handle, tray.as_deref(), s.backend.settings());
+        }
+    }
+
+    // Resize native Palette window for Compact 64px rest height and temporary +24px spring
+    // overshoot headroom (resized once on flight start and once on settle — zero per-frame jank).
     let target_size = s.desired_window_size();
     if let Ok(mut last_size) = bridge.last_window_size.lock()
         && (*last_size != target_size)
@@ -203,21 +746,25 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    // One-shot startup working-set trim once the initial frame settles (releases shader-compiler
-    // and GPU init scratch pages back to the OS).
+    // One-shot startup or post-hide working-set trim once the native HWND is confirmed hidden.
     if !s.window_visible
         && s.backend.index_status_hint().is_none()
         && !native_window_visible(bridge)
-        && let Ok(mut done) = bridge.startup_trim_done.lock()
-        && !*done
     {
-        if bridge.started_at.elapsed() >= STARTUP_TRIM_DELAY {
-            *done = true;
-            drop(done);
-            maybe_trim_working_set(true, "startup");
-        } else {
-            let remaining = STARTUP_TRIM_DELAY.saturating_sub(bridge.started_at.elapsed());
-            tx.wake_after(remaining.max(Duration::from_millis(25)));
+        if let Ok(mut done) = bridge.startup_trim_done.lock()
+            && !*done
+        {
+            if bridge.started_at.elapsed() >= STARTUP_TRIM_DELAY {
+                *done = true;
+                drop(done);
+                bridge.pending_hide_trim.store(false, Ordering::Relaxed);
+                maybe_trim_working_set(true, "startup");
+            } else {
+                let remaining = STARTUP_TRIM_DELAY.saturating_sub(bridge.started_at.elapsed());
+                tx.wake_after(remaining.max(Duration::from_millis(25)));
+            }
+        } else if bridge.pending_hide_trim.swap(false, Ordering::Relaxed) {
+            maybe_trim_working_set(false, "hide");
         }
     }
 
@@ -229,23 +776,28 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
     #[cfg(feature = "bench")]
     bench::visibility(visible, "rune_visibility");
     if visible {
-        if let Some(bridge) = WINDOW_BRIDGE.get()
-            && bridge.activate_on_show.swap(false, Ordering::Relaxed)
-        {
-            activate_live_window(bridge);
+        if let Some(bridge) = WINDOW_BRIDGE.get() {
+            bridge.pending_hide_trim.store(false, Ordering::Relaxed);
+            if bridge.activate_on_show.swap(false, Ordering::Relaxed) {
+                activate_live_window(bridge);
+            }
         }
     } else {
+        capture_dragged_palette_position(s);
+        s.commit_note_if_open();
+        s.release_idle_caches();
         if let Some(bridge) = WINDOW_BRIDGE.get()
             && let Ok(mut hidden) = bridge.last_hidden_at.lock()
         {
             *hidden = Some(Instant::now());
         }
-        if s.backend.index_status_hint().is_none() {
-            if WINDOW_BRIDGE
-                .get()
-                .is_some_and(|b| b.startup_trim_done.lock().is_ok_and(|done| *done))
-            {
-                maybe_trim_working_set(false, "visibility");
+        if s.backend.index_status_hint().is_none()
+            && let Some(bridge) = WINDOW_BRIDGE.get()
+        {
+            if bridge.startup_trim_done.lock().is_ok_and(|done| *done) {
+                // Defer 60 ms so Win32 `ShowWindow(SW_HIDE)` clears `WS_VISIBLE` before trimming.
+                bridge.pending_hide_trim.store(true, Ordering::Relaxed);
+                tx.wake_after(Duration::from_millis(60));
             } else {
                 tx.request_poll();
             }
@@ -269,7 +821,6 @@ fn on_focus(s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
         bridge.ever_focused.store(true, Ordering::Relaxed);
         return;
     }
-    // Ignore transient focus-loss immediately after an explicit show (Alt release / DWM uncloak).
     if bridge
         .last_shown_at
         .lock()
@@ -279,21 +830,15 @@ fn on_focus(s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
     {
         return;
     }
-    // Dismiss transient Palette / TileLauncher / WindowSwitcher on focus loss (once focused at
-    // least once), while keeping Settings and Notes open when switching to other apps.
     if bridge.ever_focused.load(Ordering::Relaxed)
         && s.confirm_dialog.is_none()
         && !s.recording_hotkey
-        && matches!(
-            s.active_window,
-            FridayWindowKind::Palette
-                | FridayWindowKind::TileLauncher
-                | FridayWindowKind::WindowSwitcher
-        )
-        && !(s.active_window == FridayWindowKind::TileLauncher && s.tile_pinned)
+        && s.active_window == FridayWindowKind::Palette
     {
+        capture_dragged_palette_position(s);
         s.close_transients();
         s.window_visible = false;
+        s.release_idle_caches();
         hide_live_window();
     }
 }
@@ -322,7 +867,9 @@ fn native_window_visible(bridge: &LiveWindowBridge) -> bool {
     }
 }
 
+/// Shows the Palette from a hotkey, the tray, or a reopen. Every show path comes through here.
 fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) {
+    s.backend.remember_foreground_window();
     let was_visible = s.window_visible;
     s.window_visible = true;
     #[cfg(feature = "bench")]
@@ -334,6 +881,11 @@ fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) 
         if was_visible {
             activate_live_window(bridge);
         } else {
+            if let Ok(win) = bridge.window.lock()
+                && let Some(win_h) = win.as_ref()
+            {
+                place_palette_window(win_h);
+            }
             bridge.activate_on_show.store(true, Ordering::Relaxed);
         }
     }
@@ -356,6 +908,322 @@ fn on_reopen(s: &mut FridayUiState, _has_visible: bool, tx: &mut Tx) -> bool {
     true
 }
 
+// ---------------------------------------------------------------------------
+// Lazily spawned independent secondary native windows
+// ---------------------------------------------------------------------------
+
+fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) {
+    s.window_visible = false;
+    s.release_idle_caches();
+    UI_WINDOWS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        match kind {
+            FridayWindowKind::Settings => reg.settings = None,
+            FridayWindowKind::Notes => reg.notes = None,
+            FridayWindowKind::TileLauncher => reg.tiles = None,
+            FridayWindowKind::WindowSwitcher => reg.switcher = None,
+            FridayWindowKind::Palette => {}
+        }
+        if let Some(hub) = reg.hub.as_ref() {
+            hub.remove_waker(kind);
+        }
+        sync_secondary_count(&reg);
+    });
+    maybe_trim_working_set(false, "secondary_close");
+}
+
+fn make_settings_window(
+    hub: &Rc<SharedBackendHub>,
+    initial_tab: Option<SettingsCategory>,
+) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
+    let hub_init = Rc::clone(hub);
+    let spec = AppSpec::<FridayUiState> {
+        fonts: FRIDAY_FONTS,
+        families: FRIDAY_FAMILIES,
+        poll: Some(|s, _now, _tx| {
+            let dirty = s.poll_backend();
+            if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
+                s.active_window = FridayWindowKind::Settings;
+                close_secondary_on_ui(FridayWindowKind::Settings);
+            }
+            dirty
+        }),
+        on_key: Some(|s, ev, tx| {
+            let handled = s.handle_key(ev, tx);
+            if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
+                s.active_window = FridayWindowKind::Settings;
+                close_secondary_on_ui(FridayWindowKind::Settings);
+            }
+            handled
+        }),
+        ..AppSpec::new(
+            "Friday 設定",
+            (dim::SETTINGS_WIDTH, dim::SETTINGS_HEIGHT),
+            FridayUiState::new,
+            settings_view,
+        )
+    };
+    let app = App::new(spec)
+        .release_gpu_when_closed()
+        .cpu_first(CpuFirst::Only)
+        .font_smoothing(FontSmoothing::WindfoilChromium)
+        .windows_window(WindowsWindowOptions::default().tool_window(false))
+        .window_options(WindowOptions {
+            borderless: true,
+            transparent: false,
+            resizable: true,
+            always_on_top: false,
+            min_size: Some((680.0, 480.0)),
+            ..Default::default()
+        })
+        .init(move || {
+            let mut state =
+                FridayUiState::for_window(Box::new(hub_init.proxy()), FridayWindowKind::Settings);
+            if let Some(tab) = initial_tab {
+                state.navigate_settings(tab);
+            }
+            state.window_visible = true;
+            state
+        })
+        .on_close(|s, _| on_secondary_closed(FridayWindowKind::Settings, s));
+    let app_h = app.handle();
+    (WindowSpec::from_app("settings", app), app_h)
+}
+
+fn make_notes_window(
+    hub: &Rc<SharedBackendHub>,
+) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
+    let hub_init = Rc::clone(hub);
+    let spec = AppSpec::<FridayUiState> {
+        fonts: FRIDAY_FONTS,
+        families: FRIDAY_FAMILIES,
+        poll: Some(|s, _now, _tx| {
+            let dirty = s.poll_backend();
+            if s.active_window != FridayWindowKind::Notes || s.take_hide_request() {
+                s.commit_note_if_open();
+                s.active_window = FridayWindowKind::Notes;
+                close_secondary_on_ui(FridayWindowKind::Notes);
+            }
+            dirty
+        }),
+        on_key: Some(|s, ev, tx| {
+            let handled = s.handle_key(ev, tx);
+            if s.active_window != FridayWindowKind::Notes || s.take_hide_request() {
+                s.commit_note_if_open();
+                s.active_window = FridayWindowKind::Notes;
+                close_secondary_on_ui(FridayWindowKind::Notes);
+            }
+            handled
+        }),
+        ..AppSpec::new(
+            "Friday Notes",
+            (dim::NOTES_WIDTH, dim::NOTES_HEIGHT),
+            FridayUiState::new,
+            notes_view,
+        )
+    };
+    let app = App::new(spec)
+        .release_gpu_when_closed()
+        .cpu_first(CpuFirst::Only)
+        .font_smoothing(FontSmoothing::WindfoilChromium)
+        .windows_window(WindowsWindowOptions::default().tool_window(false))
+        .window_options(WindowOptions {
+            borderless: true,
+            transparent: false,
+            resizable: true,
+            always_on_top: false,
+            min_size: Some((360.0, 320.0)),
+            ..Default::default()
+        })
+        .on_window(|win| {
+            #[cfg(windows)]
+            if let Some(hwnd) = activation::raw_hwnd(win) {
+                win32::register_pasteable_own_window(hwnd);
+            }
+            #[cfg(not(windows))]
+            let _ = win;
+        })
+        .init(move || {
+            let mut state =
+                FridayUiState::for_window(Box::new(hub_init.proxy()), FridayWindowKind::Notes);
+            state.window_visible = true;
+            state
+        })
+        .on_close(|s, _| {
+            s.commit_note_if_open();
+            win32::register_pasteable_own_window(0);
+            on_secondary_closed(FridayWindowKind::Notes, s);
+        })
+        .on_quit(|s, _| {
+            s.commit_note_if_open();
+        });
+    let app_h = app.handle();
+    (WindowSpec::from_app("notes", app), app_h)
+}
+
+fn make_tiles_window(
+    hub: &Rc<SharedBackendHub>,
+    cursor_hint: Option<(i32, i32)>,
+    at_cursor: bool,
+) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
+    let hub_init = Rc::clone(hub);
+    let spec = AppSpec::<FridayUiState> {
+        fonts: FRIDAY_FONTS,
+        families: FRIDAY_FAMILIES,
+        poll: Some(|s, _now, _tx| {
+            let dirty = s.poll_backend();
+            if s.active_window == FridayWindowKind::Settings {
+                let tab = s.settings_tab;
+                s.active_window = FridayWindowKind::TileLauncher;
+                close_secondary_on_ui(FridayWindowKind::TileLauncher);
+                open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
+            } else if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
+                s.active_window = FridayWindowKind::TileLauncher;
+                close_secondary_on_ui(FridayWindowKind::TileLauncher);
+            }
+            dirty
+        }),
+        on_key: Some(|s, ev, tx| {
+            let handled = s.handle_key(ev, tx);
+            if s.active_window == FridayWindowKind::Settings {
+                let tab = s.settings_tab;
+                s.active_window = FridayWindowKind::TileLauncher;
+                close_secondary_on_ui(FridayWindowKind::TileLauncher);
+                open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
+            } else if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
+                s.active_window = FridayWindowKind::TileLauncher;
+                close_secondary_on_ui(FridayWindowKind::TileLauncher);
+            }
+            handled
+        }),
+        ..AppSpec::new(
+            "Friday Tiles",
+            (dim::TILE_WINDOW_WIDTH, dim::TILE_WINDOW_HEIGHT),
+            FridayUiState::new,
+            tiles_view,
+        )
+    };
+    let app = App::new(spec)
+        .release_gpu_when_closed()
+        .gpu_memory_policy(GpuMemoryPolicy::Manual {
+            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+        })
+        .font_smoothing(FontSmoothing::WindfoilChromium)
+        .compositor(UiGlassCompositor::new())
+        .windows_window(WindowsWindowOptions::default().tool_window(true))
+        .window_options(WindowOptions {
+            borderless: true,
+            transparent: true,
+            resizable: false,
+            always_on_top: true,
+            ..Default::default()
+        })
+        .on_window(move |win_h| {
+            place_tiles_window(win_h, cursor_hint, at_cursor);
+        })
+        .init(move || {
+            let mut state = FridayUiState::for_window(
+                Box::new(hub_init.proxy()),
+                FridayWindowKind::TileLauncher,
+            );
+            state.window_visible = true;
+            state
+        })
+        .on_focus(|s, focused, _| {
+            if focused || s.tile_pinned || !s.backend.settings().tile_auto_hide {
+                return;
+            }
+            if let Some(bridge) = WINDOW_BRIDGE.get()
+                && bridge
+                    .tiles_shown_at
+                    .lock()
+                    .ok()
+                    .and_then(|t| *t)
+                    .is_some_and(|t| t.elapsed() < SHOW_FOCUS_GRACE)
+            {
+                return;
+            }
+            close_secondary_on_ui(FridayWindowKind::TileLauncher);
+        })
+        .on_close(|s, _| on_secondary_closed(FridayWindowKind::TileLauncher, s));
+    let app_h = app.handle();
+    (WindowSpec::from_app("tiles", app), app_h)
+}
+
+fn make_switcher_window(
+    hub: &Rc<SharedBackendHub>,
+) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
+    let hub_init = Rc::clone(hub);
+    let spec = AppSpec::<FridayUiState> {
+        fonts: FRIDAY_FONTS,
+        families: FRIDAY_FAMILIES,
+        poll: Some(|s, _now, _tx| {
+            let dirty = s.poll_backend();
+            if s.active_window != FridayWindowKind::WindowSwitcher || s.take_hide_request() {
+                s.active_window = FridayWindowKind::WindowSwitcher;
+                close_secondary_on_ui(FridayWindowKind::WindowSwitcher);
+            }
+            dirty
+        }),
+        on_key: Some(|s, ev, tx| {
+            let handled = s.handle_key(ev, tx);
+            if s.active_window != FridayWindowKind::WindowSwitcher || s.take_hide_request() {
+                s.active_window = FridayWindowKind::WindowSwitcher;
+                close_secondary_on_ui(FridayWindowKind::WindowSwitcher);
+            }
+            handled
+        }),
+        ..AppSpec::new(
+            "Friday Switcher",
+            (860.0, 260.0),
+            FridayUiState::new,
+            switcher_view,
+        )
+    };
+    let app = App::new(spec)
+        .release_gpu_when_closed()
+        .gpu_memory_policy(GpuMemoryPolicy::Manual {
+            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+        })
+        .font_smoothing(FontSmoothing::WindfoilChromium)
+        .compositor(UiGlassCompositor::new())
+        .windows_window(WindowsWindowOptions::default().tool_window(true))
+        .window_options(WindowOptions {
+            borderless: true,
+            transparent: true,
+            resizable: false,
+            always_on_top: true,
+            ..Default::default()
+        })
+        .init(move || {
+            let mut state = FridayUiState::for_window(
+                Box::new(hub_init.proxy()),
+                FridayWindowKind::WindowSwitcher,
+            );
+            state.window_visible = true;
+            state
+        })
+        .on_focus(|_s, focused, _| {
+            if focused {
+                return;
+            }
+            if let Some(bridge) = WINDOW_BRIDGE.get()
+                && bridge
+                    .switcher_shown_at
+                    .lock()
+                    .ok()
+                    .and_then(|t| *t)
+                    .is_some_and(|t| t.elapsed() < SHOW_FOCUS_GRACE)
+            {
+                return;
+            }
+            close_secondary_on_ui(FridayWindowKind::WindowSwitcher);
+        })
+        .on_close(|s, _| on_secondary_closed(FridayWindowKind::WindowSwitcher, s));
+    let app_h = app.handle();
+    (WindowSpec::from_app("switcher", app), app_h)
+}
+
 /// Generates a crisp 32×32 RGBA Friday `:(` squircle icon for the Windows notification tray.
 fn build_friday_tray_icon() -> TrayIcon {
     const W: usize = 32;
@@ -368,7 +1236,6 @@ fn build_friday_tray_icon() -> TrayIcon {
         }
     };
 
-    // Rounded dark charcoal badge with subtle silver rim.
     let cx = 15.5_f32;
     let cy = 15.5_f32;
     let r = 13.0_f32;
@@ -376,7 +1243,6 @@ fn build_friday_tray_icon() -> TrayIcon {
         for x in 0..W {
             let dx = (x as f32 - cx).abs();
             let dy = (y as f32 - cy).abs();
-            // Superellipse (squircle) distance
             let q = ((dx / r).powf(4.0) + (dy / r).powf(4.0)).powf(0.25);
             if q <= 1.0 {
                 let edge = ((1.0 - q) * 14.0).clamp(0.0, 1.0);
@@ -392,9 +1258,7 @@ fn build_friday_tray_icon() -> TrayIcon {
         }
     }
 
-    // Crisp `:(` glyph in pure white inside the badge.
     let white = [248, 249, 252, 255];
-    // Top and bottom dots of `:`
     for &(dx, dy) in &[(10usize, 11usize), (10, 19)] {
         for oy in 0..3 {
             for ox in 0..3 {
@@ -402,7 +1266,6 @@ fn build_friday_tray_icon() -> TrayIcon {
             }
         }
     }
-    // Left parenthesis `(` arc
     for y in 9..=22 {
         let t = (y as f32 - 15.5) / 6.5;
         let x = (17.2 + t * t * 3.8).round() as usize;
@@ -440,8 +1303,22 @@ fn maybe_retry_conflicted_shortcuts(handle: &AppHandle<FridayUiState>, st: &Frid
     register_configured_shortcuts(handle, tray.as_deref(), st);
 }
 
+fn instance_id() -> String {
+    match std::env::var("FRIDAY_DATA_DIR") {
+        Ok(dir) if !dir.trim().is_empty() => {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in dir.as_bytes() {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            format!("jp.friday.launcher.isolated.{h:016x}")
+        }
+        _ => "jp.friday.launcher".to_owned(),
+    }
+}
+
 fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
-    let spec = TraySpec::new("jp.friday.launcher", "Friday", build_friday_tray_icon())
+    let spec = TraySpec::new(instance_id(), "Friday", build_friday_tray_icon())
         .tooltip("Friday")
         .menu(build_tray_menu("Friday パレットを開く"));
 
@@ -485,32 +1362,16 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
                 });
             }
             "open-tiles" => {
-                let h = handle.clone();
-                handle.update_urgent(move |s, _tx| {
-                    s.open_window(FridayWindowKind::TileLauncher);
-                    show_from_shortcut(s, &h);
-                });
+                open_independent_window_from_any_thread(&handle, FridayWindowKind::TileLauncher);
             }
             "open-notes" => {
-                let h = handle.clone();
-                handle.update_urgent(move |s, _tx| {
-                    s.open_window(FridayWindowKind::Notes);
-                    show_from_shortcut(s, &h);
-                });
+                open_independent_window_from_any_thread(&handle, FridayWindowKind::Notes);
             }
             "open-switcher" => {
-                let h = handle.clone();
-                handle.update_urgent(move |s, _tx| {
-                    s.open_window(FridayWindowKind::WindowSwitcher);
-                    show_from_shortcut(s, &h);
-                });
+                open_independent_window_from_any_thread(&handle, FridayWindowKind::WindowSwitcher);
             }
             "open-settings" => {
-                let h = handle.clone();
-                handle.update_urgent(move |s, _tx| {
-                    s.open_window(FridayWindowKind::Settings);
-                    show_from_shortcut(s, &h);
-                });
+                open_independent_window_from_any_thread(&handle, FridayWindowKind::Settings);
             }
             _ => {}
         },
@@ -548,6 +1409,8 @@ fn toggle_palette_from_hotkey(
         .is_some_and(|b| b.focused_now.load(Ordering::Relaxed));
     if s.window_visible && focused && s.active_window == FridayWindowKind::Palette {
         s.close_transients();
+        s.commit_note_if_open();
+        s.release_idle_caches();
         s.window_visible = false;
         if let Some(bridge) = WINDOW_BRIDGE.get()
             && let Ok(mut hidden) = bridge.last_hidden_at.lock()
@@ -591,14 +1454,19 @@ fn palette_hotkey(value: &str) -> &str {
 
 fn hotkey_signature(st: &FridaySettings) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         st.palette_hotkey.trim(),
         st.file_search_hotkey.trim(),
         st.clipboard_hotkey.trim(),
         st.snippet_hotkey.trim(),
+        st.tasks_hotkey.trim(),
+        st.ai_hotkey.trim(),
         st.notes_hotkey.trim(),
         st.switcher_hotkey.trim(),
         st.tile_hotkey.trim(),
+        st.notes_enabled,
+        st.navigation_enabled,
+        st.tile_launcher_enabled,
     )
 }
 
@@ -607,7 +1475,6 @@ fn register_configured_shortcuts(
     tray: Option<&Tray>,
     st: &FridaySettings,
 ) {
-    // Release any previously registered shortcuts first so re-registration never self-conflicts.
     if let Some(bridge) = WINDOW_BRIDGE.get() {
         if let Ok(mut prev) = bridge.registered_shortcuts.lock() {
             for id in prev.drain(..) {
@@ -630,12 +1497,14 @@ fn register_configured_shortcuts(
     let mut failed = Vec::new();
     let mut registered_ids = Vec::new();
     let mut log_lines = vec![format!(
-        "pid={} palette={:?} file={:?} clip={:?} snip={:?} notes={:?} switcher={:?} tiles={:?}",
+        "pid={} palette={:?} file={:?} clip={:?} snip={:?} tasks={:?} ai={:?} notes={:?} switcher={:?} tiles={:?}",
         std::process::id(),
         st.palette_hotkey,
         st.file_search_hotkey,
         st.clipboard_hotkey,
         st.snippet_hotkey,
+        st.tasks_hotkey,
+        st.ai_hotkey,
         st.notes_hotkey,
         st.switcher_hotkey,
         st.tile_hotkey,
@@ -646,6 +1515,8 @@ fn register_configured_shortcuts(
         (st.file_search_hotkey.trim(), PaletteMode::FileSearch),
         (st.clipboard_hotkey.trim(), PaletteMode::Clipboard),
         (st.snippet_hotkey.trim(), PaletteMode::Snippets),
+        (st.tasks_hotkey.trim(), PaletteMode::Tasks),
+        (st.ai_hotkey.trim(), PaletteMode::Ai),
     ] {
         if chord.is_empty() {
             continue;
@@ -682,6 +1553,8 @@ fn register_configured_shortcuts(
                         &st.file_search_hotkey,
                         &st.clipboard_hotkey,
                         &st.snippet_hotkey,
+                        &st.tasks_hotkey,
+                        &st.ai_hotkey,
                         &st.notes_hotkey,
                         &st.switcher_hotkey,
                         &st.tile_hotkey,
@@ -729,11 +1602,11 @@ fn register_configured_shortcuts(
         if !enabled || chord.is_empty() {
             continue;
         }
-        let h = handle.clone();
         match chord.parse::<Shortcut>().and_then(|sc| {
-            handle.register_shortcut(sc, move |s, _tx| {
-                s.open_window(window_kind);
-                show_from_shortcut(s, &h);
+            handle.register_shortcut(sc, move |_s, _tx| match window_kind {
+                FridayWindowKind::TileLauncher => toggle_independent_tiles_on_ui(false),
+                FridayWindowKind::Notes => toggle_independent_notes_on_ui(),
+                other => open_independent_window_on_ui(other, None),
             })
         }) {
             Ok(id) => {
@@ -800,7 +1673,7 @@ fn main() {
     #[cfg(feature = "bench")]
     bench::start();
     let headless = rune::is_headless();
-    if !headless && !rune::single_instance("jp.friday.launcher") {
+    if !headless && !rune::single_instance(&instance_id()) {
         return;
     }
 
@@ -809,36 +1682,37 @@ fn main() {
         #[cfg(feature = "bench")]
         disable_ws_trim: std::env::var("FRIDAY_DISABLE_WS_TRIM").as_deref() == Ok("1"),
         started_at: Instant::now(),
+        settings_rev: Mutex::new(None),
+        position_reset_rev: Mutex::new(None),
+        last_position_reset_rev: AtomicU64::new(0),
+        palette_positions: Mutex::new(BTreeMap::new()),
+        last_placed_origin: Mutex::new(None),
         app_handle: Mutex::new(None),
         window: Mutex::new(None),
         tray: Mutex::new(None),
         registered_shortcuts: Mutex::new(Vec::new()),
+        last_hotkey_revision: AtomicU64::new(0),
         last_hotkey_signature: Mutex::new(String::new()),
         had_shortcut_conflict: AtomicBool::new(false),
         last_window_size: Mutex::new((dim::PANEL_WIDTH, dim::PANEL_HEIGHT)),
         startup_trim_done: Mutex::new(false),
+        pending_hide_trim: AtomicBool::new(false),
         last_trim_at: Mutex::new(None),
         last_shown_at: Mutex::new(None),
         last_hidden_at: Mutex::new(None),
         ever_focused: AtomicBool::new(false),
         focused_now: AtomicBool::new(false),
         activate_on_show: AtomicBool::new(false),
+        secondary_open_count: AtomicU64::new(0),
+        tiles_shown_at: Mutex::new(None),
+        switcher_shown_at: Mutex::new(None),
     });
 
+    let primary_view = if headless { root_view } else { palette_view };
+
     let spec = AppSpec::<FridayUiState> {
-        fonts: &[
-            FONT_MONO,
-            FONT_CUT,
-            FONT_SYM_12,
-            FONT_SYM_16,
-            FONT_SYM_20,
-            FONT_SYM_24,
-            FONT_SYM_32,
-        ],
-        families: (
-            "Segoe UI Variable Text, Segoe UI Variable, Yu Gothic UI, Meiryo UI, Segoe UI",
-            "Friday Mono, Yu Gothic UI, Meiryo UI",
-        ),
+        fonts: FRIDAY_FONTS,
+        families: FRIDAY_FAMILIES,
         poll: Some(on_poll),
         on_key: Some(on_key),
         scenes: &[
@@ -983,7 +1857,7 @@ fn main() {
             "Friday",
             (dim::PANEL_WIDTH, dim::PANEL_HEIGHT),
             FridayUiState::new,
-            root_view,
+            primary_view,
         )
     };
 
@@ -998,14 +1872,9 @@ fn main() {
 
     let mut app = App::new(spec)
         .windows_window(WindowsWindowOptions::default().tool_window(!headless))
-        // Request 4 MiB D3D12 suballocation blocks instead of wgpu's 32 MiB default slabs so the
-        // launcher keeps a minimal GPU/commit footprint without sacrificing allocation headroom.
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
             block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
         })
-        // Rune's WindfoilChromium rasterizer snaps TrueType-hinted CJK outlines to whole pixels
-        // with exact box coverage instead of ClearType-to-grayscale averaging, keeping 100%/125%
-        // Windows UI text crisp while also avoiding DirectWrite COM face-cache overhead.
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .on_window(move |handle| {
             if let Some(bridge) = WINDOW_BRIDGE.get()
@@ -1013,29 +1882,20 @@ fn main() {
             {
                 *win = Some(handle.clone());
             }
+            place_palette_window(handle);
         })
         .on_visibility(on_visibility)
         .on_focus(on_focus)
-        .on_modifiers(on_modifiers);
-
-    let compositor = UiGlassCompositor::new();
-    #[cfg(windows)]
-    let compositor = {
-        let mut compositor = compositor;
-        #[cfg(feature = "bench")]
-        let skip = std::env::var("FRIDAY_DISABLE_GLASS_PREWARM").as_deref() == Ok("1");
-        #[cfg(not(feature = "bench"))]
-        let skip = false;
-        if !headless && !skip {
-            compositor.prewarm(&app.handle());
-        }
-        compositor
-    };
-    app = app.compositor(compositor);
+        .on_modifiers(on_modifiers)
+        .on_quit(on_quit)
+        .compositor(UiGlassCompositor::new());
 
     #[cfg(feature = "bench")]
     if trace::timestamp_us().is_some() {
-        app = bench::with_frame_hooks(app).on_quit(|_, _| bench::flush());
+        app = bench::with_frame_hooks(app).on_quit(|s, tx| {
+            on_quit(s, tx);
+            bench::flush();
+        });
     }
 
     let tray = if !headless {
@@ -1046,23 +1906,59 @@ fn main() {
         trace::record("tray_ready", Detail::Success { ok: tray.is_some() });
         #[cfg(feature = "bench")]
         bench::configure_exit(&handle);
-        // Like the original resident launcher, start hidden when the tray is available.
-        options.visible = tray.is_none();
-        let visible = options.visible;
-        let tray = tray.map(std::sync::Arc::new);
+        #[cfg(feature = "bench")]
+        let start_hidden = tray.is_some() || bench::force_start_hidden();
+        #[cfg(not(feature = "bench"))]
+        let start_hidden = tray.is_some();
+        let visible = !start_hidden;
+        options.visible = visible;
+        if start_hidden {
+            // Resident standby: zero native HWND, zero DX12 swapchain, zero GPU VRAM until invoked!
+            app = app.windowless();
+        }
+        let tray = tray.map(Arc::new);
+
+        let wake_palette = handle.clone();
+        let backend = RealBackend::start_with_wake(move || wake_palette.wake());
+        #[cfg(feature = "bench")]
+        trace::record("backend_start_done", Detail::None);
+        let hub = SharedBackendHub::new(backend);
+        let palette_waker = handle.clone();
+        hub.set_waker(FridayWindowKind::Palette, move || palette_waker.wake());
+
+        // Store the hub on the UI thread for lazy `rune::open_window(...)` creation of
+        // Settings, Notes, Tile Launcher, and Window Switcher.
+        UI_WINDOWS.with(|cell| {
+            cell.borrow_mut().hub = Some(Rc::clone(&hub));
+        });
+
+        let settings_rev_handle = hub.settings_revision_handle();
+        let initial_rev = settings_rev_handle.load(Ordering::Acquire);
+        let position_reset_handle = hub.position_reset_revision_handle();
+        let initial_positions = hub.load_palette_positions();
         if let Some(bridge) = WINDOW_BRIDGE.get() {
+            if let Ok(mut slot) = bridge.settings_rev.lock() {
+                *slot = Some(settings_rev_handle);
+            }
+            if let Ok(mut slot) = bridge.position_reset_rev.lock() {
+                *slot = Some(position_reset_handle);
+            }
+            if let Ok(mut map) = bridge.palette_positions.lock() {
+                *map = initial_positions;
+            }
             if let Ok(mut slot) = bridge.app_handle.lock() {
                 *slot = Some(handle.clone());
             }
             if let Ok(mut slot) = bridge.tray.lock() {
                 *slot = tray.clone();
             }
+            bridge
+                .last_hotkey_revision
+                .store(initial_rev, Ordering::Release);
         }
+
         app = app.on_reopen(on_reopen);
-        // The first startup update runs after Rune attaches its shortcut service, before
-        // it opens or waits for the initial transparent window and its GPU.
         let ready_handle = handle.clone();
-        // Tray callbacks are pinned to the desktop loop. Keep its owner around app.run().
         let shortcuts_tray = tray.clone();
         handle.update_if(move |s, tx| {
             register_configured_shortcuts(
@@ -1073,11 +1969,9 @@ fn main() {
             tx.request_poll();
             false
         });
+        let palette_hub = Rc::clone(&hub);
         app = app.init(move || {
-            let backend = RealBackend::start_with_wake(move || handle.wake());
-            #[cfg(feature = "bench")]
-            trace::record("backend_start_done", Detail::None);
-            let mut state = FridayUiState::with_backend(Box::new(backend));
+            let mut state = FridayUiState::with_backend(Box::new(palette_hub.proxy()));
             state.window_visible = visible;
             state
         });

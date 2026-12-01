@@ -83,6 +83,7 @@ struct PendingJob {
 struct SharedState {
     /// Cached bitmaps (`None` caches negative misses so missing files are never re-queried).
     cache: HashMap<CacheKey, Option<IconBitmap>>,
+    cache_capacity: usize,
     /// Insertion / touch order for bounded LRU eviction (oldest at front, newest at back).
     order: VecDeque<CacheKey>,
     /// Keys currently queued or being extracted by the worker thread.
@@ -97,6 +98,7 @@ impl SharedState {
     fn new() -> Self {
         Self {
             cache: HashMap::new(),
+            cache_capacity: CACHE_CAPACITY,
             order: VecDeque::new(),
             in_flight: HashSet::new(),
             queue: VecDeque::new(),
@@ -113,7 +115,12 @@ impl SharedState {
         }
         self.cache.insert(key.clone(), value);
         self.order.push_back(key);
-        while self.order.len() > CACHE_CAPACITY {
+        self.trim(self.cache_capacity);
+    }
+
+    fn trim(&mut self, capacity: usize) {
+        self.cache_capacity = capacity;
+        while self.order.len() > capacity {
             if let Some(evicted) = self.order.pop_front() {
                 self.cache.remove(&evicted);
             }
@@ -152,8 +159,13 @@ impl IconService {
         let (lock, cvar) = &*self.shared;
         let should_spawn = {
             let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = state.cache.get(&cache_key) {
-                return cached.clone();
+            state.cache_capacity = CACHE_CAPACITY;
+            if let Some(cached) = state.cache.get(&cache_key).cloned() {
+                if let Some(index) = state.order.iter().position(|key| key == &cache_key) {
+                    state.order.remove(index);
+                    state.order.push_back(cache_key);
+                }
+                return cached;
             }
             if state.in_flight.contains(&cache_key) {
                 return None;
@@ -182,6 +194,14 @@ impl IconService {
     /// one new cached result since the previous poll.
     pub fn take_dirty(&self) -> bool {
         self.dirty.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn trim_idle(&self) {
+        let mut state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(job) = state.queue.pop_front() {
+            state.in_flight.remove(&job.cache_key);
+        }
+        state.trim(64);
     }
 
     fn ensure_worker_started(&self) {
@@ -369,6 +389,59 @@ struct RawBgra {
     bgra: Vec<u8>,
 }
 
+#[cfg(windows)]
+fn rgba_bitmap(width: u32, height: u32, rgba: Vec<u8>) -> IconBitmap {
+    IconBitmap {
+        id: NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed),
+        width,
+        height,
+        rgba: Arc::from(rgba),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> Option<(u32, u32)> {
+    if [width, height, max_width, max_height].contains(&0) {
+        return None;
+    }
+    let mut size = (width, height);
+    if size.0 > max_width {
+        size = (
+            max_width,
+            (u64::from(height) * u64::from(max_width) / u64::from(width)).max(1) as u32,
+        );
+    }
+    if size.1 > max_height {
+        size = (
+            (u64::from(width) * u64::from(max_height) / u64::from(height)).max(1) as u32,
+            max_height,
+        );
+    }
+    Some(size)
+}
+
+#[cfg(windows)]
+pub(crate) use platform::{capture_window_thumbnail, decode_image_bytes, decode_image_file};
+
+#[cfg(not(windows))]
+pub(crate) fn decode_image_file(_path: &str) -> Option<IconBitmap> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn decode_image_bytes(_bytes: &[u8]) -> Option<IconBitmap> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn capture_window_thumbnail(
+    _hwnd: isize,
+    _width: u32,
+    _height: u32,
+) -> Option<IconBitmap> {
+    None
+}
+
 fn extract_icon_bitmap(key: &IconKey, raw_path: &str, target_px: u32) -> Option<IconBitmap> {
     let source_px = target_px
         .saturating_mul(SOURCE_OVERSAMPLE)
@@ -429,25 +502,29 @@ fn fit_and_normalize_to_straight_rgba(src: &RawBgra, target_px: usize) -> Vec<u8
         (ox, oy, side)
     };
 
-    resample_bgra_premul_to_rgba_straight(src, origin_x, origin_y, side, target_px)
+    resample_bgra_premul_to_rgba_straight(
+        src,
+        (origin_x, origin_y),
+        (side, side),
+        (target_px, target_px),
+    )
 }
 
 fn resample_bgra_premul_to_rgba_straight(
     src: &RawBgra,
-    origin_x: f64,
-    origin_y: f64,
-    side: f64,
-    target_px: usize,
+    (origin_x, origin_y): (f64, f64),
+    (side_x, side_y): (f64, f64),
+    (target_w, target_h): (usize, usize),
 ) -> Vec<u8> {
     let (w, h) = (src.width, src.height);
-    let xs = axis_weights(origin_x, side, target_px, w);
-    let ys = axis_weights(origin_y, side, target_px, h);
+    let xs = axis_weights(origin_x, side_x, target_w, w);
+    let ys = axis_weights(origin_y, side_y, target_h, h);
 
     // Horizontal pass (premultiplied BGRA floats).
-    let mut rows = vec![0.0f32; h * target_px * 4];
+    let mut rows = vec![0.0f32; h * target_w * 4];
     for y in 0..h {
         let src_row = y * w * 4;
-        let dst_row = y * target_px * 4;
+        let dst_row = y * target_w * 4;
         for (dx, taps) in xs.iter().enumerate() {
             let (mut b, mut g, mut r, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for &(sx, weight) in taps {
@@ -466,13 +543,13 @@ fn resample_bgra_premul_to_rgba_straight(
     }
 
     // Vertical pass + un-premultiply + BGRA -> straight RGBA8.
-    let mut result = vec![0u8; target_px * target_px * 4];
+    let mut result = vec![0u8; target_w * target_h * 4];
     for (dy, taps) in ys.iter().enumerate() {
-        let out_row = dy * target_px * 4;
-        for dx in 0..target_px {
+        let out_row = dy * target_w * 4;
+        for dx in 0..target_w {
             let (mut b, mut g, mut r, mut a) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
             for &(sy, weight) in taps {
-                let i = (sy * target_px + dx) * 4;
+                let i = (sy * target_w + dx) * 4;
                 b += rows[i] * weight;
                 g += rows[i + 1] * weight;
                 r += rows[i + 2] * weight;
@@ -529,7 +606,8 @@ fn axis_weights(origin: f64, side: f64, count: usize, length: usize) -> Vec<Vec<
 
 #[cfg(target_os = "windows")]
 mod platform {
-    use super::{IconKey, RawBgra};
+    use super::{IconKey, RawBgra, fit_dimensions, rgba_bitmap};
+    use friday_core::models::IconBitmap;
     use std::ffi::{OsStr, c_void};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -557,6 +635,7 @@ mod platform {
 
     const SIIGBF_BIGGERSIZEOK: i32 = 0x1;
     const SIIGBF_ICONONLY: i32 = 0x4;
+    const SIIGBF_THUMBNAILONLY: i32 = 0x8;
 
     const BI_RGB: u32 = 0;
     const DIB_RGB_COLORS: u32 = 0;
@@ -569,6 +648,23 @@ mod platform {
         data3: u16,
         data4: [u8; 8],
     }
+
+    impl Guid {
+        const fn from_parts(data1: u32, data2: u16, data3: u16, tail: u64) -> Self {
+            Self {
+                data1,
+                data2,
+                data3,
+                data4: tail.to_be_bytes(),
+            }
+        }
+    }
+
+    const CLSID_WIC_FACTORY: Guid =
+        Guid::from_parts(0xcacaf262, 0x9370, 0x4615, 0xa13b9f5539da4c0a);
+    const IID_WIC_FACTORY: Guid = Guid::from_parts(0xec5ec8a9, 0xc395, 0x4314, 0x9c7754d7a935ff70);
+    const WIC_RGBA: Guid = Guid::from_parts(0xf5c7ad2d, 0x6a8d, 0x43dd, 0xa7a8a29935261ae9);
+    const WIC_PBGRA: Guid = Guid::from_parts(0x6fddc324, 0x4e03, 0x4bfe, 0xb1853d77768dc910);
 
     const IID_ISHELL_ITEM_IMAGE_FACTORY: Guid = Guid {
         data1: 0xbcc1_8b79,
@@ -667,6 +763,27 @@ mod platform {
     unsafe extern "system" {
         fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> HResult;
         fn CoUninitialize();
+        fn CoCreateInstance(
+            class: *const Guid,
+            outer: *mut c_void,
+            context: u32,
+            iid: *const Guid,
+            out: *mut *mut c_void,
+        ) -> HResult;
+    }
+
+    #[link(name = "windowscodecs")]
+    unsafe extern "system" {
+        fn WICConvertBitmapSource(
+            format: *const Guid,
+            source: *mut c_void,
+            out: *mut *mut c_void,
+        ) -> HResult;
+    }
+
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn SHCreateMemStream(bytes: *const u8, count: u32) -> *mut c_void;
     }
 
     #[link(name = "shell32")]
@@ -695,6 +812,9 @@ mod platform {
     unsafe extern "system" {
         fn GetIconInfo(h_icon: HIcon, piconinfo: *mut IconInfo) -> Bool;
         fn DestroyIcon(h_icon: HIcon) -> Bool;
+        fn IsIconic(hwnd: isize) -> Bool;
+        fn IsHungAppWindow(hwnd: isize) -> Bool;
+        fn PrintWindow(hwnd: isize, dc: HDc, flags: u32) -> Bool;
     }
 
     #[link(name = "gdi32")]
@@ -712,6 +832,31 @@ mod platform {
             usage: u32,
         ) -> i32;
         fn DeleteObject(ho: isize) -> Bool;
+        fn CreateDIBSection(
+            dc: HDc,
+            info: *const BitmapInfoHeader,
+            usage: u32,
+            bits: *mut *mut u8,
+            mapping: isize,
+            offset: u32,
+        ) -> HBitmap;
+        fn SelectObject(dc: HDc, object: isize) -> isize;
+        fn SetStretchBltMode(dc: HDc, mode: i32) -> i32;
+        fn SetBrushOrgEx(dc: HDc, x: i32, y: i32, previous: *mut c_void) -> Bool;
+        fn StretchBlt(
+            dst: HDc,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            src: HDc,
+            sx: i32,
+            sy: i32,
+            sw: i32,
+            sh: i32,
+            op: u32,
+        ) -> Bool;
+        fn GdiFlush() -> Bool;
     }
 
     /// RAII COM STA initializer for the dedicated icon worker thread.
@@ -744,6 +889,21 @@ mod platform {
     }
 
     struct ComObject(*mut c_void);
+
+    impl ComObject {
+        fn obtain(create: impl FnOnce(*mut *mut c_void) -> HResult) -> Option<Self> {
+            let mut raw = ptr::null_mut();
+            let status = create(&mut raw);
+            let object = Self(raw);
+            (status >= 0 && !raw.is_null()).then_some(object)
+        }
+
+        // SAFETY: Callers choose a slot belonging to the object's actual COM interface.
+        unsafe fn slot(&self, index: usize) -> usize {
+            // SAFETY: A non-null owned interface points to its vtable.
+            unsafe { *(*(self.0 as *const *const usize)).add(index) }
+        }
+    }
 
     impl Drop for ComObject {
         fn drop(&mut self) {
@@ -817,7 +977,9 @@ mod platform {
                 system_image_list_bgra(&dummy, FILE_ATTRIBUTE_NORMAL, true, source_px)
             }
             IconKey::Path(_) => {
-                if let Some(bgra) = shell_item_image_factory_bgra(raw_path, source_px) {
+                if let Some(bgra) =
+                    shell_item_image_factory_bgra(raw_path, source_px, SIIGBF_ICONONLY)
+                {
                     return Some(bgra);
                 }
                 if raw_path
@@ -833,7 +995,7 @@ mod platform {
 
     /// Queries `IShellItemImageFactory::GetImage` with `SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK`.
     /// Works for `.exe`, `.lnk`, `.ico`, `.appref-ms`, and `shell:AppsFolder\<AUMID>` Store apps.
-    fn shell_item_image_factory_bgra(path: &str, source_px: u32) -> Option<RawBgra> {
+    fn shell_item_image_factory_bgra(path: &str, source_px: u32, flags: i32) -> Option<RawBgra> {
         let wide = to_wide(path);
         let mut raw_ptr: *mut c_void = ptr::null_mut();
         // SAFETY: Valid NUL-terminated UTF-16 path and output pointer.
@@ -864,18 +1026,280 @@ mod platform {
                 i32,
                 *mut HBitmap,
             ) -> HResult = std::mem::transmute(*vtable.add(3));
-            get_image(
-                factory.0,
-                size,
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-                &mut hbm,
-            )
+            get_image(factory.0, size, flags | SIIGBF_BIGGERSIZEOK, &mut hbm)
         };
         if hr < 0 || hbm == 0 {
             return None;
         }
         let _hbm_guard = BitmapGuard(hbm);
         hbitmap_to_premul_bgra(hbm)
+    }
+
+    pub(crate) fn decode_image_file(path: &str) -> Option<IconBitmap> {
+        let _com = ComStaGuard::init();
+        let wide = to_wide(path);
+        if let Some(bitmap) = wic_decode(Some(&wide), None) {
+            return Some(bitmap);
+        }
+        let raw = shell_item_image_factory_bgra(path, 512, SIIGBF_THUMBNAILONLY)?;
+        let (width, height) = fit_dimensions(raw.width as u32, raw.height as u32, 512, 512)?;
+        Some(rgba_bitmap(
+            width,
+            height,
+            super::resample_bgra_premul_to_rgba_straight(
+                &raw,
+                (0.0, 0.0),
+                (raw.width as f64, raw.height as f64),
+                (width as usize, height as usize),
+            ),
+        ))
+    }
+
+    pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Option<IconBitmap> {
+        if bytes.len() > 32 * 1024 * 1024
+            || !(bytes.starts_with(b"BM") || bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+        {
+            return None;
+        }
+        let _com = ComStaGuard::init();
+        // SAFETY: The byte slice is valid and SHCreateMemStream copies its input.
+        let stream = ComObject(unsafe { SHCreateMemStream(bytes.as_ptr(), bytes.len() as u32) });
+        if stream.0.is_null() {
+            return None;
+        }
+        wic_decode(None, Some(&stream))
+    }
+
+    fn wic_decode(filename: Option<&[u16]>, stream: Option<&ComObject>) -> Option<IconBitmap> {
+        // SAFETY: Requests the named in-process WIC factory, writing to a valid pointer.
+        let factory = ComObject::obtain(|out| unsafe {
+            CoCreateInstance(
+                &CLSID_WIC_FACTORY,
+                ptr::null_mut(),
+                1,
+                &IID_WIC_FACTORY,
+                out,
+            )
+        })?;
+        let decoder = if let Some(filename) = filename {
+            // SAFETY: IWICImagingFactory slot 3 is CreateDecoderFromFilename. The filename is NUL-terminated.
+            let open: unsafe extern "system" fn(
+                *mut c_void,
+                *const u16,
+                *const Guid,
+                u32,
+                i32,
+                *mut *mut c_void,
+            ) -> HResult = unsafe { std::mem::transmute(factory.slot(3)) };
+            // SAFETY: The factory, filename and output pointer stay live; vendor selection is optional.
+            ComObject::obtain(|out| unsafe {
+                open(
+                    factory.0,
+                    filename.as_ptr(),
+                    ptr::null(),
+                    0x8000_0000,
+                    0,
+                    out,
+                )
+            })?
+        } else {
+            let stream = stream?;
+            // SAFETY: IWICImagingFactory slot 4 is CreateDecoderFromStream.
+            let open: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *const Guid,
+                i32,
+                *mut *mut c_void,
+            ) -> HResult = unsafe { std::mem::transmute(factory.slot(4)) };
+            // SAFETY: stream contains a live IStream; output pointer is writable.
+            ComObject::obtain(|out| unsafe { open(factory.0, stream.0, ptr::null(), 0, out) })?
+        };
+        // SAFETY: IWICBitmapDecoder slot 13 is GetFrame.
+        let get_frame: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult =
+            unsafe { std::mem::transmute(decoder.slot(13)) };
+        // SAFETY: The decoder is live; frame index is checked by WIC.
+        let frame = ComObject::obtain(|out| unsafe { get_frame(decoder.0, 0, out) })?;
+        // SAFETY: The frame derives from IWICBitmapSource and slot 3 is GetSize.
+        let get_size: unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> HResult =
+            unsafe { std::mem::transmute(frame.slot(3)) };
+        let (mut width, mut height) = (0, 0);
+        // SAFETY: Both size pointers are writable and frame is live.
+        if unsafe { get_size(frame.0, &mut width, &mut height) } < 0 {
+            return None;
+        }
+        let (out_width, out_height) = fit_dimensions(width, height, 512, 512)?;
+        if u64::from(width) * u64::from(height) > 100_000_000 {
+            return None;
+        }
+        let scaled = if (width, height) == (out_width, out_height) {
+            None
+        } else {
+            // SAFETY: IWICImagingFactory slot 11 is CreateBitmapScaler.
+            let create_scaler: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult =
+                unsafe { std::mem::transmute(factory.slot(11)) };
+            // SAFETY: The factory is live and out is a writable COM pointer.
+            let scaler = ComObject::obtain(|out| unsafe { create_scaler(factory.0, out) })?;
+            // SAFETY: A live bitmap source is converted to premultiplied BGRA for accurate scaling.
+            let premul = ComObject::obtain(|out| unsafe {
+                WICConvertBitmapSource(&WIC_PBGRA, frame.0, out)
+            })?;
+            // SAFETY: IWICBitmapScaler slot 8 is Initialize.
+            let init: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                u32,
+                u32,
+                i32,
+            ) -> HResult = unsafe { std::mem::transmute(scaler.slot(8)) };
+            // SAFETY: The scaler and source are live, and 3 selects the area-averaging Fant filter.
+            if unsafe { init(scaler.0, premul.0, out_width, out_height, 3) } < 0 {
+                return None;
+            }
+            Some((scaler, premul))
+        };
+        let source = scaled.as_ref().map_or(frame.0, |(scaler, _)| scaler.0);
+        // SAFETY: The live source implements IWICBitmapSource and WIC_RGBA requests straight alpha.
+        let converted =
+            ComObject::obtain(|out| unsafe { WICConvertBitmapSource(&WIC_RGBA, source, out) })?;
+        // SAFETY: IWICBitmapSource slot 7 is CopyPixels.
+        let copy: unsafe extern "system" fn(
+            *mut c_void,
+            *const c_void,
+            u32,
+            u32,
+            *mut u8,
+        ) -> HResult = unsafe { std::mem::transmute(converted.slot(7)) };
+        let mut rgba = vec![0; (out_width * out_height * 4) as usize];
+        // SAFETY: Null rect requests the full image. Stride and byte count match the allocation.
+        if unsafe {
+            copy(
+                converted.0,
+                ptr::null(),
+                out_width * 4,
+                rgba.len() as u32,
+                rgba.as_mut_ptr(),
+            )
+        } < 0
+        {
+            return None;
+        }
+        Some(rgba_bitmap(out_width, out_height, rgba))
+    }
+
+    struct Dib {
+        dc: MemoryDcGuard,
+        _bitmap: BitmapGuard,
+        previous: isize,
+        pixels: *mut u8,
+    }
+
+    impl Dib {
+        fn new(width: i32, height: i32) -> Option<Self> {
+            // SAFETY: Creates a memory DC with no borrowed handle.
+            let dc = MemoryDcGuard(unsafe { CreateCompatibleDC(0) });
+            if dc.0 == 0 {
+                return None;
+            }
+            let header = BitmapInfoHeader {
+                bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                bi_width: width,
+                bi_height: -height,
+                bi_planes: 1,
+                bi_bit_count: 32,
+                ..BitmapInfoHeader::default()
+            };
+            let mut pixels = ptr::null_mut();
+            // SAFETY: A true-color BI_RGB bitmap needs just the initialized header. Pixels is writable.
+            let bitmap = BitmapGuard(unsafe {
+                CreateDIBSection(dc.0, &header, DIB_RGB_COLORS, &mut pixels, 0, 0)
+            });
+            if bitmap.0 == 0 || pixels.is_null() {
+                return None;
+            }
+            // SAFETY: Both handles are valid and the previous object stays owned by the DC.
+            let previous = unsafe { SelectObject(dc.0, bitmap.0) };
+            (previous != 0 && previous != -1).then_some(Self {
+                dc,
+                _bitmap: bitmap,
+                previous,
+                pixels,
+            })
+        }
+    }
+
+    impl Drop for Dib {
+        fn drop(&mut self) {
+            if self.previous != 0 && self.previous != -1 {
+                // SAFETY: Detaches the selected bitmap before the owned GDI handles are released.
+                unsafe {
+                    SelectObject(self.dc.0, self.previous);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn capture_window_thumbnail(
+        hwnd: isize,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<IconBitmap> {
+        // SAFETY: These queries validate the HWND and avoid known non-rendering windows.
+        if unsafe { IsHungAppWindow(hwnd) != 0 || IsIconic(hwnd) != 0 } {
+            return None;
+        }
+        let (outer, visible) = crate::win32::window_frames(hwnd)?;
+        let width = outer.width();
+        let height = outer.height();
+        if width <= 0 || height <= 0 || i64::from(width) * i64::from(height) > 34_000_000 {
+            return None;
+        }
+        let left = visible.left.clamp(outer.left, outer.right) - outer.left;
+        let top = visible.top.clamp(outer.top, outer.bottom) - outer.top;
+        let crop_width = visible.right.clamp(outer.left, outer.right) - outer.left - left;
+        let crop_height = visible.bottom.clamp(outer.top, outer.bottom) - outer.top - top;
+        let crop_width = u32::try_from(crop_width).ok()?;
+        let crop_height = u32::try_from(crop_height).ok()?;
+        let (w, h) = fit_dimensions(crop_width, crop_height, max_width, max_height)?;
+        let source = Dib::new(width, height)?;
+        let target = Dib::new(w as i32, h as i32)?;
+        // SAFETY: Both GDI DCs remain live, the HWND is checked by Windows, and the crop lies within the source DIB.
+        let render = |flags| unsafe {
+            PrintWindow(hwnd, source.dc.0, flags) != 0
+                && SetStretchBltMode(target.dc.0, 4) != 0
+                && SetBrushOrgEx(target.dc.0, 0, 0, ptr::null_mut()) != 0
+                && StretchBlt(
+                    target.dc.0,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    source.dc.0,
+                    left,
+                    top,
+                    crop_width as i32,
+                    crop_height as i32,
+                    0x00CC_0020,
+                ) != 0
+                && GdiFlush() != 0
+        };
+        let pixels = || {
+            // SAFETY: render flushes GDI before exposing the exact destination DIB allocation.
+            unsafe { std::slice::from_raw_parts(target.pixels, (w * h * 4) as usize) }
+        };
+        const PW_RENDERFULLCONTENT: u32 = 2;
+        let rendered = render(PW_RENDERFULLCONTENT);
+        let has_color = rendered && pixels().as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]);
+        // DWM can report success with a black surface for legacy controls. Give WM_PRINT a chance.
+        if !has_color && !render(0) && !rendered {
+            return None;
+        }
+        let bgra = pixels();
+        let mut rgba = Vec::with_capacity(bgra.len());
+        for pixel in bgra.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
+        }
+        Some(rgba_bitmap(w, h, rgba))
     }
 
     /// Reads an icon from the Windows system image list (`SHIL_EXTRALARGE` 48px or `SHIL_JUMBO`
@@ -1132,10 +1556,105 @@ mod platform {
     }
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn test_bmp(width: u32, height: u32) -> Vec<u8> {
+    let stride = (width * 3).div_ceil(4) * 4;
+    let mut bmp = vec![0; (54 + stride * height) as usize];
+    let len = bmp.len() as u32;
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&len.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&width.to_le_bytes());
+    bmp[22..26].copy_from_slice(&height.to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    for row in bmp[54..].chunks_exact_mut(stride as usize) {
+        for pixel in row[..(width * 3) as usize].as_chunks_mut::<3>().0 {
+            pixel.copy_from_slice(&[15, 110, 219]);
+        }
+    }
+    bmp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn non_square_images_fit_both_bounds_without_upscaling() {
+        assert_eq!(fit_dimensions(1920, 1080, 320, 200), Some((320, 180)));
+        assert_eq!(fit_dimensions(1080, 1920, 320, 200), Some((112, 200)));
+        assert_eq!(fit_dimensions(3, 2, 320, 200), Some((3, 2)));
+        assert_eq!(fit_dimensions(1, 4096, 320, 200), Some((1, 200)));
+        assert_eq!(fit_dimensions(1, 1, 0, 200), None);
+    }
+
+    #[test]
+    fn idle_icon_trim_keeps_the_latest_sixty_four_entries() {
+        let icons = IconService::new(None);
+        let key = |index| CacheKey {
+            key: IconKey::FileExt(format!(".{index}")),
+            target_px: 32,
+        };
+        {
+            let mut state = icons.shared.0.lock().unwrap();
+            for i in 0..80 {
+                state.insert(key(i), None);
+            }
+        }
+        assert!(icons.resolve(ItemKind::File, "0.0", 32).is_none());
+        icons.trim_idle();
+        let state = icons.shared.0.lock().unwrap();
+        assert_eq!(state.cache.len(), 64);
+        assert!(!state.cache.contains_key(&key(1)));
+        assert!(state.cache.contains_key(&key(0)));
+        assert!(state.cache.contains_key(&key(79)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wic_decodes_png_with_straight_alpha() {
+        let png = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xb8, 0x9d, 0xc7, 0xdf, 0x00, 0x00, 0x05, 0x59, 0x01, 0xd9, 0x3b, 0x57,
+            0x33, 0xad, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        let bitmap = decode_image_bytes(&png).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (1, 1));
+        assert_eq!(bitmap.rgba.as_ref(), [219, 110, 15, 128]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wic_decodes_and_scales_real_file_and_bitmap_stream_pixels() {
+        let bmp = test_bmp(1024, 512);
+        let bitmap = decode_image_bytes(&bmp).unwrap();
+        assert_eq!((bitmap.width, bitmap.height), (512, 256));
+        assert_eq!(&bitmap.rgba[..4], &[219, 110, 15, 255]);
+        let root = crate::tests::temp_root("preview-image");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("image.bmp");
+        std::fs::write(&file, bmp).unwrap();
+        let paths = crate::paths::FridayPaths::from_root(&root);
+        let preview = crate::preview::build_file_preview(&paths, file.to_str().unwrap(), None);
+        let friday_core::models::PreviewContent::Image {
+            width,
+            height,
+            bitmap,
+            ..
+        } = preview.content
+        else {
+            panic!("expected a decoded image");
+        };
+        assert_eq!((width, height), (512, 256));
+        assert_eq!(&bitmap.rgba[..4], &[219, 110, 15, 255]);
+        assert!(decode_image_bytes(b"BMjunk").is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn key_routing_deduplicates_folders_and_regular_files() {

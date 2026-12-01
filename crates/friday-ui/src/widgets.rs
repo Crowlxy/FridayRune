@@ -2,7 +2,10 @@
 //! (Windows 11 Acrylic or opaque), checkerboard alpha backing, and hairlines (DESIGN §2–§7).
 
 use friday_core::settings::SurfaceMaterial;
-use rune::{Color, El, MaterialParams, Shape, SystemMaterial, canvas, col, el, row, text};
+use rune::{
+    Color, El, KeyEvent, MaterialParams, Shape, SystemMaterial, TextEdit, Tx, canvas, col, el, row,
+    text, text_input,
+};
 
 use crate::state::FridayUiState;
 use crate::tokens::{self, FridayTheme, dim, fixed, hex, typo};
@@ -391,4 +394,52 @@ pub fn warning_strip(key: &str, message: &str, t: &FridayTheme) -> El {
 /// Boxed actions helper so callers can store a heterogeneous list of press handlers.
 pub fn action(f: impl Fn(&mut FridayUiState) + 'static) -> Action {
     Box::new(f)
+}
+
+/// Recessed single-line field (28px, 7px continuous corners) bound to a `TextEdit` the state
+/// hands out through `edit`; Enter runs `submit`, other keys reach the window's key router.
+pub fn form_field(
+    key: impl Into<String>,
+    label: &str,
+    placeholder: &str,
+    value: &TextEdit,
+    t: &FridayTheme,
+    edit: impl for<'a> Fn(&'a mut FridayUiState) -> &'a mut TextEdit + 'static,
+    submit: impl Fn(&mut FridayUiState) + 'static,
+) -> El {
+    let key = key.into();
+    row()
+        .key(format!("{key}-box"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h(28.0)
+        .px(9.0)
+        .center_y()
+        .radius(7.0)
+        .continuous_corners()
+        .fill(tokens::recessed_fill(t))
+        .border(
+            1.0,
+            if value.focused {
+                t.neutral_accent
+            } else {
+                t.card_stroke
+            },
+        )
+        .no_window_drag()
+        .child(
+            text_input(value, typo::row_subtitle())
+                .key(key)
+                .label(label)
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .color(t.text_primary)
+                .placeholder(placeholder, t.text_tertiary)
+                .on_edit(edit)
+                .on_submit(move |s: &mut FridayUiState, _tx: &mut Tx| submit(s))
+                .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
+                    s.handle_key(ev, tx)
+                }),
+        )
 }

@@ -99,3 +99,42 @@
   - `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS。
   - `cargo test --workspace`: **275/275 合格**（`friday-app` 2 / `friday-backend` 25 / `friday-core` 9 / `friday-search` 174 / `friday-ui` 63 / `friday-ui-glass` 2）。UI 静止時 0 再描画テスト含む。
   - リリース `target\release\friday.exe`（26,743,296 B、`Product=Friday`、`Ver=0.1.0`、警告 0、Windows Defender スキャン `found no threats` / exit 0）を `G:\マイドライブ\friday.exe` へ配置し、SHA-256 `4B89A9BA314C7EA062DC089F5288C3EE2FE54268F01A516B6113FDB3481589DD` の一致を確認。
+
+## 2026-12-01 — `rust-anything` 動作移植調査・パリティ全面改修・3 エージェントクロス監査
+
+- **担当**: Gemini 4 Neon（Lead・`rust-anything` パイプライン実証・`friday-core` 刷新・統合・監査後最終修正）、Codex (`gpt-6.2-sol`, High: コア/バックエンド監査・`friday-backend` セキュリティ＆データ互換改修・`rust-anything` クロス監査)、Claude Opus (`claude-opus-5-5`, High: UI/UX パリティ監査・`friday-ui`/`friday-app` 改修・`rust-anything` クロス監査)
+- **`rust-anything` C# パイプライン実証（元 `Friday` リポジトリ完全非改変・`tmp/friday-ra` 隔離コピー上で実行）**:
+  - 6 ユニットで `diff` / `gate` 緩和なし完全一致（**3,325 / 3,325 ケース**、`known-diffs.jsonl` 0 件）：`windowmanagement-rs` (217/217)、`calculator-rs` (654/654)、`quicklinktemplate-rs` (1,020/1,020)、`pathdisplay-rs` (466/466)、`paletteexpansion-rs` (25/25)、`argumentfields-rs` (943/943)。追加で `ollamaprotocol-rs` (524 件) / `notetitle-rs` (427 件) を記録・照合。
+- **主要修正・改善（Critical / High 解消）**:
+  - **計算・単位換算・色 (`friday-core/src/calculator.rs`)**: 全角正規化・`=` 開始・`-2^2=-4` 優先順位・入れ子深さ上限 200・桁区切り検証・`G12`/`G10` 有効桁・`CalculatorContinuation`・8 分類 59 単位（日本語別名・左辺式評価・SI/IEC 峻別）・CSS4/Oklch 全色書式へ刷新（`#色` の UTF-8 境界パニックも解消）。
+  - **テンプレート＆ウィンドウ管理 (`friday-core/src/{template.rs, window_layout.rs}`)**: `QuicklinkTemplate`（URL エンコード対応）、`SnippetTemplate`（日時オフセット/書式/ロケール・クリップボード・UUID・引数・入れ子参照・6 修飾子）、33 種 `WindowCommands` + `WindowLayout` + `WindowSwitch` を実装。
+  - **セキュリティ＆データ互換 (`friday-backend`)**: クリップボード除外マーカー（`ExcludeClipboardContentFromMonitorProcessing` / `Clipboard Viewer Ignore` / `CanIncludeInClipboardHistory=0`）・`excludedApps` / `excludedWindowTitles`・パスワード管理ソフト除外・32,000 UTF-16 上限・スニペット貼付時の非履歴マーカー付与・前面ウィンドウ記憶＋修飾キー解放待ち `SendInput(Ctrl+V)`・`is_manageable_window` によるタスクバー/デスクトップ保護。AI 有効化検証・Ollama ループバック限定＋クラウドモデル (`remote_host`/`remote_model`) 拒否＋分割 NDJSON 復元・CLI 環境変数サニタイズ (`ANTHROPIC_*`/`OPENAI_*`/`GEMINI_*` 等)・`@gemini` ブラウザ引き渡し・32,000 文字上限・stderr 別スレッド排出。旧 Friday の `{"snippets":[...]}` / カスタムコマンド (`file`/`args`/`workingDirectory`) 互換、壊れた `settings.json` 上書き防止、ノート保存失敗の UI 伝播・同名回避・タスク切替の CRLF 保持＆コードフェンス除外、`Index::content_candidates` 本文検索、日本語フォルダ絞り込み UTF-8 安全化、Yahoo! JAPAN / Custom 検索 URL、`OrdinalIgnoreCase` パス短縮。
+  - **UI / UX パリティ (`friday-ui`, `friday-app`)**: Notes 画面切替・非表示・終了時の自動コミット＆エラー保持＆偽モック表記撤去＆実フォルダを開く、クリップボード `defaultAction` 遵守＋実前面アプリ名表示＋ピン留め専用 `Ctrl+1..0`、スニペット実展開＆引数入力送信＆ライブプレビュー、スイッチャー実クリック＆数字キー `1..9,0`、ドラッグ設定反映、計算継続 `Ctrl+Enter`・エラーガード、フォルダ階層スタック、AI 回答コピー、ショートカット記録優先、`Shift+Esc` ルート復帰。
+- **検証結果**: `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS、`cargo test --workspace` **332/332 PASS**。
+
+## 2026-12-02 — Phase 6 中長期パリティ完全化・監査残余解消・実メモリ/CPU/GPU 徹底最適化
+
+- **担当**: Gemini 4 Neon（Lead・`friday-core`・`friday-search`・`friday-ui-glass`・`friday-app` 独立遅延マルチウィンドウ統合・トレース解析・実測ベンチマーク）、Codex（`PARITY-PERF-BACKEND-CODEX-01`、`crates/friday-backend` ネイティブ機能・パリティ修正・遅延ワーカー化）、Claude Opus（`PARITY-PERF-UI-CLAUDE-01`、`crates/friday-ui` リスト仮想化・中長期 UI 機能・監査修正）
+- **監査残余（Medium / Low）＋中長期パリティ全件解消**:
+  - **`friday-core`**: `NoteTitle` 移植 (`note_title.rs`)、`WindowActionMemory<K>` サイクル/復元、`Calculator` NFKC 互換分解・`G17+` 書式・4096 UTF-16 上限、`SnippetTemplate` グラフェム単位 `cursor_from_end`、`argument_field_width` ＆ 0.4s/ζ0.8 ばね、`PreviewContent::Image`、`WindowCycleMode`・全 CRUD / バックアップインポート / ライブサムネイル / Raw Input / `poll_preview_ready` 契約。
+  - **`friday-backend`**: モニター別 DPI ＋ DWM 表示枠補正＋ウィンドウ配置サイクル/復元、貼付前クリップボード変更検知＋全左右修飾キー解放待ち、AI CLI Job Object プロセスツリー終了、Ollama 括弧なし IPv6 拒否、設定保存エラー伝播、Quicklinks / Custom Commands / Snippets CRUD、ロールバック付きバックアップインポート、Notes `+`/タブ/コードフェンス/CRLF 保持/予約デバイス名回避、WIC/Shell 実画像デコード、`PrintWindow` ライブサムネイル (`thumbnails.rs`)、イベント駆動 Win32 Raw Input (`raw_input.rs`)、`poll_preview_ready()` 分離、遅延ワーカー起動＋ `release_idle_caches()`。
+  - **`friday-ui`**: 全リスト（Launcher / File Search / Clipboard / Snippets / Tasks）`El::virtual_rows` 仮想化＋行記述子キャッシュ、実画像プレビュー＆Quick Look、ライブサムネイル描画、Tile Launcher 編集・移動・タブ管理 UI、Notes ライブ Markdown 装飾ショートカット、設定画面全 9 ホットキーレコーダー＋CRUD＋バックアップインポート＋`WindowCycleMode`＋グローバルスニペット展開＋`clipboard_default_copy` 接続、独立ウィンドウ別ビュー公開＋`FridayUiState::for_window`。
+  - **`friday-ui-glass`**: スロット別 `set_scissor_rect` カリング＋ミップ段数 6→5。
+  - **`friday-search`**: `PackedAlias` 16B→12B ビットパック、`DirTable`/`FlatDirPaths` 連続アリーナ化（61,165 個別確保→1）、`within()` Unicode 大文字小文字非区別対応、`load_snapshot` 後 `shrink_to_fit()`。
+  - **`friday-app`**: `.windowless()` トレイ待機、UI スレッド単一 `SharedBackendHub` による 4 二次ウィンドウの遅延 `rune::open_window()` 生成（Settings/Notes は `CpuFirst::Only` 0 VRAM）、Notes HWND 貼付許可登録、60 ms 遅延非表示トリム同期。
+- **実測改善（詳細: `migration/BENCHMARKS.md`）**:
+  - トレイ常駐（Trim OFF）：Private Commit **170.04 → 48.43–49.16 MiB（-71.5%）**、Private WS **103.14 → 41.86–42.38 MiB（-59.1%）**、GPU 専用＋共有 **54.34 → 0.00 MiB（-100%）**、ハンドル **474 → 188（-60.3%）**、スレッド **29 → 24**、アイドル CPU/GPU **0.000% / 0.000%**。
+  - 動作中（File Search `pdf` 200 件、Trim OFF）：Private Commit **245.42 → 191.14 MiB（-22.1%）**、GPU 専用 **43.49 → 26.63 MiB（-38.8%）**、GPU 共有 **55.54 → 34.66 MiB（-37.6%）**、連続検索 CPU **60.17% → 16.98%（-71.8%）**、連続スクロール CPU **23.22% → 17.05%（-26.6%）**、連続スクロール GPU **11.38% → 3.25%（-71.4%）**。
+- **検証結果**: `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS、`cargo test --workspace` **393/393 PASS**（`friday-app` 2 / `friday-backend` 65 / `friday-core` 27 / `friday-search` 178 / `friday-ui` 118 / `friday-ui-glass` 3）。
+
+## 2026-12-02 — Phase 7 UX 仕上げ・パレット配置記憶・フォルダ展開・検索省エネ化・`content:` 非同期化・設定/タイル UI 全面改修
+
+- **担当**: Gemini 4 Neon（Lead・`friday-core` 配置モデル・`friday-search` 省エネ＆精度最適化・`friday-backend` `content:` 非同期化＆UTF-8 クラッシュ根絶・`friday-app` 配置記憶＆タイル起動統合・全ロード画面スケルトン UI・最終検証）、Codex（`POLISH-BACKEND-CODEX-02`、`crates/friday-backend` ADR-0170 Raw Input デスクトップダブルクリック・`palette-positions.json`・未索引フォルダ走査）、Claude Opus（`POLISH-UI-CLAUDE-02`、`crates/friday-ui` `→` フォルダ掘り下げ＆パンくず・設定 UI テーマ/ドラッグスライダー/ホットキー刷新・タイルランチャー全面改修）
+- **主要実装**:
+  - **パレット配置＆位置記憶**: カーソルモニターの中央上部 18% に既定配置、ドラッグ位置をモニター別に `%LOCALAPPDATA%\Friday\palette-positions.json` へ永続化＆復元（画面外クランプ・リセット対応）。
+  - **ランチャー `→` フォルダ掘り下げ＆パンくず**: Launcher / File Search 双方で `→`/`Tab` でフォルダ進入、`←`/`Shift+Tab`/`Backspace`/`Esc` で階層復帰＆元のランチャー検索語・選択復元、未索引フォルダも実ディレクトリ走査、クリック可能パンくず表示。
+  - **デスクトップダブルクリック（ADR-0170 準拠）**: `WH_MOUSE_LL` 不使用の安全な Win32 Raw Input + UI Automation 空き領域判定でクリック位置へタイルランチャー起動。
+  - **検索エンジン省エネ化＆精度向上**: 日本語/数字 Bloom `char_mask`・SIMD `memchr2`・4B 圧縮・8,192 件未満単一スレッド経路・複数語 `TopCandidates`・ファイル幹一致加点（`見積` -18.5%、`friday rune` p95 -30.2%、一時メモリ最大 -50.1%）。
+  - **`content:` フリーズ/クラッシュ根絶＋全画面スケルトン UI**: `content:` 検索の完全非同期キャンセル化、Unicode 境界保証 `find_utf8_byte_matches`、ファイル検索・フォルダ読込・非同期プレビュー・ランチャー初回索引・AI 初回トークン待ちすべてに実画面準拠スケルトン UI を実装。
+  - **設定 UI＆タイルランチャー全面改修**: テーマ/配色ビジュアルカード、ドラッグ＆クリック対応アクリル/輝度スライダー、修飾キーライブ表示＋プリセット＋クリア/復元付きホットキーレコーダー、DESIGN §10 準拠タイルランチャー（ホバー名切替ロゴ・赤頭画鋲・ブラウザ型タブ・枠線なし格子・下端固定 `Ctrl+F` 検索・窓内グラスダイアログ）。
+- **検証結果**: `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS、`cargo test --workspace` **442/442 PASS**（`friday-app` 2 / `friday-backend` 81 / `friday-core` 32 / `friday-search` 181 / `friday-ui` 143 / `friday-ui-glass` 3）。

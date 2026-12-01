@@ -2,8 +2,8 @@
 //! number keycap) over a thumbnail, a 3px neutral-accent ring offset outward on the selected card,
 //! and a footer with the page indicator plus key hints (Tab / ←→ / ↵ / Esc).
 
-use friday_core::models::{FridayWindowKind, HudNotice, ItemKind, SwitcherWindowItem};
-use rune::{Color, Cx, El, col, el, row, spacer, text};
+use friday_core::models::{ItemKind, SwitcherWindowItem};
+use rune::{Color, Cx, El, SurfaceFit, col, el, row, spacer, text};
 
 use super::surface_window;
 use crate::glyphs;
@@ -136,20 +136,20 @@ fn card(
     t: &FridayTheme,
 ) -> El {
     let tone = tile_tone_color(w.tone);
-    let title = w.title.clone();
-    let app_icon = match w
+    let app_icon_sized = |size: f32| match w
         .exe_path
         .as_deref()
-        .and_then(|path| s.resolve_icon_pixels(ItemKind::Application, path, 16.0))
+        .and_then(|path| s.resolve_icon_pixels(ItemKind::Application, path, size))
     {
-        Some(pixels) => os_icon(&pixels, 16.0),
+        Some(pixels) => os_icon(&pixels, size),
         None => el()
-            .size(16.0, 16.0)
-            .radius(4.0)
+            .size(size, size)
+            .radius(size / 4.0)
             .fill(tone)
             .center()
-            .child(glyph(glyphs::APPLICATION, 12.0, fixed::TILE_GLYPH)),
+            .child(glyph(glyphs::APPLICATION, size * 0.75, fixed::TILE_GLYPH)),
     };
+    let app_icon = app_icon_sized(16.0);
     let band = row()
         .w_full()
         .h(40.0)
@@ -178,8 +178,34 @@ fn card(
         )
         .child(keycap(&w.badge_key, KeycapKind::Standard, t));
 
-    // Thumbnail: tone-tinted mock window body with a fake title strip and content lines.
+    // Thumbnail frame keeps the window's aspect (at least 16:9) whether or not a capture exists,
+    // so cards never jump when the live thumbnail lands.
     let ratio = (f32::from(w.aspect_ratio) / 100.0).clamp(1.0, 2.4);
+    if let Some((pixels, _, _)) = s.window_thumbnail_pixels(&w.id) {
+        let live = el()
+            .key(format!("switch-thumb-{idx}"))
+            .w_full()
+            .aspect_ratio(ratio.max(16.0 / 9.0))
+            .radius(dim::RADIUS_THUMB)
+            .clip_rounded(dim::RADIUS_THUMB)
+            .fill(Color::BLACK.alpha(if t.dark { 0.28 } else { 0.08 }))
+            .child(
+                el().trace_name(WINDOW_THUMB_TRACE)
+                    .w_full()
+                    .h_full()
+                    .pixels_fit(&pixels, SurfaceFit::Fit),
+            )
+            .child(
+                el().key(format!("switch-thumb-icon-{idx}"))
+                    .pin(None, None, Some(6.0), Some(6.0))
+                    .padding(3.0)
+                    .radius(7.0)
+                    .fill(t.menu_surface.alpha(0.85))
+                    .child(app_icon_sized(20.0)),
+            );
+        return card_shell(idx, w, selected, t, band, live);
+    }
+    // No capture yet (or none available): tone-tinted mock window body.
     let mut mock = col()
         .w_full()
         .aspect_ratio(ratio.max(16.0 / 9.0))
@@ -206,6 +232,21 @@ fn card(
         );
     }
 
+    card_shell(idx, w, selected, t, band, mock)
+}
+
+/// `trace_name` of a live window thumbnail (lets tests find it in the element tree).
+pub const WINDOW_THUMB_TRACE: &str = "window-thumbnail";
+
+/// Card frame: title band over `thumb`, with the outward selection ring.
+fn card_shell(
+    idx: usize,
+    w: &SwitcherWindowItem,
+    selected: bool,
+    t: &FridayTheme,
+    band: El,
+    thumb: El,
+) -> El {
     let inner = col()
         .w_full()
         .radius(dim::RADIUS_CARD)
@@ -213,7 +254,7 @@ fn card(
         .fill(t.card_fill)
         .border(1.0, t.card_stroke)
         .child(band)
-        .child(el().w_full().px(10.0).pb(10.0).child(mock));
+        .child(el().w_full().px(10.0).pb(10.0).child(thumb));
 
     // The ring sits RING px outside the card: the wrapper reserves the space so layout never shifts.
     el().key(format!("switch-card-{idx}"))
@@ -234,12 +275,7 @@ fn card(
             },
         )
         .on_press(move |s: &mut FridayUiState| {
-            s.switcher_selected = idx;
-            s.open_window(FridayWindowKind::Palette);
-            s.hud = Some(HudNotice {
-                message: format!("「{title}」へ切り替えました（モック）"),
-                is_error: false,
-            });
+            s.activate_switcher_window(idx);
         })
         .child(inner)
 }

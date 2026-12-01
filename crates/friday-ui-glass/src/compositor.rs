@@ -19,10 +19,43 @@ pub const MARK_GLASS_THICK: u32 = 0xF202;
 /// (matched to `rust-glass` `Material::CLEAR`).
 pub const MARK_GLASS_CLEAR: u32 = 0xF203;
 
-const PYRAMID_MIPS: u32 = 6;
+const PYRAMID_MIPS: u32 = 5;
 const MAX_GLASS_SLOTS: usize = 32;
 const UNIFORM_STRIDE: u32 = 256;
 const SHADER_WGSL: &str = include_str!("glass.wgsl");
+
+/// Computes a tight device-pixel scissor rectangle `[x, y, w, h]` covering a glass element plus
+/// its drop-shadow extent, clipped to the active render pass target (`target_size`).
+/// Returns `None` when the glass rect lies completely outside the render target.
+fn glass_scissor_rect(
+    rect: [f32; 4],
+    shadow_radius: f32,
+    shadow_y: f32,
+    origin: [f32; 2],
+    target_size: [u32; 2],
+) -> Option<[u32; 4]> {
+    if target_size[0] == 0 || target_size[1] == 0 {
+        return None;
+    }
+    let margin = shadow_radius * 1.8 + shadow_y.abs() + 4.0;
+    let max_x = target_size[0] as f32;
+    let max_y = target_size[1] as f32;
+    let x0 = (rect[0] - margin - origin[0]).floor().clamp(0.0, max_x) as u32;
+    let y0 = (rect[1] - margin - origin[1]).floor().clamp(0.0, max_y) as u32;
+    let x1 = (rect[0] + rect[2] + margin - origin[0])
+        .ceil()
+        .clamp(0.0, max_x) as u32;
+    let y1 = (rect[1] + rect[3] + margin - origin[1])
+        .ceil()
+        .clamp(0.0, max_y) as u32;
+    let w = x1.saturating_sub(x0);
+    let h = y1.saturating_sub(y0);
+    if w == 0 || h == 0 {
+        None
+    } else {
+        Some([x0, y0, w, h])
+    }
+}
 
 /// Helper to pack per-element glass hints into `El::effect_data([f32; 4])`.
 /// - `radius_pt`: logical corner radius in points (`0.0` falls back to element's own `radii[0]`)
@@ -871,6 +904,15 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                     let offset = (next_slot as u32) * UNIFORM_STRIDE;
                     next_slot += 1;
                     let u = gpu.build_uniforms(site, preset, default_dark);
+                    let Some([sx, sy, sw, sh]) = glass_scissor_rect(
+                        u.rect,
+                        u.shadow_cfg[1],
+                        u.shadow_cfg[2],
+                        site.origin,
+                        site.size,
+                    ) else {
+                        return;
+                    };
                     queue.write_buffer(&gpu.uniform_buf, u64::from(offset), bytemuck::bytes_of(&u));
                     let isolated = site.format == wgpu::TextureFormat::Rgba16Float
                         && site.format != gpu.format;
@@ -885,9 +927,12 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                         &gpu.glass_pipe
                     };
                     let glass_bg = &gpu.pyramid.as_ref().expect("pyramid initialized").glass_bg;
+                    pass.set_scissor_rect(sx, sy, sw, sh);
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, glass_bg, &[offset]);
                     pass.draw(0..3, 0..1);
+                    // Restore full-target scissor so subsequent Rune UI batches clip normally.
+                    pass.set_scissor_rect(0, 0, site.size[0], site.size[1]);
                 }
             }
         });
@@ -910,5 +955,32 @@ mod tests {
         assert!(Preset::for_mark(MARK_GLASS_THICK).is_some());
         assert!(Preset::for_mark(MARK_GLASS_CLEAR).is_some());
         assert!(Preset::for_mark(0).is_none());
+    }
+
+    #[test]
+    fn scissor_rect_clamps_to_target_and_culls_offscreen_slots() {
+        // Small 100x30 pill at (600, 16) inside 750x475 target -> tightly bounded scissor
+        let r = glass_scissor_rect(
+            [600.0, 16.0, 100.0, 30.0],
+            14.0,
+            5.0,
+            [0.0, 0.0],
+            [750, 475],
+        )
+        .unwrap();
+        assert!(r[2] < 200 && r[3] < 120);
+        assert!(r[0] + r[2] <= 750 && r[1] + r[3] <= 475);
+
+        // Completely offscreen slot is culled
+        assert!(
+            glass_scissor_rect(
+                [900.0, 16.0, 100.0, 30.0],
+                10.0,
+                0.0,
+                [0.0, 0.0],
+                [750, 475]
+            )
+            .is_none()
+        );
     }
 }

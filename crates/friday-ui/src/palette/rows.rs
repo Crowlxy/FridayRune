@@ -6,8 +6,8 @@ use friday_core::models::{
 };
 use rune::tok::motion;
 use rune::{
-    Color, El, Pixels, ScrollFade, ScrollSpec, Span, SurfaceFit, TextStyle, col, el, rich, row,
-    spacer, text,
+    Color, El, GrowthSpec, Pixels, ScrollFade, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
+    rich, row, spacer, text,
 };
 
 use crate::glass::{Glass, glass_layer};
@@ -34,7 +34,16 @@ pub fn list_container(key: &str) -> El {
 }
 
 pub fn launcher_list(s: &FridayUiState, t: &FridayTheme) -> El {
-    let mut list = list_container("launcher-list");
+    let list = list_container("launcher-list");
+
+    if s.search_page.status == SearchStatus::LoadingContent
+        || (s.search_page.items.is_empty()
+            && s.calc_card.is_none()
+            && s.color_card.is_none()
+            && s.backend.index_status_hint().is_some())
+    {
+        return launcher_skeleton_list(list, s.backend.index_status_hint().as_deref(), t);
+    }
 
     if s.search_page.status == SearchStatus::EmptyGettingStarted {
         return list
@@ -62,54 +71,166 @@ pub fn launcher_list(s: &FridayUiState, t: &FridayTheme) -> El {
             ));
     }
 
-    let mut row_idx = 0usize;
-    let mut first_section = true;
-    if let Some(calc) = &s.calc_card {
-        list = list
-            .child(section_header("計算", true, t))
-            .child(calc_card_el(calc, s.selected == row_idx, t));
-        first_section = false;
-        row_idx += 1;
-    }
-    if let Some(color) = &s.color_card {
-        list = list
-            .child(section_header("色", first_section, t))
-            .child(color_card_el(color, s.selected == row_idx, t));
-        first_section = false;
-        row_idx += 1;
-    }
+    // Only the rows in the mounted window are built (Rune `virtual_rows`): a keypress or scroll
+    // frame costs one key check per row plus the ~20 visible rows, never 200 row subtrees.
+    let (fingerprint, descs) = s.launcher_row_descs();
+    let theme = *t;
+    let key_descs = descs.clone();
+    let selected_key = s.selected_row_key().map(|(_, k)| k);
+    let rows = col()
+        .key("launcher-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            descs.len(),
+            dim::ROW_HEIGHT,
+            move |s: &FridayUiState, i| launcher_row_key(s, key_descs.get(i).copied(), i).into(),
+            move |s: &FridayUiState, i| match descs.get(i) {
+                Some(d) => launcher_row_el(s, *d, &theme),
+                None => el(),
+            },
+        )
+        .virtual_rows_version(fingerprint)
+        .virtual_overscan(0.5, 0.25)
+        .virtual_selected_row(selected_key.as_deref());
+    list.child(rows)
+}
 
+/// One entry of the flat Launcher list (index-only, so building it never clones a title).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LauncherRowDesc {
+    /// Section header naming `search_page.items[item].section`.
+    Section {
+        item: usize,
+        first: bool,
+    },
+    /// 「計算」 header and the calculator card (selection row 0).
+    CalcHeader,
+    Calc,
+    /// 「色」 header and the color card.
+    ColorHeader {
+        first: bool,
+    },
+    Color {
+        sel: usize,
+    },
+    /// 「…に一致する項目はありません」.
+    Empty,
+    /// `search_page.items[item]` at selection row `sel`.
+    Item {
+        item: usize,
+        sel: usize,
+    },
+    /// 「「…」を次で使う」 header above the fallbacks.
+    FallbackHeader {
+        first: bool,
+    },
+    /// `search_page.fallbacks[item]` at selection row `sel`.
+    Fallback {
+        item: usize,
+        sel: usize,
+    },
+}
+
+/// Flat rows for the current Launcher results (headers, cards, items, fallbacks).
+pub fn build_launcher_rows(s: &FridayUiState) -> Vec<LauncherRowDesc> {
+    let items = &s.search_page.items;
+    let mut out = Vec::with_capacity(items.len() + s.search_page.fallbacks.len() + 8);
+    let mut sel = 0usize;
+    let mut first = true;
+    if s.calc_card.is_some() {
+        out.push(LauncherRowDesc::CalcHeader);
+        out.push(LauncherRowDesc::Calc);
+        first = false;
+        sel += 1;
+    }
+    if s.color_card.is_some() {
+        out.push(LauncherRowDesc::ColorHeader { first });
+        out.push(LauncherRowDesc::Color { sel });
+        first = false;
+        sel += 1;
+    }
     if s.search_page.status == SearchStatus::EmptyNoResults
         && s.calc_card.is_none()
         && s.color_card.is_none()
     {
-        list = list.child(empty_row(
+        out.push(LauncherRowDesc::Empty);
+        first = false;
+    }
+    let mut last_section: Option<&str> = None;
+    for (i, item) in items.iter().enumerate() {
+        if last_section != Some(item.section.as_str()) {
+            out.push(LauncherRowDesc::Section { item: i, first });
+            first = false;
+            last_section = Some(item.section.as_str());
+        }
+        out.push(LauncherRowDesc::Item { item: i, sel });
+        sel += 1;
+    }
+    if !s.search_page.fallbacks.is_empty() {
+        out.push(LauncherRowDesc::FallbackHeader { first });
+        for i in 0..s.search_page.fallbacks.len() {
+            out.push(LauncherRowDesc::Fallback { item: i, sel });
+            sel += 1;
+        }
+    }
+    out
+}
+
+/// Row key of a Launcher entry: selectable rows use the keys `selected_row_key` scrolls to
+/// (`calc-card`, `color-card`, `item-{sel}-{id}`); headers carry their flat index so a repeated
+/// title never collides.
+fn launcher_row_key(s: &FridayUiState, d: Option<LauncherRowDesc>, flat: usize) -> String {
+    let id = |item: Option<&SearchItem>| item.map_or("", |i| i.id.0.as_str()).to_owned();
+    match d {
+        Some(LauncherRowDesc::Calc) => "calc-card".to_owned(),
+        Some(LauncherRowDesc::Color { .. }) => "color-card".to_owned(),
+        Some(LauncherRowDesc::Empty) => "empty-notice".to_owned(),
+        Some(LauncherRowDesc::Item { item, sel }) => {
+            format!("item-{sel}-{}", id(s.search_page.items.get(item)))
+        }
+        Some(LauncherRowDesc::Fallback { item, sel }) => {
+            format!("item-{sel}-{}", id(s.search_page.fallbacks.get(item)))
+        }
+        Some(LauncherRowDesc::FallbackHeader { .. }) => "fallback-section".to_owned(),
+        _ => format!("section-{flat}"),
+    }
+}
+
+fn launcher_row_el(s: &FridayUiState, d: LauncherRowDesc, t: &FridayTheme) -> El {
+    match d {
+        LauncherRowDesc::Section { item, first } => match s.search_page.items.get(item) {
+            Some(it) => section_header(&it.section, first, t),
+            None => el(),
+        },
+        LauncherRowDesc::CalcHeader => section_header("計算", true, t),
+        LauncherRowDesc::Calc => match &s.calc_card {
+            Some(calc) => calc_card_el(calc, s.selected == 0, t),
+            None => el(),
+        },
+        LauncherRowDesc::ColorHeader { first } => section_header("色", first, t),
+        LauncherRowDesc::Color { sel } => match &s.color_card {
+            Some(color) => color_card_el(color, s.selected == sel, t),
+            None => el(),
+        },
+        LauncherRowDesc::Empty => empty_row(
             ":?",
             &format!("「{}」に一致する項目はありません", s.query.text.trim()),
             t,
-        ));
-        first_section = false;
+        ),
+        LauncherRowDesc::Item { item, sel } => match s.search_page.items.get(item) {
+            Some(it) => item_row(s, it, s.selected == sel, sel, t),
+            None => el(),
+        },
+        LauncherRowDesc::FallbackHeader { first } => match s.search_page.fallbacks.first() {
+            Some(fb) => fallback_header(&fb.section, first, t),
+            None => el(),
+        },
+        LauncherRowDesc::Fallback { item, sel } => match s.search_page.fallbacks.get(item) {
+            Some(fb) => item_row(s, fb, s.selected == sel, sel, t),
+            None => el(),
+        },
     }
-
-    let mut last_section = String::new();
-    for item in &s.search_page.items {
-        if item.section != last_section {
-            list = list.child(section_header(&item.section, first_section, t));
-            first_section = false;
-            last_section = item.section.clone();
-        }
-        list = list.child(item_row(s, item, s.selected == row_idx, row_idx, t));
-        row_idx += 1;
-    }
-
-    if let Some(first) = s.search_page.fallbacks.first() {
-        list = list.child(fallback_header(&first.section, first_section, t));
-        for fb in &s.search_page.fallbacks {
-            list = list.child(item_row(s, fb, s.selected == row_idx, row_idx, t));
-            row_idx += 1;
-        }
-    }
-    list
 }
 
 /// Section header (height 32, text 12 — first: top 10 / bottom 6, later: top 12 / bottom 4).
@@ -620,4 +741,65 @@ pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
                     .child(keycap("↵", KeycapKind::Standard, t)),
             ),
         )
+}
+
+/// Realistic Launcher skeleton matching exact row geometry (24×24 icon, title + location bars,
+/// trailing type tag pill) while the initial search index is loading.
+fn launcher_skeleton_list(mut list: El, hint: Option<&str>, t: &FridayTheme) -> El {
+    let heading = hint.unwrap_or("インデックスを読み込んでいます…");
+    list = list.child(section_header(heading, true, t));
+    const TITLE_W: [f32; 6] = [0.46, 0.58, 0.40, 0.64, 0.50, 0.44];
+    const SUB_W: [f32; 6] = [0.28, 0.36, 0.24, 0.42, 0.32, 0.26];
+    for i in 0..6 {
+        let y = 36.0 + i as f32 * dim::ROW_HEIGHT;
+        let mut r = row()
+            .key(format!("launcher-skel-{i}"))
+            .role("presentation")
+            .w_full()
+            .h(dim::ROW_HEIGHT)
+            .px(10.0)
+            .gap(12.0)
+            .radius(dim::RADIUS_ROW)
+            .center_y();
+        if i == 0 {
+            r = r.fill(t.selection.alpha(t.selection.a * 0.6));
+        }
+        list = list.child(
+            r.child(
+                el().size(24.0, 24.0)
+                    .radius(6.0)
+                    .fill(t.skeleton_bar)
+                    .looping(crate::palette::split::skeleton_wave(16.0, y)),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .justify_center()
+                    .child(
+                        el().w_frac(TITLE_W[i])
+                            .h(11.0)
+                            .radius(4.0)
+                            .fill(t.skeleton_bar)
+                            .looping(crate::palette::split::skeleton_wave(64.0, y)),
+                    )
+                    .child(
+                        el().w_frac(SUB_W[i])
+                            .h(8.0)
+                            .radius(3.0)
+                            .fill(t.skeleton_bar.alpha(t.skeleton_bar.a * 0.65))
+                            .looping(crate::palette::split::skeleton_wave(110.0, y + 10.0)),
+                    ),
+            )
+            .child(
+                el().w(54.0)
+                    .h(16.0)
+                    .radius(4.0)
+                    .fill(t.skeleton_bar.alpha(t.skeleton_bar.a * 0.55))
+                    .looping(crate::palette::split::skeleton_wave(620.0, y)),
+            ),
+        );
+    }
+    list
 }

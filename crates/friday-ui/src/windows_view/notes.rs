@@ -8,27 +8,62 @@ use super::surface_window;
 use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
-use crate::state::FridayUiState;
+use crate::state::{FridayUiState, NoteFormat};
 use crate::tokens::{FridayTheme, dim, typo};
 use crate::widgets::{glyph, glyph_button, hairline, popover_shell};
 
-const FORMATS: [(&str, &str, &str); 7] = [
-    ("h1", "H1", "# "),
-    ("h2", "H2", "## "),
-    ("bold", "B", "**太字**"),
-    ("italic", "I", "*斜体*"),
-    ("list", "リスト", "- "),
-    ("task", "タスク", "- [ ] "),
-    ("code", "コード", "`code`"),
+/// What a formatting-bar button does: a Markdown format on the selection, or a line prefix.
+#[derive(Clone, Copy)]
+enum FormatAction {
+    Format(NoteFormat),
+    Prefix(&'static str),
+}
+
+/// Formatting bar: id, label, shortcut hint, action.
+const FORMATS: [(&str, &str, &str, FormatAction); 9] = [
+    (
+        "h1",
+        "H1",
+        "Ctrl+Shift+H",
+        FormatAction::Format(NoteFormat::Heading(1)),
+    ),
+    ("h2", "H2", "", FormatAction::Format(NoteFormat::Heading(2))),
+    (
+        "bold",
+        "B",
+        "Ctrl+B",
+        FormatAction::Format(NoteFormat::Bold),
+    ),
+    (
+        "italic",
+        "I",
+        "Ctrl+I",
+        FormatAction::Format(NoteFormat::Italic),
+    ),
+    (
+        "strike",
+        "S",
+        "Ctrl+Shift+X",
+        FormatAction::Format(NoteFormat::Strike),
+    ),
+    (
+        "code",
+        "コード",
+        "Ctrl+E",
+        FormatAction::Format(NoteFormat::Code),
+    ),
+    (
+        "link",
+        "リンク",
+        "Ctrl+K",
+        FormatAction::Format(NoteFormat::Link),
+    ),
+    ("list", "リスト", "", FormatAction::Prefix("- ")),
+    ("task", "タスク", "", FormatAction::Prefix("- [ ] ")),
 ];
 
 pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
-    let title = s
-        .backend
-        .notes()
-        .get(s.active_note_idx)
-        .map(|n| n.title.as_str())
-        .unwrap_or("ノート");
+    let title = s.active_note_display_title();
     let chars = s.note_editor.text.chars().count();
     let lines = s.note_editor.text.lines().count().max(1);
 
@@ -72,12 +107,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
             "フォルダを開く",
             false,
             t,
-            |s: &mut FridayUiState| {
-                s.hud = Some(HudNotice {
-                    message: "ノートのフォルダを開きます（モック）".into(),
-                    is_error: false,
-                });
-            },
+            |s: &mut FridayUiState| s.open_notes_folder(),
         ))
         .child(glyph_button(
             "note-format",
@@ -112,7 +142,8 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
                 .center()
                 .px(170.0)
                 .child(
-                    text(title)
+                    text(title.as_str())
+                        .key("notes-title")
                         .truncate()
                         .font(typo::row_title_bold())
                         .color(t.text_primary),
@@ -167,23 +198,35 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
                 t,
                 0.0,
             ));
-        for (id, label, snippet) in FORMATS {
+        for (id, label, hint, action) in FORMATS {
             let style = match id {
                 "bold" => TextStyle::new(13.0, 700.0).lh(16.0),
                 "italic" => TextStyle::new(13.0, 400.0).italic().lh(16.0),
                 _ => TextStyle::new(12.0, 600.0).lh(16.0),
             };
+            let tip = if hint.is_empty() {
+                label.to_owned()
+            } else {
+                format!("{label} ({hint})")
+            };
             bar = bar.child(
                 el().key(format!("fmt-{id}"))
                     .role("button")
-                    .label(label)
+                    .label(tip)
                     .h(26.0)
                     .min_w(28.0)
                     .px(6.0)
                     .radius(dim::RADIUS_ROW)
                     .hover(t.row_hover)
                     .center()
-                    .on_press(move |s: &mut FridayUiState| s.insert_markdown(snippet))
+                    // Keep the editor focused so the caret / selection stays where it was.
+                    .preserve_focus_on_press(true)
+                    .on_press(move |s: &mut FridayUiState| match action {
+                        FormatAction::Format(f) => {
+                            s.apply_note_format(f);
+                        }
+                        FormatAction::Prefix(p) => s.insert_markdown(p),
+                    })
                     .child(text(label).font(style).color(t.text_primary)),
             );
         }
@@ -232,7 +275,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
                 text(if s.note_dirty {
                     "未保存の変更"
                 } else {
-                    "モック保存済み"
+                    "保存済み"
                 })
                 .font(typo::subtitle())
                 .color(t.text_tertiary),
@@ -251,7 +294,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
                     .on_press(|s: &mut FridayUiState| {
                         s.commit_note();
                         s.hud = Some(HudNotice {
-                            message: "ノートを保存しました（モック）".into(),
+                            message: "ノートを保存しました".into(),
                             is_error: false,
                         });
                     })
@@ -328,11 +371,16 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut list = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
     for (i, n) in s.backend.notes().iter().enumerate() {
         let on = i == s.active_note_idx;
+        let title = if on {
+            s.active_note_display_title()
+        } else {
+            n.display_title()
+        };
         list = list.child(
             row()
                 .key(format!("note-item-{i}"))
                 .role("menuitem")
-                .label(n.title.as_str())
+                .label(title.as_str())
                 .checked(on)
                 .w_full()
                 .h(40.0)
@@ -345,7 +393,7 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
                 .on_press(move |s: &mut FridayUiState| s.switch_note(i))
                 .child(glyph(glyphs::NOTE, 16.0, t.text_secondary))
                 .child(
-                    text(n.title.as_str())
+                    text(title.as_str())
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate()

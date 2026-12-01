@@ -24,9 +24,23 @@ use catalog::{SearchHit, info};
 pub fn view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
     // Full-height split pane (System Settings / Tinycast): a recessed tonal sidebar spanning the
     // whole window height, then the detail pane with its own 48px titlebar above the content.
-    row()
-        .key("settings-root")
-        .role("dialog")
+    let detail = col()
+        .key("settings-detail")
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .transition(Transition::none())
+        .instant_changes()
+        .child(titlebar(s, t))
+        .child(hairline(t))
+        .child(pages::page(s, t));
+    let mut root = row().key("settings-root");
+    if s.recording_hotkey {
+        // A press on empty space anywhere (page or sidebar) ends recording; controls keep
+        // their own presses.
+        root = root.on_background_press(|s: &mut FridayUiState| s.cancel_hotkey_recording());
+    }
+    root.role("dialog")
         .label("Friday 設定")
         .w_full()
         .h_full()
@@ -39,18 +53,7 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> 
         .instant_changes()
         .child(sidebar(s, t))
         .child(vline(t))
-        .child(
-            col()
-                .key("settings-detail")
-                .grow(1.0)
-                .h_full()
-                .min_w(0.0)
-                .transition(Transition::none())
-                .instant_changes()
-                .child(titlebar(s, t))
-                .child(hairline(t))
-                .child(pages::page(s, t)),
-        )
+        .child(detail)
 }
 
 /// Compact opaque status pill in the Settings titlebar (ADR-0104: zero Glass, zero content overlap).
@@ -240,6 +243,12 @@ fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .color(t.text_primary)
                 .placeholder("検索", t.text_tertiary)
                 .on_edit(|s: &mut FridayUiState| &mut s.settings_search)
+                // Moving into the search field ends a recording (typing must reach the field).
+                .on_focus_change(|s: &mut FridayUiState, focused: bool, _tx: &mut Tx| {
+                    if focused && s.recording_hotkey {
+                        s.cancel_hotkey_recording();
+                    }
+                })
                 .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
                     s.handle_key(ev, tx)
                 }),

@@ -1,20 +1,24 @@
 //! Safe, schema-preserving atomic persistence for Friday's roaming & local files:
 //! - `settings.json` (preserves all unknown keys from Old Friday)
 //! - `tiles.json` (PascalCase `Pages`/`Slots` compatible with Old Friday)
+//! - `palette-positions.json` (local per-monitor DIP offsets)
 //! - `notes/*.md` (+ live Markdown checkbox `- [ ]` / `- [x]` task scanning & toggling)
 //! - `snippets.json`
 //! - `usage.json` & `learning.json` (direct `friday_search` format)
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use friday_core::models::{
     ItemId, NoteDocument, SnippetEntry, TaskEntry, TileSize, TileSlot, TileTab,
 };
+use friday_core::placement::PalettePosition;
 use friday_core::settings::{
     DarkPalette, FridaySettings, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode,
-    WindowMode,
+    WindowCycleMode, WindowMode,
 };
 use friday_search::index::UsageRecord;
 use friday_search::learning::LearningRecord;
@@ -35,6 +39,8 @@ pub struct RegisteredFolder {
 /// Quicklink entry read from `settings.json`.
 #[derive(Clone, Debug)]
 pub struct QuicklinkConfig {
+    pub id: String,
+    pub enabled: bool,
     pub name: String,
     pub path: String,
     pub alias: String,
@@ -43,8 +49,12 @@ pub struct QuicklinkConfig {
 /// Custom command entry read from `settings.json`.
 #[derive(Clone, Debug)]
 pub struct CommandConfig {
+    pub id: String,
+    pub enabled: bool,
     pub name: String,
     pub command: String,
+    pub args: Option<String>,
+    pub working_directory: Option<String>,
     pub alias: String,
 }
 
@@ -53,10 +63,15 @@ pub struct CommandConfig {
 pub struct LoadedSettings {
     pub settings: FridaySettings,
     pub raw: Map<String, Value>,
+    pub parse_failed: bool,
     pub registered_folders: Vec<RegisteredFolder>,
     pub quicklinks: Vec<QuicklinkConfig>,
     pub commands: Vec<CommandConfig>,
     pub web_search_engine: String,
+    pub web_search_custom_url: Option<String>,
+    pub clipboard_exclude_passwords: bool,
+    pub clipboard_excluded_apps: Vec<String>,
+    pub clipboard_excluded_titles: Vec<String>,
     pub notes_folder: Option<PathBuf>,
     pub window_gap: i32,
     pub ai: AiConfig,
@@ -64,12 +79,19 @@ pub struct LoadedSettings {
 
 impl LoadedSettings {
     pub fn load(paths: &FridayPaths) -> Self {
-        let raw: Map<String, Value> = fs::read_to_string(paths.settings_json())
-            .ok()
-            .and_then(|txt| serde_json::from_str::<Value>(txt.trim_start_matches('\u{FEFF}')).ok())
-            .and_then(|v| v.as_object().cloned())
-            .unwrap_or_default();
+        let loaded = match fs::read_to_string(paths.settings_json()) {
+            Ok(text) => {
+                serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{FEFF}'))
+                    .map_err(io::Error::from)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
+            Err(error) => Err(error),
+        };
+        let parse_failed = loaded.is_err();
+        Self::from_raw(loaded.unwrap_or_default(), parse_failed)
+    }
 
+    fn from_raw(raw: Map<String, Value>, parse_failed: bool) -> Self {
         let mut s = FridaySettings::default();
         if let Some(theme) = raw.get("theme").and_then(Value::as_str) {
             s.theme = match theme.to_ascii_lowercase().as_str() {
@@ -181,6 +203,12 @@ impl LoadedSettings {
         if let Some(b) = nested_bool(&raw, "tileLauncher", "doubleControl") {
             s.tile_double_ctrl = b;
         }
+        if let Some(b) = nested_bool(&raw, "tileLauncher", "desktopDoubleClick") {
+            s.tile_desktop_double_click = b;
+        }
+        if let Some(b) = nested_bool(&raw, "tileLauncher", "openAtCursor") {
+            s.tile_open_at_cursor = b;
+        }
         if let Some(b) = nested_bool(&raw, "tileLauncher", "hideOnMouseLeave") {
             s.tile_auto_hide = b;
         }
@@ -212,6 +240,36 @@ impl LoadedSettings {
             s.shared_definitions_enabled = b;
         }
 
+        if let Some(value) = nested_str(&raw, "notes", "tasksHotkey").or_else(|| {
+            raw.get("tasksHotkey")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }) {
+            s.tasks_hotkey = value;
+        }
+        if let Some(value) = nested_str(&raw, "ai", "actionsHotkey")
+            .or_else(|| nested_str(&raw, "ai", "hotkey"))
+            .or_else(|| {
+                raw.get("aiHotkey")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        {
+            s.ai_hotkey = value;
+        }
+        s.snippets_global_expand = nested_bool(&raw, "snippets", "keywordExpansion")
+            .or_else(|| nested_bool(&raw, "snippets", "globalExpand"))
+            .unwrap_or(false);
+        if let Some(cycle) = nested_str(&raw, "windowManagement", "cycleMode")
+            .or_else(|| nested_str(&raw, "windowManagement", "cycle"))
+        {
+            s.window_cycle_mode = match cycle.to_ascii_lowercase().as_str() {
+                "sizes" => WindowCycleMode::Sizes,
+                "displays" => WindowCycleMode::Displays,
+                _ => WindowCycleMode::Off,
+            };
+        }
+
         let registered_folders = raw
             .get("registeredFolders")
             .and_then(Value::as_array)
@@ -241,9 +299,10 @@ impl LoadedSettings {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| {
+                    .enumerate()
+                    .filter_map(|(index, v)| {
                         let name = v.get("name")?.as_str()?.trim();
-                        let path = v.get("path")?.as_str()?.trim();
+                        let path = v.get("path").or_else(|| v.get("link"))?.as_str()?.trim();
                         if name.is_empty() || path.is_empty() {
                             return None;
                         }
@@ -254,6 +313,8 @@ impl LoadedSettings {
                             .trim()
                             .to_owned();
                         Some(QuicklinkConfig {
+                            id: definition_id("quicklinks", v, index),
+                            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                             name: name.to_owned(),
                             path: path.to_owned(),
                             alias,
@@ -268,10 +329,16 @@ impl LoadedSettings {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|v| {
+                    .enumerate()
+                    .filter_map(|(index, v)| {
                         let name = v.get("name")?.as_str()?.trim();
-                        let command = v.get("command").or_else(|| v.get("path"))?.as_str()?.trim();
-                        if name.is_empty() || command.is_empty() {
+                        let command = ["file", "command", "path"].into_iter().find_map(|key| {
+                            v.get(key)?
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        })?;
+                        if name.is_empty() {
                             return None;
                         }
                         let alias = v
@@ -281,8 +348,17 @@ impl LoadedSettings {
                             .trim()
                             .to_owned();
                         Some(CommandConfig {
+                            id: definition_id("commands", v, index),
+                            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
                             name: name.to_owned(),
                             command: command.to_owned(),
+                            args: v.get("args").and_then(Value::as_str).map(str::to_owned),
+                            working_directory: v
+                                .get("workingDirectory")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned),
                             alias,
                         })
                     })
@@ -317,10 +393,20 @@ impl LoadedSettings {
 
         let ai = AiConfig::from_raw(&raw);
         s.ai_default_provider = ai.default_provider.clone();
+        s.clipboard_default_copy = nested_str(&raw, "clipboard", "defaultAction")
+            .is_some_and(|v| v.eq_ignore_ascii_case("copy"));
+        let clipboard_excluded_apps = nested_str_list(&raw, "clipboard", "excludedApps");
+        let clipboard_excluded_titles = nested_str_list(&raw, "clipboard", "excludedWindowTitles");
 
         Self {
             settings: s,
+            web_search_custom_url: nested_str(&raw, "webSearch", "customUrl"),
+            clipboard_exclude_passwords: nested_bool(&raw, "clipboard", "excludePasswords")
+                .unwrap_or(true),
+            clipboard_excluded_apps,
+            clipboard_excluded_titles,
             raw,
+            parse_failed,
             registered_folders,
             quicklinks,
             commands,
@@ -332,7 +418,20 @@ impl LoadedSettings {
     }
 
     /// Merges `settings` back into `self.raw` (preserving unknown fields) and writes atomically.
-    pub fn save(&mut self, paths: &FridayPaths, s: &FridaySettings) -> std::io::Result<()> {
+    pub fn save(&mut self, paths: &FridayPaths, s: &FridaySettings) -> io::Result<()> {
+        let mut next = self.clone();
+        next.save_inner(paths, s)?;
+        *self = next;
+        Ok(())
+    }
+
+    fn save_inner(&mut self, paths: &FridayPaths, s: &FridaySettings) -> io::Result<()> {
+        if self.parse_failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "settings.json を読み取れなかったため、元のファイルを保持しました",
+            ));
+        }
         self.settings = s.clone();
         self.raw.insert(
             "theme".to_owned(),
@@ -432,6 +531,38 @@ impl LoadedSettings {
             .insert("reducedMotion".to_owned(), Value::Bool(s.reduced_motion));
         set_nested_bool(&mut self.raw, "clipboard", "enabled", s.clipboard_enabled);
         set_nested_bool(&mut self.raw, "snippets", "enabled", s.snippets_enabled);
+        set_nested_bool(
+            &mut self.raw,
+            "snippets",
+            "keywordExpansion",
+            s.snippets_global_expand,
+        );
+        set_nested_str(&mut self.raw, "notes", "tasksHotkey", &s.tasks_hotkey);
+        set_nested_str(&mut self.raw, "ai", "actionsHotkey", &s.ai_hotkey);
+        let default_action = nested_str(&self.raw, "clipboard", "defaultAction");
+        if s.clipboard_default_copy
+            || default_action
+                .as_deref()
+                .is_some_and(|action| action.eq_ignore_ascii_case("copy"))
+        {
+            set_nested_str(
+                &mut self.raw,
+                "clipboard",
+                "defaultAction",
+                if s.clipboard_default_copy {
+                    "Copy"
+                } else {
+                    "Paste"
+                },
+            );
+        }
+        let cycle = match s.window_cycle_mode {
+            WindowCycleMode::Off => "off",
+            WindowCycleMode::Sizes => "sizes",
+            WindowCycleMode::Displays => "displays",
+        };
+        set_nested_str(&mut self.raw, "windowManagement", "cycleMode", cycle);
+        set_nested_str(&mut self.raw, "windowManagement", "cycle", cycle);
         set_nested_bool(&mut self.raw, "notes", "enabled", s.notes_enabled);
         set_nested_bool(
             &mut self.raw,
@@ -444,6 +575,18 @@ impl LoadedSettings {
             "tileLauncher",
             "doubleControl",
             s.tile_double_ctrl,
+        );
+        set_nested_bool(
+            &mut self.raw,
+            "tileLauncher",
+            "desktopDoubleClick",
+            s.tile_desktop_double_click,
+        );
+        set_nested_bool(
+            &mut self.raw,
+            "tileLauncher",
+            "openAtCursor",
+            s.tile_open_at_cursor,
         );
         set_nested_bool(
             &mut self.raw,
@@ -515,14 +658,24 @@ impl LoadedSettings {
         self.ai.default_provider = s.ai_default_provider.clone();
         self.ai.write_to_raw(&mut self.raw);
 
+        let old_folders = self.raw.get("registeredFolders").and_then(Value::as_array);
         let folders_json: Vec<Value> = self
             .registered_folders
             .iter()
-            .map(|f| {
-                serde_json::json!({
-                    "path": f.path,
-                    "maxDepth": f.max_depth,
-                })
+            .map(|folder| {
+                let mut row = old_folders
+                    .and_then(|rows| {
+                        rows.iter().find(|row| {
+                            row.get("path").and_then(Value::as_str).is_some_and(|path| {
+                                crate::win32::eq_ordinal_ignore_case(path.trim(), &folder.path)
+                            })
+                        })
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| Value::Object(Map::new()));
+                row["path"] = Value::String(folder.path.clone());
+                row["maxDepth"] = Value::from(folder.max_depth);
+                row
             })
             .collect();
         self.raw
@@ -539,6 +692,62 @@ impl LoadedSettings {
     }
 }
 
+fn definition_id(section: &str, item: &Value, index: usize) -> String {
+    item.get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .map_or_else(|| format!("{section}-legacy-{index}"), str::to_owned)
+}
+
+impl LoadedSettings {
+    pub(crate) fn change_definition(
+        &mut self,
+        paths: &FridayPaths,
+        section: &str,
+        id: &str,
+        replacement: Option<Value>,
+    ) -> Result<(), String> {
+        let mut raw = self.raw.clone();
+        let value = raw
+            .entry(section)
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let items = value
+            .as_array_mut()
+            .ok_or_else(|| format!("{section} は配列ではありません"))?;
+        // Persist generated IDs before changing positions so other legacy rows keep their IDs.
+        for (index, item) in items.iter_mut().enumerate() {
+            let id = definition_id(section, item, index);
+            if let Some(object) = item.as_object_mut() {
+                object.insert("id".to_owned(), Value::String(id));
+            }
+        }
+        match (
+            items
+                .iter()
+                .position(|item| item.get("id").and_then(Value::as_str) == Some(id)),
+            replacement,
+        ) {
+            (Some(index), Some(Value::Object(update))) => {
+                items[index]
+                    .as_object_mut()
+                    .expect("identified definition is an object")
+                    .extend(update);
+            }
+            (None, Some(item)) => items.push(item),
+            (Some(index), None) => {
+                items.remove(index);
+            }
+            (None, None) => return Err("設定項目が見つかりません".to_owned()),
+            (Some(_), Some(_)) => unreachable!("definition update must be an object"),
+        }
+        let mut next = Self::from_raw(raw, self.parse_failed);
+        next.save_inner(paths, &self.settings)
+            .map_err(|error| error.to_string())?;
+        *self = next;
+        Ok(())
+    }
+}
+
 fn nested_bool(map: &Map<String, Value>, section: &str, key: &str) -> Option<bool> {
     map.get(section)?.as_object()?.get(key)?.as_bool()
 }
@@ -549,6 +758,21 @@ fn nested_str(map: &Map<String, Value>, section: &str, key: &str) -> Option<Stri
         .get(key)?
         .as_str()
         .map(|s| s.trim().to_owned())
+}
+
+fn nested_str_list(map: &Map<String, Value>, section: &str, key: &str) -> Vec<String> {
+    map.get(section)
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get(key))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn set_nested_bool(map: &mut Map<String, Value>, section: &str, key: &str, val: bool) {
@@ -599,6 +823,271 @@ pub fn export_backup_bundle(paths: &FridayPaths) -> Result<PathBuf, String> {
         .map_err(|e| format!("バックアップの生成に失敗しました: {e}"))?;
     write_atomic(&dest, &bytes).map_err(|e| format!("バックアップの保存に失敗しました: {e}"))?;
     Ok(dest)
+}
+
+#[derive(Default)]
+pub(crate) struct ImportedParts {
+    pub settings: bool,
+    pub tiles: bool,
+    pub snippets: bool,
+}
+
+/// Validates the full bundle before replacing any live file.
+pub(crate) fn import_backup_bundle(
+    paths: &FridayPaths,
+    source: &Path,
+) -> Result<ImportedParts, String> {
+    const MAX_BYTES: u64 = 50 * 1024 * 1024;
+    let mut text = String::new();
+    fs::File::open(source)
+        .and_then(|file| file.take(MAX_BYTES + 1).read_to_string(&mut text))
+        .map_err(|error| format!("バックアップを読み込めません: {error}"))?;
+    if text.len() as u64 > MAX_BYTES {
+        return Err("バックアップの上限は 50 MB です".to_owned());
+    }
+    let bundle = serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{FEFF}'))
+        .map_err(|error| format!("バックアップの JSON が不正です: {error}"))?;
+    let native = bundle.get("format").and_then(Value::as_u64) == Some(1);
+    if !native && bundle.get("format").and_then(Value::as_str) != Some("friday-backup-v1") {
+        return Err("対応していないバックアップ形式です".to_owned());
+    }
+    let _import = IMPORT_LOCK.lock().unwrap();
+    rollback_pending_backup(paths)
+        .map_err(|error| format!("前回のバックアップを復元できません: {error}"))?;
+    let mut updates = Vec::new();
+    let mut parts = ImportedParts::default();
+    let section = |key: &str| bundle.get(key).filter(|value| !value.is_null());
+    let definitions = ["quicklinks", "commands"];
+    if section("settings").is_some()
+        || (native && definitions.iter().any(|key| section(key).is_some()))
+    {
+        let setting = section("settings")
+            .map(|value| {
+                value
+                    .as_object()
+                    .ok_or_else(|| "バックアップの settings が不正です".to_owned())
+            })
+            .transpose()?;
+        let mut settings = if native {
+            let old = LoadedSettings::load(paths);
+            if old.parse_failed && setting.is_none() {
+                return Err("既存の settings.json を読み込めません".to_owned());
+            }
+            old.raw
+        } else {
+            Map::new()
+        };
+        if let Some(setting) = setting {
+            merge_settings(&mut settings, setting);
+        }
+        for key in definitions {
+            if native && let Some(items) = section(key) {
+                let items = items
+                    .as_array()
+                    .ok_or_else(|| format!("バックアップの {key} が不正です"))?;
+                settings.insert(
+                    key.to_owned(),
+                    Value::Array(items.iter().filter(|row| !row.is_null()).cloned().collect()),
+                );
+            }
+        }
+        validate_backup_settings(&settings)?;
+        updates.push((paths.settings_json(), Value::Object(settings)));
+        parts.settings = true;
+    }
+    if let Some(value) = section("tiles") {
+        if !value.get("Pages").is_some_and(Value::is_array) {
+            return Err("バックアップの tiles.Pages が不正です".to_owned());
+        }
+        serde_json::from_value::<TilesFile>(value.clone())
+            .map_err(|error| format!("バックアップの tiles が不正です: {error}"))?;
+        updates.push((paths.tiles_json(), value.clone()));
+        parts.tiles = true;
+    }
+    if let Some(value) = section("snippets") {
+        let value = if native {
+            let entries = value
+                .as_array()
+                .ok_or_else(|| "バックアップの snippets が不正です".to_owned())?;
+            serde_json::json!({"snippets": entries.iter().filter(|entry| !entry.is_null()).collect::<Vec<_>>()})
+        } else {
+            value.clone()
+        };
+        serde_json::from_value::<SnippetsFile>(value.clone())
+            .map_err(|error| format!("バックアップの snippets が不正です: {error}"))?;
+        updates.push((paths.snippets_json(), value));
+        parts.snippets = true;
+    }
+    if updates.is_empty() {
+        return Err("読み込める設定、タイル、スニペットがありません".to_owned());
+    }
+    write_backup_updates(paths, updates)?;
+    Ok(parts)
+}
+
+fn merge_settings(target: &mut Map<String, Value>, incoming: &Map<String, Value>) {
+    for (key, value) in incoming {
+        if let (Some(old), Some(new)) = (
+            target.get_mut(key).and_then(Value::as_object_mut),
+            value.as_object(),
+        ) {
+            merge_settings(old, new);
+        } else {
+            target.insert(key.to_owned(), value.clone());
+        }
+    }
+}
+
+fn validate_backup_settings(settings: &Map<String, Value>) -> Result<(), String> {
+    for section in [
+        "clipboard",
+        "snippets",
+        "notes",
+        "tileLauncher",
+        "calculator",
+        "windowsSettings",
+        "systemActions",
+        "windowManagement",
+        "navigation",
+        "ai",
+        "webSearch",
+    ] {
+        if settings
+            .get(section)
+            .is_some_and(|value| !value.is_null() && !value.is_object())
+        {
+            return Err(format!("バックアップの settings.{section} が不正です"));
+        }
+    }
+    let parsed = LoadedSettings::from_raw(settings.clone(), false);
+    for (key, len) in [
+        ("quicklinks", parsed.quicklinks.len()),
+        ("commands", parsed.commands.len()),
+    ] {
+        if let Some(value) = settings.get(key).filter(|value| !value.is_null())
+            && value.as_array().is_none_or(|entries| entries.len() != len)
+        {
+            return Err(format!("バックアップの {key} が不正です"));
+        }
+    }
+    Ok(())
+}
+
+static IMPORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const IMPORT_JOURNAL: &str = ".friday-backup-import";
+const JOURNAL_MAGIC: &[u8] = b"friday-backup-rollback-v1\0";
+const BACKUP_FILES: [&str; 3] = ["settings.json", "tiles.json", "snippets.json"];
+
+fn backup_snapshot(paths: &FridayPaths, updates: &[(PathBuf, Value)]) -> io::Result<Vec<u8>> {
+    let mut journal = JOURNAL_MAGIC.to_vec();
+    for (index, file) in BACKUP_FILES.iter().enumerate() {
+        let path = paths.roaming.join(file);
+        if !updates.iter().any(|(target, _)| target == &path) {
+            continue;
+        }
+        journal.push(index as u8);
+        match fs::read(path) {
+            Ok(original) => {
+                journal.extend_from_slice(&(original.len() as u64).to_le_bytes());
+                journal.extend_from_slice(&original);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                journal.extend_from_slice(&u64::MAX.to_le_bytes());
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(journal)
+}
+
+pub(crate) fn recover_backup_import(paths: &FridayPaths) -> io::Result<()> {
+    let _import = IMPORT_LOCK.lock().unwrap();
+    rollback_pending_backup(paths)
+}
+
+fn rollback_pending_backup(paths: &FridayPaths) -> io::Result<()> {
+    let journal_path = paths.roaming.join(IMPORT_JOURNAL);
+    let journal = match fs::read(&journal_path) {
+        Ok(journal) => journal,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "バックアップの復元記録が不正です",
+        )
+    };
+    let mut data = journal.strip_prefix(JOURNAL_MAGIC).ok_or_else(invalid)?;
+    let mut original = Vec::new();
+    while !data.is_empty() {
+        let Some((meta, rest)) = data.split_first_chunk::<9>() else {
+            return Err(invalid());
+        };
+        let Some(filename) = BACKUP_FILES.get(usize::from(meta[0])) else {
+            return Err(invalid());
+        };
+        let len = u64::from_le_bytes(meta[1..].try_into().unwrap());
+        if len == u64::MAX {
+            original.push((filename, None));
+            data = rest;
+        } else {
+            let len = usize::try_from(len).map_err(|_| invalid())?;
+            let (bytes, tail) = rest.split_at_checked(len).ok_or_else(invalid)?;
+            original.push((filename, Some(bytes)));
+            data = tail;
+        }
+    }
+    let mut first_error = None;
+    for (filename, bytes) in original.into_iter().rev() {
+        let path = paths.roaming.join(filename);
+        let result = match bytes {
+            Some(bytes) if fs::read(&path).ok().as_deref() == Some(bytes) => Ok(()),
+            Some(bytes) => write_atomic(&path, bytes),
+            None => match fs::remove_file(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                result => result,
+            },
+        };
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+    if let Some(error) = first_error {
+        return Err(error);
+    }
+    fs::remove_file(journal_path)
+}
+
+fn write_backup_updates(paths: &FridayPaths, updates: Vec<(PathBuf, Value)>) -> Result<(), String> {
+    let journal = backup_snapshot(paths, &updates)
+        .map_err(|error| format!("読み込み前のファイルを保存できません: {error}"))?;
+    let staged = updates
+        .into_iter()
+        .map(|(path, value)| serde_json::to_vec_pretty(&value).map(|bytes| (path, bytes)))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| error.to_string())?;
+    let journal_path = paths.roaming.join(IMPORT_JOURNAL);
+    write_atomic(&journal_path, &journal)
+        .map_err(|error| format!("復元記録を作成できません: {error}"))?;
+    drop(journal);
+
+    let apply = || -> io::Result<()> {
+        for (path, bytes) in &staged {
+            write_atomic(path, bytes)?;
+        }
+        fs::remove_file(&journal_path)
+    };
+    if let Err(error) = apply() {
+        let mut message = format!("バックアップを読み込めません: {error}");
+        if let Err(rollback) = rollback_pending_backup(paths) {
+            message.push_str(&format!(
+                "\n読み込み前のファイルを復元できません: {rollback}"
+            ));
+        }
+        return Err(message);
+    }
+    Ok(())
 }
 
 // ---------- Tiles (`tiles.json`, Old Friday PascalCase schema compatible) ----------
@@ -793,9 +1282,8 @@ pub fn load_notes(dir: &Path) -> Vec<NoteDocument> {
     entries.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut notes: Vec<NoteDocument> = entries.into_iter().map(|(_, doc)| doc).collect();
     if notes.is_empty() {
-        let default_path = dir.join("無題.md");
         notes.push(NoteDocument {
-            id: default_path.to_string_lossy().into_owned(),
+            id: String::new(),
             title: "無題".to_owned(),
             body: String::new(),
             updated_label: "新規".to_owned(),
@@ -804,58 +1292,192 @@ pub fn load_notes(dir: &Path) -> Vec<NoteDocument> {
     notes
 }
 
-pub fn save_note(dir: &Path, note: &NoteDocument) -> std::io::Result<()> {
-    let path = if Path::new(&note.id).extension().is_some() {
-        PathBuf::from(&note.id)
-    } else {
-        let safe_title: String = note
-            .title
-            .chars()
-            .map(|c| {
-                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        let stem = if safe_title.trim().is_empty() {
-            "無題".to_owned()
+pub fn save_note(dir: &Path, note: &mut NoteDocument) -> io::Result<()> {
+    if Path::new(&note.id)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return write_atomic(Path::new(&note.id), note.body.as_bytes());
+    }
+    let safe_title: String = note
+        .title
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || r#"\/:*?"<>|"#.contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let mut stem = safe_title.trim_matches(['.', ' ']).to_owned();
+    if stem.is_empty() {
+        stem = friday_core::note_title::UNTITLED.to_owned();
+    }
+    let device = stem
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        device.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || device
+        .strip_prefix("COM")
+        .or_else(|| device.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        stem.insert(0, '_');
+    }
+    fs::create_dir_all(dir)?;
+    let occupied = fs::read_dir(dir)?
+        .map(|result| result.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    for number in 1.. {
+        let suffix = if number == 1 {
+            ".md".to_owned()
         } else {
-            safe_title.trim().to_owned()
+            format!(" {number}.md")
         };
-        dir.join(format!("{stem}.md"))
-    };
-    write_atomic(&path, note.body.as_bytes())
+        // Leave room for the sibling temporary filename used on later saves.
+        let limit = 200 - suffix.len();
+        let mut end = 0;
+        let mut units = 0;
+        for ch in stem.chars() {
+            units += ch.len_utf16();
+            if units > limit || end + ch.len_utf8() > limit {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        let name = format!("{}{suffix}", stem[..end].trim_end_matches(['.', ' ']));
+        if occupied
+            .iter()
+            .any(|other| crate::win32::eq_ordinal_ignore_case(&other.to_string_lossy(), &name))
+        {
+            continue;
+        }
+        let path = dir.join(name);
+        let mut file = match fs::File::create_new(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists || path.is_dir() => continue,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = file.write_all(note.body.as_bytes()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(error);
+        }
+        note.id = path.to_string_lossy().into_owned();
+        return Ok(());
+    }
+    unreachable!()
 }
 
-/// Extracts all Markdown `- [ ]` and `- [x]` checkbox tasks across all notes.
+struct Checkbox<'a> {
+    line: usize,
+    state_at: usize,
+    end: usize,
+    checked: bool,
+    text: &'a str,
+}
+
+fn task_checkboxes(body: &str) -> impl Iterator<Item = Checkbox<'_>> {
+    let mut offset = 0;
+    let mut fence = None;
+    body.split_inclusive('\n')
+        .enumerate()
+        .filter_map(move |(index, raw)| {
+            let start = offset;
+            offset += raw.len();
+            let line = raw
+                .strip_suffix('\n')
+                .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line));
+            let fence_line = line.trim_start_matches(' ');
+            if line.len() - fence_line.len() <= 3
+                && let Some(&marker @ (b'`' | b'~')) = fence_line.as_bytes().first()
+            {
+                let count = fence_line
+                    .bytes()
+                    .take_while(|&byte| byte == marker)
+                    .count();
+                let rest = &fence_line[count..];
+                if let Some((open_marker, width)) = fence {
+                    if marker == open_marker
+                        && count >= width
+                        && rest.trim_matches([' ', '\t']).is_empty()
+                    {
+                        fence = None;
+                    }
+                } else if count >= 3 && (marker != b'`' || !rest.contains('`')) {
+                    fence = Some((marker, count));
+                }
+                return None;
+            }
+            if fence.is_some() {
+                return None;
+            }
+            let item = line.trim_start_matches([' ', '\t']);
+            if !matches!(item.as_bytes(), [b'-' | b'*' | b'+', b' ' | b'\t', ..]) {
+                return None;
+            }
+            let checkbox = item[1..].trim_start_matches([' ', '\t']);
+            let [b'[', state @ (b' ' | b'x' | b'X'), b']', rest @ ..] = checkbox.as_bytes() else {
+                return None;
+            };
+            if !rest.is_empty() && !matches!(rest[0], b' ' | b'\t') {
+                return None;
+            }
+            Some(Checkbox {
+                line: index,
+                state_at: start + line.len() - checkbox.len() + 1,
+                end: start + line.len(),
+                checked: *state != b' ',
+                text: &checkbox[3..],
+            })
+        })
+}
+
+fn completion_stamp_start(line: &str) -> Option<usize> {
+    let (prefix, date) = line.trim_end_matches([' ', '\t']).rsplit_once(" ✅ ")?;
+    let [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2] = date.as_bytes() else {
+        return None;
+    };
+    [y1, y2, y3, y4, m1, m2, d1, d2]
+        .into_iter()
+        .all(u8::is_ascii_digit)
+        .then_some(prefix.len())
+}
+
+/// Extracts Markdown checkbox tasks across all notes.
 pub fn extract_tasks(notes: &[NoteDocument]) -> Vec<TaskEntry> {
     let mut tasks = Vec::new();
     for note in notes {
-        for (line_idx, raw_line) in note.body.lines().enumerate() {
-            let trimmed = raw_line.trim_start();
-            let (completed, rest) = if let Some(r) = trimmed.strip_prefix("- [ ] ") {
-                (false, r)
-            } else if let Some(r) = trimmed
-                .strip_prefix("- [x] ")
-                .or_else(|| trimmed.strip_prefix("- [X] "))
-            {
-                (true, r)
+        let mut checkboxes = task_checkboxes(&note.body).peekable();
+        if checkboxes.peek().is_none() {
+            continue;
+        }
+        let note_title = note.display_title();
+        for checkbox in checkboxes {
+            let text = checkbox.text;
+            let text = if checkbox.checked {
+                completion_stamp_start(text).map_or(text, |at| &text[..at])
             } else {
-                continue;
+                text
             };
-            let text = rest.trim().to_owned();
-            if text.is_empty() {
-                continue;
-            }
             tasks.push(TaskEntry {
-                id: ItemId::from(format!("task:{}#{line_idx}", note.id).as_str()),
-                text,
-                completed,
+                id: ItemId(format!("task:{}#{}", note.id, checkbox.line)),
+                text: text.trim().to_owned(),
+                completed: checkbox.checked,
                 due_label: None,
                 note_id: note.id.clone(),
-                note_title: note.title.clone(),
+                note_title: note_title.clone(),
             });
         }
     }
@@ -868,27 +1490,30 @@ pub fn toggle_task_in_notes(notes: &mut [NoteDocument], task_id: &ItemId) -> Opt
     let (note_id, line_str) = rest.rsplit_once('#')?;
     let line_idx: usize = line_str.parse().ok()?;
     let note_pos = notes.iter().position(|n| n.id == note_id)?;
-    let mut lines: Vec<String> = notes[note_pos]
-        .body
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
-    let line = lines.get_mut(line_idx)?;
-    let new_state = if let Some(pos) = line.find("- [ ] ") {
-        line.replace_range(pos..pos + 6, "- [x] ");
-        true
-    } else {
-        let pos = line.find("- [x] ").or_else(|| line.find("- [X] "))?;
-        line.replace_range(pos..pos + 6, "- [ ] ");
-        false
-    };
-    let trailing_nl = notes[note_pos].body.ends_with('\n');
-    let mut rebuilt = lines.join("\n");
-    if trailing_nl {
-        rebuilt.push('\n');
+    let body = &mut notes[note_pos].body;
+    let Checkbox {
+        state_at,
+        end,
+        checked,
+        ..
+    } = task_checkboxes(body).find(|task| task.line == line_idx)?;
+    let content_start = state_at + 2;
+    let tail = &body[content_start..end];
+    if checked {
+        if let Some(at) = completion_stamp_start(tail) {
+            let keep = tail.trim_end_matches([' ', '\t']).len();
+            body.replace_range(content_start + at..content_start + keep, "");
+        }
+    } else if completion_stamp_start(tail).is_none() {
+        let date = crate::win32::local_date_time();
+        let date = format!(" ✅ {:04}-{:02}-{:02}", date.year, date.month, date.day);
+        body.insert_str(
+            content_start + tail.trim_end_matches([' ', '\t']).len(),
+            &date,
+        );
     }
-    notes[note_pos].body = rebuilt;
-    Some((note_pos, new_state))
+    body.replace_range(state_at..state_at + 1, if checked { " " } else { "x" });
+    Some((note_pos, !checked))
 }
 
 // ---------- Snippets (`snippets.json`) ----------
@@ -910,12 +1535,20 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SnippetsFile {
+    Wrapped { snippets: Vec<SnippetDisk> },
+    Legacy(Vec<SnippetDisk>),
+}
+
 pub fn load_snippets(paths: &FridayPaths) -> Vec<SnippetEntry> {
     let Ok(text) = fs::read_to_string(paths.snippets_json()) else {
         return Vec::new();
     };
-    let Ok(items) = serde_json::from_str::<Vec<SnippetDisk>>(&text) else {
-        return Vec::new();
+    let items = match serde_json::from_str(text.trim_start_matches('\u{FEFF}')) {
+        Ok(SnippetsFile::Wrapped { snippets }) | Ok(SnippetsFile::Legacy(snippets)) => snippets,
+        Err(_) => return Vec::new(),
     };
     items
         .into_iter()
@@ -936,6 +1569,58 @@ pub fn load_snippets(paths: &FridayPaths) -> Vec<SnippetEntry> {
         .collect()
 }
 
+pub fn save_snippets(paths: &FridayPaths, entries: &[SnippetEntry]) -> Result<(), String> {
+    let path = paths.snippets_json();
+    let mut raw = match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Value>(text.trim_start_matches('\u{FEFF}'))
+            .map_err(|e| e.to_string())?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            serde_json::json!({"snippets": []})
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    serde_json::from_value::<SnippetsFile>(raw.clone()).map_err(|e| e.to_string())?;
+    let items = match &mut raw {
+        Value::Array(items) => items,
+        Value::Object(object) => object
+            .get_mut("snippets")
+            .and_then(Value::as_array_mut)
+            .expect("validated snippet wrapper"),
+        _ => unreachable!("validated snippet document"),
+    };
+    let mut originals: std::collections::HashMap<_, _> = std::mem::take(items)
+        .into_iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let id = item
+                .get("id")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("snip:{index}"), str::to_owned);
+            (id, item)
+        })
+        .collect();
+    *items = entries
+        .iter()
+        .map(|entry| {
+            let mut item = originals
+                .remove(&entry.id.0)
+                .unwrap_or_else(|| serde_json::json!({}));
+            item["id"] = Value::String(entry.id.0.clone());
+            item["name"] = Value::String(entry.name.clone());
+            item["keyword"] = serde_json::json!(entry.keyword);
+            item["text"] = Value::String(entry.template.clone());
+            if let Some(object) = item.as_object_mut() {
+                object.remove("template");
+            }
+            item["shared"] = Value::Bool(entry.shared);
+            item["enabled"] = Value::Bool(entry.enabled);
+            item
+        })
+        .collect();
+    let bytes = serde_json::to_vec_pretty(&raw).map_err(|error| error.to_string())?;
+    write_atomic(&path, &bytes).map_err(|error| format!("スニペットを保存できません: {error}"))
+}
+
 // ---------- Usage & Learning (`usage.json`, `learning.json`) ----------
 
 pub fn load_usage(paths: &FridayPaths) -> Vec<UsageRecord> {
@@ -950,6 +1635,92 @@ pub fn save_usage(paths: &FridayPaths, records: &[UsageRecord]) -> std::io::Resu
     write_atomic(&paths.usage_json(), &json)
 }
 
+/// Reads local positions with uppercase monitor keys. Missing or unreadable data starts empty.
+pub fn load_palette_positions(paths: &FridayPaths) -> BTreeMap<String, PalettePosition> {
+    let text = match fs::read_to_string(paths.palette_positions_path()) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
+        Err(error) => {
+            eprintln!("Friday palette positions: {error}");
+            return BTreeMap::new();
+        }
+    };
+    match serde_json::from_str::<Option<StoredPalettePositions>>(
+        text.trim_start_matches('\u{feff}'),
+    ) {
+        Ok(positions) => positions.map_or_else(BTreeMap::new, |positions| positions.0),
+        Err(error) => {
+            eprintln!("Friday palette positions: {error}");
+            BTreeMap::new()
+        }
+    }
+}
+
+struct StoredPalettePositions(BTreeMap<String, PalettePosition>);
+
+impl<'de> Deserialize<'de> for StoredPalettePositions {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct PositionsVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PositionsVisitor {
+            type Value = StoredPalettePositions;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a map of monitor names to palette positions")
+            }
+
+            fn visit_map<M: serde::de::MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> Result<Self::Value, M::Error> {
+                let mut positions = BTreeMap::new();
+                // Normalize in JSON order so the last spelling wins as in Old Friday.
+                while let Some((key, position)) =
+                    map.next_entry::<String, Option<PalettePosition>>()?
+                {
+                    if let Some(position) = position {
+                        positions.insert(key.to_uppercase(), position);
+                    }
+                }
+                Ok(StoredPalettePositions(positions))
+            }
+        }
+        deserializer.deserialize_map(PositionsVisitor)
+    }
+}
+
+/// Atomically replaces the complete per-monitor position map.
+pub fn save_palette_positions(
+    paths: &FridayPaths,
+    positions: &BTreeMap<String, PalettePosition>,
+) -> io::Result<()> {
+    if positions
+        .values()
+        .any(|position| !position.x.is_finite() || !position.y.is_finite())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "palette coordinates must be finite",
+        ));
+    }
+    let positions: BTreeMap<_, _> = positions
+        .iter()
+        .map(|(key, position)| (key.to_uppercase(), position))
+        .collect();
+    write_atomic(
+        &paths.palette_positions_path(),
+        &serde_json::to_vec_pretty(&positions)?,
+    )
+}
+
+/// Removes the local position file in a single filesystem operation.
+pub fn clear_palette_positions(paths: &FridayPaths) -> io::Result<()> {
+    match fs::remove_file(paths.palette_positions_path()) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 pub fn load_learning(paths: &FridayPaths) -> Vec<LearningRecord> {
     fs::read_to_string(paths.learning_json())
         .ok()
@@ -960,4 +1731,219 @@ pub fn load_learning(paths: &FridayPaths) -> Vec<LearningRecord> {
 pub fn save_learning(paths: &FridayPaths, records: &[LearningRecord]) -> std::io::Result<()> {
     let json = serde_json::to_vec(records).map_err(std::io::Error::other)?;
     write_atomic(&paths.learning_json(), &json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_positions_roundtrip_normalizes_monitor_names_and_reads_old_json() {
+        let root = crate::tests::temp_root("palette-positions");
+        let paths = FridayPaths::from_root(&root);
+        let file = paths.palette_positions_path();
+        assert_eq!(file, paths.local.join("palette-positions.json"));
+        assert!(load_palette_positions(&paths).is_empty());
+        write_atomic(
+            &file,
+            br#"{
+            "display1":{"x":10,"y":20,"centered":true},
+            "DISPLAY1":{"x":-12.5,"y":50},
+            "display2":{"x":0,"y":0,"centered":true},
+            "ignore":null
+        }"#,
+        )
+        .unwrap();
+        let positions = load_palette_positions(&paths);
+        assert_eq!(
+            positions["DISPLAY1"],
+            PalettePosition {
+                x: -12.5,
+                y: 50.0,
+                centered: false
+            }
+        );
+        assert!(positions["DISPLAY2"].centered);
+        assert_eq!(positions.len(), 2);
+
+        save_palette_positions(
+            &paths,
+            &BTreeMap::from([("display1".to_owned(), positions["DISPLAY1"])]),
+        )
+        .unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"DISPLAY1": {"x":-12.5, "y":50.0, "centered":false}})
+        );
+        assert_eq!(
+            load_palette_positions(&paths),
+            BTreeMap::from([("DISPLAY1".to_owned(), positions["DISPLAY1"])])
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_palette_positions_recover_and_clear_is_idempotent() {
+        let root = crate::tests::temp_root("corrupt-palette-positions");
+        let paths = FridayPaths::from_root(&root);
+        let file = paths.palette_positions_path();
+        for corrupt in [b"{broken".as_slice(), br#"{"DISPLAY1":{"x":"bad","y":10}}"#] {
+            write_atomic(&file, corrupt).unwrap();
+            assert!(load_palette_positions(&paths).is_empty());
+            assert_eq!(fs::read(&file).unwrap(), corrupt);
+        }
+        let positions = BTreeMap::from([(
+            "DISPLAY1".to_owned(),
+            PalettePosition {
+                x: 1.0,
+                y: 2.0,
+                centered: true,
+            },
+        )]);
+        save_palette_positions(&paths, &positions).unwrap();
+        assert_eq!(load_palette_positions(&paths), positions);
+        let mut invalid = positions.clone();
+        invalid.get_mut("DISPLAY1").unwrap().x = f64::NAN;
+        assert_eq!(
+            save_palette_positions(&paths, &invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput,
+        );
+        assert_eq!(load_palette_positions(&paths), positions);
+        clear_palette_positions(&paths).unwrap();
+        clear_palette_positions(&paths).unwrap();
+        assert!(!file.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tile_launcher_click_settings_use_old_friday_json_keys_and_defaults() {
+        let root = crate::tests::temp_root("tile-launcher-click-settings");
+        let paths = FridayPaths::from_root(&root);
+        let file = paths.settings_json();
+        let defaults = LoadedSettings::load(&paths).settings;
+        assert!(defaults.tile_desktop_double_click);
+        assert!(defaults.tile_open_at_cursor);
+        write_atomic(&file, br#"{"tileLauncher":{"desktopDoubleClick":false,"openAtCursor":false,"future":{"keep":1}},"unknown":true}"#).unwrap();
+        let mut settings = LoadedSettings::load(&paths);
+        assert!(!settings.settings.tile_desktop_double_click);
+        assert!(!settings.settings.tile_open_at_cursor);
+        let mut snapshot = settings.settings.clone();
+        snapshot.tile_desktop_double_click = true;
+        settings.save(&paths, &snapshot).unwrap();
+        let json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(json["tileLauncher"]["desktopDoubleClick"], true);
+        assert_eq!(json["tileLauncher"]["openAtCursor"], false);
+        assert_eq!(json["tileLauncher"]["future"]["keep"], 1);
+        assert_eq!(json["unknown"], true);
+        let reloaded = LoadedSettings::load(&paths).settings;
+        assert!(reloaded.tile_desktop_double_click);
+        assert!(!reloaded.tile_open_at_cursor);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_second_backup_file_rolls_back_the_first_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = crate::tests::temp_root("backup-rollback");
+        let paths = FridayPaths::from_root(&root);
+        let settings = br#"{"theme":"Light"}"#;
+        let tiles = br#"{"Pages":[]}"#;
+        write_atomic(&paths.settings_json(), settings).unwrap();
+        write_atomic(&paths.tiles_json(), tiles).unwrap();
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(paths.tiles_json())
+            .unwrap();
+        let updates = vec![
+            (paths.settings_json(), serde_json::json!({"theme":"Dark"})),
+            (
+                paths.tiles_json(),
+                serde_json::json!({"Pages":[{"Name":"New"}]}),
+            ),
+        ];
+        assert!(write_backup_updates(&paths, updates).is_err());
+        assert_eq!(fs::read(paths.settings_json()).unwrap(), settings);
+        assert_eq!(fs::read(paths.tiles_json()).unwrap(), tiles);
+        assert!(!paths.roaming.join(IMPORT_JOURNAL).exists());
+        drop(locked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restart_rolls_back_partially_installed_backup_files() {
+        let root = crate::tests::temp_root("backup-recovery");
+        let paths = FridayPaths::from_root(&root);
+        let initial = br#"{"theme":"Light"}"#;
+        write_atomic(&paths.settings_json(), initial).unwrap();
+        let updates = vec![
+            (paths.settings_json(), serde_json::json!({"theme":"Dark"})),
+            (paths.tiles_json(), serde_json::json!({"Pages":[]})),
+        ];
+        let journal = backup_snapshot(&paths, &updates).unwrap();
+        write_atomic(&paths.roaming.join(IMPORT_JOURNAL), &journal).unwrap();
+        for (target, value) in &updates {
+            write_atomic(target, &serde_json::to_vec(value).unwrap()).unwrap();
+        }
+        let backend = crate::RealBackend::start_in(paths.clone(), false);
+        assert_eq!(fs::read(paths.settings_json()).unwrap(), initial);
+        assert!(!paths.tiles_json().exists());
+        assert!(!paths.roaming.join(IMPORT_JOURNAL).exists());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn markdown_tasks_preserve_line_endings_and_skip_only_valid_fences() {
+        let body = "# **仕分け**\r\n    ```\r\n+\t[ ]\t仕入れ  \r\n  ~~~\n+ [ ] hidden\r\n    ~~~\r\n* [ ] still hidden\n   ~~~\r\n- [ ]";
+        let body = body.to_owned();
+        let mut notes = vec![NoteDocument {
+            id: "note".to_owned(),
+            title: "無題 2".to_owned(),
+            body: body.clone(),
+            updated_label: String::new(),
+        }];
+        let tasks = extract_tasks(&notes);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].text, "仕入れ");
+        assert_eq!(tasks[0].note_title, "仕分け");
+        assert!(tasks[1].text.is_empty());
+        for task in &tasks {
+            assert_eq!(toggle_task_in_notes(&mut notes, &task.id), Some((0, true)));
+        }
+        assert!(notes[0].body.contains("+\t[x]\t仕入れ ✅ "));
+        assert!(notes[0].body.ends_with(|ch: char| ch.is_ascii_digit()));
+        assert_eq!(extract_tasks(&notes)[1].text, "");
+        for task in &tasks {
+            assert_eq!(toggle_task_in_notes(&mut notes, &task.id), Some((0, false)));
+        }
+        assert_eq!(notes[0].body, body);
+    }
+
+    #[test]
+    fn note_filenames_handle_case_insensitive_directory_collisions_and_devices() {
+        let root = crate::tests::temp_root("notes-win32-filenames");
+        fs::create_dir_all(root.join("MEETING.MD")).unwrap();
+        let mut note = NoteDocument {
+            id: String::new(),
+            title: ". Meeting .".to_owned(),
+            body: String::new(),
+            updated_label: String::new(),
+        };
+        save_note(&root, &mut note).unwrap();
+        assert_eq!(Path::new(&note.id), root.join("Meeting 2.md"));
+        note.id.clear();
+        note.title = " CON.other. ".to_owned();
+        save_note(&root, &mut note).unwrap();
+        assert_eq!(Path::new(&note.id), root.join("_CON.other.md"));
+        note.id.clear();
+        note.title = "😀".repeat(400);
+        save_note(&root, &mut note).unwrap();
+        let name = Path::new(&note.id).file_name().unwrap().to_str().unwrap();
+        assert!(name.ends_with(".md") && name.encode_utf16().count() <= 200);
+        assert!(std::path::Path::new(&note.id).is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

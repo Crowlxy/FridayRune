@@ -93,23 +93,70 @@ pub fn is_compact_collapsed(
         && !manually_expanded
 }
 
-/// Damped harmonic spring matching Friday's `PaletteExpansion.cs` (period 0.4s, damping ratio 0.8).
-/// Returns progress in `0.0..` (briefly overshoots slightly above 1.0 before settling at 1.0).
-pub fn expansion_spring(elapsed_sec: f32) -> f32 {
+/// Damped harmonic spring matching Friday's `PaletteExpansion.cs` (period 0.4s, damping ratio 0.8)
+/// in `f64` precision (verified 25/25 against `paletteexpansion-rs`).
+pub fn expansion_spring_f64(elapsed_sec: f64) -> f64 {
     if elapsed_sec <= 0.0 {
         return 0.0;
     }
-    const PERIOD: f32 = 0.4;
-    const ZETA: f32 = 0.8;
-    let omega = std::f32::consts::TAU / PERIOD;
+    const PERIOD: f64 = 0.4;
+    const ZETA: f64 = 0.8;
+    let omega = std::f64::consts::TAU / PERIOD;
     let decay = (-ZETA * omega * elapsed_sec).exp();
     if decay < 0.0005 {
         return 1.0;
     }
-    let omega_d = omega * (1.0 - ZETA * ZETA).sqrt();
+    let root = (1.0 - ZETA * ZETA).sqrt();
+    let omega_d = omega * root;
     let cos_term = (omega_d * elapsed_sec).cos();
-    let sin_term = (ZETA / (1.0 - ZETA * ZETA).sqrt()) * (omega_d * elapsed_sec).sin();
+    let sin_term = (ZETA / root) * (omega_d * elapsed_sec).sin();
     1.0 - decay * (cos_term + sin_term)
+}
+
+/// `f32` wrapper around [`expansion_spring_f64`].
+pub fn expansion_spring(elapsed_sec: f32) -> f32 {
+    expansion_spring_f64(f64::from(elapsed_sec)) as f32
+}
+
+/// East Asian wide character test matching `Friday.Core.Palette.ArgumentFields.IsWide`
+/// (verified 943/943 against `argumentfields-rs`).
+fn is_wide_arg_char(c: u32) -> bool {
+    matches!(
+        c,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x20000..=0x3FFFD
+    )
+}
+
+/// Display width units of an argument title (full-width East Asian = 2, narrow/Latin = 1),
+/// matching `ArgumentFields.TitleUnits` (verified 943/943).
+pub fn argument_title_units(title: &str) -> usize {
+    title
+        .chars()
+        .map(|ch| {
+            if is_wide_arg_char(u32::from(ch)) {
+                2
+            } else {
+                1
+            }
+        })
+        .sum()
+}
+
+/// Inline argument field width in DIP matching `ArgumentFields.FieldWidth` (ADR-0018):
+/// `clamp(title_units(title) * 7.0 + 34.0, 72.0, 160.0)`.
+pub fn argument_field_width(title: &str) -> f32 {
+    (argument_title_units(title) as f32 * 7.0 + 34.0).clamp(72.0, 160.0)
 }
 
 #[cfg(test)]
@@ -194,5 +241,15 @@ mod tests {
         let peak = expansion_spring(0.25);
         assert!(peak > 0.95 && peak < 1.05, "unexpected spring value {peak}");
         assert_eq!(expansion_spring(2.0), 1.0);
+        // Match paletteexpansion-rs f64 gate at t = 0.1
+        assert!((expansion_spring_f64(0.1) - 0.5257054313).abs() < 1e-8);
+    }
+
+    #[test]
+    fn argument_field_width_matches_east_asian_units() {
+        assert_eq!(argument_title_units("ünïcödé"), 7);
+        assert_eq!(argument_field_width("ünïcödé"), 83.0);
+        assert_eq!(argument_title_units("宛先"), 4);
+        assert_eq!(argument_field_width("宛先"), 72.0);
     }
 }

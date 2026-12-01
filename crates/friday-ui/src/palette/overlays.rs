@@ -244,9 +244,9 @@ pub fn arg_choices(s: &FridayUiState, i: usize, t: &FridayTheme) -> El {
         + 26.0
         + 12.0;
     for (n, _) in s.active_args.iter().take(i) {
-        left += super::arg_field_width(n) + 12.0;
+        left += friday_core::navigation::argument_field_width(n) + 12.0;
     }
-    let width = super::arg_field_width(&name) + 18.0;
+    let width = friday_core::navigation::argument_field_width(&name) + 18.0;
     let mut list = col()
         .key("arg-choices")
         .role("listbox")
@@ -361,8 +361,12 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
             items = items.child(el().w_full().h(1.0).my(3.0).fill(t.separator));
         }
         let act_id = act.id.clone();
-        let label = if idx == 0 && s.mode == PaletteMode::Clipboard && act.id == "paste" {
-            "エクスプローラー に貼り付け".to_owned()
+        // Only the first row names the paste target (Friday `OpenClipActions`).
+        let label = if idx == 0
+            && matches!(s.mode, PaletteMode::Clipboard | PaletteMode::Snippets)
+            && matches!(act.id.as_str(), "paste" | "paste_snippet")
+        {
+            s.paste_action_label()
         } else {
             act.label.clone()
         };
@@ -605,7 +609,7 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
                                 Color::TRANSPARENT,
                             )
                             .on_press(move |s: &mut FridayUiState| {
-                                s.run_action(&act_id, &target_id, true)
+                                s.run_action(&act_id, &target_id, true);
                             }),
                         ),
                 )

@@ -1,7 +1,7 @@
 //! Tasks mode (checkbox rows) and AI / AI Actions mode (full-width Q&A, Markdown 18/16/14, ADR-0080/0081).
 
 use friday_core::models::{AiTurnStatus, HudNotice, PaletteMode};
-use rune::{Color, El, ScrollFade, ScrollSpec, Span, col, el, rich, row, spacer, text};
+use rune::{Color, El, GrowthSpec, ScrollFade, ScrollSpec, Span, col, el, rich, row, spacer, text};
 
 use super::rows::{empty_row, list_container, section_header};
 use crate::glyphs;
@@ -12,7 +12,7 @@ use crate::widgets::{badge, glyph, hairline, tinted_badge};
 
 pub fn tasks_list(s: &FridayUiState, t: &FridayTheme) -> El {
     let open = s.task_items.iter().filter(|x| !x.completed).count();
-    let mut list = list_container("tasks-list").child(section_header(
+    let list = list_container("tasks-list").child(section_header(
         &format!("ノートのタスク ・ 未完了 {open} 件"),
         true,
         t,
@@ -26,77 +26,24 @@ pub fn tasks_list(s: &FridayUiState, t: &FridayTheme) -> El {
         };
         return list.child(empty_row(if q.is_empty() { ":/" } else { ":?" }, &msg, t));
     }
-    for (idx, task) in s.task_items.iter().enumerate() {
-        let selected = idx == s.selected;
-        let check = el()
-            .key(format!("task-check-{idx}"))
-            .role("checkbox")
-            .label(format!("{} を完了にする", task.text))
-            .checked(task.completed)
-            .size(24.0, 24.0)
-            .radius(dim::RADIUS_THUMB)
-            .hover(t.row_hover)
-            .center()
-            .on_press(move |s: &mut FridayUiState| s.toggle_task_at(idx))
-            .child(glyph(
-                if task.completed {
-                    glyphs::CHECKBOX_ON
-                } else {
-                    glyphs::CHECKBOX_OFF
-                },
-                20.0,
-                if task.completed {
-                    t.neutral_accent
-                } else {
-                    t.text_secondary
-                },
-            ));
-        let title = text(task.text.as_str())
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate()
-            .font(typo::row_title())
-            .color(if task.completed {
-                t.text_tertiary
-            } else {
-                t.text_primary
-            });
-        let mut trailing = row().gap(8.0).center_y();
-        if let Some(due) = &task.due_label {
-            trailing = trailing.child(badge(due, t));
-        }
-        trailing = trailing.child(
-            text(task.note_title.as_str())
-                .max_w(160.0)
-                .truncate()
-                .font(typo::row_trailing())
-                .color(t.text_tertiary),
-        );
-        list = list.child(
-            row()
-                .key(format!("task-row-{idx}"))
-                .role("option")
-                .label(task.text.as_str())
-                .checked(selected)
-                .w_full()
-                .h(dim::ROW_HEIGHT)
-                .px(8.0)
-                .gap(10.0)
-                .center_y()
-                .radius(dim::RADIUS_ROW)
-                .fill(if selected {
-                    t.selection
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(t.row_hover)
-                .on_press(move |s: &mut FridayUiState| s.select(idx))
-                .on_double_press(move |s: &mut FridayUiState| s.toggle_task_at(idx))
-                .child(check)
-                .child(title)
-                .child(trailing),
-        );
-    }
+    // Only mounted rows are built (Rune `virtual_rows`), keyed as `selected_row_key` scrolls.
+    let theme = *t;
+    let selected_key = s.selected_row_key().map(|(_, k)| k);
+    let list = list.child(
+        col()
+            .key("task-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.task_items.len(),
+                dim::ROW_HEIGHT,
+                |_s: &FridayUiState, i| format!("task-row-{i}").into(),
+                move |s: &FridayUiState, i| task_row(s, i, &theme),
+            )
+            .virtual_rows_version(s.task_items.len())
+            .virtual_overscan(0.5, 0.25)
+            .virtual_selected_row(selected_key.as_deref()),
+    );
     list.child(
         row()
             .key("tasks-hint")
@@ -123,6 +70,80 @@ pub fn tasks_list(s: &FridayUiState, t: &FridayTheme) -> El {
             .child(keycap("Ctrl", KeycapKind::Standard, t))
             .child(keycap("D", KeycapKind::Standard, t)),
     )
+}
+
+/// One task row (checkbox, text, due badge, source note), built only while mounted.
+fn task_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
+    let Some(task) = s.task_items.get(idx) else {
+        return el();
+    };
+    let selected = idx == s.selected;
+    let check = el()
+        .key(format!("task-check-{idx}"))
+        .role("checkbox")
+        .label(format!("{} を完了にする", task.text))
+        .checked(task.completed)
+        .size(24.0, 24.0)
+        .radius(dim::RADIUS_THUMB)
+        .hover(t.row_hover)
+        .center()
+        .on_press(move |s: &mut FridayUiState| s.toggle_task_at(idx))
+        .child(glyph(
+            if task.completed {
+                glyphs::CHECKBOX_ON
+            } else {
+                glyphs::CHECKBOX_OFF
+            },
+            20.0,
+            if task.completed {
+                t.neutral_accent
+            } else {
+                t.text_secondary
+            },
+        ));
+    let title = text(task.text.as_str())
+        .grow(1.0)
+        .min_w(0.0)
+        .truncate()
+        .font(typo::row_title())
+        .color(if task.completed {
+            t.text_tertiary
+        } else {
+            t.text_primary
+        });
+    let mut trailing = row().gap(8.0).center_y();
+    if let Some(due) = &task.due_label {
+        trailing = trailing.child(badge(due, t));
+    }
+    trailing = trailing.child(
+        text(task.note_title.as_str())
+            .max_w(160.0)
+            .truncate()
+            .font(typo::row_trailing())
+            .color(t.text_tertiary),
+    );
+    row()
+        .key(format!("task-row-{idx}"))
+        .role("option")
+        .label(task.text.as_str())
+        .checked(selected)
+        .w_full()
+        .h(dim::ROW_HEIGHT)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(dim::RADIUS_ROW)
+        .fill(if selected {
+            t.selection
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.row_hover)
+        .on_press(move |s: &mut FridayUiState| s.select(idx))
+        .on_double_press(move |s: &mut FridayUiState| s.toggle_task_at(idx))
+        .child(check)
+        .child(title)
+        .child(trailing)
 }
 
 /// Inline `code` spans inside a Markdown line.
@@ -315,11 +336,15 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
                     .font(typo::ai_question())
                     .color(t.text_secondary),
             )
-            .child(markdown(
-                &turn.answer_markdown,
-                &format!("ai-answer-{i}"),
-                t,
-            ))
+            .child(
+                if matches!(turn.status, AiTurnStatus::Sending | AiTurnStatus::Streaming)
+                    && turn.answer_markdown.trim().is_empty()
+                {
+                    ai_answer_skeleton(i, t)
+                } else {
+                    markdown(&turn.answer_markdown, &format!("ai-answer-{i}"), t)
+                },
+            )
             .child(status);
         if turn.status == AiTurnStatus::Error {
             turn_col = turn_col.child(
@@ -342,6 +367,29 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
         pane = pane.child(ai_send_confirmation(s, prompt, t));
     }
     pane
+}
+
+/// Realistic paragraph skeleton shown while waiting for the first AI streaming token.
+fn ai_answer_skeleton(turn_idx: usize, t: &FridayTheme) -> El {
+    let mut block = col()
+        .key(format!("ai-answer-skel-{turn_idx}"))
+        .role("status")
+        .label("応答を生成しています…")
+        .w_full()
+        .gap(8.0)
+        .py(4.0);
+    for (i, &w) in [0.92f32, 0.86, 0.74, 0.44].iter().enumerate() {
+        let y = 80.0 + i as f32 * 22.0;
+        block = block.child(
+            el().key(format!("ai-skel-{turn_idx}-{i}"))
+                .w_frac(w)
+                .h(11.0)
+                .radius(4.0)
+                .fill(t.skeleton_bar)
+                .looping(crate::palette::split::skeleton_wave(40.0, y)),
+        );
+    }
+    block
 }
 
 /// AI Actions send confirmation (送り先・操作名・送る文・文字数) in the same text hierarchy — no card.

@@ -5,8 +5,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
-use friday_core::calculator::{CalcCard, ColorCard, try_evaluate_calc, try_parse_color};
+use friday_core::calculator::{
+    CalcCard, ColorCard, continuation_query, try_evaluate_calc, try_parse_color,
+};
 use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, AiProviderSummary, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter,
@@ -17,9 +20,11 @@ use friday_core::models::{
 use friday_core::navigation::is_compact_collapsed;
 use friday_core::services::{ActionResult, FridayBackend};
 use friday_core::settings::{SurfaceMaterial, ThemeMode};
+use friday_core::template::{quicklink_arguments, quicklink_try_fill};
 use rune::{KeyEvent, TextEdit, Tx};
 
 use crate::motion::DampedSpring;
+use crate::palette::rows::{LauncherRowDesc, build_launcher_rows};
 use crate::tokens::dim;
 
 /// Settings tab enum matching `SettingsCatalog.cs` (all 21 categories across 4 sections).
@@ -76,8 +81,25 @@ impl SettingsCategory {
     ];
 }
 
+/// Calculator card Ctrl+K actions (UI-local: they act on the card, not on a backend item).
+pub const CALC_COPY: &str = "calc:copy";
+pub const CALC_CONTINUE: &str = "calc:continue";
+pub const CALC_COPY_UNIT: &str = "calc:copy-unit";
+pub const CALC_COPY_EXPRESSION: &str = "calc:copy-expression";
+/// Color card Ctrl+K actions: `color:copy:<index into ColorCard::offered_conversions>`.
+pub const COLOR_COPY_PREFIX: &str = "color:copy:";
+/// UI-local confirm-dialog action: clear every unpinned clipboard entry (Ctrl+Shift+Delete).
+pub const CLIPBOARD_CLEAR_ALL: &str = "clipboard:clear-all";
+
 /// Most unique OS icons kept as live `rune::Pixels` handles (each one owns an atlas slot).
 pub const ICON_CACHE_CAPACITY: usize = 512;
+/// Icons kept after `release_idle_caches` while every window is hidden.
+pub const IDLE_ICON_CACHE_CAPACITY: usize = 64;
+/// Decoded preview images (File Search / Clipboard) kept as textures: the selected one and a few
+/// neighbours, since each can be megabytes.
+pub const PREVIEW_IMAGE_CACHE_CAPACITY: usize = 4;
+/// Live window thumbnails kept while the Window Switcher is open (dropped when it closes).
+pub const THUMBNAIL_CACHE_CAPACITY: usize = 24;
 
 /// Bounded LRU map from `IconBitmap::id` to the `rune::Pixels` handle that shows it.
 ///
@@ -85,13 +107,48 @@ pub const ICON_CACHE_CAPACITY: usize = 512;
 /// uploads each unique icon once and reuses its atlas slot across rows and frames. A hit never
 /// calls `Pixels::set` again: that would bump the image generation, re-upload, and wake the
 /// window every frame.
-#[derive(Default)]
 pub struct IconTextureCache {
     entries: HashMap<u64, (rune::Pixels, u64)>,
     tick: u64,
+    capacity: usize,
+}
+
+impl Default for IconTextureCache {
+    fn default() -> Self {
+        Self::with_capacity(ICON_CACHE_CAPACITY)
+    }
 }
 
 impl IconTextureCache {
+    /// An empty cache holding at most `capacity` textures (least recently used evicted first).
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            tick: 0,
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Drops the least recently used entries until at most `keep` remain.
+    pub fn trim_to(&mut self, keep: usize) {
+        if self.entries.len() <= keep {
+            return;
+        }
+        let mut by_use: Vec<(u64, u64)> = self
+            .entries
+            .iter()
+            .map(|(id, (_, used))| (*used, *id))
+            .collect();
+        by_use.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, id) in by_use.into_iter().skip(keep) {
+            self.entries.remove(&id);
+        }
+    }
+
+    /// Drops every texture.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
     /// The cached handle for `bitmap`, uploading it on a miss (evicting the least recently used
     /// entry past [`ICON_CACHE_CAPACITY`]). `None` for an empty or malformed bitmap.
     pub fn pixels_for(&mut self, bitmap: &IconBitmap) -> Option<rune::Pixels> {
@@ -106,7 +163,7 @@ impl IconTextureCache {
         if bitmap.width == 0 || bitmap.height == 0 || expected != Some(bitmap.rgba.len()) {
             return None;
         }
-        if self.entries.len() >= ICON_CACHE_CAPACITY
+        if self.entries.len() >= self.capacity
             && let Some(oldest) = self
                 .entries
                 .iter()
@@ -163,7 +220,17 @@ pub struct FridayUiState {
     pub clipboard_filter: ClipboardTypeFilter,
     pub filter_menu_open: bool,
     pub filter_menu_selected: usize,
+    /// Full path of the folder File Search is drilled into (`None` at the top level).
     pub folder_drilldown: Option<String>,
+    /// Levels left behind by each drill-in (outermost first): Esc / Backspace climbs one level
+    /// at a time and restores that level's folder, query text and selected row.
+    pub folder_stack: Vec<FolderStackEntry>,
+    /// File Search was entered straight from a Launcher folder row (→ / Tab): leaving its
+    /// outermost folder returns to the Launcher rather than to top-level File Search.
+    pub folder_from_launcher: bool,
+    /// Launcher query text and selected row saved by a Launcher folder drill-in, restored when
+    /// the user climbs back out (← / Shift+Tab / Esc / empty Backspace).
+    pub launcher_return_state: Option<(String, usize)>,
     pub quick_look_open: bool,
     pub show_completed_tasks: bool,
 
@@ -172,6 +239,8 @@ pub struct FridayUiState {
     pub active_arg_choices: Vec<Vec<String>>,
     pub focused_arg: Option<usize>,
     pub args_attempted: bool,
+    /// Element key to focus after the current handler (an argument field flagged on Enter).
+    pub pending_focus: Option<String>,
     /// Fallback edit target so `on_edit` closures never index out of range during a rebuild.
     pub scratch_edit: TextEdit,
 
@@ -195,6 +264,12 @@ pub struct FridayUiState {
     pub settings_history: Vec<SettingsCategory>,
     pub settings_history_pos: usize,
     pub recording_hotkey: bool,
+    /// Which feature's shortcut the recorder writes while `recording_hotkey` is on.
+    pub hotkey_target: HotkeyTarget,
+    /// Modifiers held right now while recording (live `Ctrl` / `Alt` / `Shift` keycap preview).
+    pub hotkey_held_mods: rune::Mods,
+    /// Acrylic slider being dragged (its thumb draws in the active state).
+    pub acrylic_dragging: Option<AcrylicParam>,
     /// Row title highlighted after choosing a row search result (Friday's one-shot pulse).
     pub settings_pulse: Option<&'static str>,
     /// Mock-backed settings rows (Phase 3+ wiring) keyed by catalog id.
@@ -203,6 +278,14 @@ pub struct FridayUiState {
     /// Settings › ファイル検索: inline 「フォルダを追加…」 path row and its text.
     pub folder_input_open: bool,
     pub folder_input: TextEdit,
+    /// Settings › Quicklinks / Commands / スニペット inline 「〜を追加…」 form (`None` = closed).
+    pub settings_form: Option<SettingsFormKind>,
+    /// Field drafts of `settings_form` (meaning per kind, see [`SettingsFormKind::fields`]).
+    pub settings_form_fields: [TextEdit; 3],
+    /// Settings › バックアップ 「ファイルから読み込む…」 path.
+    pub backup_import_path: TextEdit,
+    /// Snippets switched off in Settings this session (see [`Self::settings_snippets`]).
+    pub snippets_disabled_here: Vec<SnippetEntry>,
 
     // Notes window state
     pub active_note_idx: usize,
@@ -220,6 +303,24 @@ pub struct FridayUiState {
     pub tile_hovered_slot: Option<usize>,
     pub tile_search_open: bool,
     pub tile_search: TextEdit,
+    /// Inline add / edit form for one tile slot (`None` while closed).
+    pub tile_editor: Option<TileEditor>,
+    /// Click-to-move mode: the slot being moved; the next slot pressed swaps with it.
+    pub tile_move_from: Option<usize>,
+    /// Tab being renamed in place and its draft name.
+    pub tile_tab_rename: Option<(usize, TextEdit)>,
+    /// Titlebar ⋯ overflow menu (登録 / マスの数と大きさ / タブ / 設定).
+    pub tile_menu_open: bool,
+    /// In-window glass dialog over the grid (grid size, move, destructive confirmations).
+    pub tile_dialog: Option<TileDialog>,
+    /// Inline validation message of the open tile dialog (red, the dialog stays open).
+    pub tile_dialog_error: Option<String>,
+    /// Right-click menu on a tile: its slot and anchor in window points.
+    pub tile_context: Option<(usize, [f32; 2])>,
+    /// First tab shown in the strip while tabs overflow (`<` / `>` page through them).
+    pub tile_tab_offset: usize,
+    /// Tab under the pointer: shows its ✕ and hides the separators next to it.
+    pub tile_hovered_tab: Option<usize>,
 
     // Window switcher state
     pub switcher_selected: usize,
@@ -259,7 +360,23 @@ pub struct FridayUiState {
     /// Bumped when the backend reports newly extracted icons (a version for any `rune::memo`
     /// subtree that shows them; plain rows, `virtual_rows` included, rebuild on the repaint).
     pub icon_epoch: u64,
+
+    // Virtualized lists
+    /// Flat Launcher row descriptors for the current results, rebuilt only when the result
+    /// fingerprint ([`LauncherRowsKey`]) changes, never per keypress or scroll frame.
+    pub launcher_rows_cache: RefCell<Option<(LauncherRowsKey, Rc<[LauncherRowDesc]>)>>,
+
+    /// Decoded File Search / Clipboard preview images (`PreviewContent::Image`) as textures.
+    pub preview_image_cache: RefCell<IconTextureCache>,
+    /// Live Window Switcher thumbnails, dropped when the Switcher closes or Friday idles.
+    pub thumbnail_cache: RefCell<IconTextureCache>,
+    /// Set once `release_idle_caches` ran for the current hidden period.
+    pub idle_caches_released: bool,
 }
+
+/// What the Launcher's flat rows depend on: results generation, item / fallback counts,
+/// calculator / color card presence and the search status.
+pub type LauncherRowsKey = (u64, usize, usize, bool, bool, u8);
 
 impl Default for FridayUiState {
     fn default() -> Self {
@@ -282,6 +399,23 @@ impl FridayUiState {
 
     /// Creates UI state backed by any `FridayBackend` (e.g. `RealBackend` in live desktop mode).
     pub fn with_backend(backend: Box<dyn FridayBackend>) -> Self {
+        let mut s = Self::with_backend_inner(backend);
+        s.refresh_results();
+        s
+    }
+
+    /// Creates state initialized directly for an independent secondary native window (Settings,
+    /// Notes, Tile Launcher, Window Switcher) without running an unnecessary initial Launcher search.
+    pub fn for_window(backend: Box<dyn FridayBackend>, window: FridayWindowKind) -> Self {
+        let mut s = Self::with_backend_inner(backend);
+        s.open_window(window);
+        if window == FridayWindowKind::Palette {
+            s.refresh_results();
+        }
+        s
+    }
+
+    fn with_backend_inner(backend: Box<dyn FridayBackend>) -> Self {
         let mut query = TextEdit::new("");
         query.focused = true;
         let initial_note_body = backend
@@ -289,7 +423,7 @@ impl FridayUiState {
             .first()
             .map(|n| n.body.clone())
             .unwrap_or_default();
-        let mut s = Self {
+        Self {
             backend,
             active_window: FridayWindowKind::Palette,
             mode: PaletteMode::Launcher,
@@ -303,12 +437,16 @@ impl FridayUiState {
             filter_menu_open: false,
             filter_menu_selected: 0,
             folder_drilldown: None,
+            folder_stack: Vec::new(),
+            folder_from_launcher: false,
+            launcher_return_state: None,
             quick_look_open: false,
             show_completed_tasks: true,
             active_args: Vec::new(),
             active_arg_choices: Vec::new(),
             focused_arg: None,
             args_attempted: false,
+            pending_focus: None,
             scratch_edit: TextEdit::new(""),
             popover_open: false,
             popover_filter: TextEdit::new(""),
@@ -323,11 +461,18 @@ impl FridayUiState {
             settings_history: vec![SettingsCategory::General],
             settings_history_pos: 0,
             recording_hotkey: false,
+            hotkey_target: HotkeyTarget::Palette,
+            hotkey_held_mods: rune::Mods::default(),
+            acrylic_dragging: None,
             settings_pulse: None,
             mock_toggles: HashMap::new(),
             mock_choices: HashMap::new(),
             folder_input_open: false,
             folder_input: TextEdit::new(""),
+            settings_form: None,
+            settings_form_fields: [TextEdit::new(""), TextEdit::new(""), TextEdit::new("")],
+            backup_import_path: TextEdit::new(""),
+            snippets_disabled_here: Vec::new(),
             active_note_idx: 0,
             note_editor: TextEdit::new(initial_note_body),
             note_find_open: false,
@@ -341,6 +486,15 @@ impl FridayUiState {
             tile_hovered_slot: None,
             tile_search_open: false,
             tile_search: TextEdit::new(""),
+            tile_editor: None,
+            tile_move_from: None,
+            tile_tab_rename: None,
+            tile_menu_open: false,
+            tile_dialog: None,
+            tile_dialog_error: None,
+            tile_context: None,
+            tile_tab_offset: 0,
+            tile_hovered_tab: None,
             switcher_selected: 0,
             search_page: SearchPage {
                 generation: 0,
@@ -367,16 +521,35 @@ impl FridayUiState {
             icon_cache: RefCell::new(IconTextureCache::default()),
             icon_scale: Cell::new(None),
             icon_epoch: 0,
-        };
-        s.refresh_results();
-        s
+            launcher_rows_cache: RefCell::new(None),
+            preview_image_cache: RefCell::new(IconTextureCache::with_capacity(
+                PREVIEW_IMAGE_CACHE_CAPACITY,
+            )),
+            thumbnail_cache: RefCell::new(IconTextureCache::with_capacity(
+                THUMBNAIL_CACHE_CAPACITY,
+            )),
+            idle_caches_released: false,
+        }
     }
 
     /// Polls background backend updates (index load completion, clipboard changes) and refreshes UI.
     pub fn poll_backend(&mut self) -> bool {
+        // All windows hidden: drop transient textures once per hide (they reload on show).
+        if self.window_visible {
+            self.idle_caches_released = false;
+        } else if !self.idle_caches_released {
+            self.release_idle_caches();
+            self.idle_caches_released = true;
+        }
         let mut dirty = false;
         if self.backend.poll_background() {
             self.refresh_results();
+            dirty = true;
+        }
+        // Async file/clipboard preview completion only updates the preview pane — never re-runs
+        // the full index search.
+        if self.backend.poll_preview_ready() {
+            self.refresh_preview();
             dirty = true;
         }
         // Newly extracted icons only need a repaint: never re-run the search for them.
@@ -384,7 +557,38 @@ impl FridayUiState {
             self.icon_epoch = self.icon_epoch.wrapping_add(1);
             dirty = true;
         }
+        // A captured window thumbnail landed: repaint only.
+        if self.backend.poll_thumbnails_ready() {
+            self.icon_epoch = self.icon_epoch.wrapping_add(1);
+            dirty = true;
+        }
         dirty
+    }
+
+    /// Frees transient textures while every Friday window is hidden: preview images and window
+    /// thumbnails are dropped, the icon cache keeps only its 64 most recent icons, and the
+    /// backend shrinks its own caches.
+    pub fn release_idle_caches(&mut self) {
+        self.preview_image_cache.borrow_mut().clear();
+        self.thumbnail_cache.borrow_mut().clear();
+        self.icon_cache
+            .borrow_mut()
+            .trim_to(IDLE_ICON_CACHE_CAPACITY);
+        self.launcher_rows_cache.borrow_mut().take();
+        self.backend.release_idle_caches();
+    }
+
+    /// Texture for a decoded preview image (`None` for an empty or malformed bitmap).
+    pub fn preview_image_pixels(&self, bitmap: &IconBitmap) -> Option<rune::Pixels> {
+        self.preview_image_cache.borrow_mut().pixels_for(bitmap)
+    }
+
+    /// Live thumbnail of switcher window `window_id` (≤ 320×200), or `None` while it is being
+    /// captured (or when the backend has none).
+    pub fn window_thumbnail_pixels(&self, window_id: &str) -> Option<(rune::Pixels, u32, u32)> {
+        let bitmap = self.backend.resolve_window_thumbnail(window_id, 320, 200)?;
+        let px = self.thumbnail_cache.borrow_mut().pixels_for(&bitmap)?;
+        Some((px, bitmap.width, bitmap.height))
     }
 
     /// Device pixels per point used to size OS icon requests (clamped to 1–3×).
@@ -426,12 +630,35 @@ impl FridayUiState {
 
     /// Returns and clears any pending hide request (triggered by Esc at root or item launch).
     pub fn take_hide_request(&mut self) -> bool {
-        std::mem::take(&mut self.hide_requested)
+        let hide = std::mem::take(&mut self.hide_requested);
+        if hide && !self.idle_caches_released {
+            // The host hides every window on this request: free transient textures now rather
+            // than on the next hidden poll.
+            self.release_idle_caches();
+            self.idle_caches_released = true;
+        }
+        hide
     }
 
-    /// Persists settings changes through the active backend.
-    pub fn notify_settings_changed(&mut self) {
-        self.backend.notify_settings_changed();
+    /// Persists settings changes through the active backend. A failed save (I/O error, corrupt
+    /// `settings.json` protection) shows an error HUD instead of silently losing the edit.
+    /// Returns whether the save succeeded.
+    pub fn notify_settings_changed(&mut self) -> bool {
+        match self.backend.notify_settings_changed() {
+            Ok(()) => true,
+            Err(err) => {
+                self.set_hud(format!("設定を保存できませんでした: {err}"), true);
+                false
+            }
+        }
+    }
+
+    /// Shows a transient HUD toast (`is_error` tints it as an error).
+    pub fn set_hud(&mut self, message: impl Into<String>, is_error: bool) {
+        self.hud = Some(HudNotice {
+            message: message.into(),
+            is_error,
+        });
     }
 
     pub fn set_query(&mut self, value: &str) {
@@ -631,6 +858,27 @@ impl FridayUiState {
         Some((list, row))
     }
 
+    /// The Launcher's flat row descriptors (headers, cards, items, fallbacks) and the
+    /// fingerprint they were built for (the `virtual_rows_version` of the list).
+    pub fn launcher_row_descs(&self) -> (LauncherRowsKey, Rc<[LauncherRowDesc]>) {
+        let key: LauncherRowsKey = (
+            self.generation,
+            self.search_page.items.len(),
+            self.search_page.fallbacks.len(),
+            self.calc_card.is_some(),
+            self.color_card.is_some(),
+            self.search_page.status as u8,
+        );
+        if let Some((k, rows)) = self.launcher_rows_cache.borrow().as_ref()
+            && *k == key
+        {
+            return (key, rows.clone());
+        }
+        let rows: Rc<[LauncherRowDesc]> = build_launcher_rows(self).into();
+        *self.launcher_rows_cache.borrow_mut() = Some((key, rows.clone()));
+        (key, rows)
+    }
+
     fn launcher_offset(&self) -> usize {
         usize::from(self.calc_card.is_some()) + usize::from(self.color_card.is_some())
     }
@@ -749,7 +997,7 @@ impl FridayUiState {
                 if self.color_card.is_some()
                     && self.selected == usize::from(self.calc_card.is_some())
                 {
-                    return Some("HEX をコピー".to_owned());
+                    return Some("色をコピー".to_owned());
                 }
                 self.selected_search_item()
                     .map(|i| i.primary_action_label.clone())
@@ -758,10 +1006,10 @@ impl FridayUiState {
                 .selected_search_item()
                 .map(|i| i.primary_action_label.clone()),
             PaletteMode::Clipboard => {
-                (!self.clipboard_items.is_empty()).then(|| "エクスプローラー に貼り付け".to_owned())
+                (!self.clipboard_items.is_empty()).then(|| self.paste_action_label())
             }
             PaletteMode::Snippets => {
-                (!self.snippet_items.is_empty()).then(|| "エクスプローラー に貼り付け".to_owned())
+                (!self.snippet_items.is_empty()).then(|| self.paste_action_label())
             }
             PaletteMode::Tasks => {
                 (!self.task_items.is_empty()).then(|| "完了を切り替え".to_owned())
@@ -774,6 +1022,14 @@ impl FridayUiState {
                 }
                 .to_owned(),
             ),
+        }
+    }
+
+    /// 「<app> に貼り付け」 for the app that was in front before Friday opened, else 「貼り付け」.
+    pub fn paste_action_label(&self) -> String {
+        match self.backend.paste_target_name() {
+            Some(app) if !app.trim().is_empty() => format!("{app} に貼り付け"),
+            _ => "貼り付け".to_owned(),
         }
     }
 
@@ -845,6 +1101,10 @@ impl FridayUiState {
         }
         self.refresh_preview();
         self.sync_inline_arguments();
+        if self.mode == PaletteMode::Launcher {
+            // Precompute the flat rows once per result set.
+            self.launcher_row_descs();
+        }
         #[cfg(feature = "bench")]
         if searches_index {
             friday_core::bench::record(
@@ -920,7 +1180,16 @@ impl FridayUiState {
         self.selected = 0;
         self.close_transients();
         self.folder_drilldown = None;
+        self.folder_stack.clear();
+        self.folder_from_launcher = false;
+        self.launcher_return_state = None;
         self.refresh_results();
+    }
+
+    /// Shift+Esc: back to the Launcher root from any depth (mode, folder, arguments, overlays).
+    pub fn return_to_root(&mut self) {
+        self.focused_arg = None;
+        self.push_mode(PaletteMode::Launcher);
     }
 
     /// Closes every palette overlay (popover, menus, Quick Look) without touching the dialog.
@@ -932,6 +1201,8 @@ impl FridayUiState {
     }
 
     pub fn open_window(&mut self, window: FridayWindowKind) {
+        // Leaving (or re-opening) Notes must never drop what was typed in the editor.
+        self.commit_note_if_open();
         self.active_window = window;
         self.popover_open = false;
         self.left_menu_open = false;
@@ -946,6 +1217,9 @@ impl FridayUiState {
         if window == FridayWindowKind::WindowSwitcher {
             self.backend.refresh_switcher_windows();
             self.switcher_selected = 0;
+        } else {
+            // Leaving (or not showing) the Switcher: its thumbnails are stale next time.
+            self.thumbnail_cache.borrow_mut().clear();
         }
     }
 
@@ -956,12 +1230,217 @@ impl FridayUiState {
         let Some(id) = self.selected_item_id() else {
             return;
         };
-        self.popover_actions = self.backend.actions_for(self.mode, &id);
+        self.popover_actions = self
+            .card_actions()
+            .unwrap_or_else(|| self.backend.actions_for(self.mode, &id));
         self.popover_filter.clear();
         self.popover_selected = 0;
         self.popover_open = true;
         self.left_menu_open = false;
         self.filter_menu_open = false;
+    }
+
+    /// The selected Launcher calculator card (`None` on any other row or mode).
+    pub fn selected_calc_card(&self) -> Option<&CalcCard> {
+        (self.mode == PaletteMode::Launcher && self.selected == 0)
+            .then_some(self.calc_card.as_ref())
+            .flatten()
+    }
+
+    /// The selected Launcher color card (`None` on any other row or mode).
+    pub fn selected_color_card(&self) -> Option<&ColorCard> {
+        (self.mode == PaletteMode::Launcher
+            && self.selected == usize::from(self.calc_card.is_some()))
+        .then_some(self.color_card.as_ref())
+        .flatten()
+    }
+
+    /// Ctrl+K entries for the calculator / color cards, built here because they act on the card
+    /// itself, not on a backend item (Friday `MainWindow.Palette.OpenActions` /
+    /// `OpenColorActions`). Ids use the `calc:` / `color:` prefixes handled by `run_action`.
+    pub fn card_actions(&self) -> Option<Vec<ActionEntry>> {
+        let entry = |id: String, label: String, glyph: char, shortcut: &[&str]| ActionEntry {
+            id,
+            label,
+            glyph,
+            shortcut: shortcut.iter().map(|k| (*k).to_owned()).collect(),
+            destructive: false,
+            requires_confirm: false,
+            separator_before: false,
+        };
+        if let Some(card) = self.selected_calc_card() {
+            if card.is_error {
+                return Some(Vec::new());
+            }
+            let mut out = vec![entry(
+                CALC_COPY.to_owned(),
+                "答えをコピー".to_owned(),
+                '\u{F32C}',
+                &["↵"],
+            )];
+            if continuation_query(&card.raw_answer).is_some() {
+                out.push(entry(
+                    CALC_CONTINUE.to_owned(),
+                    "答えで続けて計算".to_owned(),
+                    '\u{F3DE}',
+                    &["Ctrl", "↵"],
+                ));
+            }
+            if card.unit.is_some() {
+                out.push(entry(
+                    CALC_COPY_UNIT.to_owned(),
+                    "単位付きでコピー".to_owned(),
+                    '\u{F32C}',
+                    &[],
+                ));
+            }
+            out.push(entry(
+                CALC_COPY_EXPRESSION.to_owned(),
+                "式と答えをコピー".to_owned(),
+                '\u{F32C}',
+                &["Ctrl", "Shift", "↵"],
+            ));
+            return Some(out);
+        }
+        let card = self.selected_color_card()?;
+        let primary = card.value.primary_format();
+        Some(
+            card.offered_conversions()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (format, value))| {
+                    let keys: &[&str] = if format == primary { &["↵"] } else { &[] };
+                    entry(
+                        format!("{COLOR_COPY_PREFIX}{i}"),
+                        format!("{}  {value}", format.title()),
+                        '\u{E5FE}',
+                        keys,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Answer text without the unit suffix (Friday `CalculatorRow.Answer`).
+    fn calc_answer_value(card: &CalcCard) -> String {
+        match &card.unit {
+            Some(unit) => card
+                .answer
+                .strip_suffix(unit.as_str())
+                .map_or(card.answer.as_str(), str::trim_end)
+                .to_owned(),
+            None => card.answer.clone(),
+        }
+    }
+
+    /// Writes `text` to the clipboard (`copy-text`); on success shows `notice` and hides the palette.
+    fn copy_and_hide(&mut self, text: &str, notice: String) -> bool {
+        match self
+            .backend
+            .execute("copy-text", &ItemId(text.to_owned()), false)
+        {
+            ActionResult::Success { .. } => {
+                self.popover_open = false;
+                self.hud = Some(HudNotice {
+                    message: notice,
+                    is_error: false,
+                });
+                self.hide_requested = true;
+                true
+            }
+            ActionResult::Error { message } => {
+                self.hud = Some(HudNotice {
+                    message,
+                    is_error: true,
+                });
+                false
+            }
+            ActionResult::NeedsConfirmation { message, .. } => {
+                self.hud = Some(HudNotice {
+                    message,
+                    is_error: true,
+                });
+                false
+            }
+        }
+    }
+
+    /// Enter on the calculator card: copies the answer (not an error message) and hides.
+    pub fn copy_calc_answer(&mut self) -> bool {
+        let Some(card) = self.selected_calc_card().cloned() else {
+            return false;
+        };
+        if card.is_error {
+            self.hud = Some(HudNotice {
+                message: card.answer,
+                is_error: true,
+            });
+            return false;
+        }
+        let answer = Self::calc_answer_value(&card);
+        self.copy_and_hide(&answer, format!("答え {answer} をコピーしました"))
+    }
+
+    /// Ctrl+Enter on the calculator card: the answer becomes the next query (`2+3` → `5`).
+    pub fn continue_calculation(&mut self) -> bool {
+        let Some(next) = self
+            .selected_calc_card()
+            .filter(|c| !c.is_error)
+            .and_then(|c| continuation_query(&c.raw_answer))
+        else {
+            return false;
+        };
+        self.popover_open = false;
+        self.query.replace_text(next);
+        self.query.set_caret(self.query.text.len());
+        self.selected = 0;
+        self.refresh_results();
+        true
+    }
+
+    /// Enter on the color card: copies its primary format (`#RRGGBB`, or `#RRGGBBAA` with alpha).
+    pub fn copy_color_primary(&mut self) -> bool {
+        let Some(value) = self.selected_color_card().map(|c| c.value) else {
+            return false;
+        };
+        let text = value.format(value.primary_format());
+        self.copy_and_hide(&text, format!("{text} をコピーしました"))
+    }
+
+    /// Runs a `calc:*` / `color:copy:*` card action. Returns `None` for any other id.
+    fn run_card_action(&mut self, action_id: &str) -> Option<bool> {
+        if let Some(i) = action_id.strip_prefix(COLOR_COPY_PREFIX) {
+            let text = i.parse::<usize>().ok().and_then(|i| {
+                self.selected_color_card()
+                    .and_then(|c| c.offered_conversions().into_iter().nth(i))
+                    .map(|(_, text)| text)
+            })?;
+            return Some(self.copy_and_hide(&text, format!("{text} をコピーしました")));
+        }
+        let card = match action_id {
+            CALC_COPY | CALC_CONTINUE | CALC_COPY_UNIT | CALC_COPY_EXPRESSION => {
+                self.selected_calc_card().cloned()?
+            }
+            _ => return None,
+        };
+        Some(match action_id {
+            CALC_COPY => self.copy_calc_answer(),
+            CALC_CONTINUE => self.continue_calculation(),
+            CALC_COPY_UNIT => {
+                if card.is_error {
+                    return Some(false);
+                }
+                let text = card.answer.clone();
+                self.copy_and_hide(&text, "単位付きでコピーしました".to_owned())
+            }
+            _ => {
+                if card.is_error {
+                    return Some(false);
+                }
+                let text = format!("{} = {}", card.expression, card.answer);
+                self.copy_and_hide(&text, "コピーしました".to_owned())
+            }
+        })
     }
 
     /// Popover actions after the `アクションを検索…` filter (subsequence match, order kept — ADR-0094).
@@ -1035,12 +1514,81 @@ impl FridayUiState {
         self.refresh_results();
     }
 
-    /// Enters a folder from File Search (`Tab` on a folder row or a folder preview child).
-    pub fn enter_folder(&mut self, name: &str) {
-        self.folder_drilldown = Some(name.to_owned());
+    /// Enters a folder by its full path from File Search (`Tab` on a folder row or a folder
+    /// preview child). The level being left (folder, query, selection) is kept on
+    /// `folder_stack` for Esc / Backspace.
+    pub fn enter_folder(&mut self, path: &str) {
+        self.folder_stack.push(FolderStackEntry {
+            folder_path: self.folder_drilldown.take(),
+            query: self.query.text.clone(),
+            selected: self.selected,
+        });
+        self.folder_drilldown = Some(path.to_owned());
         self.query.clear();
         self.selected = 0;
         self.refresh_results();
+    }
+
+    /// Tab / → at the end of the query on a folder row: drills into its full `target_path`. In
+    /// File Search the current level is kept on `folder_stack`; in the Launcher the palette
+    /// switches to File Search scoped to that folder (see [`Self::enter_folder_from_launcher`]).
+    /// Returns whether the key was claimed (a missing Launcher folder still claims it: the HUD
+    /// says why nothing opened).
+    pub fn enter_selected_folder(&mut self) -> bool {
+        if !matches!(self.mode, PaletteMode::Launcher | PaletteMode::FileSearch) {
+            return false;
+        }
+        let Some(path) = self.selected_folder_path() else {
+            return false;
+        };
+        if self.mode == PaletteMode::Launcher {
+            self.enter_folder_from_launcher(&path);
+        } else {
+            self.enter_folder(&path);
+        }
+        true
+    }
+
+    /// Full path of the selected row when it is a folder (Launcher / File Search).
+    pub fn selected_folder_path(&self) -> Option<String> {
+        self.selected_search_item()
+            .filter(|i| i.kind == ItemKind::Folder)
+            .map(folder_path_of)
+    }
+
+    /// Launcher → folder (Friday `TryEnterFolder` from the Launcher): saves the Launcher query
+    /// and selection, then opens File Search inside `path` with every type shown. A folder that
+    /// no longer exists shows a danger HUD and leaves the Launcher as it was.
+    pub fn enter_folder_from_launcher(&mut self, path: &str) {
+        if !self.backend.folder_exists(path) {
+            self.set_hud("フォルダが見つかりません", true);
+            return;
+        }
+        self.launcher_return_state = Some((self.query.text.clone(), self.selected));
+        self.close_transients();
+        self.focused_arg = None;
+        self.mode = PaletteMode::FileSearch;
+        self.file_filter = FileTypeFilter::All;
+        self.folder_stack.clear();
+        self.folder_from_launcher = true;
+        self.folder_drilldown = Some(path.to_owned());
+        self.query.clear();
+        self.selected = 0;
+        self.refresh_results();
+    }
+
+    /// Clicking a child in the folder preview: a folder drills in, a file opens, both by the
+    /// full path under the selected folder.
+    pub fn activate_folder_child(&mut self, name: &str, is_dir: bool) {
+        let Some(parent) = self.selected_search_item().map(folder_path_of) else {
+            return;
+        };
+        let path = join_path(&parent, name);
+        if is_dir {
+            self.enter_folder(&path);
+        } else if self.run_action("open", &ItemId(path), false) {
+            self.hide_requested = true;
+        }
     }
 
     /// Tab on a folder result while the query is a typed path (`C:\…`, `\\server\…`, `~\…`,
@@ -1072,10 +1620,63 @@ impl FridayUiState {
         true
     }
 
+    /// Climbs one folder level, restoring the folder, query text and selected row that level had
+    /// when it was left. Past the outermost folder it returns to the Launcher (with its saved
+    /// query and selection) when the drill-in started there, else to top-level File Search.
     pub fn leave_folder(&mut self) {
+        let Some(entry) = self.folder_stack.pop() else {
+            if self.folder_from_launcher {
+                self.return_to_launcher();
+                return;
+            }
+            self.folder_drilldown = None;
+            self.selected = 0;
+            self.refresh_results();
+            return;
+        };
+        self.folder_drilldown = entry.folder_path;
+        self.restore_level(entry.query, entry.selected);
+    }
+
+    /// Leaves a Launcher-started drill-in: back to the Launcher with the query and row it had.
+    fn return_to_launcher(&mut self) {
+        let (query, selected) = self.launcher_return_state.take().unwrap_or_default();
+        self.folder_from_launcher = false;
         self.folder_drilldown = None;
+        self.folder_stack.clear();
+        self.close_transients();
+        self.mode = PaletteMode::Launcher;
+        self.restore_level(query, selected);
+    }
+
+    /// Puts `query` back in the field (caret at its end), re-runs the search and re-selects
+    /// `selected` when that row still exists.
+    fn restore_level(&mut self, query: String, selected: usize) {
+        self.query.replace_text(query);
+        self.query.set_caret(self.query.text.len());
         self.selected = 0;
         self.refresh_results();
+        if selected < self.selectable_count() {
+            self.select(selected);
+        }
+    }
+
+    /// Breadcrumb click on an ancestor of the current folder: climbs back to the stacked level
+    /// for `path` when there is one (restoring its query and row), else drills into it directly.
+    pub fn jump_to_folder(&mut self, path: &str) {
+        if self.folder_drilldown.as_deref() == Some(path) {
+            return;
+        }
+        if let Some(depth) = self
+            .folder_stack
+            .iter()
+            .rposition(|e| e.folder_path.as_deref() == Some(path))
+        {
+            self.folder_stack.truncate(depth + 1);
+            self.leave_folder();
+            return;
+        }
+        self.enter_folder(path);
     }
 
     pub fn toggle_task_at(&mut self, idx: usize) {
@@ -1116,7 +1717,7 @@ impl FridayUiState {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light | ThemeMode::System => ThemeMode::Dark,
         };
-        self.backend.notify_settings_changed();
+        self.notify_settings_changed();
     }
 
     pub fn toggle_window_mode(&mut self) {
@@ -1127,7 +1728,7 @@ impl FridayUiState {
             WindowMode::Compact => WindowMode::Expanded,
         };
         self.manually_expanded = false;
-        self.backend.notify_settings_changed();
+        self.notify_settings_changed();
     }
 
     /// Flips the translucent windows between Windows 11 Acrylic + blur and the opaque matte surface.
@@ -1140,11 +1741,9 @@ impl FridayUiState {
             };
             st.surface_material.label()
         };
-        self.backend.notify_settings_changed();
-        self.hud = Some(HudNotice {
-            message: format!("背景: {label}"),
-            is_error: false,
-        });
+        if self.notify_settings_changed() {
+            self.set_hud(format!("背景: {label}"), false);
+        }
     }
 
     /// Quick AI (Launcher header pill / Tab): opens AI and sends the typed text, if any.
@@ -1156,52 +1755,107 @@ impl FridayUiState {
         }
     }
 
-    pub fn paste_clipboard_index(&mut self, idx: usize) {
-        if let Some(id) = self.clipboard_items.get(idx).map(|c| c.id.clone()) {
-            self.selected = idx;
-            self.run_action("paste", &id, false);
+    /// Row index of the `slot`-th pinned clipboard item (`Ctrl+1` → slot 0 … `Ctrl+0` → slot 9),
+    /// matching Friday `ClipboardRules` (number keys belong to the pinned shelf only).
+    pub fn pinned_clipboard_row(&self, slot: usize) -> Option<usize> {
+        if slot >= 10 {
+            return None;
+        }
+        self.clipboard_items
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.pinned)
+            .nth(slot)
+            .map(|(i, _)| i)
+    }
+
+    /// Number-key slot shown on clipboard row `idx` (`Some(0)` → `1`, `Some(9)` → `0`).
+    pub fn clipboard_slot_of_row(&self, idx: usize) -> Option<usize> {
+        if !self.clipboard_items.get(idx)?.pinned {
+            return None;
+        }
+        let slot = self.clipboard_items[..idx]
+            .iter()
+            .filter(|c| c.pinned)
+            .count();
+        (slot < 10).then_some(slot)
+    }
+
+    /// Ctrl+1…0 in Clipboard: pastes the matching pinned item (nothing when that slot is empty).
+    pub fn paste_pinned_slot(&mut self, slot: usize) -> bool {
+        let Some(idx) = self.pinned_clipboard_row(slot) else {
+            return false;
+        };
+        self.paste_clipboard_index(idx)
+    }
+
+    pub fn paste_clipboard_index(&mut self, idx: usize) -> bool {
+        let Some(id) = self.clipboard_items.get(idx).map(|c| c.id.clone()) else {
+            return false;
+        };
+        self.selected = idx;
+        let action = if self.backend.settings().clipboard_default_copy {
+            "copy-text"
+        } else {
+            "paste"
+        };
+        self.run_action(action, &id, false)
+    }
+
+    /// Enter: the selected row's primary action.
+    pub fn activate_selected(&mut self) {
+        self.activate(false);
+    }
+
+    /// [`Self::activate_selected`] from a handler that can move focus: an argument flagged as
+    /// missing or invalid takes keyboard focus, so typing goes into it, not the search field.
+    pub fn activate_selected_tx(&mut self, tx: &mut Tx) {
+        self.activate(false);
+        self.apply_pending_focus(tx);
+    }
+
+    /// [`Self::activate_alternate`] with the same focus hand-off as [`Self::activate_selected_tx`].
+    pub fn activate_alternate_tx(&mut self, tx: &mut Tx) {
+        self.activate(true);
+        self.apply_pending_focus(tx);
+    }
+
+    /// Moves keyboard focus to the element a state change asked for (`pending_focus`).
+    pub fn apply_pending_focus(&mut self, tx: &mut Tx) {
+        if let Some(key) = self.pending_focus.take() {
+            tx.focus(key, false);
         }
     }
 
-    pub fn activate_selected(&mut self) {
+    /// Ctrl+Enter: the alternate action — reveal in Explorer (Launcher / File Search), copy only
+    /// (Clipboard / Snippets), continue the calculation (calculator card).
+    pub fn activate_alternate(&mut self) {
+        self.activate(true);
+    }
+
+    fn activate(&mut self, alternate: bool) {
+        // A focus request is only meaningful for the activation that made it.
+        self.pending_focus = None;
         if self.mode == PaletteMode::Ai {
             let prompt = self.query.text.trim().to_owned();
             if !prompt.is_empty() {
                 self.backend.ask_ai(&prompt);
                 self.query.clear();
             } else {
-                self.hud = Some(HudNotice {
-                    message: "答えをコピーしました（モック）".into(),
-                    is_error: false,
-                });
+                self.copy_last_ai_answer();
             }
             return;
         }
-        if self.mode == PaletteMode::Launcher && self.calc_card.is_some() && self.selected == 0 {
-            if let Some(answer) = self.calc_card.as_ref().map(|c| c.answer.clone()) {
-                let _ = self
-                    .backend
-                    .execute("copy-text", &ItemId(answer.clone()), false);
-                self.hud = Some(HudNotice {
-                    message: format!("答え {answer} をコピーしました"),
-                    is_error: false,
-                });
+        if self.selected_calc_card().is_some() {
+            if alternate {
+                self.continue_calculation();
+            } else {
+                self.copy_calc_answer();
             }
             return;
         }
-        if self.mode == PaletteMode::Launcher
-            && self.color_card.is_some()
-            && self.selected == usize::from(self.calc_card.is_some())
-        {
-            if let Some(hex) = self.color_card.as_ref().map(|c| c.hex.clone()) {
-                let _ = self
-                    .backend
-                    .execute("copy-text", &ItemId(hex.clone()), false);
-                self.hud = Some(HudNotice {
-                    message: format!("{hex} をコピーしました"),
-                    is_error: false,
-                });
-            }
+        if self.selected_color_card().is_some() {
+            self.copy_color_primary();
             return;
         }
         if self.mode == PaletteMode::Tasks {
@@ -1209,60 +1863,16 @@ impl FridayUiState {
             return;
         }
         if !self.active_args.is_empty() {
-            let missing = self
-                .active_args
-                .iter()
-                .any(|(_, e)| e.text.trim().is_empty());
-            if missing {
-                self.args_attempted = true;
-                self.focused_arg = self
-                    .active_args
-                    .iter()
-                    .position(|(_, e)| e.text.trim().is_empty());
-                self.hud = Some(HudNotice {
-                    message: "引数を入力してください".into(),
-                    is_error: true,
-                });
-                return;
-            }
-            let pairs: Vec<(String, String)> = self
-                .active_args
-                .iter()
-                .map(|(k, e)| (k.clone(), e.text.trim().to_owned()))
-                .collect();
-            let values: Vec<String> = pairs.iter().map(|(_, v)| v.clone()).collect();
-            let title = self.selected_title().map(|(t, _)| t).unwrap_or_default();
-            if let Some(item) = self.selected_search_item().cloned() {
-                let mut resolved = item.target_path.clone();
-                for (k, v) in &pairs {
-                    resolved = resolved.replace(&format!("{{{k}}}"), v);
-                }
-                if resolved.starts_with("http://")
-                    || resolved.starts_with("https://")
-                    || std::path::Path::new(&resolved).is_absolute()
-                {
-                    self.backend.record_launch(&item.id, &self.query.text);
-                    self.run_action("open", &ItemId(resolved), false);
-                } else {
-                    self.hud = Some(HudNotice {
-                        message: format!("{title}: {}", values.join(" / ")),
-                        is_error: false,
-                    });
-                }
-            } else {
-                self.hud = Some(HudNotice {
-                    message: format!("{title}: {}", values.join(" / ")),
-                    is_error: false,
-                });
-            }
-            for (_, e) in &mut self.active_args {
-                e.clear();
-            }
-            self.focused_arg = None;
-            self.args_attempted = false;
+            self.submit_arguments(alternate);
             return;
         }
         if let Some(item) = self.selected_search_item().cloned() {
+            if alternate {
+                if self.run_action("reveal", &item.id, false) {
+                    self.hide_requested = true;
+                }
+                return;
+            }
             if let Some(target_mode) = item.opens_mode {
                 let carry = self.query.text.clone();
                 self.push_mode(target_mode);
@@ -1270,6 +1880,20 @@ impl FridayUiState {
                     && (item.id.0 == "fb:ai" || item.id.0.starts_with("fallback:ai:"))
                 {
                     self.backend.ask_ai(&carry);
+                }
+                if target_mode == PaletteMode::FileSearch {
+                    // File Search fallback: the typed text stays as the File Search query.
+                    let keep = item
+                        .id
+                        .0
+                        .strip_prefix("fallback:files:")
+                        .map(str::to_owned)
+                        .or_else(|| (item.id.0 == "fb:files").then_some(carry));
+                    if let Some(q) = keep.filter(|q| !q.trim().is_empty()) {
+                        self.query.replace_text(q);
+                        self.query.set_caret(self.query.text.len());
+                        self.refresh_results();
+                    }
                 }
                 return;
             }
@@ -1282,20 +1906,248 @@ impl FridayUiState {
             return;
         }
         if let Some(id) = self.selected_item_id() {
-            let action = match self.mode {
-                PaletteMode::Clipboard => "paste",
-                PaletteMode::Snippets => "paste_snippet",
+            let clip_copy = self.backend.settings().clipboard_default_copy;
+            let action = match (self.mode, alternate) {
+                (PaletteMode::Clipboard, false) => {
+                    if clip_copy {
+                        "copy-text"
+                    } else {
+                        "paste"
+                    }
+                }
+                (PaletteMode::Clipboard, true) => {
+                    if clip_copy {
+                        "paste"
+                    } else {
+                        "copy-text"
+                    }
+                }
+                (PaletteMode::Snippets, true) => "copy-text",
+                (PaletteMode::Snippets, false) => "paste_snippet",
                 _ => "open",
             };
             self.run_action(action, &id, false);
         }
     }
 
-    pub fn run_action(&mut self, action_id: &str, target: &ItemId, confirmed: bool) {
+    /// AI with an empty query: Enter copies the latest answer.
+    pub fn copy_last_ai_answer(&mut self) {
+        let answer = self
+            .backend
+            .ai_turns()
+            .iter()
+            .rev()
+            .filter(|t| matches!(t.status, AiTurnStatus::Done | AiTurnStatus::Stopped))
+            .map(|t| t.answer_markdown.trim())
+            .find(|a| !a.is_empty())
+            .map(str::to_owned);
+        let Some(answer) = answer else {
+            self.hud = Some(HudNotice {
+                message: "コピーする答えはまだありません".into(),
+                is_error: true,
+            });
+            return;
+        };
+        self.hud = Some(
+            match self.backend.execute("copy-text", &ItemId(answer), false) {
+                ActionResult::Success { .. } => HudNotice {
+                    message: "答えをコピーしました".into(),
+                    is_error: false,
+                },
+                ActionResult::Error { message }
+                | ActionResult::NeedsConfirmation { message, .. } => HudNotice {
+                    message,
+                    is_error: true,
+                },
+            },
+        );
+    }
+
+    /// Typed argument values keyed by argument name (trimmed).
+    pub fn typed_argument_values(&self) -> HashMap<String, String> {
+        self.active_args
+            .iter()
+            .map(|(k, e)| (k.clone(), e.text.trim().to_owned()))
+            .collect()
+    }
+
+    /// Marks the named arguments as missing: focus goes to the first one, with an error HUD.
+    fn flag_missing_arguments(&mut self, missing: &[String]) {
+        let at = self
+            .active_args
+            .iter()
+            .position(|(k, e)| missing.contains(k) && e.text.trim().is_empty());
+        self.flag_argument(at, "引数を入力してください".to_owned());
+    }
+
+    /// Focuses argument `at` (else the first empty one) and shows `message` as an error.
+    fn flag_argument(&mut self, at: Option<usize>, message: String) {
+        self.args_attempted = true;
+        self.focused_arg = at.or_else(|| {
+            self.active_args
+                .iter()
+                .position(|(_, e)| e.text.trim().is_empty())
+        });
+        if let Some(i) = self.focused_arg {
+            self.pending_focus = Some(format!("arg-input-{i}"));
+        }
+        self.set_hud(message, true);
+    }
+
+    /// Whether argument `i` has choices and a typed value that is not exactly one of them.
+    pub fn arg_choice_invalid(&self, i: usize) -> bool {
+        let (Some((_, edit)), Some(choices)) =
+            (self.active_args.get(i), self.active_arg_choices.get(i))
+        else {
+            return false;
+        };
+        let v = edit.text.trim();
+        !choices.is_empty() && !v.is_empty() && !choices.iter().any(|c| c == v)
+    }
+
+    /// First argument whose value is not one of its choices: focuses it with an error HUD.
+    /// Returns `true` when one was flagged.
+    fn flag_invalid_choice(&mut self) -> bool {
+        let Some(i) = (0..self.active_args.len()).find(|&i| self.arg_choice_invalid(i)) else {
+            return false;
+        };
+        let name = self.active_args[i].0.clone();
+        let choices = self.active_arg_choices[i].join(" / ");
+        self.flag_argument(
+            Some(i),
+            format!("「{name}」は {choices} から選んでください"),
+        );
+        true
+    }
+
+    fn clear_arguments(&mut self) {
+        for (_, e) in &mut self.active_args {
+            e.clear();
+        }
+        self.focused_arg = None;
+        self.args_attempted = false;
+        self.pending_focus = None;
+    }
+
+    /// Enter / Ctrl+Enter with inline arguments: expands the snippet (pasting it, or copying with
+    /// `copy_only`) or fills the Quicklink template and opens (or copies) the result.
+    pub fn submit_arguments(&mut self, copy_only: bool) {
+        let values = self.typed_argument_values();
+        if self.mode == PaletteMode::Snippets {
+            self.submit_snippet_arguments(&values, copy_only);
+            return;
+        }
+        let Some(item) = self.selected_search_item().cloned() else {
+            return;
+        };
+        let required: Vec<String> = item
+            .arguments
+            .iter()
+            .filter(|a| a.required && values.get(&a.name).is_none_or(|v| v.is_empty()))
+            .map(|a| a.name.clone())
+            .collect();
+        if required.is_empty() && self.flag_invalid_choice() {
+            return;
+        }
+        let template_args = quicklink_arguments(&item.target_path);
+        let resolved = if template_args.is_empty() {
+            if !required.is_empty() {
+                self.flag_missing_arguments(&required);
+                return;
+            }
+            fill_legacy_placeholders(&item.target_path, &values)
+        } else {
+            // Template names first; a field whose name differs is matched by position.
+            let mut by_template = values.clone();
+            for (i, arg) in template_args.iter().enumerate() {
+                if !by_template.contains_key(&arg.name)
+                    && let Some((_, edit)) = self.active_args.get(i)
+                {
+                    by_template.insert(arg.name.clone(), edit.text.trim().to_owned());
+                }
+            }
+            match quicklink_try_fill(&item.target_path, &by_template) {
+                Ok(url) => url,
+                Err(missing) => {
+                    let names: Vec<String> = missing
+                        .iter()
+                        .filter_map(|m| {
+                            template_args
+                                .iter()
+                                .position(|a| a.name == m.name)
+                                .and_then(|i| self.active_args.get(i))
+                                .map(|(k, _)| k.clone())
+                        })
+                        .collect();
+                    self.flag_missing_arguments(&names);
+                    return;
+                }
+            }
+        };
+        self.backend.record_launch(&item.id, &self.query.text);
+        let action = if copy_only { "copy-text" } else { "open" };
+        if self.run_action(action, &ItemId(resolved), false) {
+            self.clear_arguments();
+        }
+    }
+
+    fn submit_snippet_arguments(&mut self, values: &HashMap<String, String>, copy_only: bool) {
+        let Some(snip) = self.snippet_items.get(self.selected).cloned() else {
+            return;
+        };
+        let expansion = self.backend.expand_snippet(&snip.id, values);
+        let empty = |name: &str| values.get(name).is_none_or(|v| v.is_empty());
+        let mut missing: Vec<String> = snip
+            .arguments
+            .iter()
+            .filter(|a| a.required && empty(&a.name))
+            .map(|a| a.name.clone())
+            .collect();
+        if let Some(exp) = &expansion {
+            for arg in &exp.missing_arguments {
+                if empty(&arg.name) && !missing.contains(&arg.name) {
+                    missing.push(arg.name.clone());
+                }
+            }
+        }
+        if !missing.is_empty() {
+            self.flag_missing_arguments(&missing);
+            return;
+        }
+        if self.flag_invalid_choice() {
+            return;
+        }
+        let text = expansion.map_or_else(|| snip.template.clone(), |e| e.text);
+        let text = fill_legacy_placeholders(&text, values);
+        let action = if copy_only {
+            "copy-text"
+        } else {
+            "paste_snippet"
+        };
+        if self.run_action(action, &ItemId(text), false) {
+            self.clear_arguments();
+        }
+    }
+
+    /// Runs `action_id` on `target`. Returns `true` on success. Paste actions (and copy-only in
+    /// Clipboard / Snippets) dismiss the palette on success, as Friday does.
+    pub fn run_action(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> bool {
         if action_id == "quicklook" {
             self.popover_open = false;
             self.quick_look_open = true;
-            return;
+            return true;
+        }
+        if action_id == CLIPBOARD_CLEAR_ALL {
+            if !confirmed {
+                self.request_clear_clipboard_history();
+                return false;
+            }
+            self.confirm_dialog = None;
+            return self.clear_clipboard_history();
+        }
+        if let Some(done) = self.run_card_action(action_id) {
+            self.popover_open = false;
+            return done;
         }
         match self.backend.execute(action_id, target, confirmed) {
             ActionResult::Success { notice } => {
@@ -1305,7 +2157,14 @@ impl FridayUiState {
                     message: notice,
                     is_error: false,
                 });
+                let hides = matches!(action_id, "paste" | "paste_plain" | "paste_snippet")
+                    || (action_id == "copy-text"
+                        && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
+                if hides && self.active_window == FridayWindowKind::Palette {
+                    self.hide_requested = true;
+                }
                 self.refresh_results();
+                true
             }
             ActionResult::NeedsConfirmation {
                 title,
@@ -1323,12 +2182,14 @@ impl FridayUiState {
                     pending_action_id: action_id.to_owned(),
                     pending_target_id: target.clone(),
                 });
+                false
             }
             ActionResult::Error { message } => {
                 self.hud = Some(HudNotice {
                     message,
                     is_error: true,
                 });
+                false
             }
         }
     }
@@ -1434,15 +2295,309 @@ impl FridayUiState {
         self.show_result(message);
     }
 
-    /// Settings › クリップボード 「履歴をクリア」: clears history and re-reads visible items.
-    pub fn clear_clipboard_history(&mut self) {
+    /// Settings › クリップボード 「履歴をクリア」 / Clipboard Ctrl+Shift+Delete (after the
+    /// confirmation): clears every unpinned entry and re-reads the visible list (pinned first).
+    pub fn clear_clipboard_history(&mut self) -> bool {
         let r = self.backend.clear_clipboard_history();
-        if r.is_ok() {
-            let q = self.query.text.trim().to_owned();
-            self.clipboard_items = self.backend.search_clipboard(&q, self.clipboard_filter);
-            self.selected = 0;
+        let ok = r.is_ok();
+        if ok {
+            if self.mode == PaletteMode::Clipboard {
+                self.selected = 0;
+                self.refresh_results();
+            } else {
+                self.clipboard_items.clear();
+            }
         }
         self.show_result(r);
+        ok
+    }
+
+    /// Clipboard Ctrl+Shift+Delete: asks before clearing every unpinned history entry.
+    pub fn request_clear_clipboard_history(&mut self) {
+        self.close_transients();
+        self.confirm_dialog = Some(ConfirmDialog {
+            title: "クリップボード履歴をクリアしますか？".to_owned(),
+            message: "ピン留めした項目は残ります。この操作は取り消せません。".to_owned(),
+            confirm_label: "クリア".to_owned(),
+            cancel_label: "キャンセル".to_owned(),
+            destructive: true,
+            pending_action_id: CLIPBOARD_CLEAR_ALL.to_owned(),
+            pending_target_id: ItemId(String::new()),
+        });
+    }
+
+    // ── Shortcut recorder ─────────────────────────────────────────────────────
+
+    /// Starts (or stops, when already recording it) recording `target`'s shortcut.
+    pub fn toggle_hotkey_recording(&mut self, target: HotkeyTarget) {
+        self.hotkey_held_mods = rune::Mods::default();
+        if self.recording_hotkey && self.hotkey_target == target {
+            self.recording_hotkey = false;
+        } else {
+            self.recording_hotkey = true;
+            self.hotkey_target = target;
+        }
+    }
+
+    /// Stops recording without touching the saved chord (Esc, キャンセル, a click elsewhere).
+    pub fn cancel_hotkey_recording(&mut self) {
+        self.recording_hotkey = false;
+        self.hotkey_held_mods = rune::Mods::default();
+    }
+
+    /// ✕ / 解除: unbinds `target` (an empty chord registers nothing).
+    pub fn clear_hotkey(&mut self, target: HotkeyTarget) {
+        self.cancel_hotkey_recording();
+        if target.get(self.backend.settings()).is_empty() {
+            return;
+        }
+        target.get_mut(self.backend.settings_mut()).clear();
+        if self.notify_settings_changed() {
+            self.set_hud(
+                format!("「{}」のショートカットを解除しました", target.label()),
+                false,
+            );
+        }
+    }
+
+    /// ↺ 既定に戻す: restores `target`'s shipped default chord (refused like a recorded chord
+    /// when another feature took it meanwhile).
+    pub fn reset_hotkey(&mut self, target: HotkeyTarget) -> bool {
+        let default = target.default_chord();
+        if default.is_empty() {
+            self.clear_hotkey(target);
+            return true;
+        }
+        self.assign_hotkey(target, &default)
+    }
+
+    /// Preset chip in the recorder callout: saves `chord` through the same conflict check.
+    pub fn apply_hotkey_preset(&mut self, target: HotkeyTarget, chord: &str) -> bool {
+        self.hotkey_held_mods = rune::Mods::default();
+        self.assign_hotkey(target, chord)
+    }
+
+    /// Settings › 一般 「パレット位置をリセット」: forgets the dragged per-display positions.
+    pub fn reset_palette_positions(&mut self) {
+        let result = self.backend.reset_palette_positions();
+        self.show_result(result);
+    }
+
+    /// Feature already bound to `chord` (case / modifier-order insensitive), other than `target`.
+    pub fn hotkey_conflict(&self, target: HotkeyTarget, chord: &str) -> Option<HotkeyTarget> {
+        let want = normalize_hotkey(chord);
+        if want.is_empty() {
+            return None;
+        }
+        let st = self.backend.settings();
+        HotkeyTarget::ALL
+            .into_iter()
+            .filter(|t| *t != target)
+            .find(|t| normalize_hotkey(t.get(st)) == want)
+    }
+
+    /// Saves `chord` as `target`'s shortcut and stops recording. A chord another feature already
+    /// uses is refused with an error HUD naming that feature. Returns whether it was saved.
+    pub fn assign_hotkey(&mut self, target: HotkeyTarget, chord: &str) -> bool {
+        self.recording_hotkey = false;
+        self.hotkey_held_mods = rune::Mods::default();
+        if let Some(other) = self.hotkey_conflict(target, chord) {
+            self.set_hud(
+                format!("{chord} は「{}」で使われています", other.label()),
+                true,
+            );
+            return false;
+        }
+        *target.get_mut(self.backend.settings_mut()) = chord.to_owned();
+        self.notify_settings_changed()
+    }
+
+    /// Settings › バックアップ 「ファイルから読み込む」: imports the typed backup file path.
+    pub fn import_backup(&mut self) -> bool {
+        let path = self
+            .backup_import_path
+            .text
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        if path.is_empty() {
+            self.set_hud("読み込むファイルのパスを入力してください", true);
+            return false;
+        }
+        let r = self.backend.import_backup(&path);
+        let ok = r.is_ok();
+        if ok {
+            self.backup_import_path.clear();
+            self.refresh_results();
+        }
+        self.show_result(r);
+        ok
+    }
+
+    // ── Settings › Quicklinks / Commands / スニペット ───────────────────────────
+
+    /// Opens (or closes, when already open) the inline 「〜を追加…」 form of `kind`.
+    pub fn toggle_settings_form(&mut self, kind: SettingsFormKind) {
+        if self.settings_form == Some(kind) {
+            self.settings_form = None;
+            return;
+        }
+        self.settings_form = Some(kind);
+        for f in &mut self.settings_form_fields {
+            f.clear();
+        }
+        self.settings_form_fields[0].focused = true;
+    }
+
+    /// Saves the open form through the backend (`save_quicklink` / `save_custom_command` /
+    /// `save_snippet`); it closes on success, and an error HUD keeps it open.
+    pub fn submit_settings_form(&mut self) -> bool {
+        let Some(kind) = self.settings_form else {
+            return false;
+        };
+        let v: Vec<String> = self
+            .settings_form_fields
+            .iter()
+            .map(|f| f.text.trim().to_owned())
+            .collect();
+        let required = kind.fields();
+        if let Some(missing) = (0..required.len()).find(|&i| required[i].2 && v[i].is_empty()) {
+            self.set_hud(format!("{}を入力してください", required[missing].0), true);
+            return false;
+        }
+        let r = match kind {
+            SettingsFormKind::Quicklink => {
+                let taken: Vec<String> = self
+                    .backend
+                    .quicklinks()
+                    .into_iter()
+                    .map(|q| q.id)
+                    .collect();
+                self.backend
+                    .save_quicklink(friday_core::models::QuicklinkEntry {
+                        id: unique_id("ql:user-", &taken),
+                        name: v[0].clone(),
+                        link: v[1].clone(),
+                        enabled: true,
+                    })
+            }
+            SettingsFormKind::Command => {
+                let taken: Vec<String> = self
+                    .backend
+                    .custom_commands()
+                    .into_iter()
+                    .map(|c| c.id)
+                    .collect();
+                self.backend
+                    .save_custom_command(friday_core::models::CustomCommandEntry {
+                        id: unique_id("cmd:user-", &taken),
+                        name: v[0].clone(),
+                        file: v[1].clone(),
+                        args: v[2].clone(),
+                        working_directory: String::new(),
+                        enabled: true,
+                    })
+            }
+            SettingsFormKind::Snippet => {
+                let taken: Vec<String> = self
+                    .backend
+                    .search_snippets("")
+                    .into_iter()
+                    .map(|s| s.id.0)
+                    .collect();
+                self.backend.save_snippet(SnippetEntry {
+                    id: ItemId(unique_id("snip:user-", &taken)),
+                    name: v[0].clone(),
+                    keyword: (!v[1].is_empty()).then(|| v[1].clone()),
+                    template: v[2].clone(),
+                    shared: false,
+                    enabled: true,
+                    arguments: Vec::new(),
+                })
+            }
+        };
+        match r {
+            Ok(()) => {
+                self.settings_form = None;
+                for f in &mut self.settings_form_fields {
+                    f.clear();
+                }
+                self.set_hud(format!("「{}」を追加しました", v[0]), false);
+                self.refresh_results();
+                true
+            }
+            Err(e) => {
+                self.set_hud(e, true);
+                false
+            }
+        }
+    }
+
+    /// Settings › Quicklinks: enables / disables a Quicklink (persisted with `save_quicklink`).
+    pub fn toggle_quicklink_enabled(&mut self, id: &str) {
+        let Some(mut q) = self.backend.quicklinks().into_iter().find(|q| q.id == id) else {
+            return;
+        };
+        q.enabled = !q.enabled;
+        let r = self.backend.save_quicklink(q);
+        self.report_unit(r, None);
+    }
+
+    pub fn delete_quicklink(&mut self, id: &str) {
+        let r = self.backend.delete_quicklink(id);
+        self.report_unit(r, Some("Quicklink を削除しました"));
+    }
+
+    pub fn delete_custom_command(&mut self, id: &str) {
+        let r = self.backend.delete_custom_command(id);
+        self.report_unit(r, Some("Command を削除しました"));
+    }
+
+    pub fn delete_snippet(&mut self, id: &str) {
+        self.snippets_disabled_here.retain(|s| s.id.0 != id);
+        let r = self.backend.delete_snippet(id);
+        self.report_unit(r, Some("スニペットを削除しました"));
+    }
+
+    pub fn set_snippet_enabled(&mut self, id: &str, enabled: bool) {
+        // Search skips disabled snippets on the real backend: keep the one switched off here
+        // listed (switch off) so it can be turned back on in this session.
+        let entry = self.settings_snippets().into_iter().find(|s| s.id.0 == id);
+        let r = self.backend.set_snippet_enabled(id, enabled);
+        if r.is_ok() {
+            self.snippets_disabled_here.retain(|s| s.id.0 != id);
+            if !enabled && let Some(mut e) = entry {
+                e.enabled = false;
+                self.snippets_disabled_here.push(e);
+            }
+        }
+        self.report_unit(r, None);
+    }
+
+    /// Snippets listed in Settings: the backend's library plus those switched off in this
+    /// session (which a backend search that skips disabled entries no longer returns).
+    pub fn settings_snippets(&self) -> Vec<SnippetEntry> {
+        let mut out = self.backend.all_snippets();
+        for s in &self.snippets_disabled_here {
+            match out.iter_mut().find(|o| o.id == s.id) {
+                Some(o) => o.enabled = false,
+                None => out.push(s.clone()),
+            }
+        }
+        out
+    }
+
+    /// HUD for a backend `Result<(), String>` (`ok` notice optional) and a results refresh on success.
+    fn report_unit(&mut self, r: Result<(), String>, ok: Option<&str>) {
+        match r {
+            Ok(()) => {
+                if let Some(msg) = ok {
+                    self.set_hud(msg, false);
+                }
+                self.refresh_results();
+            }
+            Err(e) => self.set_hud(e, true),
+        }
     }
 
     pub fn export_backup(&mut self) {
@@ -1543,7 +2698,37 @@ impl FridayUiState {
             AcrylicParam::Luminosity => &mut st.acrylic_luminosity,
         };
         *v = (*v + delta).clamp(lo, hi);
-        self.backend.notify_settings_changed();
+        self.notify_settings_changed();
+    }
+
+    /// Current value of an Acrylic parameter (percent).
+    pub fn acrylic_value(&self, which: AcrylicParam) -> f32 {
+        let st = self.backend.settings();
+        match which {
+            AcrylicParam::Opacity => st.acrylic_opacity,
+            AcrylicParam::Luminosity => st.acrylic_luminosity,
+        }
+    }
+
+    /// Slider drag / click: sets an Acrylic parameter to `value` (clamped to its range, rounded
+    /// to whole percent). `commit` persists it (`notify_settings_changed`); a drag in progress
+    /// only updates memory so the live surface follows without writing `settings.json` per
+    /// pointer move.
+    pub fn set_acrylic(&mut self, which: AcrylicParam, value: f32, commit: bool) {
+        let (lo, hi) = which.range();
+        let v = if value.is_finite() {
+            value.round().clamp(lo, hi)
+        } else {
+            lo
+        };
+        let st = self.backend.settings_mut();
+        match which {
+            AcrylicParam::Opacity => st.acrylic_opacity = v,
+            AcrylicParam::Luminosity => st.acrylic_luminosity = v,
+        }
+        if commit {
+            self.notify_settings_changed();
+        }
     }
 
     // ── Notes ─────────────────────────────────────────────────────────────────
@@ -1567,17 +2752,67 @@ impl FridayUiState {
             doc.updated_label = "たった今".into();
             changed = true;
         }
-        if changed {
-            self.backend.notify_note_saved(self.active_note_idx);
+        if changed || self.note_dirty {
+            match self.backend.notify_note_saved(self.active_note_idx) {
+                Ok(()) => self.note_dirty = false,
+                Err(message) => {
+                    self.note_dirty = true;
+                    self.hud = Some(HudNotice {
+                        message,
+                        is_error: true,
+                    });
+                }
+            }
         }
-        self.note_dirty = false;
+    }
+
+    /// Saves the editor buffer only while Notes is the active window: elsewhere the buffer may be
+    /// stale (seeded at startup, or the notes reloaded from disk since).
+    pub fn commit_note_if_open(&mut self) {
+        if self.active_window == FridayWindowKind::Notes {
+            self.commit_note();
+        }
+    }
+
+    /// Notes 「フォルダを開く」.
+    pub fn open_notes_folder(&mut self) {
+        let r = self.backend.open_notes_folder();
+        self.show_result(r);
+    }
+
+    /// Tasks Tab: opens the task's source note in the Notes window.
+    pub fn open_task_note(&mut self, idx: usize) -> bool {
+        let Some(task) = self.task_items.get(idx).cloned() else {
+            return false;
+        };
+        let notes = self.backend.notes();
+        let Some(note_idx) = notes
+            .iter()
+            .position(|n| n.id == task.note_id)
+            .or_else(|| notes.iter().position(|n| n.title == task.note_title))
+        else {
+            self.hud = Some(HudNotice {
+                message: format!("ノート「{}」が見つかりません", task.note_title),
+                is_error: true,
+            });
+            return false;
+        };
+        // Never commit the (possibly stale) editor here: `open_window` loads the target note.
+        self.active_note_idx = note_idx;
+        self.open_window(FridayWindowKind::Notes);
+        true
     }
 
     pub fn new_note(&mut self) {
         self.commit_note();
         let new_idx = {
             let notes = self.backend.notes_mut();
-            let n = notes.len() + 1;
+            let taken =
+                |title: &str, id: &str| notes.iter().any(|d| d.title == title || d.id == id);
+            let mut n = notes.len() + 1;
+            while taken(&format!("新しいメモ {n}"), &format!("note:new-{n}")) {
+                n += 1;
+            }
             notes.push(friday_core::models::NoteDocument {
                 id: format!("note:new-{n}"),
                 title: format!("新しいメモ {n}"),
@@ -1586,7 +2821,12 @@ impl FridayUiState {
             });
             notes.len() - 1
         };
-        self.backend.notify_note_saved(new_idx);
+        if let Err(message) = self.backend.notify_note_saved(new_idx) {
+            self.hud = Some(HudNotice {
+                message,
+                is_error: true,
+            });
+        }
         self.switch_note(new_idx);
     }
 
@@ -1599,6 +2839,100 @@ impl FridayUiState {
         }
         self.note_editor.insert(snippet);
         self.note_dirty = true;
+    }
+
+    /// Display title of the active note (`NoteTitle.DisplayTitle`), derived from the live editor
+    /// buffer so an unnamed note's label follows its first line as it is typed.
+    pub fn active_note_display_title(&self) -> String {
+        self.backend
+            .notes()
+            .get(self.active_note_idx)
+            .map(|n| friday_core::note_title::note_display_title(&n.title, &self.note_editor.text))
+            .unwrap_or_else(|| "ノート".to_owned())
+    }
+
+    /// Applies a Markdown format to the editor selection (toolbar button or shortcut), marking
+    /// the note dirty. Inline formats wrap the selection (a placeholder when nothing is
+    /// selected) and unwrap it when the markers already surround it; headings toggle the
+    /// current line's `#` prefix. Returns `true` (the edit always applies).
+    pub fn apply_note_format(&mut self, fmt: NoteFormat) -> bool {
+        if let NoteFormat::Heading(level) = fmt {
+            self.toggle_note_heading(level);
+            self.note_dirty = true;
+            return true;
+        }
+        let (open, close, placeholder) = match fmt {
+            NoteFormat::Bold => ("**", "**", "太字"),
+            NoteFormat::Italic => ("*", "*", "斜体"),
+            NoteFormat::Strike => ("~~", "~~", "取り消し線"),
+            NoteFormat::Code => ("`", "`", "code"),
+            NoteFormat::Link => ("[", "](https://)", "リンク"),
+            NoteFormat::Heading(_) => unreachable!("handled above"),
+        };
+        let ed = &mut self.note_editor;
+        let (a, b) = ed.range();
+        let sel = ed.text[a..b].to_owned();
+        let before = &ed.text[..a];
+        let after = &ed.text[b..];
+        // Italic `*` must not be half of a bold `**` pair.
+        let lone = |s: &str| fmt != NoteFormat::Italic || !s.ends_with("**");
+        let lone_after = |s: &str| fmt != NoteFormat::Italic || !s.starts_with("**");
+        if fmt != NoteFormat::Link
+            && !sel.is_empty()
+            && before.ends_with(open)
+            && after.starts_with(close)
+            && lone(before)
+            && lone_after(after)
+        {
+            let start = a - open.len();
+            ed.set_selection(start, b + close.len());
+            ed.insert(&sel);
+            ed.set_selection(start, start + sel.len());
+        } else {
+            let inner = if sel.is_empty() {
+                placeholder
+            } else {
+                sel.as_str()
+            };
+            ed.insert(&format!("{open}{inner}{close}"));
+            if fmt == NoteFormat::Link {
+                // Select the URL so typing replaces it.
+                let url = a + open.len() + inner.len() + 2;
+                ed.set_selection(url, url + "https://".len());
+            } else {
+                let start = a + open.len();
+                ed.set_selection(start, start + inner.len());
+            }
+        }
+        self.note_dirty = true;
+        true
+    }
+
+    /// Sets the current line to a level-`level` heading, or back to plain text when it already is one.
+    fn toggle_note_heading(&mut self, level: u8) {
+        let ed = &mut self.note_editor;
+        let (a, b) = ed.range();
+        let line_start = ed.text[..a].rfind('\n').map_or(0, |i| i + 1);
+        let line = &ed.text[line_start..];
+        let hashes = line.bytes().take_while(|c| *c == b'#').count();
+        let old_len = if hashes > 0 && line[hashes..].starts_with(' ') {
+            hashes + 1
+        } else {
+            0
+        };
+        let new_prefix = if old_len > 0 && hashes == usize::from(level) {
+            String::new()
+        } else {
+            format!("{} ", "#".repeat(usize::from(level.clamp(1, 6))))
+        };
+        ed.set_selection(line_start, line_start + old_len);
+        ed.insert(&new_prefix);
+        let shift = |p: usize| {
+            (p + new_prefix.len())
+                .saturating_sub(old_len)
+                .max(line_start)
+        };
+        ed.set_selection(shift(a), shift(b));
     }
 
     pub fn note_find_matches(&self) -> usize {
@@ -1625,22 +2959,343 @@ impl FridayUiState {
     }
 
     pub fn add_tile_tab(&mut self) {
+        if self.backend.tile_tabs().len() >= TILE_MAX_TABS {
+            self.set_hud(format!("タブは {TILE_MAX_TABS} 個までです"), true);
+            return;
+        }
+        // Settings › タイルランチャー 「新しいタブのマスの大きさ」 (小 / 標準 / 大).
+        let size = [TileSize::Small, TileSize::Standard, TileSize::Large]
+            [self.mock_choice("tile.size", 1).min(2)];
         let new_idx = {
             let tabs = self.backend.tile_tabs_mut();
-            let n = tabs.len() + 1;
+            // Ids and default names stay unique after tabs were deleted.
+            let n = (tabs.len() + 1..)
+                .find(|n| {
+                    let (id, name) = (format!("tab:new-{n}"), format!("タブ {n}"));
+                    !tabs.iter().any(|t| t.id == id || t.name == name)
+                })
+                .unwrap_or(tabs.len() + 1);
             tabs.push(friday_core::models::TileTab {
                 id: format!("tab:new-{n}"),
                 name: format!("タブ {n}"),
                 columns: 5,
                 rows: 3,
-                size: TileSize::Standard,
+                size,
                 slots: vec![None; 15],
             });
             tabs.len() - 1
         };
-        self.active_tile_tab = new_idx;
-        self.selected_tile_slot = 0;
+        self.select_tile_tab(new_idx);
         self.backend.notify_tiles_changed();
+    }
+
+    // ── Tile Launcher chrome: menu, dialogs, context menu ─────────────────────
+
+    /// Closes every transient Tile Launcher overlay (menu, context menu, dialogs, forms).
+    pub fn close_tile_overlays(&mut self) {
+        self.tile_menu_open = false;
+        self.tile_context = None;
+        self.tile_dialog = None;
+        self.tile_dialog_error = None;
+        self.tile_editor = None;
+        self.tile_tab_rename = None;
+    }
+
+    /// Whether a modal Tile Launcher layer (dialog, form, rename) owns the window.
+    pub fn tile_modal_open(&self) -> bool {
+        self.tile_dialog.is_some() || self.tile_editor.is_some() || self.tile_tab_rename.is_some()
+    }
+
+    pub fn toggle_tile_menu(&mut self) {
+        let open = !self.tile_menu_open;
+        self.tile_context = None;
+        self.tile_menu_open = open;
+    }
+
+    /// Runs one ⋯ menu item.
+    pub fn run_tile_menu(&mut self, item: TileMenuItem) {
+        self.tile_menu_open = false;
+        match item {
+            TileMenuItem::AddToEmpty => self.register_in_first_empty(),
+            TileMenuItem::GridSize => self.open_tile_grid_dialog(),
+            TileMenuItem::NewTab => self.add_tile_tab(),
+            TileMenuItem::RenameTab => self.begin_tile_tab_rename(self.active_tile_tab),
+            TileMenuItem::CloseTab => self.request_close_tile_tab(self.active_tile_tab),
+            TileMenuItem::Settings => self.open_tile_settings(),
+        }
+    }
+
+    /// Ctrl+, / ⋯ › タイルランチャー設定: Settings on the タイルランチャー category.
+    pub fn open_tile_settings(&mut self) {
+        self.close_tile_overlays();
+        self.open_window(FridayWindowKind::Settings);
+        self.navigate_settings(crate::state::SettingsCategory::TileLauncher);
+    }
+
+    /// ⋯ › 空きマスに登録: the add form on the first empty slot (reading order).
+    pub fn register_in_first_empty(&mut self) {
+        let Some(tab) = self.current_tile_tab() else {
+            return;
+        };
+        let cells = tab.columns * tab.rows;
+        let first = (0..cells).find(|i| tab.slots.get(*i).is_none_or(Option::is_none));
+        match first {
+            Some(idx) => self.open_tile_editor(idx),
+            None => self.set_hud("空きマスがありません。マスの数を増やしてください", true),
+        }
+    }
+
+    /// Pin button: keeps the window from auto-hiding while the pointer is away.
+    pub fn toggle_tile_pin(&mut self) {
+        self.tile_pinned = !self.tile_pinned;
+    }
+
+    /// Right-click on slot `idx`: selects it and opens its context menu at `at`.
+    pub fn open_tile_context(&mut self, idx: usize, at: [f32; 2]) {
+        self.tile_menu_open = false;
+        self.tile_move_from = None;
+        self.selected_tile_slot = idx;
+        self.tile_context = Some((idx, at));
+    }
+
+    /// Delete / 登録を解除: asks first (the default button is Cancel). Empty slots do nothing.
+    pub fn request_delete_tile(&mut self, idx: usize) {
+        let occupied = self
+            .current_tile_tab()
+            .and_then(|t| t.slots.get(idx))
+            .is_some_and(Option::is_some);
+        self.tile_context = None;
+        if occupied {
+            self.selected_tile_slot = idx;
+            self.tile_dialog_error = None;
+            self.tile_dialog = Some(TileDialog::ConfirmDeleteTile { slot: idx });
+        }
+    }
+
+    /// Tab ✕ / タブを削除: a tab with registered tiles asks first; an empty tab just closes.
+    pub fn request_close_tile_tab(&mut self, idx: usize) {
+        let Some(tab) = self.backend.tile_tabs().get(idx) else {
+            return;
+        };
+        if self.backend.tile_tabs().len() <= 1 {
+            self.set_hud("最後のタブは削除できません", true);
+            return;
+        }
+        if tab.slots.iter().any(Option::is_some) {
+            self.tile_menu_open = false;
+            self.tile_dialog_error = None;
+            self.tile_dialog = Some(TileDialog::ConfirmCloseTab { tab: idx });
+        } else {
+            self.close_tile_tab(idx);
+        }
+    }
+
+    /// The destructive button of a confirmation dialog (登録を解除 / 削除).
+    pub fn confirm_tile_dialog(&mut self) {
+        match self.tile_dialog.take() {
+            Some(TileDialog::ConfirmDeleteTile { slot }) => {
+                self.delete_tile(slot);
+            }
+            Some(TileDialog::ConfirmCloseTab { tab }) => self.close_tile_tab(tab),
+            other => self.tile_dialog = other,
+        }
+        self.tile_dialog_error = None;
+    }
+
+    /// Esc on a modal tile layer (rune's modal dismissal): closes the top form or dialog.
+    pub fn dismiss_tile_modal(&mut self) {
+        if self.tile_editor.take().is_some() || self.tile_tab_rename.take().is_some() {
+            return;
+        }
+        self.cancel_tile_dialog();
+    }
+
+    /// キャンセル / Esc on any tile dialog.
+    pub fn cancel_tile_dialog(&mut self) {
+        self.tile_dialog = None;
+        self.tile_dialog_error = None;
+    }
+
+    pub fn open_tile_grid_dialog(&mut self) {
+        self.close_tile_overlays();
+        self.tile_dialog = Some(TileDialog::GridSize);
+    }
+
+    /// Resizes the active tab to `cols` × `rows` (each 1…20), keeping every tile's row and
+    /// column. A shrink that would drop a registered tile is refused with an inline message.
+    pub fn set_tile_grid(&mut self, cols: usize, rows: usize) -> bool {
+        let (cols, rows) = (cols.clamp(1, TILE_GRID_MAX), rows.clamp(1, TILE_GRID_MAX));
+        let idx = self.active_tile_tab;
+        let Some(tab) = self.backend.tile_tabs().get(idx) else {
+            return false;
+        };
+        if (tab.columns, tab.rows) == (cols, rows) {
+            return false;
+        }
+        let Some(slots) = relayout_tile_slots(&tab.slots, tab.columns, cols, rows) else {
+            self.tile_dialog_error =
+                Some("登録済みのマスがはみ出すため、これ以上小さくできません".to_owned());
+            return false;
+        };
+        // The selection keeps its row and column too (clamped into the new grid).
+        let (sel_r, sel_c) = (
+            self.selected_tile_slot / tab.columns.max(1),
+            self.selected_tile_slot % tab.columns.max(1),
+        );
+        if let Some(tab) = self.backend.tile_tabs_mut().get_mut(idx) {
+            tab.columns = cols;
+            tab.rows = rows;
+            tab.slots = slots;
+        }
+        self.selected_tile_slot = sel_r.min(rows - 1) * cols + sel_c.min(cols - 1);
+        self.tile_dialog_error = None;
+        self.backend.notify_tiles_changed();
+        true
+    }
+
+    /// Grid dialog steppers: adds `dc` columns and `dr` rows.
+    pub fn step_tile_grid(&mut self, dc: isize, dr: isize) -> bool {
+        let Some((c, r)) = self.current_tile_tab().map(|t| (t.columns, t.rows)) else {
+            return false;
+        };
+        let cols = c.saturating_add_signed(dc).max(1);
+        let rows = r.saturating_add_signed(dr).max(1);
+        self.set_tile_grid(cols, rows)
+    }
+
+    /// 別のマス・タブへ移動…: opens the move dialog for slot `idx` (destination preset to this
+    /// tab and slot, or the next tab's first empty slot with `other_tab`).
+    pub fn open_tile_move_dialog(&mut self, idx: usize, other_tab: bool) {
+        let occupied = self
+            .current_tile_tab()
+            .and_then(|t| t.slots.get(idx))
+            .is_some_and(Option::is_some);
+        self.tile_context = None;
+        if !occupied {
+            return;
+        }
+        let n = self.backend.tile_tabs().len();
+        let tab = if other_tab && n > 1 {
+            (self.active_tile_tab + 1) % n
+        } else {
+            self.active_tile_tab
+        };
+        let target = if tab == self.active_tile_tab {
+            idx
+        } else {
+            self.first_empty_slot(tab).unwrap_or(0)
+        };
+        self.selected_tile_slot = idx;
+        self.tile_dialog_error = None;
+        self.tile_dialog = Some(TileDialog::MoveTile {
+            slot: idx,
+            tab,
+            target,
+        });
+    }
+
+    /// First empty slot of tab `tab` in reading order.
+    pub fn first_empty_slot(&self, tab: usize) -> Option<usize> {
+        let t = self.backend.tile_tabs().get(tab)?;
+        (0..t.columns * t.rows).find(|i| t.slots.get(*i).is_none_or(Option::is_none))
+    }
+
+    /// Move dialog: cycles the destination tab by `delta` (its first empty slot preselected).
+    pub fn step_tile_move_tab(&mut self, delta: isize) {
+        let n = self.backend.tile_tabs().len();
+        let Some(TileDialog::MoveTile { slot, tab, .. }) = self.tile_dialog else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        let next = (tab as isize + delta).rem_euclid(n as isize) as usize;
+        let target = if next == self.active_tile_tab {
+            slot
+        } else {
+            self.first_empty_slot(next).unwrap_or(0)
+        };
+        self.tile_dialog = Some(TileDialog::MoveTile {
+            slot,
+            tab: next,
+            target,
+        });
+        self.tile_dialog_error = None;
+    }
+
+    /// Move dialog: moves the destination by `dr` rows / `dc` columns inside its tab's grid.
+    pub fn step_tile_move_target(&mut self, dc: isize, dr: isize) {
+        let Some(TileDialog::MoveTile { slot, tab, target }) = self.tile_dialog else {
+            return;
+        };
+        let Some(cols_rows) = self
+            .backend
+            .tile_tabs()
+            .get(tab)
+            .map(|t| (t.columns, t.rows))
+        else {
+            return;
+        };
+        let (cols, rows) = (cols_rows.0.max(1), cols_rows.1.max(1));
+        let r = (target / cols).saturating_add_signed(dr).min(rows - 1);
+        let c = (target % cols).saturating_add_signed(dc).min(cols - 1);
+        self.tile_dialog = Some(TileDialog::MoveTile {
+            slot,
+            tab,
+            target: r * cols + c,
+        });
+        self.tile_dialog_error = None;
+    }
+
+    /// Move dialog 移動: within the tab the two slots swap; to another tab the tile goes into
+    /// the destination slot (swapping with what is there).
+    pub fn apply_tile_move(&mut self) -> bool {
+        let Some(TileDialog::MoveTile { slot, tab, target }) = self.tile_dialog else {
+            return false;
+        };
+        let from_tab = self.active_tile_tab;
+        if tab == from_tab {
+            if slot == target {
+                self.cancel_tile_dialog();
+                return false;
+            }
+            self.cancel_tile_dialog();
+            return self.move_tile(slot, target);
+        }
+        let moved = {
+            let tabs = self.backend.tile_tabs_mut();
+            let (Some(src), Some(dst)) = (tabs.get(from_tab), tabs.get(tab)) else {
+                return false;
+            };
+            let dst_cells = (dst.columns * dst.rows).max(dst.slots.len());
+            if target >= dst_cells || src.slots.get(slot).is_none_or(Option::is_none) {
+                false
+            } else {
+                if tabs[tab].slots.len() < dst_cells {
+                    tabs[tab].slots.resize(dst_cells, None);
+                }
+                let tile = tabs[from_tab].slots[slot].take();
+                let displaced = std::mem::replace(&mut tabs[tab].slots[target], tile);
+                tabs[from_tab].slots[slot] = displaced;
+                true
+            }
+        };
+        if !moved {
+            self.tile_dialog_error = Some("移動先のマスがありません".to_owned());
+            return false;
+        }
+        self.cancel_tile_dialog();
+        self.backend.notify_tiles_changed();
+        self.select_tile_tab(tab);
+        self.selected_tile_slot = target;
+        true
+    }
+
+    /// `<` / `>` in the tab strip: pages the visible window of tabs.
+    pub fn page_tile_tabs(&mut self, delta: isize, visible: usize) {
+        let n = self.backend.tile_tabs().len();
+        let max = n.saturating_sub(visible.max(1));
+        self.tile_tab_offset = self.tile_tab_offset.saturating_add_signed(delta).min(max);
     }
 
     pub fn close_tile_tab(&mut self, idx: usize) {
@@ -1657,6 +3312,10 @@ impl FridayUiState {
         if self.active_tile_tab >= new_len || self.active_tile_tab > idx {
             self.active_tile_tab = self.active_tile_tab.saturating_sub(1);
         }
+        self.tile_hovered_tab = None;
+        self.tile_tab_offset = self
+            .tile_tab_offset
+            .min(new_len.saturating_sub(crate::windows_view::tiles::TAB_PAGE));
         self.selected_tile_slot = 0;
         self.backend.notify_tiles_changed();
     }
@@ -1665,9 +3324,178 @@ impl FridayUiState {
         self.active_tile_tab = idx;
         self.selected_tile_slot = 0;
         self.tile_hovered_slot = None;
+        self.tile_move_from = None;
+        self.tile_editor = None;
+        self.tile_context = None;
+        // Keep the chosen tab inside the visible window of the strip.
+        let visible = crate::windows_view::tiles::TAB_PAGE;
+        if idx < self.tile_tab_offset {
+            self.tile_tab_offset = idx;
+        } else if idx >= self.tile_tab_offset + visible {
+            self.tile_tab_offset = idx + 1 - visible;
+        }
+    }
+
+    /// Slot `idx` of the active tab, growing the tab's slot list to its grid first (a saved
+    /// tab may list fewer slots than `columns * rows`).
+    fn tile_slot_mut(&mut self, idx: usize) -> Option<&mut Option<friday_core::models::TileSlot>> {
+        let tab_idx = self.active_tile_tab;
+        let tab = self.backend.tile_tabs_mut().get_mut(tab_idx)?;
+        let cells = (tab.columns * tab.rows).max(tab.slots.len());
+        if idx >= cells {
+            return None;
+        }
+        if tab.slots.len() < cells {
+            tab.slots.resize(cells, None);
+        }
+        tab.slots.get_mut(idx)
+    }
+
+    /// Opens the add / edit form for slot `idx` of the active tab (prefilled when occupied).
+    pub fn open_tile_editor(&mut self, idx: usize) {
+        let existing = self
+            .current_tile_tab()
+            .and_then(|t| t.slots.get(idx).cloned().flatten());
+        self.selected_tile_slot = idx;
+        self.tile_move_from = None;
+        self.tile_menu_open = false;
+        self.tile_context = None;
+        let mut name = TextEdit::new(existing.as_ref().map_or("", |s| s.name.as_str()));
+        name.focused = true;
+        self.tile_editor = Some(TileEditor {
+            tab: self.active_tile_tab,
+            slot: idx,
+            name,
+            path: TextEdit::new(existing.as_ref().map_or("", |s| s.path.as_str())),
+            folder: existing
+                .as_ref()
+                .is_some_and(|s| s.folder == Some(true) || matches!(s.icon, IconHint::Folder)),
+            is_new: existing.is_none(),
+        });
+    }
+
+    /// Saves the tile form into its slot and persists the tabs (`notify_tiles_changed`).
+    pub fn save_tile_editor(&mut self) -> bool {
+        let Some(ed) = self.tile_editor.as_ref() else {
+            return false;
+        };
+        let path = ed.path.text.trim().trim_matches('"').to_owned();
+        if path.is_empty() {
+            self.set_hud("パスまたは URL を入力してください", true);
+            return false;
+        }
+        let name = match ed.name.text.trim() {
+            "" => folder_display_name(&path).to_owned(),
+            n => n.to_owned(),
+        };
+        let (tab, slot_idx, folder, is_new) = (ed.tab, ed.slot, ed.folder, ed.is_new);
+        let slot = friday_core::models::TileSlot {
+            icon: tile_icon_hint(&name, &path, folder),
+            name: name.clone(),
+            path,
+            folder: folder.then_some(true),
+        };
+        self.active_tile_tab = tab;
+        let Some(cell) = self.tile_slot_mut(slot_idx) else {
+            self.tile_editor = None;
+            return false;
+        };
+        *cell = Some(slot);
+        self.backend.notify_tiles_changed();
+        self.tile_editor = None;
+        self.selected_tile_slot = slot_idx;
+        let verb = if is_new { "追加" } else { "保存" };
+        self.set_hud(format!("「{name}」を{verb}しました"), false);
+        true
+    }
+
+    /// Removes the tile in slot `idx` of the active tab (empty slots are left alone).
+    pub fn delete_tile(&mut self, idx: usize) -> bool {
+        let Some(cell) = self.tile_slot_mut(idx) else {
+            return false;
+        };
+        let Some(old) = cell.take() else {
+            return false;
+        };
+        self.backend.notify_tiles_changed();
+        self.tile_editor = None;
+        self.set_hud(format!("「{}」を削除しました", old.name), false);
+        true
+    }
+
+    /// Swaps slots `from` and `to` of the active tab (moving into an empty slot leaves `from`
+    /// empty); the selection follows the moved tile.
+    pub fn move_tile(&mut self, from: usize, to: usize) -> bool {
+        self.tile_move_from = None;
+        if from == to {
+            return false;
+        }
+        let tab_idx = self.active_tile_tab;
+        // Grow the slot list to its grid first so both ends exist.
+        if self.tile_slot_mut(from.max(to)).is_none() {
+            return false;
+        }
+        let Some(tab) = self.backend.tile_tabs_mut().get_mut(tab_idx) else {
+            return false;
+        };
+        if tab.slots[from].is_none() {
+            return false;
+        }
+        tab.slots.swap(from, to);
+        self.backend.notify_tiles_changed();
+        self.selected_tile_slot = to;
+        true
+    }
+
+    /// Click-to-move: arms moving the selected (occupied) slot; the next slot pressed swaps.
+    pub fn start_tile_move(&mut self, idx: usize) {
+        let occupied = self
+            .current_tile_tab()
+            .and_then(|t| t.slots.get(idx))
+            .is_some_and(Option::is_some);
+        if occupied {
+            self.tile_editor = None;
+            self.tile_move_from = Some(idx);
+            self.selected_tile_slot = idx;
+        }
+    }
+
+    /// Starts renaming tab `idx` in place.
+    pub fn begin_tile_tab_rename(&mut self, idx: usize) {
+        let Some(name) = self.backend.tile_tabs().get(idx).map(|t| t.name.clone()) else {
+            return;
+        };
+        let mut edit = TextEdit::new(name);
+        edit.focused = true;
+        edit.set_selection(0, edit.text.len());
+        self.tile_menu_open = false;
+        self.tile_context = None;
+        self.tile_tab_rename = Some((idx, edit));
+    }
+
+    /// Commits the in-place tab rename (an empty name keeps the old one).
+    pub fn commit_tile_tab_rename(&mut self) -> bool {
+        let Some((idx, edit)) = self.tile_tab_rename.take() else {
+            return false;
+        };
+        let name = edit.text.trim().to_owned();
+        if name.is_empty() {
+            return false;
+        }
+        let Some(tab) = self.backend.tile_tabs_mut().get_mut(idx) else {
+            return false;
+        };
+        tab.name = name;
+        self.backend.notify_tiles_changed();
+        true
     }
 
     pub fn activate_tile(&mut self, idx: usize) {
+        // Click-to-move: the press picks the destination.
+        if let Some(from) = self.tile_move_from {
+            self.move_tile(from, idx);
+            return;
+        }
         self.selected_tile_slot = idx;
         let slot = self
             .current_tile_tab()
@@ -1686,11 +3514,30 @@ impl FridayUiState {
                     });
                 }
             }
-            None => {
+            None => self.open_tile_editor(idx),
+        }
+    }
+
+    // ── Window switcher ──────────────────────────────────────────────────────
+
+    /// Brings switcher card `idx`'s window to the front (`focus`), then dismisses Friday.
+    pub fn activate_switcher_window(&mut self, idx: usize) -> bool {
+        let Some(win) = self.backend.switcher_windows().get(idx).cloned() else {
+            return false;
+        };
+        self.switcher_selected = idx;
+        match self.backend.execute("focus", &ItemId(win.id), true) {
+            ActionResult::Success { .. } => {
+                self.open_window(FridayWindowKind::Palette);
+                self.hide_requested = true;
+                true
+            }
+            ActionResult::Error { message } | ActionResult::NeedsConfirmation { message, .. } => {
                 self.hud = Some(HudNotice {
-                    message: "空きマス: ファイル・フォルダを登録".into(),
-                    is_error: false,
+                    message,
+                    is_error: true,
                 });
+                false
             }
         }
     }
@@ -1705,6 +3552,318 @@ impl friday_ui_glass::GlassStateProvider for FridayUiState {
     fn ui_glass_dark(&self, system_dark: bool) -> bool {
         self.backend.settings().is_dark(system_dark)
     }
+}
+
+/// Markdown formats the Notes formatting bar and shortcuts apply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteFormat {
+    /// `**…**` (Ctrl+B).
+    Bold,
+    /// `*…*` (Ctrl+I).
+    Italic,
+    /// `~~…~~` (Ctrl+Shift+X).
+    Strike,
+    /// `` `…` `` (Ctrl+E).
+    Code,
+    /// `[…](url)` (Ctrl+K).
+    Link,
+    /// `#`…`######` line prefix toggle (Ctrl+Shift+H for level 1).
+    Heading(u8),
+}
+
+/// Tile Launcher inline add / edit form state.
+#[derive(Clone, Debug)]
+pub struct TileEditor {
+    /// Tab and slot the form writes.
+    pub tab: usize,
+    pub slot: usize,
+    pub name: TextEdit,
+    pub path: TextEdit,
+    /// Registered as a folder (opens in Explorer, folder icon).
+    pub folder: bool,
+    /// The slot was empty (「追加」) rather than occupied (「編集」).
+    pub is_new: bool,
+}
+
+/// In-window Tile Launcher dialogs (ADR-0175): drawn over a dark scrim inside the tile window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileDialog {
+    /// マスの数と大きさ: columns / rows steppers and the 小・標準・大 density, applied live.
+    GridSize,
+    /// 別のマス・タブへ移動: destination tab and slot for the tile in `slot` of the active tab.
+    MoveTile {
+        slot: usize,
+        tab: usize,
+        target: usize,
+    },
+    /// 登録を解除 confirmation (Cancel is the default; Esc cancels).
+    ConfirmDeleteTile { slot: usize },
+    /// タブを削除 confirmation for a tab that still has registered tiles.
+    ConfirmCloseTab { tab: usize },
+}
+
+/// Items of the Tile Launcher ⋯ overflow menu, in menu order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileMenuItem {
+    AddToEmpty,
+    GridSize,
+    NewTab,
+    RenameTab,
+    CloseTab,
+    Settings,
+}
+
+impl TileMenuItem {
+    pub const ALL: [Self; 6] = [
+        Self::AddToEmpty,
+        Self::GridSize,
+        Self::NewTab,
+        Self::RenameTab,
+        Self::CloseTab,
+        Self::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AddToEmpty => "空きマスに登録",
+            Self::GridSize => "マスの数と大きさ…",
+            Self::NewTab => "新しいタブ",
+            Self::RenameTab => "タブ名を変更",
+            Self::CloseTab => "タブを削除",
+            Self::Settings => "タイルランチャー設定",
+        }
+    }
+
+    /// Stable element-key suffix (`tile-menu-<id>`).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::AddToEmpty => "add-empty",
+            Self::GridSize => "grid",
+            Self::NewTab => "new-tab",
+            Self::RenameTab => "rename-tab",
+            Self::CloseTab => "close-tab",
+            Self::Settings => "settings",
+        }
+    }
+}
+
+/// Most tabs a Tile Launcher keeps (DESIGN §10).
+pub const TILE_MAX_TABS: usize = 64;
+/// Columns / rows a tab allows on each side (DESIGN §10: 1〜20).
+pub const TILE_GRID_MAX: usize = 20;
+
+/// Re-lays `slots` (row-major, `old_cols` wide) onto a `cols` × `rows` grid keeping every
+/// tile's (row, column). `None` when a registered tile would fall outside the new grid.
+pub fn relayout_tile_slots(
+    slots: &[Option<friday_core::models::TileSlot>],
+    old_cols: usize,
+    cols: usize,
+    rows: usize,
+) -> Option<Vec<Option<friday_core::models::TileSlot>>> {
+    let mut out = vec![None; cols * rows];
+    for (i, slot) in slots.iter().enumerate() {
+        let Some(slot) = slot else { continue };
+        let (r, c) = (i / old_cols.max(1), i % old_cols.max(1));
+        if r >= rows || c >= cols {
+            return None;
+        }
+        out[r * cols + c] = Some(slot.clone());
+    }
+    Some(out)
+}
+
+/// Icon for a tile from its path: folders, web links, apps (`.exe` / `.lnk`) and files.
+pub fn tile_icon_hint(name: &str, path: &str, folder: bool) -> IconHint {
+    let lower = path.trim().to_ascii_lowercase();
+    if folder {
+        return IconHint::Folder;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return IconHint::Browser;
+    }
+    let ext = lower.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+    if matches!(ext, "exe" | "lnk" | "appref-ms") {
+        let monogram: String = name.chars().take(1).collect::<String>().to_uppercase();
+        return IconHint::AppBadge {
+            monogram,
+            tone: friday_core::models::TileTone::Blue,
+        };
+    }
+    if ext.is_empty() || ext.contains(['\\', '/']) {
+        IconHint::Folder
+    } else {
+        IconHint::FileExt(ext.to_owned())
+    }
+}
+
+/// Settings inline 「〜を追加…」 forms.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SettingsFormKind {
+    Quicklink,
+    Command,
+    Snippet,
+}
+
+impl SettingsFormKind {
+    /// Field (label, placeholder, required) triples in `settings_form_fields` order.
+    pub fn fields(self) -> &'static [(&'static str, &'static str, bool)] {
+        match self {
+            Self::Quicklink => &[
+                ("名前", "社内ポータルで検索", true),
+                ("リンク", "https://example.com/search?q={引数}", true),
+            ],
+            Self::Command => &[
+                ("名前", "ログを開く", true),
+                ("実行ファイル", "notepad.exe", true),
+                ("引数", "%LOCALAPPDATA%\\Friday\\logs", false),
+            ],
+            Self::Snippet => &[
+                ("名前", "署名", true),
+                ("キーワード", ";sig", false),
+                ("定型文", "よろしくお願いいたします。", true),
+            ],
+        }
+    }
+}
+
+/// `prefix{n}` with the smallest `n ≥ 1` not in `taken`.
+fn unique_id(prefix: &str, taken: &[String]) -> String {
+    (1..)
+        .map(|n| format!("{prefix}{n}"))
+        .find(|id| !taken.contains(id))
+        .unwrap_or_else(|| prefix.to_owned())
+}
+
+/// Global shortcuts the Settings recorder can write (`FridaySettings::*_hotkey`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HotkeyTarget {
+    #[default]
+    Palette,
+    FileSearch,
+    Clipboard,
+    Snippets,
+    Notes,
+    Switcher,
+    Tiles,
+    Tasks,
+    Ai,
+}
+
+impl HotkeyTarget {
+    pub const ALL: [Self; 9] = [
+        Self::Palette,
+        Self::FileSearch,
+        Self::Clipboard,
+        Self::Snippets,
+        Self::Notes,
+        Self::Switcher,
+        Self::Tiles,
+        Self::Tasks,
+        Self::Ai,
+    ];
+
+    /// Feature name used in the recorder label and the conflict HUD.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Palette => "Friday を開く",
+            Self::FileSearch => "ファイル検索",
+            Self::Clipboard => "クリップボード履歴",
+            Self::Snippets => "スニペット",
+            Self::Notes => "Notes",
+            Self::Switcher => "ウィンドウ切り替え",
+            Self::Tiles => "タイルランチャー",
+            Self::Tasks => "タスク",
+            Self::Ai => "AI に聞く",
+        }
+    }
+
+    /// The chord Friday ships with for this feature (`""` = unbound by default).
+    pub fn default_chord(self) -> String {
+        self.get(&friday_core::settings::FridaySettings::default())
+            .to_owned()
+    }
+
+    /// One-click chords offered while recording (Friday's common picks per feature).
+    pub fn presets(self) -> &'static [&'static str] {
+        match self {
+            Self::Palette => &["Alt+Space", "Ctrl+Space", "Alt+Q"],
+            Self::FileSearch => &["Alt+F", "Ctrl+Shift+F"],
+            Self::Clipboard => &["Alt+C", "Ctrl+Shift+V"],
+            Self::Snippets => &["Alt+S"],
+            Self::Notes => &["Alt+N"],
+            Self::Switcher => &["Alt+W"],
+            Self::Tiles => &["Alt+T"],
+            Self::Tasks => &["Alt+D"],
+            Self::Ai => &["Alt+A"],
+        }
+    }
+
+    pub fn get(self, st: &friday_core::settings::FridaySettings) -> &str {
+        match self {
+            Self::Palette => &st.palette_hotkey,
+            Self::FileSearch => &st.file_search_hotkey,
+            Self::Clipboard => &st.clipboard_hotkey,
+            Self::Snippets => &st.snippet_hotkey,
+            Self::Notes => &st.notes_hotkey,
+            Self::Switcher => &st.switcher_hotkey,
+            Self::Tiles => &st.tile_hotkey,
+            Self::Tasks => &st.tasks_hotkey,
+            Self::Ai => &st.ai_hotkey,
+        }
+    }
+
+    pub fn get_mut(self, st: &mut friday_core::settings::FridaySettings) -> &mut String {
+        match self {
+            Self::Palette => &mut st.palette_hotkey,
+            Self::FileSearch => &mut st.file_search_hotkey,
+            Self::Clipboard => &mut st.clipboard_hotkey,
+            Self::Snippets => &mut st.snippet_hotkey,
+            Self::Notes => &mut st.notes_hotkey,
+            Self::Switcher => &mut st.switcher_hotkey,
+            Self::Tiles => &mut st.tile_hotkey,
+            Self::Tasks => &mut st.tasks_hotkey,
+            Self::Ai => &mut st.ai_hotkey,
+        }
+    }
+}
+
+/// Canonical chord for duplicate checks: lowercase, `Control` → `ctrl`, `Windows` → `win`,
+/// modifiers in a fixed order before the key (`Shift+Ctrl+K` == `ctrl+shift+k`).
+pub fn normalize_hotkey(chord: &str) -> String {
+    const MODS: [&str; 4] = ["ctrl", "alt", "shift", "win"];
+    let mut mods = [false; 4];
+    let mut keys = Vec::new();
+    for part in chord.split('+').map(|p| p.trim().to_lowercase()) {
+        let part = match part.as_str() {
+            "" => continue,
+            "control" => "ctrl".to_owned(),
+            "windows" | "super" | "meta" | "logo" => "win".to_owned(),
+            _ => part,
+        };
+        match MODS.iter().position(|m| *m == part) {
+            Some(i) => mods[i] = true,
+            None => keys.push(part),
+        }
+    }
+    let mut out: Vec<String> = MODS
+        .iter()
+        .zip(mods)
+        .filter(|(_, on)| *on)
+        .map(|(m, _)| (*m).to_owned())
+        .collect();
+    out.extend(keys);
+    out.join("+")
+}
+
+/// One File Search level left behind by a folder drill-in (`FridayUiState::folder_stack`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FolderStackEntry {
+    /// Folder that level was scoped to (`None` = the top level).
+    pub folder_path: Option<String>,
+    /// Query text typed at that level.
+    pub query: String,
+    /// Selected row at that level.
+    pub selected: usize,
 }
 
 /// Acrylic stepper parameters in Settings › 一般 › 背景マテリアル.
@@ -1759,6 +3918,79 @@ pub fn is_path_query(q: &str) -> bool {
         || q.starts_with("~\\")
         || q.starts_with("~/")
         || (q.starts_with('%') && q[1..].contains('%'))
+}
+
+/// Full path a folder result drills into: its `target_path` (the title only when a row has none).
+pub fn folder_path_of(item: &SearchItem) -> String {
+    if item.target_path.trim().is_empty() {
+        item.title.clone()
+    } else {
+        item.target_path.clone()
+    }
+}
+
+/// `parent\name` without doubling the separator.
+pub fn join_path(parent: &str, name: &str) -> String {
+    let parent = parent.trim_end_matches(['\\', '/']);
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}\\{name}")
+    }
+}
+
+/// Breadcrumb segments of a folder path, outermost first: `(label, full path of that level)`.
+/// Drive roots keep their separator (`C:\`), UNC paths start at `\\server\share`, and empty
+/// parts from doubled or trailing separators are skipped (`W:\営業部\見積\` →
+/// `W:` · `営業部` · `見積`).
+pub fn folder_breadcrumb(path: &str) -> Vec<(String, String)> {
+    let unc = path.starts_with("\\\\") || path.starts_with("//");
+    let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+    let mut out = Vec::with_capacity(parts.len());
+    let mut acc = String::new();
+    let mut parts = parts.into_iter();
+    if unc {
+        let server = parts.next().unwrap_or_default();
+        acc = format!("\\\\{server}");
+        if let Some(share) = parts.next() {
+            acc = format!("{acc}\\{share}");
+        }
+        out.push((acc.trim_start_matches('\\').to_owned(), acc.clone()));
+    }
+    for part in parts {
+        if acc.is_empty() {
+            acc = if part.ends_with(':') {
+                format!("{part}\\")
+            } else {
+                part.to_owned()
+            };
+        } else {
+            acc = join_path(&acc, part);
+        }
+        out.push((part.to_owned(), acc.clone()));
+    }
+    out
+}
+
+/// Last component of a folder path for breadcrumbs and headers (`W:\営業部\見積` → `見積`).
+pub fn folder_display_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(path)
+}
+
+/// Substitutes legacy `{name}` placeholders (the mock catalog's argument form) left in `text`.
+fn fill_legacy_placeholders(text: &str, values: &HashMap<String, String>) -> String {
+    values.iter().fold(text.to_owned(), |acc, (k, v)| {
+        if k.is_empty() {
+            acc
+        } else {
+            acc.replace(&format!("{{{k}}}"), v)
+        }
+    })
 }
 
 fn is_subsequence(needle: &str, hay: &str) -> bool {

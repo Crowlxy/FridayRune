@@ -191,6 +191,53 @@ pub fn find_matches(text: &str, query: &str, limit: usize) -> Vec<(usize, usize)
     }
     ranges
 }
+/// 元の UTF-8 バイト境界に厳密一致する大文字小文字非区別の一致範囲（`start..end`）を返す。
+/// `to_lowercase()` でバイト長が変わる Unicode 文字（`İ`, `Σ`, `ß` 等）が含まれていても
+/// 絶対に不正な UTF-8 バイト境界を返さない。
+pub fn find_utf8_byte_matches(text: &str, query: &str, limit: usize) -> Vec<(usize, usize)> {
+    let parsed = crate::query::parse(query);
+    let needle = parsed.text.trim().to_lowercase();
+    if needle.is_empty() || limit == 0 {
+        return Vec::new();
+    }
+    let folded = text.to_lowercase();
+    let mut chars = text.char_indices().peekable();
+    let mut folded_byte_at = 0usize;
+    let mut ranges = Vec::new();
+    for (start, matched) in folded.match_indices(&needle) {
+        if start < folded_byte_at {
+            continue;
+        }
+        let mut orig_start = text.len();
+        while let Some(&(idx, c)) = chars.peek() {
+            let bytes = c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            if folded_byte_at + bytes > start {
+                orig_start = idx;
+                break;
+            }
+            folded_byte_at += bytes;
+            chars.next();
+        }
+        let mut orig_end = orig_start;
+        while folded_byte_at < start + matched.len() {
+            let Some((idx, c)) = chars.next() else { break };
+            folded_byte_at += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            orig_end = idx + c.len_utf8();
+        }
+        if orig_start < orig_end
+            && orig_end <= text.len()
+            && text.is_char_boundary(orig_start)
+            && text.is_char_boundary(orig_end)
+        {
+            ranges.push((orig_start, orig_end));
+            if ranges.len() == limit {
+                break;
+            }
+        }
+    }
+    ranges
+}
+
 const READ_CHUNK: usize = 64 * 1024;
 const CANDIDATE_BATCH: usize = 64;
 
@@ -524,11 +571,12 @@ fn read_body<'a>(
     buffer: &'a mut ReadBuffer,
 ) -> Result<Option<&'a str>, ()> {
     // 大きさが分かっているので、読み取り用の領域へ直接読む。末尾の 1 バイトは終端の確認用。
+    let capped_size = size.min(MAX_BYTES);
     let bytes = &mut buffer.bytes;
     bytes.clear();
     // 2 倍に伸ばす確保だと、大きいファイルの後に必要な量の倍近くが残る。
-    bytes.reserve_exact(size + 1);
-    bytes.resize(size + 1, 0);
+    bytes.reserve_exact(capped_size + 1);
+    bytes.resize(capped_size + 1, 0);
     let mut filled = 0;
     loop {
         if cancelled() {
@@ -611,7 +659,8 @@ fn search_inner(
     }
     let mut candidates = candidates;
     let mut hits = Vec::new();
-    let worker_count = rayon::current_num_threads().clamp(1, 8);
+    // 本文 I/O は最大 4 並列に抑え、大量ファイル走査時のピークメモリ・CPU/消費電力スパイクを防ぐ。
+    let worker_count = rayon::current_num_threads().clamp(1, 4);
     let mut buffers: Vec<_> = (0..worker_count).map(|_| ReadBuffer::new()).collect();
     loop {
         if cancelled() {
@@ -1187,5 +1236,22 @@ mod tests {
             .is_empty()
         );
         assert_eq!(consumed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn utf8_byte_matches_always_land_on_char_boundaries_across_case_expansion() {
+        // Turkish İ (2 bytes) expands to 3 bytes on to_lowercase(), while Kelvin K (3 bytes)
+        // shrinks to 1 byte — making lower.len() potentially shift byte offsets mid-codepoint!
+        let text = "İ K 見積書_2026_Friday 🚀 見積";
+        for needle in ["見積", "friday", "2026", "k"] {
+            let ranges = find_utf8_byte_matches(text, needle, 16);
+            assert!(!ranges.is_empty(), "expected match for {needle}");
+            for (s, e) in ranges {
+                assert!(text.is_char_boundary(s) && text.is_char_boundary(e));
+                assert!(s < e && e <= text.len());
+                let slice = &text[s..e];
+                assert!(!slice.is_empty());
+            }
+        }
     }
 }

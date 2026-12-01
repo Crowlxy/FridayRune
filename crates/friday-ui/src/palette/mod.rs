@@ -8,13 +8,14 @@ pub mod rows;
 pub mod split;
 
 use friday_core::models::{PaletteMode, SearchStatus};
+use friday_core::navigation::argument_field_width;
 use rune::{
     Color, Cx, El, KeyEvent, TextStyle, Transition, Tx, col, el, row, spacer, text, text_input,
 };
 
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
-use crate::state::FridayUiState;
+use crate::state::{FridayUiState, folder_display_name};
 use crate::tokens::{FridayTheme, dim, fixed, typo};
 use crate::widgets::{glyph, hairline};
 
@@ -144,10 +145,14 @@ pub(crate) fn text_width(s: &str, px: f32) -> f32 {
         .sum()
 }
 
-/// Width of an inline argument field: title length (full-width = 2) × 7 + 34, clamped 72…160 (ADR-0018).
-pub(crate) fn arg_field_width(name: &str) -> f32 {
-    let units: usize = name.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-    (units as f32 * 7.0 + 34.0).clamp(72.0, 160.0)
+/// Header / footer drag the native window only with Settings › 「パレットをドラッグで移動」 on
+/// (`palette_draggable`); otherwise the palette stays where Friday places it.
+fn draggable(e: El, s: &FridayUiState) -> El {
+    if s.backend.settings().palette_draggable {
+        e.window_drag()
+    } else {
+        e
+    }
 }
 
 fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -157,7 +162,9 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     };
     let has_args = !s.active_args.is_empty();
     let placeholder = match (&s.folder_drilldown, s.mode) {
-        (Some(folder), PaletteMode::FileSearch) => format!("「{folder}」の中を絞り込む…"),
+        (Some(folder), PaletteMode::FileSearch) => {
+            format!("「{}」の中を絞り込む…", folder_display_name(folder))
+        }
         _ => s.mode.placeholder().to_owned(),
     };
     let mut field = text_input(&s.query, typo::search())
@@ -188,7 +195,7 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
             }
         })
         .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
-        .on_submit(|s: &mut FridayUiState, _| s.activate_selected());
+        .on_submit(|s: &mut FridayUiState, tx: &mut Tx| s.activate_selected_tx(tx));
     // With arguments the field shrinks to the typed text so the chips sit right after it.
     field = if has_args {
         let w = text_width(&s.query.text, 20.0).max(24.0) + 6.0;
@@ -204,31 +211,11 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .px(18.0)
         .gap(12.0)
         .center_y()
-        .window_drag()
         .child(glyph(icon_glyph, 24.0, t.text_secondary));
+    bar = draggable(bar, s);
 
     if let (Some(folder), PaletteMode::FileSearch) = (&s.folder_drilldown, s.mode) {
-        bar = bar.child(
-            row()
-                .key("folder-breadcrumb")
-                .role("button")
-                .label(format!("{folder} から戻る"))
-                .h(26.0)
-                .px(8.0)
-                .gap(4.0)
-                .center_y()
-                .radius(dim::RADIUS_ROW)
-                .fill(t.control_surface)
-                .hover(t.row_hover)
-                .no_window_drag()
-                .on_press(|s: &mut FridayUiState| s.leave_folder())
-                .child(glyph(glyphs::BACK, 12.0, t.text_secondary))
-                .child(
-                    text(folder.as_str())
-                        .font(typo::row_subtitle())
-                        .color(t.text_primary),
-                ),
-        );
+        bar = bar.child(folder_breadcrumb_bar(folder, t));
     }
     bar = bar.child(field);
 
@@ -242,7 +229,7 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         for (i, (name, edit)) in s.active_args.iter().enumerate() {
             bar = bar.child(arg_field(s, i, name, edit.text.is_empty(), t));
         }
-        bar = bar.child(spacer().window_drag());
+        bar = bar.child(draggable(spacer(), s));
     }
 
     match s.mode {
@@ -342,10 +329,112 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     bar
 }
 
+/// Ancestor segments shown before the active folder; deeper paths collapse the rest into `…`.
+const BREADCRUMB_VISIBLE_ANCESTORS: usize = 2;
+
+/// Folder hierarchy breadcrumb for a File Search drill-in: a `←` back button (one level up),
+/// clickable ancestor segments (`…` stands for the hidden outer ones) and the active folder
+/// as a raised pill. Every segment jumps straight to that level.
+fn folder_breadcrumb_bar(folder: &str, t: &FridayTheme) -> El {
+    let crumbs = crate::state::folder_breadcrumb(folder);
+    let active_name = folder_display_name(folder);
+    let mut bar = row()
+        .key("folder-breadcrumb-bar")
+        .role("navigation")
+        .label("フォルダの階層")
+        .h(28.0)
+        .gap(2.0)
+        .center_y()
+        .no_window_drag()
+        .child(
+            el().key("folder-breadcrumb")
+                .role("button")
+                .label(format!("{active_name} から戻る"))
+                .size(26.0, 26.0)
+                .radius(dim::RADIUS_ROW)
+                .hover(t.row_hover)
+                .center()
+                .on_press(|s: &mut FridayUiState| s.leave_folder())
+                .child(glyph(glyphs::BACK, 12.0, t.text_secondary)),
+        );
+    let separator = || {
+        text("›")
+            .font(TextStyle::new(13.0, 500.0).lh(17.0))
+            .color(t.text_tertiary)
+            .px(1.0)
+    };
+    let ancestors = crumbs.len().saturating_sub(1);
+    let first_shown = ancestors.saturating_sub(BREADCRUMB_VISIBLE_ANCESTORS);
+    if first_shown > 0 {
+        let hidden = crumbs[first_shown - 1].1.clone();
+        bar = bar
+            .child(crumb_segment(
+                "folder-crumb-more".to_owned(),
+                "…",
+                format!("{hidden} へ移動"),
+                hidden,
+                t,
+            ))
+            .child(separator());
+    }
+    for (i, (label, path)) in crumbs.iter().enumerate().take(ancestors).skip(first_shown) {
+        bar = bar
+            .child(crumb_segment(
+                format!("folder-crumb-{i}"),
+                label,
+                format!("{path} へ移動"),
+                path.clone(),
+                t,
+            ))
+            .child(separator());
+    }
+    bar.child(
+        row()
+            .key("folder-crumb-active")
+            .role("group")
+            .label(folder.to_owned())
+            .h(24.0)
+            .px(8.0)
+            .gap(5.0)
+            .center_y()
+            .radius(dim::RADIUS_ROW)
+            .fill(t.control_surface)
+            .child(glyph(glyphs::FOLDER, 12.0, fixed::FOLDER_YELLOW))
+            .child(
+                text(active_name)
+                    .truncate()
+                    .max_w(132.0)
+                    .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                    .color(t.text_primary),
+            ),
+    )
+}
+
+/// One clickable ancestor segment of the folder breadcrumb.
+fn crumb_segment(key: String, label: &str, a11y: String, path: String, t: &FridayTheme) -> El {
+    row()
+        .key(key)
+        .role("link")
+        .label(a11y)
+        .h(24.0)
+        .px(6.0)
+        .center_y()
+        .radius(dim::RADIUS_ROW)
+        .hover(t.row_hover)
+        .on_press(move |s: &mut FridayUiState| s.jump_to_folder(&path))
+        .child(
+            text(label)
+                .truncate()
+                .max_w(84.0)
+                .font(typo::row_subtitle())
+                .color(t.text_secondary),
+        )
+}
+
 fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayTheme) -> El {
     let focused = s.focused_arg == Some(i);
     let has_choices = s.active_arg_choices.get(i).is_some_and(|c| !c.is_empty());
-    let invalid = s.args_attempted && empty;
+    let invalid = s.args_attempted && (empty || s.arg_choice_invalid(i));
     let border = if focused {
         t.neutral_accent
     } else if invalid {
@@ -353,7 +442,7 @@ fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayThe
     } else {
         t.card_stroke
     };
-    let w = arg_field_width(name) + if has_choices { 18.0 } else { 0.0 };
+    let w = argument_field_width(name) + if has_choices { 18.0 } else { 0.0 };
     let edit = s
         .active_args
         .get(i)
@@ -379,7 +468,7 @@ fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayThe
             }
         })
         .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| s.handle_key(ev, tx))
-        .on_submit(|s: &mut FridayUiState, _| s.activate_selected());
+        .on_submit(|s: &mut FridayUiState, tx: &mut Tx| s.activate_selected_tx(tx));
     let mut chip = row()
         .key(format!("arg-chip-{i}"))
         .w(w)
@@ -431,7 +520,6 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .px(12.0)
         .gap(4.0)
         .center_y()
-        .window_drag()
         .child(
             // Friday 2-line menu on the bottom-left (`MenuCircle`).
             col()
@@ -456,12 +544,27 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .child(el().size(13.0, 1.6).radius(1.0).fill(t.text_secondary))
                 .child(el().size(8.0, 1.6).radius(1.0).fill(t.text_secondary)),
         );
+    bar = draggable(bar, s);
     if s.mode != PaletteMode::Launcher {
         bar = bar.child(
             text(s.mode.title())
                 .font(typo::subtitle())
                 .color(t.text_tertiary)
                 .ml(4.0),
+        );
+    }
+    if s.mode == PaletteMode::FileSearch && s.folder_drilldown.is_some() {
+        bar = bar.child(
+            row()
+                .key("folder-back-hint")
+                .gap(4.0)
+                .ml(8.0)
+                .center_y()
+                .child(keycap("←", KeycapKind::Standard, t))
+                .child(text("/").font(typo::subtitle()).color(t.text_tertiary))
+                .child(keycap("Shift", KeycapKind::Standard, t))
+                .child(keycap("Tab", KeycapKind::Standard, t))
+                .child(text("で戻る").font(typo::subtitle()).color(t.text_tertiary)),
         );
     }
     bar = bar.child(spacer());
@@ -481,7 +584,7 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                     .radius(dim::RADIUS_ROW)
                     .hover(t.row_hover)
                     .no_window_drag()
-                    .on_press(|s: &mut FridayUiState| s.activate_selected())
+                    .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| s.activate_selected_tx(tx))
                     .child(
                         text(primary)
                             .font(TextStyle::new(13.0, 600.0).lh(17.0))

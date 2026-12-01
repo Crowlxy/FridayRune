@@ -12,12 +12,15 @@ mod direct_path;
 pub mod icons;
 pub mod paths;
 pub mod preview;
+#[cfg(any(windows, test))]
+mod raw_input;
 pub mod storage;
+mod thumbnails;
 #[cfg(windows)]
 pub mod watcher;
 pub mod win32;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -27,19 +30,23 @@ use std::thread;
 #[cfg(feature = "bench")]
 use friday_core::bench::{self, Detail};
 use friday_core::models::{
-    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
-    IconBitmap, IconHint, IndexStatus, ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode,
-    PreviewContent, PreviewData, RegisteredFolderItem, SearchItem, SearchPage, SearchStatus,
-    SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab, TileTone,
+    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter,
+    CustomCommandEntry, FileTypeFilter, IconBitmap, IconHint, IndexStatus, ItemId, ItemKind,
+    MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData, QuicklinkEntry,
+    RegisteredFolderItem, SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem,
+    TaskEntry, TileTab, TileTone,
 };
+use friday_core::placement::PalettePosition;
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
 };
 use friday_core::settings::FridaySettings;
 use friday_search::content::{ContentCache, search_cached as content_search_cached};
-use friday_search::crawler::{CrawlOptions, crawl as crawl_dir};
+use friday_search::crawler::CrawlOptions;
+use friday_search::incremental::{crawl_directories, fingerprint};
 use friday_search::index::{
-    Index, Item as SearchCoreItem, ItemKind as CoreItemKind, PreparedItems, SOURCE_MANUAL, Snapshot,
+    Index, Item as SearchCoreItem, ItemKind as CoreItemKind, NO_PARENT, PreparedCrawl,
+    PreparedItems, SOURCE_MANUAL, Snapshot,
 };
 use friday_search::ranking::{RankingParams, search as core_search};
 
@@ -49,14 +56,17 @@ use crate::catalog::{
     system_actions_catalog, window_commands_catalog, windows_settings_catalog,
 };
 use crate::clipboard::ClipboardStore;
-use crate::direct_path::{DirectPath, Lookup};
+use crate::direct_path::{BrowseRequest, CancellableLookup, DirectPath, Lookup};
 use crate::icons::IconService;
 use crate::paths::{FridayPaths, now_unix, write_atomic};
-use crate::preview::{build_clipboard_preview, build_file_preview, build_snippet_preview};
+use crate::preview::{
+    build_clipboard_preview, build_clipboard_preview_with_image, build_file_preview,
+    build_snippet_preview,
+};
 use crate::storage::{
-    LoadedSettings, RegisteredFolder, export_backup_bundle, extract_tasks, load_learning,
-    load_notes, load_snippets, load_tiles, load_usage, notes_dir, save_learning, save_note,
-    save_tiles, save_usage, toggle_task_in_notes,
+    LoadedSettings, RegisteredFolder, export_backup_bundle, extract_tasks, import_backup_bundle,
+    load_learning, load_notes, load_snippets, load_tiles, load_usage, notes_dir, save_learning,
+    save_note, save_snippets, save_tiles, save_usage, toggle_task_in_notes,
 };
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -99,32 +109,49 @@ impl Drop for IndexWorkGuard {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ContentSearchKey {
+    prefix_q: String,
+    needle: String,
+    filter: FileTypeFilter,
+    folder_scope: String,
+    index_epoch: usize,
+}
+
 /// Production Windows native backend for Friday.
 pub struct RealBackend {
     #[cfg(windows)]
     watcher: Option<watcher::DirectoryWatcher>,
-    #[cfg(windows)]
     background_index: bool,
     paths: FridayPaths,
     loaded_settings: LoadedSettings,
     index: Arc<RwLock<Index>>,
-    content_cache: ContentCache,
+    content_cache: Arc<ContentCache>,
+    content_search: CancellableLookup<ContentSearchKey, Vec<friday_search::ranking::Hit>>,
     index_ready: Arc<AtomicBool>,
     index_scanning: Arc<AtomicBool>,
     index_work: Arc<IndexWork>,
     index_epoch: Arc<AtomicUsize>,
     background_dirty: Arc<AtomicBool>,
+    preview_dirty: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
     manual_items: HashMap<String, SearchItem>,
     manual_order: Vec<String>,
     clipboard: ClipboardStore,
     icons: IconService,
+    thumbnails: thumbnails::Thumbnails,
+    #[cfg(windows)]
+    raw_input: Option<raw_input::RawInput>,
+    #[cfg(windows)]
+    raw_input_warning: Option<String>,
     ai_runner: AiRunner,
     last_start_with_windows: bool,
     wake: Option<Wake>,
     wake_lookup: Option<Wake>,
-    browse: Lookup<(DirectPath, FileTypeFilter), Vec<friday_search::ranking::Hit>>,
+    wake_preview: Option<Wake>,
+    browse: Lookup<BrowseRequest, Vec<friday_search::ranking::Hit>>,
     preview: Lookup<(String, Option<String>), PreviewData>,
+    clipboard_preview: Lookup<(ItemId, String), Option<IconBitmap>>,
     snippets: Vec<SnippetEntry>,
     notes_root: PathBuf,
     notes: Vec<NoteDocument>,
@@ -133,6 +160,8 @@ pub struct RealBackend {
     switcher_windows: Vec<SwitcherWindowItem>,
     ai_turns: Vec<AiTurn>,
     favorites: HashMap<String, bool>,
+    last_foreground: Option<(isize, String)>,
+    window_actions: win32::WindowManagement,
 }
 
 impl RealBackend {
@@ -154,13 +183,19 @@ impl RealBackend {
     }
 
     fn start_inner(paths: FridayPaths, background_index: bool, wake: Option<Wake>) -> Self {
-        let loaded_settings = LoadedSettings::load(&paths);
+        let recovery = storage::recover_backup_import(&paths);
+        let mut loaded_settings = LoadedSettings::load(&paths);
+        if let Err(error) = recovery {
+            loaded_settings.parse_failed = true;
+            eprintln!("Friday backup recovery: {error}");
+        }
         let notes_root = notes_dir(&paths, loaded_settings.notes_folder.as_deref());
         let notes = load_notes(&notes_root);
         let tasks = extract_tasks(&notes);
         let tile_tabs = load_tiles(&paths);
         let snippets = load_snippets(&paths);
         let mut clipboard = ClipboardStore::open(paths.clipboard_db());
+        let _ = clipboard.prune_expired(loaded_settings.settings.clipboard_retention_days);
         clipboard.observe(loaded_settings.settings.clipboard_enabled, wake.as_ref());
 
         let ManualCatalog {
@@ -192,9 +227,18 @@ impl RealBackend {
         let index_ready = Arc::new(AtomicBool::new(!background_index));
         let index_scanning = Arc::new(AtomicBool::new(false));
         let background_dirty = Arc::new(AtomicBool::new(false));
+        let preview_dirty = Arc::new(AtomicBool::new(false));
         let wake_lookup: Option<Wake> = wake.as_ref().map(|wake| {
             let wake = Arc::clone(wake);
             let dirty = Arc::clone(&background_dirty);
+            Arc::new(move || {
+                dirty.store(true, Ordering::Release);
+                wake();
+            }) as Wake
+        });
+        let wake_preview: Option<Wake> = wake.as_ref().map(|wake| {
+            let wake = Arc::clone(wake);
+            let dirty = Arc::clone(&preview_dirty);
             Arc::new(move || {
                 dirty.store(true, Ordering::Release);
                 wake();
@@ -204,52 +248,67 @@ impl RealBackend {
         let index_work: Arc<IndexWork> = Arc::default();
         let index_epoch: Arc<AtomicUsize> = Arc::default();
 
-        let switcher_windows = if background_index {
-            win32::to_switcher_items(&win32::enumerate_windows())
-        } else {
-            Vec::new()
-        };
         let preview_paths = paths.clone();
+        let clipboard_db = paths.clipboard_db();
         let last_start_with_windows = loaded_settings.settings.start_with_windows;
 
+        let content_cache = Arc::new(ContentCache::default());
+        let content_index = Arc::clone(&index);
+        let content_cache_bg = Arc::clone(&content_cache);
+        let content_search = CancellableLookup::new(
+            move |key: &ContentSearchKey, cancelled: &(dyn Fn() -> bool + Sync)| {
+                run_indexed_content_search(&content_index, &content_cache_bg, key, cancelled)
+            },
+        );
         let mut backend = Self {
             #[cfg(windows)]
             watcher: None,
-            #[cfg(windows)]
             background_index,
             paths,
             loaded_settings,
             index,
-            content_cache: ContentCache::default(),
+            content_cache,
+            content_search,
             index_ready,
             index_scanning,
             index_work,
             index_epoch,
             background_dirty,
+            preview_dirty,
             indexed_count,
             manual_items,
             manual_order,
             clipboard,
             icons: IconService::new(wake.clone()),
+            thumbnails: thumbnails::Thumbnails::new(wake.clone()),
+            #[cfg(windows)]
+            raw_input: None,
+            #[cfg(windows)]
+            raw_input_warning: None,
             ai_runner: AiRunner::new(wake.clone()),
             last_start_with_windows,
             wake,
             wake_lookup,
-            browse: Lookup::new(|(path, filter): &(DirectPath, FileTypeFilter)| {
-                path.browse(*filter)
-            }),
+            wake_preview,
+            browse: Lookup::new(BrowseRequest::browse),
             preview: Lookup::new(move |(path, query): &(String, Option<String>)| {
                 build_file_preview(&preview_paths, path, query.as_deref())
+            }),
+            clipboard_preview: Lookup::new(move |(id, path): &(ItemId, String)| {
+                clipboard::preview_image(&clipboard_db, id, path)
             }),
             snippets,
             notes_root,
             notes,
             tasks,
             tile_tabs,
-            switcher_windows,
+            switcher_windows: Vec::new(),
             ai_turns: Vec::new(),
             favorites,
+            last_foreground: None,
+            window_actions: Default::default(),
         };
+        backend.sync_raw_input();
         if background_index {
             let guard = backend.index_work.acquire(None).unwrap();
             backend.restart_watcher();
@@ -276,6 +335,162 @@ impl RealBackend {
             }
         }
         backend
+    }
+
+    fn rebuild_manual_catalog(&mut self) {
+        let catalog =
+            build_manual_catalog(&self.loaded_settings, &self.paths, self.background_index);
+        let mut index = self.index.write().unwrap();
+        index.replace_source_prepared(
+            SOURCE_MANUAL,
+            PreparedItems::with_aliases(catalog.core_items),
+        );
+        self.indexed_count.store(index.len(), Ordering::Relaxed);
+        self.manual_items = catalog.items;
+        self.manual_order = catalog.order;
+    }
+
+    fn sync_raw_input(&mut self) {
+        #[cfg(windows)]
+        {
+            let settings = &self.loaded_settings.settings;
+            let library = if settings.snippets_enabled && settings.snippets_global_expand {
+                self.snippets
+                    .iter()
+                    .filter(|snippet| snippet.enabled)
+                    .map(snippet_ref)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut exclusions = self.loaded_settings.clipboard_excluded_apps.clone();
+            if let Some(apps) = self
+                .loaded_settings
+                .raw
+                .get("snippets")
+                .and_then(|value| value.get("excludedApps"))
+                .and_then(serde_json::Value::as_array)
+            {
+                exclusions.extend(
+                    apps.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+            self.raw_input_warning = None;
+            match (
+                raw_input::Binding::new(
+                    settings.tile_double_ctrl,
+                    settings.tile_launcher_enabled && settings.tile_desktop_double_click,
+                    library,
+                    exclusions,
+                ),
+                &mut self.raw_input,
+            ) {
+                (Some(binding), Some(service)) => service.rebind(binding),
+                (Some(binding), None) => {
+                    match raw_input::RawInput::start(
+                        binding,
+                        self.paths.clipboard_db(),
+                        self.wake.clone(),
+                    ) {
+                        Ok(service) => self.raw_input = Some(service),
+                        Err(error) => self.raw_input_warning = Some(raw_input_warning(&error)),
+                    }
+                }
+                (None, _) => self.raw_input = None,
+            }
+            if let Some(error) = self
+                .raw_input
+                .as_ref()
+                .and_then(raw_input::RawInput::registration_error)
+            {
+                self.raw_input_warning = Some(raw_input_warning(error));
+            }
+            if let Some(warning) = &self.raw_input_warning {
+                eprintln!("{warning}");
+            }
+        }
+    }
+
+    fn persist_ai_settings(&mut self, mut settings: LoadedSettings) {
+        let snapshot = settings.settings.clone();
+        match settings.save(&self.paths, &snapshot) {
+            Ok(()) => self.loaded_settings = settings,
+            Err(error) => eprintln!("Friday AI settings: {error}"),
+        }
+    }
+
+    fn apply_settings(&mut self) -> Result<(), String> {
+        self.sync_raw_input();
+        let settings = &self.loaded_settings.settings;
+        self.clipboard
+            .prune_expired(settings.clipboard_retention_days);
+        self.clipboard
+            .observe(settings.clipboard_enabled, self.wake.as_ref());
+        if settings.start_with_windows != self.last_start_with_windows {
+            win32::sync_startup_registration(settings.start_with_windows)?;
+            self.last_start_with_windows = settings.start_with_windows;
+        }
+        #[cfg(windows)]
+        if let Some(warning) = &self.raw_input_warning {
+            return Err(warning.clone());
+        }
+        Ok(())
+    }
+
+    pub fn load_palette_positions(&self) -> BTreeMap<String, PalettePosition> {
+        storage::load_palette_positions(&self.paths)
+    }
+
+    pub fn save_palette_positions(
+        &self,
+        positions: &BTreeMap<String, PalettePosition>,
+    ) -> std::io::Result<()> {
+        storage::save_palette_positions(&self.paths, positions)
+    }
+
+    pub fn clear_palette_positions(&self) -> std::io::Result<()> {
+        storage::clear_palette_positions(&self.paths)
+    }
+
+    fn change_definition(
+        &mut self,
+        section: &str,
+        id: &str,
+        replacement: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        self.loaded_settings
+            .change_definition(&self.paths, section, id, replacement)?;
+        self.rebuild_manual_catalog();
+        Ok(())
+    }
+
+    fn update_snippets(&mut self, entries: Vec<SnippetEntry>) -> Result<(), String> {
+        save_snippets(&self.paths, &entries)?;
+        self.snippets = entries;
+        self.sync_raw_input();
+        Ok(())
+    }
+
+    fn toggle_task(&mut self, id: &ItemId) -> Result<bool, String> {
+        let note_id =
+            id.0.strip_prefix("task:")
+                .and_then(|id| id.rsplit_once('#'))
+                .map(|(note, _)| note);
+        let index = self
+            .notes
+            .iter()
+            .position(|note| Some(note.id.as_str()) == note_id)
+            .ok_or_else(|| "タスクが見つかりません".to_owned())?;
+        let mut note = self.notes[index].clone();
+        let (_, completed) = toggle_task_in_notes(std::slice::from_mut(&mut note), id)
+            .ok_or_else(|| "タスクが見つかりません".to_owned())?;
+        save_note(&self.notes_root, &mut note)
+            .map_err(|error| format!("タスクを保存できません: {error}"))?;
+        self.notes[index] = note;
+        self.tasks = extract_tasks(&self.notes);
+        Ok(completed)
     }
 
     fn index_wake(&self) -> Wake {
@@ -336,14 +551,7 @@ impl RealBackend {
                     count.store(idx.len(), Ordering::Relaxed);
                 }
                 crawl_index_targets(&index, &targets, &count, (&epoch, expected));
-                let bytes = index.read().ok().and_then(|idx| {
-                    (epoch.load(Ordering::Relaxed) == expected)
-                        .then(|| idx.to_snapshot().encode().ok())
-                        .flatten()
-                });
-                if let Some(bytes) = bytes {
-                    let _ = write_atomic(&paths.snapshot_bin(), &bytes);
-                }
+                persist_index_snapshot(&index, &paths, (&epoch, expected));
                 // Reconfiguration advances the epoch under the same index lock.
                 let finished = if let Ok(_index) = index.read()
                     && epoch.load(Ordering::Relaxed) == expected
@@ -434,10 +642,7 @@ impl RealBackend {
             CoreItemKind::Command => ItemKind::Command,
             CoreItemKind::File | CoreItemKind::Snippet => ItemKind::File,
         };
-        let parent_loc = Path::new(&hit.path)
-            .parent()
-            .map(|p| self.paths.shorten_display(&p.to_string_lossy()))
-            .filter(|s| !s.is_empty());
+        let parent_loc = self.paths.parent_display(&hit.path);
         let icon = match kind {
             ItemKind::Application => icon_for_app(&hit.name),
             _ => icon_for_path(&hit.path, is_dir),
@@ -474,40 +679,60 @@ impl RealBackend {
             self.browse.clear();
             return None;
         };
+        Some(self.browse_page(generation, BrowseRequest::Path(path, filter), "", None))
+    }
+
+    fn browse_page(
+        &self,
+        generation: u64,
+        request: BrowseRequest,
+        query: &str,
+        content_needle: Option<&str>,
+    ) -> SearchPage {
         let hits = if let Some(wake) = &self.wake_lookup {
-            self.browse.get((path, filter), wake)
+            self.browse.get(request, wake)
         } else {
-            Ok(Some(Arc::new(path.browse(filter))))
+            Ok(Some(Arc::new(request.browse())))
         };
         let items: Vec<_> = hits
             .iter()
             .filter_map(|hits| hits.as_ref())
             .flat_map(|hits| hits.iter())
             .map(|hit| {
-                let section = if hit.kind == CoreItemKind::Folder {
+                let section = if content_needle.is_some() {
+                    "本文一致"
+                } else if hit.kind == CoreItemKind::Folder {
                     "フォルダ"
                 } else {
                     "ファイル"
                 };
-                self.hit_to_search_item(hit, "", section)
+                self.hit_to_search_item(hit, content_needle.unwrap_or(query), section)
             })
             .collect();
-        Some(SearchPage {
+        let total_count = items.len();
+        SearchPage {
             generation,
-            status: if !matches!(hits, Ok(None)) && items.is_empty() {
+            status: if matches!(hits, Ok(None)) {
+                SearchStatus::LoadingContent
+            } else if items.is_empty() {
                 SearchStatus::EmptyNoResults
             } else {
                 SearchStatus::Ready
             },
-            total_count: items.len(),
+            total_count,
             items,
             fallbacks: Vec::new(),
             status_notice: match hits {
-                Ok(None) => Some("パスを確認しています…".to_owned()),
+                Ok(None) => Some(if content_needle.is_some() {
+                    "本文を検索しています…".to_owned()
+                } else {
+                    "フォルダを読み込んでいます…".to_owned()
+                }),
                 Err(_) => Some("パスを確認できませんでした".to_owned()),
-                Ok(Some(_)) => None,
+                Ok(Some(_)) => content_needle
+                    .map(|needle| format!("本文検索: \"{needle}\" ({total_count} 件)")),
             },
-        })
+        }
     }
 
     fn build_fallbacks(&self, query: &str) -> Vec<SearchItem> {
@@ -516,12 +741,21 @@ impl RealBackend {
             return Vec::new();
         }
         let engine = &self.loaded_settings.web_search_engine;
-        let web_url = format_web_search_url(engine, q);
-        let mut out = vec![
-            SearchItem {
+        let mut out = Vec::new();
+        if let Ok(web_url) = format_web_search_url(
+            engine,
+            self.loaded_settings.web_search_custom_url.as_deref(),
+            q,
+        ) {
+            let engine_name = match engine.to_ascii_lowercase().as_str() {
+                "yahoo" | "yahoojapan" => "Yahoo! JAPAN",
+                "custom" => "Web",
+                _ => engine,
+            };
+            out.push(SearchItem {
                 id: ItemId(format!("fallback:web:{q}")),
                 kind: ItemKind::WebFallback,
-                title: format!("{engine} で「{q}」を検索"),
+                title: format!("{engine_name} で「{q}」を検索"),
                 location: Some("ブラウザで開く".to_owned()),
                 target_path: web_url,
                 section: "フォールバック".to_owned(),
@@ -532,26 +766,26 @@ impl RealBackend {
                 arguments: Vec::new(),
                 opens_mode: None,
                 opens_window: None,
+            });
+        }
+        out.push(SearchItem {
+            id: ItemId(format!("fallback:files:{q}")),
+            kind: ItemKind::FileSearchFallback,
+            title: format!("ファイル検索で「{q}」を探す"),
+            location: Some("ファイル検索".to_owned()),
+            target_path: q.to_owned(),
+            section: "フォールバック".to_owned(),
+            icon: IconHint::Glyph {
+                codepoint: '\u{F3AF}',
+                tone: Some(TileTone::Teal),
             },
-            SearchItem {
-                id: ItemId(format!("fallback:files:{q}")),
-                kind: ItemKind::FileSearchFallback,
-                title: format!("ファイル検索で「{q}」を探す"),
-                location: Some("ファイル検索".to_owned()),
-                target_path: q.to_owned(),
-                section: "フォールバック".to_owned(),
-                icon: IconHint::Glyph {
-                    codepoint: '\u{F3AF}',
-                    tone: Some(TileTone::Teal),
-                },
-                pinned: false,
-                primary_action_label: "ファイル検索".to_owned(),
-                match_ranges: Vec::new(),
-                arguments: Vec::new(),
-                opens_mode: Some(PaletteMode::FileSearch),
-                opens_window: None,
-            },
-        ];
+            pinned: false,
+            primary_action_label: "ファイル検索".to_owned(),
+            match_ranges: Vec::new(),
+            arguments: Vec::new(),
+            opens_mode: Some(PaletteMode::FileSearch),
+            opens_window: None,
+        });
         if self.loaded_settings.settings.ai_enabled {
             out.push(SearchItem {
                 id: ItemId(format!("fallback:ai:{q}")),
@@ -607,7 +841,8 @@ fn load_or_crawl_index(
     (epoch, expected): (&AtomicUsize, usize),
 ) {
     let snap_path = paths.snapshot_bin();
-    let mut loaded_from_snapshot = false;
+    let mut to_crawl = targets.to_vec();
+    let mut upgrade_snapshot = false;
     #[cfg(feature = "bench")]
     let mut snapshot_items = 0;
 
@@ -631,6 +866,15 @@ fn load_or_crawl_index(
         && epoch.load(Ordering::Relaxed) == expected
     {
         let keep = targets.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+        let legacy_roots: HashSet<_> = snapshot
+            .sources
+            .iter()
+            .filter(|source| source.root == NO_PARENT)
+            .map(|source| source.name.to_lowercase())
+            .collect();
+        upgrade_snapshot = keep
+            .iter()
+            .any(|folder| legacy_roots.contains(&folder.to_lowercase()));
         let loaded = idx.load_snapshot(snapshot);
         let n = loaded.saturating_sub(idx.retain_folders(&keep));
         count.store(idx.len(), Ordering::Relaxed);
@@ -640,12 +884,14 @@ fn load_or_crawl_index(
             bench::record("snapshot_build_end", Detail::Count { items: n });
         }
         if n > 0 {
-            loaded_from_snapshot = true;
+            // Older snapshots do not have the directory roots used by content_candidates.
+            to_crawl.retain(|folder| legacy_roots.contains(&folder.path.to_lowercase()));
         }
     }
 
-    if !loaded_from_snapshot {
-        crawl_index_targets(index_lock, targets, count, (epoch, expected));
+    let crawled = crawl_index_targets(index_lock, &to_crawl, count, (epoch, expected));
+    if upgrade_snapshot && crawled {
+        persist_index_snapshot(index_lock, paths, (epoch, expected));
     }
 
     #[cfg(feature = "bench")]
@@ -658,12 +904,30 @@ fn load_or_crawl_index(
     );
 }
 
+fn persist_index_snapshot(
+    index: &RwLock<Index>,
+    paths: &FridayPaths,
+    (epoch, expected): (&AtomicUsize, usize),
+) {
+    let bytes = index.read().ok().and_then(|idx| {
+        (epoch.load(Ordering::Relaxed) == expected)
+            .then(|| idx.to_snapshot().encode().ok())
+            .flatten()
+    });
+    if let Some(bytes) = bytes {
+        let _ = write_atomic(&paths.snapshot_bin(), &bytes);
+    }
+}
+
 fn crawl_index_targets(
     index_lock: &RwLock<Index>,
     targets: &[RegisteredFolder],
     count: &AtomicUsize,
     (epoch, expected): (&AtomicUsize, usize),
-) {
+) -> bool {
+    // An explicit rescan reads the full directory tree, including on filesystems with stale mtimes.
+    let fresh = Index::new();
+    let mut applied = false;
     for folder in targets {
         if epoch.load(Ordering::Acquire) != expected {
             break;
@@ -672,23 +936,43 @@ fn crawl_index_targets(
             max_depth: folder.max_depth,
             ..Default::default()
         };
-        let crawled = crawl_dir(Path::new(&folder.path), &opts);
+        let now = now_unix();
+        let plan = fresh.crawl_plan(&folder.path, now, fingerprint(&opts));
+        let crawled = crawl_directories(
+            Path::new(&folder.path),
+            &opts,
+            plan.prev(),
+            std::time::SystemTime::now(),
+        );
         if !crawled.root_unreadable {
-            let prepared = PreparedItems::new(crawled.items);
+            let prepared = PreparedCrawl::new(crawled.dirs, &plan, now);
             if let Ok(mut idx) = index_lock.write()
                 && epoch.load(Ordering::Relaxed) == expected
+                && idx.apply_crawl(&folder.path, prepared).is_ok()
             {
-                idx.replace_source_prepared(&folder.path, prepared);
                 count.store(idx.len(), Ordering::Relaxed);
+                applied = true;
             }
         }
     }
+    applied
 }
 
 struct ManualCatalog {
     items: HashMap<String, SearchItem>,
     order: Vec<String>,
     core_items: Vec<(SearchCoreItem, Vec<String>)>,
+}
+
+fn definition_catalog_id(prefix: &str, section: &str, id: &str, name: &str) -> String {
+    if let Some(index) = id
+        .strip_prefix(section)
+        .and_then(|id| id.strip_prefix("-legacy-"))
+    {
+        format!("{prefix}:{index}:{name}")
+    } else {
+        format!("{prefix}:{id}")
+    }
 }
 
 fn build_manual_catalog(
@@ -722,7 +1006,7 @@ fn build_manual_catalog(
         insert(item, CoreItemKind::Command, aliases);
     }
 
-    for (i, ql) in loaded.quicklinks.iter().enumerate() {
+    for ql in loaded.quicklinks.iter().filter(|entry| entry.enabled) {
         let args = parse_placeholders(&ql.path);
         let mut aliases = Vec::new();
         if !ql.alias.is_empty() {
@@ -730,7 +1014,12 @@ fn build_manual_catalog(
         }
         let is_web = ql.path.starts_with("http://") || ql.path.starts_with("https://");
         let item = SearchItem {
-            id: ItemId(format!("quicklink:{i}:{}", ql.name)),
+            id: ItemId(definition_catalog_id(
+                "quicklink",
+                "quicklinks",
+                &ql.id,
+                &ql.name,
+            )),
             kind: ItemKind::Quicklink,
             title: ql.name.clone(),
             location: Some(if is_web {
@@ -758,13 +1047,13 @@ fn build_manual_catalog(
         insert(item, CoreItemKind::Quicklink, aliases);
     }
 
-    for (i, cmd) in loaded.commands.iter().enumerate() {
+    for cmd in loaded.commands.iter().filter(|entry| entry.enabled) {
         let mut aliases = Vec::new();
         if !cmd.alias.is_empty() {
             aliases.push(cmd.alias.clone());
         }
         let item = SearchItem {
-            id: ItemId(format!("cmd:{i}:{}", cmd.name)),
+            id: ItemId(definition_catalog_id("cmd", "commands", &cmd.id, &cmd.name)),
             kind: ItemKind::Command,
             title: cmd.name.clone(),
             location: Some(cmd.command.clone()),
@@ -929,13 +1218,19 @@ impl SearchService for RealBackend {
         let q = query.trim();
         let now = now_unix();
         let params = RankingParams::default();
+        let folder_scope = folder_scope.filter(|scope| !scope.is_empty());
+        let scope_query = folder_scope.map(folder_scope_query);
 
         // Support `content:<text>` real full-text file search via `friday_search::content`.
+        // In live desktop mode (`wake_lookup.is_some()`), run asynchronously on a single-flight
+        // cancellable background worker and immediately return `SearchStatus::LoadingContent`
+        // so typing or pasting `content:…` NEVER freezes the UI thread.
         if let Some((prefix_q, content_needle)) = split_content_query(q)
             && !content_needle.is_empty()
         {
-            self.browse.clear();
             let Ok(idx) = self.index.read() else {
+                self.browse.clear();
+                self.content_search.clear();
                 return SearchPage {
                     generation,
                     status: SearchStatus::EmptyNoResults,
@@ -945,30 +1240,57 @@ impl SearchService for RealBackend {
                     status_notice: None,
                 };
             };
-            let scope_query = build_file_search_query(prefix_q, filter, folder_scope);
-            let candidates = if scope_query.is_empty() {
-                core_search(&idx, "file:", now, 500, &params)
-            } else {
-                core_search(&idx, &scope_query, now, 500, &params)
-            };
-            let candidate_items: Vec<(SearchCoreItem, bool)> = candidates
+            let candidate_query = build_file_search_query(prefix_q, filter, None);
+            let parsed = friday_search::query::parse(&candidate_query);
+            let has_candidates = idx
+                .content_candidates(&parsed, folder_scope.unwrap_or_default().trim())
                 .iter()
-                .filter(|h| h.kind == CoreItemKind::File)
-                .map(|h| {
-                    (
-                        SearchCoreItem::new(h.id.clone(), h.kind, h.name.clone(), h.path.clone()),
-                        h.pinned,
-                    )
-                })
-                .collect();
+                .next()
+                .is_some();
+            if let Some((folder, scope_query)) = folder_scope.zip(scope_query.as_deref())
+                && !has_candidates
+                && !has_indexed_folder_contents(&idx, scope_query, now, &params)
+            {
+                drop(idx);
+                self.content_search.clear();
+                return self.browse_page(
+                    generation,
+                    BrowseRequest::Folder(PathBuf::from(folder), q.to_owned(), filter),
+                    q,
+                    Some(content_needle),
+                );
+            }
             drop(idx);
-            let matched = content_search_cached(
-                candidate_items.into_iter(),
-                content_needle,
-                120,
-                || false,
-                &self.content_cache,
-            );
+            self.browse.clear();
+
+            let key = ContentSearchKey {
+                prefix_q: prefix_q.to_owned(),
+                needle: content_needle.to_owned(),
+                filter,
+                folder_scope: folder_scope.unwrap_or_default().trim().to_owned(),
+                index_epoch: self.index_epoch.load(Ordering::Acquire),
+            };
+            let matched = if let Some(wake) = &self.wake_lookup {
+                match self.content_search.get(key, wake) {
+                    Ok(Some(hits)) => (*hits).clone(),
+                    Ok(None) => {
+                        return SearchPage {
+                            generation,
+                            status: SearchStatus::LoadingContent,
+                            items: Vec::new(),
+                            fallbacks: Vec::new(),
+                            total_count: 0,
+                            status_notice: Some(format!(
+                                "本文を検索しています… \"{content_needle}\""
+                            )),
+                        };
+                    }
+                    Err(_) => Vec::new(),
+                }
+            } else {
+                run_indexed_content_search(&self.index, &self.content_cache, &key, &|| false)
+            };
+
             let items: Vec<SearchItem> = matched
                 .iter()
                 .map(|h| self.hit_to_search_item(h, content_needle, "本文一致"))
@@ -987,25 +1309,43 @@ impl SearchService for RealBackend {
                 status_notice: Some(format!("本文検索: \"{content_needle}\" ({total_count} 件)")),
             };
         }
+        // Leaving `content:` search immediately cancels any in-flight background file scan.
+        self.content_search.clear();
 
-        if let Some(page) = self.search_direct_path(generation, q, filter) {
+        if folder_scope.is_none()
+            && let Some(page) = self.search_direct_path(generation, q, filter)
+        {
             return page;
         }
-        let effective = build_file_search_query(q, filter, folder_scope);
-        let hits = self
-            .index
-            .read()
-            .map(|idx| core_search(&idx, &effective, now, 200, &params))
-            .unwrap_or_default();
-
+        let effective = build_file_search_query(q, filter, scope_query.as_deref());
+        let index = self.index.read().ok();
+        let mut hits = index.as_ref().map_or_else(Vec::new, |idx| {
+            core_search(idx, &effective, now, 200, &params)
+        });
+        hits.retain(|hit| {
+            matches!(hit.kind, CoreItemKind::File | CoreItemKind::Folder)
+                && matches_file_type_filter(hit, filter)
+                && folder_scope.is_none_or(|scope| starts_with_folder(&hit.path, scope))
+        });
+        if let Some((folder, scope_query)) = folder_scope.zip(scope_query.as_deref())
+            && hits.is_empty()
+            && (q.is_empty() && filter == FileTypeFilter::All
+                || index
+                    .as_ref()
+                    .is_none_or(|idx| !has_indexed_folder_contents(idx, scope_query, now, &params)))
+        {
+            drop(index);
+            return self.browse_page(
+                generation,
+                BrowseRequest::Folder(PathBuf::from(folder), q.to_owned(), filter),
+                q,
+                None,
+            );
+        }
+        drop(index);
+        self.browse.clear();
         let items: Vec<SearchItem> = hits
             .iter()
-            .filter(|h| matches!(h.kind, CoreItemKind::File | CoreItemKind::Folder))
-            .filter(|h| matches_file_type_filter(h, filter))
-            .filter(|h| match folder_scope {
-                Some(scope) if !scope.is_empty() => starts_with_folder(&h.path, scope),
-                _ => true,
-            })
             .map(|h| {
                 let sec = if h.kind == CoreItemKind::Folder {
                     "フォルダ"
@@ -1077,8 +1417,10 @@ impl PreviewService for RealBackend {
             };
         };
         // A preview for a direct path or a network share can also require filesystem I/O.
-        if let Some(wake) = &self.wake_lookup
-            && (path.starts_with("\\\\") || self.browse.is_requested())
+        if let Some(wake) = &self.wake_preview
+            && (path.starts_with("\\\\")
+                || self.browse.is_requested()
+                || preview::is_image_path(&path))
         {
             let key = (path, content_query.map(str::to_owned));
             let pending_title = Path::new(&key.0)
@@ -1087,7 +1429,7 @@ impl PreviewService for RealBackend {
             return self.preview.get(key, wake).ok().flatten().map_or_else(
                 || PreviewData {
                     title: pending_title,
-                    content: PreviewContent::None,
+                    content: PreviewContent::Loading,
                     info: Vec::new(),
                 },
                 |preview| (*preview).clone(),
@@ -1099,6 +1441,26 @@ impl PreviewService for RealBackend {
 
     fn preview_clipboard(&self, id: &ItemId) -> PreviewData {
         if let Some(entry) = self.clipboard.entries().iter().find(|e| &e.id == id) {
+            if entry.kind == ClipboardTypeFilter::Image {
+                if let Some(wake) = &self.wake_preview {
+                    let key = (id.clone(), entry.full_text.clone());
+                    return match self.clipboard_preview.get(key, wake) {
+                        Ok(Some(bitmap)) => {
+                            build_clipboard_preview_with_image(entry, (*bitmap).clone())
+                        }
+                        Ok(None) => PreviewData {
+                            title: entry.title.clone(),
+                            content: PreviewContent::Loading,
+                            info: Vec::new(),
+                        },
+                        Err(_) => build_clipboard_preview_with_image(entry, None),
+                    };
+                }
+                let bitmap =
+                    clipboard::preview_image(self.clipboard.db_path(), id, &entry.full_text);
+                return build_clipboard_preview_with_image(entry, bitmap);
+            }
+            self.clipboard_preview.clear();
             return build_clipboard_preview(entry);
         }
         PreviewData {
@@ -1125,10 +1487,22 @@ impl ActionService for RealBackend {
         match mode {
             PaletteMode::Clipboard => vec![
                 ActionEntry {
+                    id: "paste".to_owned(),
+                    label: match self.paste_target_name() {
+                        Some(app) => format!("{app} に貼り付け"),
+                        None => "貼り付け".to_owned(),
+                    },
+                    glyph: '\u{F2CA}',
+                    shortcut: vec!["Enter".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
                     id: "copy-text".to_owned(),
                     label: "クリップボードへコピー".to_owned(),
                     glyph: '\u{F2CA}',
-                    shortcut: vec!["Enter".to_owned()],
+                    shortcut: vec!["Ctrl".to_owned(), "Enter".to_owned()],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: false,
@@ -1137,7 +1511,7 @@ impl ActionService for RealBackend {
                     id: "pin".to_owned(),
                     label: "ピン留めを切り替え".to_owned(),
                     glyph: '\u{F5EA}',
-                    shortcut: vec!["Ctrl".to_owned(), "P".to_owned()],
+                    shortcut: vec!["Ctrl".to_owned(), ".".to_owned()],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: false,
@@ -1146,30 +1520,55 @@ impl ActionService for RealBackend {
                     id: "delete-clip".to_owned(),
                     label: "履歴から削除".to_owned(),
                     glyph: '\u{F34D}',
-                    shortcut: vec!["Del".to_owned()],
+                    shortcut: vec!["Ctrl".to_owned(), "Del".to_owned()],
                     destructive: true,
                     requires_confirm: false,
                     separator_before: true,
                 },
             ],
-            PaletteMode::Snippets => vec![ActionEntry {
-                id: "copy-text".to_owned(),
-                label: "スニペットをコピー".to_owned(),
-                glyph: '\u{F2CA}',
-                shortcut: vec!["Enter".to_owned()],
-                destructive: false,
-                requires_confirm: false,
-                separator_before: false,
-            }],
-            PaletteMode::Tasks => vec![ActionEntry {
-                id: "toggle-task".to_owned(),
-                label: "完了状態を切り替え".to_owned(),
-                glyph: '\u{EC92}',
-                shortcut: vec!["Enter".to_owned()],
-                destructive: false,
-                requires_confirm: false,
-                separator_before: false,
-            }],
+            PaletteMode::Snippets => vec![
+                ActionEntry {
+                    id: "paste_snippet".to_owned(),
+                    label: match self.paste_target_name() {
+                        Some(app) => format!("{app} に貼り付け"),
+                        None => "スニペットを貼り付け".to_owned(),
+                    },
+                    glyph: '\u{F2CA}',
+                    shortcut: vec!["Enter".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "copy-text".to_owned(),
+                    label: "展開してコピー".to_owned(),
+                    glyph: '\u{F2CA}',
+                    shortcut: vec!["Ctrl".to_owned(), "Enter".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+            ],
+            PaletteMode::Tasks => vec![
+                ActionEntry {
+                    id: "toggle-task".to_owned(),
+                    label: "完了状態を切り替え".to_owned(),
+                    glyph: '\u{EC92}',
+                    shortcut: vec!["Enter".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "open-note".to_owned(),
+                    label: "元のノートを開く".to_owned(),
+                    glyph: '\u{F38E}',
+                    shortcut: vec!["Tab".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+            ],
             _ => {
                 let is_file = self
                     .resolve_target_path(id)
@@ -1250,9 +1649,20 @@ impl ActionService for RealBackend {
             };
         }
 
-        // Window Management snap commands (`win:*`).
-        if let Some(layout) = target.0.strip_prefix("win:") {
-            return match win32::snap_window(None, layout, self.loaded_settings.window_gap) {
+        // Window Management snap commands (`win:*` or `friday:window:*` — all 33 commands).
+        if let Some(layout) = target
+            .0
+            .strip_prefix("win:")
+            .or_else(|| target.0.strip_prefix("friday:window:"))
+        {
+            let target_hwnd = self.last_foreground.as_ref().map(|(h, _)| *h);
+            return match win32::snap_window_with_memory(
+                target_hwnd,
+                layout,
+                self.loaded_settings.settings.window_gap,
+                self.loaded_settings.settings.window_cycle_mode.into(),
+                &mut self.window_actions,
+            ) {
                 Ok(()) => ActionResult::Success {
                     notice: "ウィンドウを配置しました".to_owned(),
                 },
@@ -1313,7 +1723,18 @@ impl ActionService for RealBackend {
 
         // Web search fallback (`fallback:web:<query>`).
         if let Some(q) = target.0.strip_prefix("fallback:web:") {
-            let url = format_web_search_url(&self.loaded_settings.web_search_engine, q);
+            let url = match format_web_search_url(
+                &self.loaded_settings.web_search_engine,
+                self.loaded_settings.web_search_custom_url.as_deref(),
+                q,
+            ) {
+                Ok(url) => url,
+                Err(message) => {
+                    return ActionResult::Error {
+                        message: message.to_owned(),
+                    };
+                }
+            };
             return match win32::shell_open(&url) {
                 Ok(()) => ActionResult::Success {
                     notice: "ブラウザで検索しました".to_owned(),
@@ -1324,30 +1745,84 @@ impl ActionService for RealBackend {
 
         match action_id {
             "copy-text" | "paste" | "paste_snippet" => {
+                let should_paste = matches!(action_id, "paste" | "paste_snippet");
+                let paste_hwnd = self.last_foreground.as_ref().map(|(h, _)| *h);
+                let paste_app = self.last_foreground.as_ref().map(|(_, n)| n.clone());
+
                 if let Some(clip) = self.clipboard.entries().iter().find(|c| &c.id == target) {
                     let txt = clip.full_text.clone();
-                    return match self.clipboard.write_to_system_clipboard(&txt) {
-                        Ok(()) => ActionResult::Success {
-                            notice: "コピーしました".to_owned(),
-                        },
-                        Err(message) => ActionResult::Error { message },
+                    if let Err(message) = self.clipboard.write_to_system_clipboard(&txt) {
+                        return ActionResult::Error { message };
+                    }
+                    if should_paste && paste_hwnd.is_some() {
+                        if let Err(message) = win32::paste_into_window_checked(
+                            paste_hwnd,
+                            self.clipboard.last_write_sequence(),
+                        ) {
+                            return ActionResult::Error { message };
+                        }
+                        let notice = match paste_app {
+                            Some(app) => format!("{app} に貼り付けました"),
+                            None => "貼り付けました".to_owned(),
+                        };
+                        return ActionResult::Success { notice };
+                    }
+                    return ActionResult::Success {
+                        notice: "コピーしました".to_owned(),
                     };
                 }
                 if let Some(snip) = self.snippets.iter().find(|s| &s.id == target) {
-                    let txt = snip.template.clone();
-                    return match self.clipboard.write_to_system_clipboard(&txt) {
-                        Ok(()) => ActionResult::Success {
-                            notice: format!("スニペット「{}」をコピーしました", snip.name),
-                        },
-                        Err(message) => ActionResult::Error { message },
+                    let name = snip.name.clone();
+                    let expanded = self
+                        .expand_snippet(target, &HashMap::new())
+                        .map(|e| e.text)
+                        .unwrap_or_else(|| snip.template.clone());
+                    let write_res = if should_paste {
+                        self.clipboard.write_private_to_system_clipboard(&expanded)
+                    } else {
+                        self.clipboard.write_to_system_clipboard(&expanded)
+                    };
+                    if let Err(message) = write_res {
+                        return ActionResult::Error { message };
+                    }
+                    if should_paste && paste_hwnd.is_some() {
+                        if let Err(message) = win32::paste_into_window_checked(
+                            paste_hwnd,
+                            self.clipboard.last_write_sequence(),
+                        ) {
+                            return ActionResult::Error { message };
+                        }
+                        return ActionResult::Success {
+                            notice: format!("スニペット「{name}」を貼り付けました"),
+                        };
+                    }
+                    return ActionResult::Success {
+                        notice: format!("スニペット「{name}」をコピーしました"),
                     };
                 }
-                // Also support copying raw text (e.g. calculator/color result passed via ItemId).
-                match self.clipboard.write_to_system_clipboard(&target.0) {
-                    Ok(()) => ActionResult::Success {
-                        notice: "コピーしました".to_owned(),
-                    },
-                    Err(message) => ActionResult::Error { message },
+                // Also support copying/pasting raw text (e.g. expanded snippet with arguments,
+                // calculator/color result, or AI answer passed via ItemId).
+                let write_res = if action_id == "paste_snippet" {
+                    self.clipboard.write_private_to_system_clipboard(&target.0)
+                } else {
+                    self.clipboard.write_to_system_clipboard(&target.0)
+                };
+                if let Err(message) = write_res {
+                    return ActionResult::Error { message };
+                }
+                if should_paste && paste_hwnd.is_some() {
+                    if let Err(message) = win32::paste_into_window_checked(
+                        paste_hwnd,
+                        self.clipboard.last_write_sequence(),
+                    ) {
+                        return ActionResult::Error { message };
+                    }
+                    return ActionResult::Success {
+                        notice: "貼り付けました".to_owned(),
+                    };
+                }
+                ActionResult::Success {
+                    notice: "コピーしました".to_owned(),
                 }
             }
             "copy-path" => {
@@ -1395,7 +1870,10 @@ impl ActionService for RealBackend {
                 }
             }
             "toggle-task" => {
-                let done = self.toggle_task_completed(target);
+                let done = match self.toggle_task(target) {
+                    Ok(done) => done,
+                    Err(message) => return ActionResult::Error { message },
+                };
                 ActionResult::Success {
                     notice: if done {
                         "タスクを完了にしました".to_owned()
@@ -1457,6 +1935,25 @@ impl ActionService for RealBackend {
             }
             _ => {
                 // Default "open" / "launch" action.
+                if target.0.starts_with("cmd:")
+                    && self.manual_items.contains_key(&target.0)
+                    && let Some(command) = self.loaded_settings.commands.iter().find(|cmd| {
+                        cmd.enabled
+                            && definition_catalog_id("cmd", "commands", &cmd.id, &cmd.name)
+                                == target.0
+                    })
+                {
+                    return match win32::launch_custom_command(
+                        &command.command,
+                        command.args.as_deref(),
+                        command.working_directory.as_deref(),
+                    ) {
+                        Ok(()) => ActionResult::Success {
+                            notice: "コマンドを起動しました".to_owned(),
+                        },
+                        Err(message) => ActionResult::Error { message },
+                    };
+                }
                 let Some(path) = self.resolve_target_path(target) else {
                     return ActionResult::Error {
                         message: "対象が見つかりません".to_owned(),
@@ -1507,8 +2004,12 @@ impl WorkspaceService for RealBackend {
     }
 
     fn ask_ai(&mut self, prompt: &str) {
-        self.ai_runner
-            .start_turn(&self.loaded_settings.ai, prompt, &mut self.ai_turns);
+        self.ai_runner.start_turn(
+            self.loaded_settings.settings.ai_enabled,
+            &self.loaded_settings.ai,
+            prompt,
+            &mut self.ai_turns,
+        );
     }
 
     fn toggle_pin_clipboard(&mut self, id: &ItemId) -> bool {
@@ -1526,22 +2027,19 @@ impl WorkspaceService for RealBackend {
     }
 
     fn toggle_task_completed(&mut self, id: &ItemId) -> bool {
-        if let Some((note_idx, completed)) = toggle_task_in_notes(&mut self.notes, id) {
-            let _ = save_note(&self.notes_root, &self.notes[note_idx]);
-            self.tasks = extract_tasks(&self.notes);
-            return completed;
-        }
-        false
+        self.toggle_task(id).unwrap_or(false)
     }
 }
 
 impl FridayBackend for RealBackend {
     fn poll_background(&mut self) -> bool {
         let mut changed = self.background_dirty.swap(false, Ordering::AcqRel);
-        if self
-            .clipboard
-            .poll_system_clipboard(self.loaded_settings.settings.clipboard_enabled)
-        {
+        if self.clipboard.poll_system_clipboard(
+            self.loaded_settings.settings.clipboard_enabled,
+            self.loaded_settings.clipboard_exclude_passwords,
+            &self.loaded_settings.clipboard_excluded_apps,
+            &self.loaded_settings.clipboard_excluded_titles,
+        ) {
             changed = true;
         }
         if self.ai_runner.poll_updates(&mut self.ai_turns) {
@@ -1563,22 +2061,21 @@ impl FridayBackend for RealBackend {
         self.icons.resolve(kind, target_path, target_px)
     }
 
-    fn notify_settings_changed(&mut self) {
+    fn notify_settings_changed(&mut self) -> Result<(), String> {
         let snapshot = self.loaded_settings.settings.clone();
-        self.clipboard
-            .observe(snapshot.clipboard_enabled, self.wake.as_ref());
-        if snapshot.start_with_windows != self.last_start_with_windows {
-            self.last_start_with_windows = snapshot.start_with_windows;
-            let _ = win32::sync_startup_registration(snapshot.start_with_windows);
-        }
-        let _ = self.loaded_settings.save(&self.paths, &snapshot);
+        self.loaded_settings
+            .save(&self.paths, &snapshot)
+            .map_err(|error| format!("設定を保存できません: {error}"))?;
+        self.apply_settings()
     }
 
-    fn notify_note_saved(&mut self, index: usize) {
-        if let Some(note) = self.notes.get(index) {
-            let _ = save_note(&self.notes_root, note);
+    fn notify_note_saved(&mut self, index: usize) -> Result<(), String> {
+        if let Some(note) = self.notes.get_mut(index) {
+            save_note(&self.notes_root, note)
+                .map_err(|e| format!("ノートの保存に失敗しました: {e}"))?;
             self.tasks = extract_tasks(&self.notes);
         }
+        Ok(())
     }
 
     fn notify_tiles_changed(&mut self) {
@@ -1589,7 +2086,72 @@ impl FridayBackend for RealBackend {
         self.switcher_windows = win32::to_switcher_items(&win32::enumerate_windows());
     }
 
+    fn resolve_window_thumbnail(
+        &self,
+        window_id: &str,
+        max_width: u32,
+        max_height: u32,
+    ) -> Option<IconBitmap> {
+        self.thumbnails.resolve(window_id, max_width, max_height)
+    }
+
+    fn poll_thumbnails_ready(&mut self) -> bool {
+        self.thumbnails.poll_ready()
+    }
+
+    fn poll_preview_ready(&mut self) -> bool {
+        self.preview_dirty.swap(false, Ordering::AcqRel)
+    }
+
+    fn poll_raw_input_tile_trigger(&mut self) -> bool {
+        #[cfg(windows)]
+        {
+            self.raw_input
+                .as_ref()
+                .is_some_and(raw_input::RawInput::take_trigger)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
+    fn poll_desktop_double_click(&mut self) -> Option<(i32, i32)> {
+        #[cfg(windows)]
+        {
+            self.raw_input.as_ref()?.take_desktop_click()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    fn reset_palette_positions(&mut self) -> Result<String, String> {
+        self.clear_palette_positions()
+            .map_err(|error| format!("パレットの位置をリセットできません: {error}"))?;
+        Ok("パレットの位置を既定（画面中央上部）に戻しました".to_owned())
+    }
+
+    fn folder_exists(&self, path: &str) -> bool {
+        Path::new(path).is_dir()
+    }
+
+    fn release_idle_caches(&mut self) {
+        self.preview.clear();
+        self.clipboard_preview.clear();
+        self.browse.clear();
+        self.content_search.clear();
+        self.content_cache.clear();
+        self.thumbnails.clear();
+        self.icons.trim_idle();
+    }
+
     fn index_status_hint(&self) -> Option<String> {
+        #[cfg(windows)]
+        if let Some(warning) = &self.raw_input_warning {
+            return Some(warning.clone());
+        }
         if !self.index_ready.load(Ordering::Acquire) {
             Some("インデックスを読み込み中…".to_owned())
         } else if self.index_scanning.load(Ordering::Acquire) {
@@ -1684,21 +2246,18 @@ impl FridayBackend for RealBackend {
     }
 
     fn set_ai_provider_enabled(&mut self, provider_id: &str, enabled: bool) {
-        self.loaded_settings.ai.set_enabled(provider_id, enabled);
-        if enabled && self.loaded_settings.settings.ai_default_provider.is_empty() {
-            self.loaded_settings.settings.ai_default_provider = provider_id.to_ascii_lowercase();
-            self.loaded_settings.ai.default_provider = provider_id.to_ascii_lowercase();
+        let mut settings = self.loaded_settings.clone();
+        settings.ai.set_enabled(provider_id, enabled);
+        if enabled && settings.settings.ai_default_provider.is_empty() {
+            settings.settings.ai_default_provider = provider_id.to_ascii_lowercase();
         }
-        let snapshot = self.loaded_settings.settings.clone();
-        let _ = self.loaded_settings.save(&self.paths, &snapshot);
+        self.persist_ai_settings(settings);
     }
 
     fn set_ai_default_provider(&mut self, provider_id: &str) {
-        let lower = provider_id.trim().to_ascii_lowercase();
-        self.loaded_settings.settings.ai_default_provider = lower.clone();
-        self.loaded_settings.ai.default_provider = lower;
-        let snapshot = self.loaded_settings.settings.clone();
-        let _ = self.loaded_settings.save(&self.paths, &snapshot);
+        let mut settings = self.loaded_settings.clone();
+        settings.settings.ai_default_provider = provider_id.trim().to_ascii_lowercase();
+        self.persist_ai_settings(settings);
     }
 
     fn stop_ai(&mut self) {
@@ -1723,9 +2282,256 @@ impl FridayBackend for RealBackend {
         let dest = export_backup_bundle(&self.paths)?;
         Ok(format!("バックアップを保存しました: {}", dest.display()))
     }
+
+    fn import_backup(&mut self, path: &str) -> Result<String, String> {
+        let source = Path::new(path);
+        let parts = import_backup_bundle(&self.paths, source)?;
+        if parts.tiles {
+            self.tile_tabs = load_tiles(&self.paths);
+        }
+        if parts.snippets {
+            self.snippets = load_snippets(&self.paths);
+        }
+        if parts.settings {
+            let previous =
+                std::mem::replace(&mut self.loaded_settings, LoadedSettings::load(&self.paths));
+            let root = notes_dir(&self.paths, self.loaded_settings.notes_folder.as_deref());
+            if root != self.notes_root {
+                self.notes = load_notes(&root);
+                self.tasks = extract_tasks(&self.notes);
+                self.notes_root = root;
+            }
+            self.rebuild_manual_catalog();
+            if self.background_index
+                && previous
+                    .registered_folders
+                    .iter()
+                    .map(|f| (&f.path, f.max_depth))
+                    .ne(self
+                        .loaded_settings
+                        .registered_folders
+                        .iter()
+                        .map(|f| (&f.path, f.max_depth)))
+            {
+                self.registered_folders_changed(None)?;
+            }
+            self.apply_settings()?;
+        } else if parts.snippets {
+            self.sync_raw_input();
+        }
+        Ok(format!(
+            "バックアップを読み込みました: {}",
+            source.display()
+        ))
+    }
+
+    fn quicklinks(&self) -> Vec<QuicklinkEntry> {
+        self.loaded_settings
+            .quicklinks
+            .iter()
+            .map(|entry| QuicklinkEntry {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                link: entry.path.clone(),
+                enabled: entry.enabled,
+            })
+            .collect()
+    }
+
+    fn save_quicklink(&mut self, entry: QuicklinkEntry) -> Result<(), String> {
+        let name = entry.name.trim();
+        let path = entry.link.trim();
+        if name.is_empty() || path.is_empty() {
+            return Err("名前とリンクを入力してください".to_owned());
+        }
+        let id = definition_edit_id(entry.id);
+        self.change_definition(
+            "quicklinks",
+            &id,
+            Some(serde_json::json!({
+                "id": id, "name": name, "path": path, "enabled": entry.enabled,
+            })),
+        )
+    }
+
+    fn delete_quicklink(&mut self, id: &str) -> Result<(), String> {
+        self.change_definition("quicklinks", id, None)
+    }
+
+    fn custom_commands(&self) -> Vec<CustomCommandEntry> {
+        self.loaded_settings
+            .commands
+            .iter()
+            .map(|entry| CustomCommandEntry {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                file: entry.command.clone(),
+                args: entry.args.clone().unwrap_or_default(),
+                working_directory: entry.working_directory.clone().unwrap_or_default(),
+                enabled: entry.enabled,
+            })
+            .collect()
+    }
+
+    fn save_custom_command(&mut self, entry: CustomCommandEntry) -> Result<(), String> {
+        let name = entry.name.trim();
+        let file = entry.file.trim();
+        if name.is_empty() || file.is_empty() {
+            return Err("名前と起動するファイルを入力してください".to_owned());
+        }
+        let id = definition_edit_id(entry.id);
+        self.change_definition(
+            "commands",
+            &id,
+            Some(serde_json::json!({
+                "id": id, "name": name, "file": file, "args": entry.args,
+                "workingDirectory": entry.working_directory.trim(), "enabled": entry.enabled,
+            })),
+        )
+    }
+
+    fn delete_custom_command(&mut self, id: &str) -> Result<(), String> {
+        self.change_definition("commands", id, None)
+    }
+
+    fn all_snippets(&self) -> Vec<SnippetEntry> {
+        self.snippets.clone()
+    }
+
+    fn save_snippet(&mut self, mut entry: SnippetEntry) -> Result<(), String> {
+        entry.name = entry.name.trim().to_owned();
+        if entry.name.is_empty() {
+            return Err("スニペットの名前を入力してください".to_owned());
+        }
+        entry.id.0 = definition_edit_id(entry.id.0);
+        entry.keyword = entry
+            .keyword
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        entry.arguments = parse_placeholders(&entry.template);
+        let mut entries = self.snippets.clone();
+        if let Some(original) = entries.iter_mut().find(|original| original.id == entry.id) {
+            *original = entry;
+        } else {
+            entries.push(entry);
+        }
+        self.update_snippets(entries)
+    }
+
+    fn delete_snippet(&mut self, id: &str) -> Result<(), String> {
+        let mut entries = self.snippets.clone();
+        let index = entries
+            .iter()
+            .position(|entry| entry.id.0 == id)
+            .ok_or_else(|| "スニペットが見つかりません".to_owned())?;
+        entries.remove(index);
+        self.update_snippets(entries)
+    }
+
+    fn set_snippet_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        let mut entries = self.snippets.clone();
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.id.0 == id)
+            .ok_or_else(|| "スニペットが見つかりません".to_owned())?;
+        entry.enabled = enabled;
+        self.update_snippets(entries)
+    }
+
+    fn remember_foreground_window(&mut self) {
+        if let Some(fg) = win32::foreground_window() {
+            self.last_foreground = Some(fg);
+        }
+    }
+
+    fn paste_target_name(&self) -> Option<String> {
+        self.last_foreground.as_ref().map(|(_, name)| name.clone())
+    }
+
+    fn expand_snippet(
+        &self,
+        id: &ItemId,
+        values: &HashMap<String, String>,
+    ) -> Option<friday_core::template::SnippetExpansion> {
+        let snip = self.snippets.iter().find(|s| &s.id == id)?;
+        let lib: Vec<_> = self.snippets.iter().map(snippet_ref).collect();
+        let target = snippet_ref(snip);
+        let ctx = friday_core::template::SnippetContext {
+            clipboard_history: self
+                .clipboard
+                .entries()
+                .iter()
+                .map(|c| c.full_text.clone())
+                .collect(),
+            selection: String::new(),
+            now: win32::local_date_time(),
+            locale: "ja-JP".to_owned(),
+            fixed_uuid: None,
+        };
+        Some(friday_core::template::snippet_expand(
+            &target, &lib, &ctx, values,
+        ))
+    }
+
+    fn open_notes_folder(&self) -> Result<String, String> {
+        let _ = fs::create_dir_all(&self.notes_root);
+        win32::shell_open(&self.notes_root.to_string_lossy())?;
+        Ok(format!(
+            "ノートフォルダを開きました ({})",
+            self.notes_root.display()
+        ))
+    }
 }
 
 // ---------- Helpers ----------
+
+fn run_indexed_content_search(
+    index: &Arc<RwLock<Index>>,
+    cache: &ContentCache,
+    key: &ContentSearchKey,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Vec<friday_search::ranking::Hit> {
+    if cancelled() || key.needle.is_empty() {
+        return Vec::new();
+    }
+    let candidate_query = build_file_search_query(&key.prefix_q, key.filter, None);
+    let parsed = friday_search::query::parse(&candidate_query);
+    let (candidates, filtered_ids) = {
+        let Ok(idx) = index.read() else {
+            return Vec::new();
+        };
+        let candidates = idx.content_candidates(&parsed, &key.folder_scope);
+        let filtered_ids = (!parsed.text.is_empty() || parsed.expr.is_some()).then(|| {
+            friday_search::ranking::search_cancellable(
+                &idx,
+                &candidate_query,
+                now_unix(),
+                50_000,
+                &RankingParams::default(),
+                cancelled,
+            )
+            .unwrap_or_default()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect::<HashSet<_>>()
+        });
+        (candidates, filtered_ids)
+    };
+    if cancelled() {
+        return Vec::new();
+    }
+    content_search_cached(
+        candidates.iter().filter(|(item, _)| {
+            filtered_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(item.id()))
+        }),
+        &key.needle,
+        120,
+        cancelled,
+        cache,
+    )
+}
 
 fn split_content_query(query: &str) -> Option<(&str, &str)> {
     let lower = query.to_ascii_lowercase();
@@ -1738,7 +2544,7 @@ fn split_content_query(query: &str) -> Option<(&str, &str)> {
 fn build_file_search_query(
     query: &str,
     filter: FileTypeFilter,
-    folder_scope: Option<&str>,
+    scope_query: Option<&str>,
 ) -> String {
     let mut parts = Vec::new();
     match filter {
@@ -1751,14 +2557,11 @@ fn build_file_search_query(
         }
         FileTypeFilter::Audio => parts.push("ext:mp3;wav;flac;aac;m4a;ogg".to_owned()),
         FileTypeFilter::Video => parts.push("ext:mp4;mkv;mov;avi;webm;wmv".to_owned()),
+        FileTypeFilter::All if scope_query.is_some() => parts.push("kind:file,folder".to_owned()),
         FileTypeFilter::All => {}
     }
-    if let Some(scope) = folder_scope
-        && !scope.trim().is_empty()
-        && !query.contains('\\')
-        && !query.contains('/')
-    {
-        parts.push(format!("path:\"{}\"", scope.trim()));
+    if let Some(scope_query) = scope_query {
+        parts.push(scope_query.to_owned());
     }
     if !query.is_empty() {
         parts.push(query.to_owned());
@@ -1766,6 +2569,28 @@ fn build_file_search_query(
         parts.push("file:".to_owned());
     }
     parts.join(" ")
+}
+
+fn folder_scope_query(folder: &str) -> String {
+    let folder = folder.trim_end_matches(['\\', '/']);
+    #[cfg(windows)]
+    let folder = folder.replace('/', "\\");
+    format!("path:startwith:\"{folder}{}\"", std::path::MAIN_SEPARATOR)
+}
+
+fn has_indexed_folder_contents(
+    index: &Index,
+    scope_query: &str,
+    now: i64,
+    params: &RankingParams,
+) -> bool {
+    let query = build_file_search_query("", FileTypeFilter::All, Some(scope_query));
+    !core_search(index, &query, now, 1, params).is_empty()
+}
+
+#[cfg(windows)]
+fn raw_input_warning(error: &std::io::Error) -> String {
+    format!("Raw Input を更新できませんでした: {error}")
 }
 
 fn matches_file_type_filter(hit: &friday_search::ranking::Hit, filter: FileTypeFilter) -> bool {
@@ -1803,21 +2628,68 @@ fn matches_file_type_filter(hit: &friday_search::ranking::Hit, filter: FileTypeF
 }
 
 fn starts_with_folder(path: &str, scope: &str) -> bool {
-    let s = scope.trim_end_matches(['\\', '/']);
-    if path.len() < s.len() || !path[..s.len()].eq_ignore_ascii_case(s) {
-        return false;
-    }
-    path.len() == s.len() || path.as_bytes()[s.len()] == b'\\' || path.as_bytes()[s.len()] == b'/'
+    friday_search::index::within(path, scope.trim_end_matches(['\\', '/']))
 }
 
-fn format_web_search_url(engine: &str, query: &str) -> String {
+fn snippet_ref(entry: &SnippetEntry) -> friday_core::template::SnippetRef {
+    friday_core::template::SnippetRef {
+        id: entry.id.0.clone(),
+        name: entry.name.clone(),
+        text: entry.template.clone(),
+        keyword: entry.keyword.clone(),
+        enabled: entry.enabled,
+        is_shared: entry.shared,
+    }
+}
+
+fn definition_edit_id(id: String) -> String {
+    if id.trim().is_empty() {
+        static SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        format!("friday-{}-{}-{sequence}", std::process::id(), now_unix())
+    } else {
+        id
+    }
+}
+
+fn format_web_search_url(
+    engine: &str,
+    custom: Option<&str>,
+    query: &str,
+) -> Result<String, &'static str> {
     let encoded = url_encode(query);
-    match engine.to_ascii_lowercase().as_str() {
+    Ok(match engine.to_ascii_lowercase().as_str() {
         "bing" => format!("https://www.bing.com/search?q={encoded}"),
         "duckduckgo" | "ddg" => format!("https://duckduckgo.com/?q={encoded}"),
-        "yahoo" => format!("https://search.yahoo.co.jp/search?p={encoded}"),
+        "yahoo" | "yahoojapan" => format!("https://search.yahoo.co.jp/search?p={encoded}"),
+        "custom" => {
+            let template = custom
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("検索エンジンの URL が設定されていません")?;
+            let scheme = template.split_once("://").map(|(scheme, _)| scheme);
+            if !scheme
+                .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+            {
+                return Err("検索エンジンの URL は http:// か https:// で始めてください");
+            }
+            if !friday_core::template::quicklink_has_arguments(template) {
+                return Err("検索エンジンの URL に {query} または {argument} がありません");
+            }
+            let args = friday_core::template::quicklink_arguments(template);
+            let filled =
+                if let Some(arg) = args.iter().find(|arg| arg.name.eq_ignore_ascii_case("q")) {
+                    friday_core::template::quicklink_try_fill(
+                        template,
+                        &HashMap::from([(arg.name.clone(), query.to_owned())]),
+                    )
+                } else {
+                    friday_core::template::quicklink_fill_first(template, query)
+                };
+            filled.map_err(|_| "検索エンジンの URL に必須の引数が不足しています")?
+        }
         _ => format!("https://www.google.com/search?q={encoded}"),
-    }
+    })
 }
 
 fn url_encode(input: &str) -> String {
@@ -1825,8 +2697,6 @@ fn url_encode(input: &str) -> String {
     for b in input.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
             out.push(b as char);
-        } else if b == b' ' {
-            out.push('+');
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
@@ -1847,28 +2717,501 @@ fn compute_match_ranges(title: &str, query: &str) -> Vec<MatchRange> {
     if term.is_empty() {
         return Vec::new();
     }
-    let lower_t = title.to_lowercase();
-    let lower_q = term.to_lowercase();
-    if lower_t.len() == title.len()
-        && let Some(start) = lower_t.find(&lower_q)
-    {
-        return vec![MatchRange {
-            start,
-            end: start + lower_q.len(),
-        }];
-    }
-    if let Some(start) = title.find(term) {
-        return vec![MatchRange {
-            start,
-            end: start + term.len(),
-        }];
-    }
-    Vec::new()
+    friday_search::content::find_utf8_byte_matches(title, term, 1)
+        .into_iter()
+        .map(|(start, end)| MatchRange { start, end })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definition_crud_persists_legacy_ids_and_updates_the_catalog() {
+        let root = temp_root("definition-crud");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(&paths.settings_json(), br#"{
+            "quicklinks":[{"name":"First","path":"https://one.test"},{"name":"Second","path":"https://two.test","alias":"second","extra":7}],
+            "commands":[{"name":"Editor","file":"editor.exe"}],
+            "unknown":{"keep":true}
+        }"#).unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let links = backend.quicklinks();
+        backend.delete_quicklink(&links[0].id).unwrap();
+        let mut second = links[1].clone();
+        second.enabled = false;
+        backend.save_quicklink(second.clone()).unwrap();
+        assert_eq!(backend.quicklinks(), [second.clone()]);
+        assert!(
+            !backend
+                .manual_items
+                .values()
+                .any(|item| item.title == "Second")
+        );
+        let settings = read_json(paths.settings_json());
+        assert_eq!(settings["quicklinks"][0]["extra"], 7);
+        assert_eq!(settings["quicklinks"][0]["alias"], "second");
+        assert_eq!(settings["unknown"]["keep"], true);
+        second.enabled = true;
+        backend.save_quicklink(second).unwrap();
+        assert!(
+            backend
+                .manual_items
+                .values()
+                .any(|item| item.title == "Second")
+        );
+
+        let command = backend.custom_commands().remove(0);
+        let missing = root.join("missing-work-dir").to_string_lossy().into_owned();
+        backend
+            .save_custom_command(CustomCommandEntry {
+                working_directory: missing.clone(),
+                ..command.clone()
+            })
+            .unwrap();
+        assert!(matches!(
+            backend.execute("open", &ItemId("cmd:0:Editor".to_owned()), false),
+            ActionResult::Error { message } if message.contains(&missing)
+        ));
+        backend.delete_custom_command(&command.id).unwrap();
+        assert!(backend.custom_commands().is_empty());
+
+        let id = ItemId("snippet-test".to_owned());
+        backend
+            .save_snippet(SnippetEntry {
+                id: id.clone(),
+                name: "Hello".to_owned(),
+                keyword: Some(" hello ".to_owned()),
+                template: "World".to_owned(),
+                shared: false,
+                enabled: true,
+                arguments: Vec::new(),
+            })
+            .unwrap();
+        backend.set_snippet_enabled(&id.0, false).unwrap();
+        assert!(!load_snippets(&paths)[0].enabled);
+        assert_eq!(load_snippets(&paths)[0].keyword.as_deref(), Some("hello"));
+        backend.delete_snippet(&id.0).unwrap();
+        assert!(load_snippets(&paths).is_empty());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn backend_settings_reports_corruption_and_roundtrips_new_keys() {
+        use friday_core::settings::WindowCycleMode;
+        let root = temp_root("new-settings");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(&paths.settings_json(), b"{broken").unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        assert!(backend.notify_settings_changed().is_err());
+        assert_eq!(fs::read(paths.settings_json()).unwrap(), b"{broken");
+        drop(backend);
+        write_atomic(&paths.settings_json(), br#"{
+            "notes":{"keep":17}, "snippets":{"keep":true}, "windowManagement":{"cycle":"off","extra":true}
+        }"#).unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        assert!(!backend.settings().snippets_global_expand);
+        let settings = backend.settings_mut();
+        settings.tasks_hotkey = "Ctrl+F9".to_owned();
+        settings.ai_hotkey = "Ctrl+F10".to_owned();
+        settings.window_cycle_mode = WindowCycleMode::Displays;
+        settings.snippets_global_expand = true;
+        settings.clipboard_default_copy = true;
+        backend.notify_settings_changed().unwrap();
+        let reloaded = LoadedSettings::load(&paths);
+        assert_eq!(reloaded.settings.tasks_hotkey, "Ctrl+F9");
+        assert_eq!(reloaded.settings.ai_hotkey, "Ctrl+F10");
+        assert_eq!(
+            reloaded.settings.window_cycle_mode,
+            WindowCycleMode::Displays
+        );
+        assert!(reloaded.settings.snippets_global_expand);
+        assert!(reloaded.settings.clipboard_default_copy);
+        assert_eq!(reloaded.raw["windowManagement"]["cycleMode"], "displays");
+        assert_eq!(reloaded.raw["windowManagement"]["extra"], true);
+        assert_eq!(reloaded.raw["notes"]["keep"], 17);
+        fs::remove_file(paths.settings_json()).unwrap();
+        fs::create_dir(paths.settings_json()).unwrap();
+        assert!(backend.notify_settings_changed().is_err());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imports_both_backup_formats_and_rejects_the_whole_invalid_bundle() {
+        let root = temp_root("backup-import");
+        let paths = FridayPaths::from_root(&root);
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let native = root.join("source.fridaybackup");
+        write_atomic(
+            &native,
+            br#"{
+            "format":1, "settings":{"theme":"Light","unknown":{"keep":7}},
+            "quicklinks":[{"name":"Local","path":"https://local.test"}],
+            "snippets":[{"id":"from-backup","name":"Greeting","text":"Hello"}]
+        }"#,
+        )
+        .unwrap();
+        backend.import_backup(native.to_str().unwrap()).unwrap();
+        assert_eq!(
+            backend.settings().theme,
+            friday_core::settings::ThemeMode::Light
+        );
+        assert_eq!(backend.snippets[0].id.0, "from-backup");
+        assert!(
+            backend
+                .manual_items
+                .values()
+                .any(|item| item.title == "Local")
+        );
+        let bundle = root.join("friday-backup.json");
+        let original = fs::read(paths.settings_json()).unwrap();
+        write_atomic(&bundle, br#"{"format":"friday-backup-v1","settings":{"theme":"Dark"},"tiles":{"Pages":[false]}}"#).unwrap();
+        assert!(backend.import_backup(bundle.to_str().unwrap()).is_err());
+        assert_eq!(fs::read(paths.settings_json()).unwrap(), original);
+        assert_eq!(backend.quicklinks().len(), 1);
+        write_atomic(
+            &bundle,
+            br#"{
+            "format":"friday-backup-v1", "settings":{"theme":"Dark","quicklinks":[]},
+            "tiles":{"Pages":[{"Name":"Imported","Columns":2,"Rows":1,"Slots":[]}]},
+            "snippets":{"snippets":[]}
+        }"#,
+        )
+        .unwrap();
+        backend.import_backup(bundle.to_str().unwrap()).unwrap();
+        assert_eq!(backend.tile_tabs()[0].name, "Imported");
+        assert!(backend.snippets.is_empty());
+        assert!(backend.quicklinks().is_empty());
+        assert!(
+            !backend
+                .manual_items
+                .values()
+                .any(|item| item.title == "Local")
+        );
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn idle_release_clears_browse_and_preview_results_and_starts_with_no_lookup_workers() {
+        let root = temp_root("idle-backend");
+        let paths = FridayPaths::from_root(&root);
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("lookup.txt");
+        fs::write(&file, "lookup").unwrap();
+        let mut backend = RealBackend::start_inner(paths, false, Some(Arc::new(|| {})));
+        assert!(backend.switcher_windows().is_empty());
+        assert!(!backend.browse.is_requested());
+        assert!(!backend.preview.is_requested());
+        assert!(!backend.clipboard_preview.is_requested());
+
+        let path = format!("{}/", root.display());
+        let id = ItemId(format!("file:{}", file.display()));
+        backend.search_files(1, &path, FileTypeFilter::All, None);
+        backend.preview_file(&id, None);
+        assert!(backend.browse.is_requested());
+        assert!(backend.preview.is_requested());
+        backend.release_idle_caches();
+        assert!(!backend.browse.is_requested());
+        assert!(!backend.preview.is_requested());
+        assert!(!backend.clipboard_preview.is_requested());
+        assert!(!backend.poll_thumbnails_ready());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loads_friday_snippet_wrapper_and_legacy_array() {
+        let root = temp_root("snippets-formats");
+        let paths = FridayPaths::from_root(&root);
+        let snippet = r#"[{"id":"original","name":"挨拶","text":"こんにちは","keyword":"hello","enabled":false}]"#;
+        for data in [
+            format!("\u{FEFF}{{\"snippets\":{snippet}}}"),
+            snippet.to_owned(),
+        ] {
+            write_atomic(&paths.snippets_json(), data.as_bytes()).unwrap();
+            let snippets = load_snippets(&paths);
+            assert_eq!(snippets.len(), 1);
+            assert_eq!(snippets[0].id.0, "original");
+            assert_eq!(snippets[0].name, "挨拶");
+            assert_eq!(snippets[0].template, "こんにちは");
+            assert_eq!(snippets[0].keyword.as_deref(), Some("hello"));
+            assert!(!snippets[0].enabled);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loads_friday_command_file_arguments_and_working_directory() {
+        let root = temp_root("friday-commands");
+        let paths = FridayPaths::from_root(&root);
+        let settings = serde_json::json!({"commands": [
+            {"name":"Editor", "alias":"edit", "file":r"C:\Program Files\Editor.exe", "args":r#"--open "my file.txt""#, "workingDirectory":r"C:\Work"},
+            {"name":"Legacy command", "command":"legacy.exe"},
+            {"name":"Legacy path", "path":"legacy-path.exe"}
+        ]});
+        write_atomic(
+            &paths.settings_json(),
+            &serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let backend = RealBackend::start_in(paths, false);
+        let commands = &backend.loaded_settings.commands;
+        assert_eq!(commands.len(), 3);
+        let canonical = &commands[0];
+        assert_eq!(canonical.command, r"C:\Program Files\Editor.exe");
+        assert_eq!(canonical.args.as_deref(), Some(r#"--open "my file.txt""#));
+        assert_eq!(canonical.working_directory.as_deref(), Some(r"C:\Work"));
+        assert_eq!(commands[1].command, "legacy.exe");
+        assert_eq!(commands[2].command, "legacy-path.exe");
+        let item = &backend.manual_items["cmd:0:Editor"];
+        assert_eq!(item.target_path, canonical.command);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn malformed_settings_refuse_to_overwrite_original_bytes() {
+        let root = temp_root("corrupt-settings");
+        let paths = FridayPaths::from_root(&root);
+        for corrupt in [b"{\"theme\":".as_slice(), b"[]", b"\xff"] {
+            write_atomic(&paths.settings_json(), corrupt).unwrap();
+            let mut loaded = LoadedSettings::load(&paths);
+            assert!(loaded.parse_failed);
+            let error = loaded.save(&paths, &FridaySettings::default()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(paths.settings_json()).unwrap(), corrupt);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn password_manager_exclusion_defaults_to_enabled_and_honors_explicit_setting() {
+        let root = temp_root("clipboard-password-settings");
+        let paths = FridayPaths::from_root(&root);
+        assert!(LoadedSettings::load(&paths).clipboard_exclude_passwords);
+        write_atomic(
+            &paths.settings_json(),
+            br#"{"clipboard":{"excludePasswords":false}}"#,
+        )
+        .unwrap();
+        assert!(!LoadedSettings::load(&paths).clipboard_exclude_passwords);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn windows_folder_scope_checks_boundaries_without_utf8_slicing() {
+        assert!(!starts_with_folder(r"C:\日\report.txt", r"C:\a"));
+        assert!(!starts_with_folder(r"C:\ab\report.txt", r"C:\a"));
+        assert!(starts_with_folder(r"c:\A\日\report.txt", "C:/a/"));
+        assert!(starts_with_folder(r"C:\日\report.txt", r"C:\日"));
+    }
+
+    #[test]
+    fn folder_exists_checks_the_filesystem_and_palette_reset_removes_local_data() {
+        let root = temp_root("folder-exists-and-palette-reset");
+        let paths = FridayPaths::from_root(&root);
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let file = root.join("plain.txt");
+        fs::write(&file, "").unwrap();
+        assert!(backend.folder_exists(root.to_str().unwrap()));
+        assert!(!backend.folder_exists(file.to_str().unwrap()));
+        assert!(!backend.folder_exists(root.join("missing").to_str().unwrap()));
+
+        backend
+            .save_palette_positions(&BTreeMap::from([(
+                "display1".to_owned(),
+                PalettePosition {
+                    x: 10.0,
+                    y: 20.0,
+                    centered: false,
+                },
+            )]))
+            .unwrap();
+        assert!(backend.load_palette_positions().contains_key("DISPLAY1"));
+        assert!(backend.reset_palette_positions().is_ok());
+        assert!(backend.load_palette_positions().is_empty());
+        assert!(!paths.palette_positions_path().exists());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folder_drilldown_browses_unindexed_children_and_respects_query_and_type() {
+        let root = temp_root("unindexed-folder-scope");
+        let folder = root.join("Desktop folder");
+        let child = folder.join("Pictures");
+        fs::create_dir_all(&child).unwrap();
+        fs::write(child.join("Nested.txt"), "").unwrap();
+        fs::write(folder.join("Annual report.txt"), "Unique budget line").unwrap();
+        fs::write(folder.join("Annual photo.png"), "").unwrap();
+        let backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
+        backend
+            .index
+            .write()
+            .unwrap()
+            .replace_all(vec![SearchCoreItem::at_path(
+                CoreItemKind::Folder,
+                folder.to_str().unwrap().to_owned(),
+            )]);
+        let scope = folder.to_str();
+        let page = backend.search_files(1, "", FileTypeFilter::All, scope);
+        assert_eq!(page.total_count, 3);
+        assert!(
+            page.items
+                .iter()
+                .all(|item| Path::new(&item.target_path).parent() == Some(folder.as_path()))
+        );
+        let page = backend.search_files(2, "report", FileTypeFilter::Document, scope);
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].title, "Annual report.txt");
+        let page = backend.search_files(3, "annual", FileTypeFilter::Image, scope);
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].title, "Annual photo.png");
+        let page = backend.search_files(4, "", FileTypeFilter::Folder, scope);
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].target_path, child.to_str().unwrap());
+        let page =
+            backend.search_files(5, "report content:budget", FileTypeFilter::Document, scope);
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].title, "Annual report.txt");
+        let page = backend.search_files(6, "missing", FileTypeFilter::All, scope);
+        assert_eq!(page.status, SearchStatus::EmptyNoResults);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn folder_drilldown_prefers_indexed_children_and_keeps_folder_boundaries() {
+        let root = temp_root("indexed-folder-scope");
+        let folder = root.join("Folder");
+        let sibling = root.join("Folder other");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        let indexed = folder.join("Indexed report.txt");
+        let disk_only = folder.join("Newest.txt");
+        let outside = sibling.join("Outside report.txt");
+        for file in [&indexed, &outside, &disk_only] {
+            fs::write(file, "").unwrap();
+        }
+        let backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
+        backend.index.write().unwrap().replace_all(
+            [&indexed, &outside]
+                .into_iter()
+                .map(|file| {
+                    SearchCoreItem::at_path(CoreItemKind::File, file.to_str().unwrap().to_owned())
+                })
+                .collect(),
+        );
+        let page = backend.search_files(1, "", FileTypeFilter::All, folder.to_str());
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].target_path, indexed.to_str().unwrap());
+        let page = backend.search_files(2, "report", FileTypeFilter::Document, folder.to_str());
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].target_path, indexed.to_str().unwrap());
+        let page = backend.search_files(3, "newest", FileTypeFilter::All, folder.to_str());
+        assert_eq!(page.status, SearchStatus::EmptyNoResults);
+        let page = backend.search_files(
+            4,
+            outside.to_str().unwrap(),
+            FileTypeFilter::All,
+            folder.to_str(),
+        );
+        assert!(page.items.is_empty());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unindexed_folder_drilldown_wakes_async_host_and_reuses_completed_listing() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = temp_root("unindexed-folder-wake");
+        let folder = root.join("Folder");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("Report.txt");
+        fs::write(&file, "").unwrap();
+        let (wake, events) = mpsc::channel();
+        let mut backend = RealBackend::start_inner(
+            FridayPaths::from_root(&root),
+            false,
+            Some(Arc::new(move || wake.send(()).unwrap())),
+        );
+        let page = backend.search_files(1, "report", FileTypeFilter::All, folder.to_str());
+        assert!(page.items.is_empty());
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(backend.poll_background());
+        let page = backend.search_files(2, "report", FileTypeFilter::All, folder.to_str());
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].target_path, file.to_str().unwrap());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn yahoo_japan_and_custom_web_fallbacks_encode_the_query() {
+        assert_eq!(
+            format_web_search_url("YahooJapan", None, "猫 & 犬").unwrap(),
+            "https://search.yahoo.co.jp/search?p=%E7%8C%AB%20%26%20%E7%8A%AC"
+        );
+        let root = temp_root("web-search-custom");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(&paths.settings_json(), br#"{"webSearch":{"engine":"Custom","customUrl":"https://example.test/{query}?q={argument}"}}"#).unwrap();
+        let backend = RealBackend::start_in(paths, false);
+        let web = backend.build_fallbacks("日本 & Rust").remove(0);
+        assert_eq!(web.kind, ItemKind::WebFallback);
+        assert_eq!(
+            web.target_path,
+            "https://example.test/%E6%97%A5%E6%9C%AC%20%26%20Rust?q=%E6%97%A5%E6%9C%AC%20%26%20Rust"
+        );
+        let template = r#"https://example.test/{argument name="site" default="docs"}?q={argument name="q" default="Friday"}"#;
+        assert_eq!(
+            format_web_search_url("Custom", Some(template), "猫 & 犬").unwrap(),
+            "https://example.test/docs?q=%E7%8C%AB%20%26%20%E7%8A%AC"
+        );
+        assert_eq!(
+            format_web_search_url("Custom", Some(template), "").unwrap(),
+            "https://example.test/docs?q=Friday"
+        );
+        for bad in [
+            None,
+            Some("file://{query}"),
+            Some("https://example.test/static"),
+        ] {
+            assert!(format_web_search_url("Custom", bad, "query").is_err());
+        }
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn new_notes_use_unique_paths_and_keep_them_on_later_saves() {
+        let root = temp_root("new-note-collision");
+        let dir = FridayPaths::from_root(&root).default_notes_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Meeting.md"), "original").unwrap();
+        let mut note = NoteDocument {
+            id: "note:new-2".to_owned(),
+            title: "Meeting".to_owned(),
+            body: "second".to_owned(),
+            updated_label: String::new(),
+        };
+        save_note(&dir, &mut note).unwrap();
+        assert_eq!(Path::new(&note.id), dir.join("Meeting 2.md"));
+        note.body = "updated".to_owned();
+        save_note(&dir, &mut note).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("Meeting.md")).unwrap(),
+            "original"
+        );
+        assert_eq!(fs::read_to_string(&note.id).unwrap(), "updated");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn direct_paths_browse_and_preview_without_index_entries() {
@@ -2307,19 +3650,31 @@ mod tests {
         let ndir = paths.default_notes_dir();
         fs::create_dir_all(&ndir).unwrap();
         let note_file = ndir.join("会議メモ.md");
-        fs::write(&note_file, "# 定例\n- [ ] 見積書を送る\n- [x] 議事録共有\n").unwrap();
+        let before = "# 定例\r\n```md\r\n- [ ] fenced\r\n```\r\n~~~\n* [ ] also fenced\r\n~~~\r\n本文 - [ ] inline\r\n  * [X] 見積書を送る - [ ] body\r\n- [ ] 議事録共有";
+        fs::write(&note_file, before).unwrap();
 
         let mut backend = RealBackend::start_in(paths, false);
         let open_tasks = backend.search_tasks("", false);
         assert_eq!(open_tasks.len(), 1);
-        assert_eq!(open_tasks[0].text, "見積書を送る");
+        assert_eq!(open_tasks[0].text, "議事録共有");
 
-        let task_id = open_tasks[0].id.clone();
-        assert!(backend.toggle_task_completed(&task_id));
-        assert!(backend.search_tasks("", false).is_empty());
+        let prefix = format!("task:{}", note_file.display());
+        for line in [2, 5, 7] {
+            assert!(!backend.toggle_task_completed(&ItemId(format!("{prefix}#{line}"))));
+            assert_eq!(fs::read_to_string(&note_file).unwrap(), before);
+        }
+        assert!(!backend.toggle_task_completed(&ItemId(format!("{prefix}#8"))));
+        assert!(backend.toggle_task_completed(&open_tasks[0].id));
 
         let disk = fs::read_to_string(&note_file).unwrap();
-        assert!(disk.contains("- [x] 見積書を送る"));
+        let today = win32::local_date_time();
+        let stamp = format!(" ✅ {:04}-{:02}-{:02}", today.year, today.month, today.day);
+        assert_eq!(
+            disk,
+            before
+                .replace("* [X] 見積書", "* [ ] 見積書")
+                .replace("- [ ] 議事録共有", &format!("- [x] 議事録共有{stamp}"))
+        );
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2328,6 +3683,38 @@ mod tests {
         let paths = FridayPaths::from_root("C:/User");
         assert_eq!(paths.shorten_display("C:/仕事/文書"), "C:/仕事/文書");
         assert_eq!(paths.shorten_display("c:/user/文書"), "~/文書");
+    }
+
+    #[test]
+    fn path_display_handles_ordinal_case_and_windows_roots() {
+        let paths = FridayPaths {
+            home: Some(PathBuf::from(r"C:\Users\Érica\")),
+            ..FridayPaths::from_root(".")
+        };
+        assert_eq!(paths.shorten_display(r"c:\users\érica"), "~");
+        assert_eq!(paths.shorten_display(r"C:\Users\érica\文書"), r"~\文書");
+        assert_eq!(
+            paths.shorten_display(r"C:\Users\érica2\文書"),
+            r"C:\Users\érica2\文書"
+        );
+        assert_eq!(
+            paths
+                .parent_display(r"C:\Users\Érica\文書\report.txt")
+                .as_deref(),
+            Some(r"~\文書")
+        );
+        assert_eq!(
+            paths.parent_display(r"C:\report.txt").as_deref(),
+            Some("C:\\")
+        );
+        assert_eq!(paths.parent_display(r"C:\"), None);
+        assert_eq!(paths.parent_display(r"\\server\share\"), None);
+        assert_eq!(
+            paths
+                .parent_display(r"\\server\share\report.txt")
+                .as_deref(),
+            Some(r"\\server\share")
+        );
     }
 
     #[test]
@@ -2400,21 +3787,47 @@ mod tests {
         fs::create_dir_all(&docs).unwrap();
         let file_a = docs.join("mitsumori_2026.txt");
         fs::write(&file_a, "Friday 見積書\n合計金額: 198,000円\n").unwrap();
+        for i in 0..500 {
+            fs::write(docs.join(format!("a{i:03}.txt")), "No match").unwrap();
+        }
 
-        let backend = RealBackend::start_in(paths, false);
-        let crawled = crawl_dir(
-            &docs,
-            &CrawlOptions {
-                max_depth: 4,
-                skip_hidden: true,
-                ..Default::default()
-            },
+        let folder = RegisteredFolder {
+            path: docs.to_string_lossy().into_owned(),
+            max_depth: 4,
+        };
+        let mut legacy = Index::new();
+        legacy.replace_source(
+            &folder.path,
+            vec![SearchCoreItem::at_path(
+                CoreItemKind::File,
+                file_a.to_string_lossy().into_owned(),
+            )],
         );
-        backend
-            .index()
-            .write()
-            .unwrap()
-            .replace_source_prepared(&docs.to_string_lossy(), PreparedItems::new(crawled.items));
+        let snapshot = legacy.to_snapshot();
+        assert_eq!(snapshot.sources[0].root, NO_PARENT);
+        write_atomic(&paths.snapshot_bin(), &snapshot.encode().unwrap()).unwrap();
+
+        let backend = RealBackend::start_in(paths.clone(), false);
+        load_or_crawl_index(
+            &backend.index,
+            &paths,
+            &[folder],
+            &backend.indexed_count,
+            (&backend.index_epoch, 0),
+        );
+        let updated_snapshot = Snapshot::decode(&fs::read(paths.snapshot_bin()).unwrap()).unwrap();
+        assert_ne!(updated_snapshot.sources[0].root, NO_PARENT);
+        assert!(
+            core_search(
+                &backend.index().read().unwrap(),
+                "file:",
+                now_unix(),
+                500,
+                &RankingParams::default()
+            )
+            .iter()
+            .all(|hit| hit.name != "mitsumori_2026.txt")
+        );
 
         let page = backend.search_files(1, "mitsumori", FileTypeFilter::All, None);
         assert_eq!(page.items.len(), 1);
@@ -2422,6 +3835,20 @@ mod tests {
 
         let content_page = backend.search_files(2, "content:198,000", FileTypeFilter::All, None);
         assert_eq!(content_page.items.len(), 1);
+        assert_eq!(content_page.items[0].id, id);
+        let scoped = backend.search_files(
+            3,
+            "mitsumori content:198,000",
+            FileTypeFilter::Document,
+            docs.to_str(),
+        );
+        assert_eq!(scoped.items.len(), 1);
+        assert!(
+            backend
+                .search_files(4, "other content:198,000", FileTypeFilter::All, None)
+                .items
+                .is_empty()
+        );
 
         let preview = backend.preview_file(&id, Some("198,000"));
         match preview.content {
@@ -2433,6 +3860,60 @@ mod tests {
             }
             other => panic!("expected text preview, got {other:?}"),
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn async_content_search_returns_loading_skeleton_immediately_and_wakes_on_completion() {
+        let root = temp_root("async-content");
+        let paths = FridayPaths::from_root(&root);
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let file_a = docs.join("report.txt");
+        fs::write(&file_a, "İ K Friday 本文検索テスト 合計 98,765円\n").unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = tx.send(());
+        });
+        let mut backend = RealBackend::start_inner(paths.clone(), false, Some(wake));
+        let folder = RegisteredFolder {
+            path: docs.to_string_lossy().into_owned(),
+            max_depth: 4,
+        };
+        load_or_crawl_index(
+            &backend.index,
+            &paths,
+            &[folder],
+            &backend.indexed_count,
+            (&backend.index_epoch, 0),
+        );
+
+        let pending = backend.search_files(1, "content:98,765", FileTypeFilter::All, None);
+        assert_eq!(pending.status, SearchStatus::LoadingContent);
+        assert!(pending.items.is_empty());
+
+        rx.recv_timeout(std::time::Duration::from_secs(3))
+            .expect("content search worker should wake host");
+        assert!(backend.poll_background());
+
+        let ready = backend.search_files(2, "content:98,765", FileTypeFilter::All, None);
+        assert_eq!(ready.status, SearchStatus::Ready);
+        assert_eq!(ready.items.len(), 1);
+
+        // Preview highlights on Unicode case-expanding text must never panic.
+        let preview = backend.preview_file(&ready.items[0].id, Some("98,765"));
+        if let PreviewContent::Text {
+            content, matches, ..
+        } = preview.content
+        {
+            assert_eq!(matches.len(), 1);
+            assert!(content.is_char_boundary(matches[0].start));
+            assert!(content.is_char_boundary(matches[0].end));
+        }
+
+        backend.release_idle_caches();
+        drop(backend);
         let _ = fs::remove_dir_all(&root);
     }
 }

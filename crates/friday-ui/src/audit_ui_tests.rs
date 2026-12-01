@@ -1,0 +1,2418 @@
+//! PARITY-PERF-UI-CLAUDE-01: virtualized lists, argument focus / choice validation (M4), settings
+//! save errors (M5), duplicate hotkeys and clipboard clear-all (M6), calculator error copy guard
+//! (L9), argument width / spring parity (L11), folder level restore (L12), Notes formatting and
+//! display titles, real image previews, live switcher thumbnails, tile editing, settings CRUD and
+//! idle cache release. A spy over `MockBackend` records every persistence call.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use friday_core::mock::MockBackend;
+use friday_core::models::{
+    ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter,
+    FridayWindowKind, IconBitmap, ItemId, NoteDocument, PaletteMode, PreviewContent, PreviewData,
+    QuicklinkEntry, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
+};
+use friday_core::services::{
+    ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
+};
+use friday_core::settings::{FridaySettings, WindowCycleMode};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+use crate::palette::rows::LauncherRowDesc;
+use crate::palette::split::PREVIEW_IMAGE_TRACE;
+use crate::settings_view::catalog;
+use crate::state::{
+    CLIPBOARD_CLEAR_ALL, FridayUiState, HotkeyTarget, NoteFormat, SettingsCategory,
+    SettingsFormKind, normalize_hotkey,
+};
+use crate::windows_view::WINDOW_THUMB_TRACE;
+use crate::{palette_view, root_view, settings_view, switcher_view};
+
+type Log = Rc<RefCell<Vec<String>>>;
+
+fn bitmap(id: u64, w: u32, h: u32) -> IconBitmap {
+    IconBitmap {
+        id,
+        width: w,
+        height: h,
+        rgba: Arc::from(vec![200u8; (w * h * 4) as usize]),
+    }
+}
+
+struct Spy {
+    inner: MockBackend,
+    log: Log,
+    fail_settings_save: Rc<RefCell<bool>>,
+    image_preview: bool,
+    thumbnails: bool,
+    quicklinks: Vec<QuicklinkEntry>,
+    commands: Vec<CustomCommandEntry>,
+    /// Snippets switched off: hidden from search, as the real backend does.
+    disabled_snippets: Vec<String>,
+    /// `folder_exists` reports every folder as missing (deleted / unplugged share).
+    missing_folders: bool,
+}
+
+impl Spy {
+    fn push(&self, e: impl Into<String>) {
+        self.log.borrow_mut().push(e.into());
+    }
+}
+
+impl SearchService for Spy {
+    fn search_launcher(&self, g: u64, q: &str, e: bool) -> SearchPage {
+        self.inner.search_launcher(g, q, e)
+    }
+    fn search_files(&self, g: u64, q: &str, f: FileTypeFilter, scope: Option<&str>) -> SearchPage {
+        self.inner.search_files(g, q, f, scope)
+    }
+    fn search_clipboard(&self, q: &str, f: ClipboardTypeFilter) -> Vec<ClipboardEntry> {
+        self.inner.search_clipboard(q, f)
+    }
+    fn search_snippets(&self, q: &str) -> Vec<SnippetEntry> {
+        let mut out = self.inner.search_snippets(q);
+        out.retain(|s| !self.disabled_snippets.contains(&s.id.0));
+        out
+    }
+    fn search_tasks(&self, q: &str, c: bool) -> Vec<TaskEntry> {
+        self.inner.search_tasks(q, c)
+    }
+}
+
+impl PreviewService for Spy {
+    fn preview_file(&self, id: &ItemId, q: Option<&str>) -> PreviewData {
+        if self.image_preview {
+            return PreviewData {
+                title: "photo.png".to_owned(),
+                content: PreviewContent::Image {
+                    bitmap: bitmap(900, 4, 2),
+                    caption: "photo.png".to_owned(),
+                    width: 1920,
+                    height: 1080,
+                },
+                info: Vec::new(),
+            };
+        }
+        self.inner.preview_file(id, q)
+    }
+    fn preview_clipboard(&self, id: &ItemId) -> PreviewData {
+        self.inner.preview_clipboard(id)
+    }
+    fn preview_snippet(&self, id: &ItemId) -> PreviewData {
+        self.inner.preview_snippet(id)
+    }
+}
+
+impl ActionService for Spy {
+    fn actions_for(&self, mode: PaletteMode, id: &ItemId) -> Vec<ActionEntry> {
+        self.inner.actions_for(mode, id)
+    }
+    fn execute(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> ActionResult {
+        self.push(format!("execute {action_id} {}", target.0));
+        self.inner.execute(action_id, target, confirmed)
+    }
+}
+
+impl WorkspaceService for Spy {
+    fn settings(&self) -> &FridaySettings {
+        self.inner.settings()
+    }
+    fn settings_mut(&mut self) -> &mut FridaySettings {
+        self.inner.settings_mut()
+    }
+    fn notes(&self) -> &[NoteDocument] {
+        self.inner.notes()
+    }
+    fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
+        self.inner.notes_mut()
+    }
+    fn tile_tabs(&self) -> &[TileTab] {
+        self.inner.tile_tabs()
+    }
+    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
+        self.inner.tile_tabs_mut()
+    }
+    fn switcher_windows(&self) -> &[SwitcherWindowItem] {
+        self.inner.switcher_windows()
+    }
+    fn ai_turns(&self) -> &[AiTurn] {
+        self.inner.ai_turns()
+    }
+    fn ask_ai(&mut self, prompt: &str) {
+        self.inner.ask_ai(prompt)
+    }
+    fn toggle_pin_clipboard(&mut self, id: &ItemId) -> bool {
+        self.inner.toggle_pin_clipboard(id)
+    }
+    fn toggle_favorite_item(&mut self, id: &ItemId) -> bool {
+        self.inner.toggle_favorite_item(id)
+    }
+    fn toggle_task_completed(&mut self, id: &ItemId) -> bool {
+        self.inner.toggle_task_completed(id)
+    }
+}
+
+impl FridayBackend for Spy {
+    fn folder_exists(&self, path: &str) -> bool {
+        self.push(format!("folder-exists {path}"));
+        !self.missing_folders
+    }
+    fn reset_palette_positions(&mut self) -> Result<String, String> {
+        self.push("reset-palette-positions");
+        Ok("パレットの位置を既定に戻しました".to_owned())
+    }
+    fn notify_settings_changed(&mut self) -> Result<(), String> {
+        self.push("settings-saved");
+        if *self.fail_settings_save.borrow() {
+            Err("settings.json に書き込めません".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+    fn notify_tiles_changed(&mut self) {
+        self.push("tiles-changed");
+    }
+    fn resolve_window_thumbnail(&self, id: &str, max_w: u32, max_h: u32) -> Option<IconBitmap> {
+        self.push(format!("thumb {id} {max_w}x{max_h}"));
+        let n = self
+            .inner
+            .switcher_windows()
+            .iter()
+            .position(|w| w.id == id)? as u64;
+        self.thumbnails.then(|| bitmap(1000 + n, 8, 5))
+    }
+    fn poll_thumbnails_ready(&mut self) -> bool {
+        self.thumbnails
+    }
+    fn release_idle_caches(&mut self) {
+        self.push("release-idle");
+    }
+    fn clear_clipboard_history(&mut self) -> Result<String, String> {
+        self.push("clear-clipboard");
+        Ok("クリップボード履歴をクリアしました".to_owned())
+    }
+    fn import_backup(&mut self, path: &str) -> Result<String, String> {
+        self.push(format!("import {path}"));
+        Ok("バックアップから復元しました".to_owned())
+    }
+    fn quicklinks(&self) -> Vec<QuicklinkEntry> {
+        self.quicklinks.clone()
+    }
+    fn save_quicklink(&mut self, entry: QuicklinkEntry) -> Result<(), String> {
+        self.push(format!(
+            "save-quicklink {} {} {} {}",
+            entry.id, entry.name, entry.link, entry.enabled
+        ));
+        match self.quicklinks.iter_mut().find(|q| q.id == entry.id) {
+            Some(q) => *q = entry,
+            None => self.quicklinks.push(entry),
+        }
+        Ok(())
+    }
+    fn delete_quicklink(&mut self, id: &str) -> Result<(), String> {
+        self.push(format!("delete-quicklink {id}"));
+        self.quicklinks.retain(|q| q.id != id);
+        Ok(())
+    }
+    fn custom_commands(&self) -> Vec<CustomCommandEntry> {
+        self.commands.clone()
+    }
+    fn save_custom_command(&mut self, entry: CustomCommandEntry) -> Result<(), String> {
+        self.push(format!(
+            "save-command {} {} {} {}",
+            entry.id, entry.name, entry.file, entry.args
+        ));
+        self.commands.push(entry);
+        Ok(())
+    }
+    fn delete_custom_command(&mut self, id: &str) -> Result<(), String> {
+        self.push(format!("delete-command {id}"));
+        self.commands.retain(|c| c.id != id);
+        Ok(())
+    }
+    fn save_snippet(&mut self, entry: SnippetEntry) -> Result<(), String> {
+        self.push(format!(
+            "save-snippet {} {} {:?} {}",
+            entry.id.0, entry.name, entry.keyword, entry.template
+        ));
+        Ok(())
+    }
+    fn delete_snippet(&mut self, id: &str) -> Result<(), String> {
+        self.push(format!("delete-snippet {id}"));
+        Ok(())
+    }
+    fn set_snippet_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        self.push(format!("snippet-enabled {id} {enabled}"));
+        self.disabled_snippets.retain(|d| d != id);
+        if !enabled {
+            self.disabled_snippets.push(id.to_owned());
+        }
+        Ok(())
+    }
+}
+
+struct Ui {
+    rt: Runtime<FridayUiState>,
+    t: f64,
+    log: Log,
+    fail_save: Rc<RefCell<bool>>,
+    height: f32,
+}
+
+#[derive(Default)]
+struct Opts {
+    image_preview: bool,
+    thumbnails: bool,
+    /// Runtime surface size (default 750×475, the palette).
+    size: Option<(f32, f32)>,
+    missing_folders: bool,
+}
+
+impl Ui {
+    fn new() -> Self {
+        Self::with(Opts::default())
+    }
+
+    fn with(opts: Opts) -> Self {
+        let log: Log = Rc::default();
+        let fail_save: Rc<RefCell<bool>> = Rc::default();
+        let spy = Spy {
+            inner: MockBackend::new(),
+            log: log.clone(),
+            fail_settings_save: fail_save.clone(),
+            image_preview: opts.image_preview,
+            thumbnails: opts.thumbnails,
+            quicklinks: vec![QuicklinkEntry {
+                id: "ql:portal".to_owned(),
+                name: "社内ポータル".to_owned(),
+                link: "https://portal.example.com/?q={q}".to_owned(),
+                enabled: true,
+            }],
+            commands: Vec::new(),
+            disabled_snippets: Vec::new(),
+            missing_folders: opts.missing_folders,
+        };
+        let state = FridayUiState::with_backend(Box::new(spy));
+        let size = opts.size.unwrap_or((750.0, 475.0));
+        let mut rt = Runtime::new(state, root_view, size, Env::new(true, 1.0));
+        rt.frame(0.0);
+        Self {
+            rt,
+            t: 0.0,
+            log,
+            fail_save,
+            height: size.1,
+        }
+    }
+
+    fn frame(&mut self) {
+        self.t += 1.0 / 60.0;
+        self.rt.frame(self.t);
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..60 {
+            self.frame();
+        }
+    }
+
+    fn state(&self) -> &FridayUiState {
+        &self.rt.state
+    }
+
+    fn run(&mut self, f: impl FnOnce(&mut FridayUiState)) {
+        self.rt.update(|s, _| f(s));
+        self.frame();
+    }
+
+    fn press(&mut self, key: Key, mods: Mods) -> bool {
+        let ev = KeyEvent { key, mods };
+        let mut handled = false;
+        self.rt.update(|s, tx| handled = s.handle_key(&ev, tx));
+        self.frame();
+        handled
+    }
+
+    fn key(&mut self, key: Key) -> bool {
+        self.press(key, Mods::default())
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    fn count_prefix(&self, prefix: &str) -> usize {
+        self.rt
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with(prefix)))
+            .count()
+    }
+
+    fn count_trace(&self, trace: &str) -> usize {
+        self.rt
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting && e.trace_name == Some(trace))
+            .count()
+    }
+
+    fn shows_text(&self, needle: &str) -> bool {
+        self.rt
+            .elements()
+            .iter()
+            .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(needle)))
+    }
+
+    fn rect(&self, key: &str) -> [f32; 4] {
+        self.rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.rect)
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+    }
+
+    /// Wheels `key` fully on screen (below the Settings titlebar), then clicks its center.
+    fn click(&mut self, key: &str) {
+        self.settle();
+        let top = if self.state().active_window == FridayWindowKind::Settings {
+            48.0
+        } else {
+            0.0
+        };
+        let bottom = self.height;
+        let mut sign = 1.0;
+        for _ in 0..40 {
+            let r = self.rect(key);
+            if r[1] >= top && r[1] + r[3] <= bottom {
+                break;
+            }
+            let dy = if r[1] + r[3] > bottom { -120.0 } else { 120.0 } * sign;
+            self.rt.pointer_move(r[0] + r[2] / 2.0, bottom / 2.0);
+            self.rt.wheel(r[0] + r[2] / 2.0, bottom / 2.0, dy);
+            self.settle();
+            if self.rect(key) == r {
+                sign = -sign;
+            }
+        }
+        let r = self.rect(key);
+        assert!(
+            r[1] >= top && r[1] + r[3] <= bottom,
+            "{key} not scrolled into view: {r:?}"
+        );
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        self.rt.pointer_move(x, y);
+        self.rt.pointer_down(x, y);
+        self.rt.pointer_up(x, y);
+        self.frame();
+    }
+
+    fn take_log(&self) -> Vec<String> {
+        std::mem::take(&mut *self.log.borrow_mut())
+    }
+
+    fn logged(&self, prefix: &str) -> bool {
+        self.log.borrow().iter().any(|e| e.starts_with(prefix))
+    }
+
+    fn hud(&self) -> Option<(String, bool)> {
+        self.state()
+            .hud
+            .as_ref()
+            .map(|h| (h.message.clone(), h.is_error))
+    }
+}
+
+fn ctrl() -> Mods {
+    Mods {
+        ctrl: true,
+        cmd: true,
+        ..Default::default()
+    }
+}
+
+fn ctrl_shift() -> Mods {
+    Mods {
+        ctrl: true,
+        cmd: true,
+        shift: true,
+        ..Default::default()
+    }
+}
+
+/// Replaces the Launcher results with `n` distinct rows in one section.
+fn fill_launcher(s: &mut FridayUiState, n: usize) {
+    s.set_query("a");
+    s.refresh_results();
+    let base = s
+        .search_page
+        .items
+        .first()
+        .cloned()
+        .or_else(|| s.search_page.fallbacks.first().cloned())
+        .expect("mock results");
+    s.search_page.items = (0..n)
+        .map(|i| {
+            let mut it = base.clone();
+            it.id = ItemId(format!("v-{i}"));
+            it.title = format!("virtual_{i}.txt");
+            it.arguments.clear();
+            it
+        })
+        .collect();
+    s.search_page.fallbacks.clear();
+    s.search_page.status = SearchStatus::Ready;
+    s.calc_card = None;
+    s.color_card = None;
+    s.selected = 0;
+    s.generation += 1;
+}
+
+// ── Virtualization ──────────────────────────────────────────────────────────
+
+#[test]
+fn launcher_builds_only_the_mounted_window_of_200_rows() {
+    let mut ui = Ui::new();
+    ui.run(|s| fill_launcher(s, 200));
+    ui.settle();
+    let (_, descs) = ui.state().launcher_row_descs();
+    assert_eq!(descs.len(), 201, "one section header + 200 rows");
+    assert!(matches!(
+        descs[0],
+        LauncherRowDesc::Section {
+            item: 0,
+            first: true
+        }
+    ));
+    let mounted = ui.count_prefix("item-");
+    assert!(mounted > 0 && mounted < 60, "{mounted} rows built of 200");
+    assert!(ui.has("item-0-v-0"));
+    assert!(!ui.has("item-199-v-199"), "far rows are not built");
+
+    // The descriptors are reused until the results change.
+    let (k1, a) = ui.state().launcher_row_descs();
+    let (k2, b) = ui.state().launcher_row_descs();
+    assert_eq!(k1, k2);
+    assert!(Rc::ptr_eq(&a, &b), "no rebuild per frame");
+
+    // Ctrl+End reaches an unbuilt row and shows it.
+    assert!(ui.press(Key::End, ctrl()));
+    ui.settle();
+    assert_eq!(ui.state().selected, 199);
+    assert!(ui.has("item-199-v-199"));
+    assert!(ui.count_prefix("item-") < 60);
+}
+
+#[test]
+fn launcher_calc_and_fallbacks_are_virtual_rows_with_unique_headers() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.set_query("2+3");
+        s.refresh_results();
+    });
+    ui.settle();
+    assert!(ui.has("calc-card"));
+    let (_, descs) = ui.state().launcher_row_descs();
+    assert_eq!(descs[0], LauncherRowDesc::CalcHeader);
+    assert_eq!(descs[1], LauncherRowDesc::Calc);
+    if !ui.state().search_page.fallbacks.is_empty() {
+        assert!(
+            descs
+                .iter()
+                .any(|d| matches!(d, LauncherRowDesc::FallbackHeader { .. }))
+        );
+    }
+}
+
+#[test]
+fn clipboard_snippet_and_task_lists_build_only_mounted_rows() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.push_mode(PaletteMode::Clipboard);
+        let base = s.clipboard_items[0].clone();
+        s.clipboard_items = (0..200)
+            .map(|i| {
+                let mut c = base.clone();
+                c.id = ItemId(format!("clip-{i}"));
+                c.pinned = i < 3;
+                c.date_group = if i < 100 { "今日" } else { "昨日" }.to_owned();
+                c
+            })
+            .collect();
+        s.selected = 0;
+    });
+    ui.settle();
+    let rows = ui.count_prefix("split-row-");
+    assert!(rows > 0 && rows < 60, "{rows} clipboard rows built of 200");
+    assert!(ui.has("clip-section-0"), "pinned header leads");
+    assert!(ui.press(Key::End, Mods::default()));
+    ui.settle();
+    assert!(ui.has("split-row-199"));
+
+    ui.run(|s| {
+        s.push_mode(PaletteMode::Snippets);
+        let base = s.snippet_items[0].clone();
+        s.snippet_items = (0..200)
+            .map(|i| {
+                let mut c = base.clone();
+                c.id = ItemId(format!("snip-{i}"));
+                c.arguments.clear();
+                c
+            })
+            .collect();
+        s.selected = 0;
+    });
+    ui.settle();
+    let rows = ui.count_prefix("split-row-");
+    assert!(rows > 0 && rows < 60, "{rows} snippet rows built of 200");
+
+    ui.run(|s| {
+        s.push_mode(PaletteMode::Tasks);
+        let base = s.task_items[0].clone();
+        s.task_items = (0..200)
+            .map(|i| {
+                let mut c = base.clone();
+                c.id = ItemId(format!("task-{i}"));
+                c
+            })
+            .collect();
+        s.selected = 0;
+    });
+    ui.settle();
+    let rows = ui.count_prefix("task-row-");
+    assert!(rows > 0 && rows < 60, "{rows} task rows built of 200");
+    assert!(ui.has("tasks-hint"));
+}
+
+// ── M4: argument focus & choices ───────────────────────────────────────────
+
+fn select_meeting_snippet(ui: &mut Ui) {
+    ui.run(|s| s.push_mode(PaletteMode::Snippets));
+    ui.settle();
+    ui.run(|s| {
+        let idx = s
+            .snippet_items
+            .iter()
+            .position(|x| x.id.0 == "snip:mtg")
+            .expect("mock meeting snippet");
+        s.select(idx);
+    });
+    ui.settle();
+}
+
+#[test]
+fn enter_with_missing_argument_focuses_its_field_and_typing_goes_there() {
+    let mut ui = Ui::new();
+    select_meeting_snippet(&mut ui);
+    assert_eq!(ui.state().active_args.len(), 2);
+    ui.key(Key::Enter);
+    ui.settle();
+    assert_eq!(ui.state().focused_arg, Some(0));
+    assert_eq!(ui.rt.presented_focus_key(), Some("arg-input-0"));
+    assert!(ui.hud().is_some_and(|(_, err)| err));
+
+    // A typed key now lands in the argument, not the search field.
+    ui.rt.key(KeyEvent {
+        key: Key::Text("定例".into()),
+        mods: Mods::default(),
+    });
+    ui.frame();
+    assert_eq!(ui.state().active_args[0].1.text, "定例");
+    assert!(ui.state().query.text.is_empty());
+}
+
+#[test]
+fn choice_arguments_must_match_a_choice_exactly() {
+    let mut ui = Ui::new();
+    select_meeting_snippet(&mut ui);
+    ui.run(|s| {
+        s.active_args[0].1.replace_text("定例会議".to_owned());
+        s.active_args[1].1.replace_text("第3会議室".to_owned());
+    });
+    ui.key(Key::Enter);
+    ui.settle();
+    assert!(
+        !ui.logged("execute paste_snippet"),
+        "invalid choice never pastes"
+    );
+    assert_eq!(ui.state().focused_arg, Some(1));
+    assert_eq!(ui.rt.presented_focus_key(), Some("arg-input-1"));
+    let (msg, err) = ui.hud().expect("hud");
+    assert!(err && msg.contains("第1会議室"), "{msg}");
+    assert!(ui.state().arg_choice_invalid(1));
+
+    // Surrounding spaces are trimmed; the exact choice pastes.
+    ui.run(|s| s.active_args[1].1.replace_text(" 第2会議室 ".to_owned()));
+    assert!(!ui.state().arg_choice_invalid(1));
+    ui.key(Key::Enter);
+    assert!(ui.logged("execute paste_snippet"));
+}
+
+// ── M5: settings save errors ───────────────────────────────────────────────
+
+#[test]
+fn failed_settings_save_shows_an_error_hud() {
+    let mut ui = Ui::new();
+    *ui.fail_save.borrow_mut() = true;
+    ui.run(|s| s.toggle_theme());
+    let (msg, err) = ui.hud().expect("error hud");
+    assert!(err && msg.contains("settings.json"), "{msg}");
+
+    // The surface toggle never hides the error under its own success notice.
+    ui.run(|s| s.toggle_surface_material());
+    assert!(ui.hud().is_some_and(|(_, err)| err));
+
+    *ui.fail_save.borrow_mut() = false;
+    ui.run(|s| {
+        s.hud = None;
+        assert!(s.notify_settings_changed());
+    });
+    assert!(ui.hud().is_none());
+}
+
+// ── M6: duplicate hotkeys & clipboard clear-all ────────────────────────────
+
+#[test]
+fn hotkey_normalization_ignores_case_and_modifier_order() {
+    assert_eq!(
+        normalize_hotkey("Shift+Ctrl+K"),
+        normalize_hotkey("ctrl+shift+k")
+    );
+    assert_eq!(normalize_hotkey("Control+Alt+Space"), "ctrl+alt+space");
+    assert_eq!(normalize_hotkey(""), "");
+}
+
+#[test]
+fn recording_a_duplicate_hotkey_is_refused_with_the_conflicting_feature() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.backend.settings_mut().file_search_hotkey = "Ctrl+Shift+F".to_owned();
+        s.open_window(FridayWindowKind::Settings);
+        s.toggle_hotkey_recording(HotkeyTarget::Clipboard);
+    });
+    assert!(ui.state().recording_hotkey);
+    ui.press(Key::Command('f'), ctrl_shift());
+    let (msg, err) = ui.hud().expect("conflict hud");
+    assert!(err && msg.contains("ファイル検索"), "{msg}");
+    assert!(ui.state().backend.settings().clipboard_hotkey.is_empty());
+    assert!(!ui.state().recording_hotkey);
+
+    // A free chord is saved on the recorded feature only.
+    ui.run(|s| s.toggle_hotkey_recording(HotkeyTarget::Tasks));
+    ui.press(
+        Key::Command('t'),
+        Mods {
+            alt: true,
+            ..ctrl()
+        },
+    );
+    assert_eq!(ui.state().backend.settings().tasks_hotkey, "Ctrl+Alt+T");
+    assert!(ui.logged("settings-saved"));
+    assert_eq!(
+        ui.state()
+            .hotkey_conflict(HotkeyTarget::Tasks, "ctrl+alt+t"),
+        None,
+        "its own chord is no conflict"
+    );
+    assert_eq!(
+        ui.state()
+            .hotkey_conflict(HotkeyTarget::Palette, "alt+ctrl+t"),
+        Some(HotkeyTarget::Tasks)
+    );
+}
+
+#[test]
+fn every_hotkey_has_a_recorder_row() {
+    for target in HotkeyTarget::ALL {
+        let found = SettingsCategory::ALL.iter().any(|cat| {
+            catalog::rows(*cat).iter().any(|r| {
+                matches!(r.control, catalog::Control::Custom(catalog::Custom::Hotkey(t)) if t == target)
+            })
+        });
+        assert!(found, "{target:?} has no recorder");
+    }
+}
+
+#[test]
+fn clipboard_ctrl_shift_delete_confirms_then_clears_and_ctrl_delete_deletes_one() {
+    let mut ui = Ui::new();
+    ui.run(|s| s.push_mode(PaletteMode::Clipboard));
+    ui.press(
+        Key::Delete,
+        Mods {
+            shift: true,
+            ..ctrl()
+        },
+    );
+    let dlg = ui.state().confirm_dialog.clone().expect("confirmation");
+    assert_eq!(dlg.pending_action_id, CLIPBOARD_CLEAR_ALL);
+    assert!(dlg.destructive);
+    assert!(
+        !ui.logged("clear-clipboard"),
+        "nothing clears before confirming"
+    );
+    ui.key(Key::Enter);
+    assert!(ui.logged("clear-clipboard"));
+    assert!(ui.state().confirm_dialog.is_none());
+    assert!(
+        !ui.logged("execute clipboard:"),
+        "UI-local action never reaches execute"
+    );
+
+    ui.take_log();
+    ui.press(Key::Delete, ctrl());
+    assert!(!ui.logged("clear-clipboard"));
+    assert!(
+        ui.logged("execute delete"),
+        "Ctrl+Delete deletes the selected clip: {:?}",
+        ui.take_log()
+    );
+}
+
+// ── L9: calculator error copy guard ────────────────────────────────────────
+
+#[test]
+fn calculator_error_card_never_copies_or_hides_on_any_chord() {
+    let q = ["1/0", "2^99999", "(1+"].into_iter().find(|q| {
+        friday_core::calculator::try_evaluate_calc(q, false, true).is_some_and(|c| c.is_error)
+    });
+    let Some(q) = q else {
+        return;
+    };
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.set_query(q);
+        s.refresh_results();
+    });
+    ui.key(Key::Enter);
+    ui.press(Key::Enter, ctrl());
+    ui.press(Key::Enter, ctrl_shift());
+    assert!(!ui.logged("execute copy-text"));
+    assert!(!ui.state().hide_requested);
+    assert!(ui.hud().is_some_and(|(_, err)| err));
+}
+
+// ── L11: argument field width ──────────────────────────────────────────────
+
+#[test]
+fn argument_width_uses_core_east_asian_units() {
+    use friday_core::navigation::argument_field_width;
+    assert_eq!(argument_field_width("ünïcödé"), 83.0);
+    let mut ui = Ui::new();
+    select_meeting_snippet(&mut ui);
+    // 「件名」: 4 units → 72 (min); chip adds nothing without choices.
+    assert_eq!(ui.rect("arg-chip-0")[2], argument_field_width("件名"));
+    // 「会議室」 has choices: +18 for the chevron.
+    assert_eq!(
+        ui.rect("arg-chip-1")[2],
+        argument_field_width("会議室") + 18.0
+    );
+}
+
+// ── L12: folder levels restore query & selection ───────────────────────────
+
+#[test]
+fn leaving_a_folder_restores_its_query_and_selection() {
+    let mut ui = Ui::new();
+    ui.run(|s| s.push_mode(PaletteMode::FileSearch));
+    // A top-level query the mock answers with at least two rows.
+    let mut top_query = String::new();
+    for q in ["見積", "pdf", "xlsx", "a", ""] {
+        let q = q.to_owned();
+        let probe = q.clone();
+        ui.run(move |s| {
+            s.set_query(&probe);
+            s.refresh_results();
+        });
+        if ui.state().selectable_count() >= 2 {
+            top_query = q;
+            break;
+        }
+    }
+    assert!(ui.state().selectable_count() >= 2, "mock file results");
+    ui.run(|s| s.select(1));
+    ui.run(|s| s.enter_folder("W:\\営業部"));
+    ui.run(|s| {
+        s.set_query("2026");
+        s.refresh_results();
+    });
+    let inner_sel = ui.state().selectable_count().saturating_sub(1);
+    ui.run(|s| s.select(inner_sel));
+    ui.run(|s| s.enter_folder("W:\\営業部\\見積"));
+    assert_eq!(ui.state().folder_stack.len(), 2);
+    assert_eq!(ui.state().folder_stack[1].query, "2026");
+
+    ui.run(|s| s.leave_folder());
+    assert_eq!(ui.state().folder_drilldown.as_deref(), Some("W:\\営業部"));
+    assert_eq!(ui.state().query.text, "2026");
+    assert_eq!(ui.state().selected, inner_sel);
+
+    ui.run(|s| s.leave_folder());
+    assert_eq!(ui.state().folder_drilldown, None);
+    assert_eq!(ui.state().query.text, top_query);
+    assert_eq!(ui.state().selected, 1);
+    assert!(ui.state().folder_stack.is_empty());
+}
+
+// ── Notes ──────────────────────────────────────────────────────────────────
+
+fn open_note(ui: &mut Ui, title: &str, body: &str) {
+    let (title, body) = (title.to_owned(), body.to_owned());
+    ui.run(move |s| {
+        s.backend.notes_mut().insert(
+            0,
+            NoteDocument {
+                id: "note:test".to_owned(),
+                title,
+                body,
+                updated_label: "たった今".to_owned(),
+            },
+        );
+        s.active_note_idx = 0;
+        s.open_window(FridayWindowKind::Notes);
+    });
+    ui.settle();
+}
+
+#[test]
+fn unnamed_note_shows_its_first_line_in_header_and_switcher() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "無題", "# 買い物リスト\n- 牛乳");
+    assert_eq!(ui.state().active_note_display_title(), "買い物リスト");
+    assert!(ui.shows_text("買い物リスト"));
+    // Typing a new first line relabels it at once.
+    ui.run(|s| s.note_editor.replace_text("## 旅行の計画\n".to_owned()));
+    ui.settle();
+    assert!(ui.shows_text("旅行の計画"));
+    ui.run(|s| s.note_switcher_open = true);
+    ui.settle();
+    assert!(ui.has("note-item-0"));
+    assert!(ui.shows_text("旅行の計画"));
+}
+
+#[test]
+fn notes_formatting_shortcuts_wrap_and_unwrap_the_selection() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "メモ", "hello world");
+    ui.run(|s| s.note_editor.set_selection(6, 11));
+    ui.press(Key::Command('b'), ctrl());
+    assert_eq!(ui.state().note_editor.text, "hello **world**");
+    assert_eq!(ui.state().note_editor.selected(), "world");
+    assert!(ui.state().note_dirty);
+    // Ctrl+B again unwraps.
+    ui.press(Key::Command('b'), ctrl());
+    assert_eq!(ui.state().note_editor.text, "hello world");
+
+    ui.run(|s| s.note_editor.set_selection(0, 5));
+    ui.press(Key::Command('i'), ctrl());
+    assert_eq!(ui.state().note_editor.text, "*hello* world");
+    ui.run(|s| s.note_editor.set_selection(8, 13));
+    ui.press(Key::Command('x'), ctrl_shift());
+    assert_eq!(ui.state().note_editor.text, "*hello* ~~world~~");
+    ui.run(|s| s.note_editor.set_caret(0));
+    ui.press(Key::Command('e'), ctrl());
+    assert!(ui.state().note_editor.text.starts_with("`code`"));
+    assert_eq!(ui.state().note_editor.selected(), "code");
+
+    // Link: the URL is selected so typing replaces it.
+    ui.run(|s| {
+        s.note_editor.replace_text("Friday".to_owned());
+        s.note_editor.set_selection(0, 6);
+    });
+    ui.press(Key::Command('k'), ctrl());
+    assert_eq!(ui.state().note_editor.text, "[Friday](https://)");
+    assert_eq!(ui.state().note_editor.selected(), "https://");
+
+    // Heading toggles on the caret's line.
+    ui.run(|s| {
+        s.note_editor.replace_text("first\nsecond".to_owned());
+        s.note_editor.set_caret(8);
+    });
+    ui.press(Key::Command('h'), ctrl_shift());
+    assert_eq!(ui.state().note_editor.text, "first\n# second");
+    ui.press(Key::Command('h'), ctrl_shift());
+    assert_eq!(ui.state().note_editor.text, "first\nsecond");
+
+    // Plain Ctrl+X (cut) is not taken over.
+    assert!(!ui.press(Key::Command('x'), ctrl()));
+}
+
+#[test]
+fn notes_toolbar_buttons_apply_formats() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "メモ", "abc");
+    ui.run(|s| {
+        s.note_toolbar_open = true;
+        s.note_editor.set_selection(0, 3);
+    });
+    ui.settle();
+    for id in [
+        "h1", "h2", "bold", "italic", "strike", "code", "link", "list", "task",
+    ] {
+        assert!(ui.has(&format!("fmt-{id}")), "{id} button");
+    }
+    ui.click("fmt-strike");
+    assert_eq!(ui.state().note_editor.text, "~~abc~~");
+    ui.run(|s| {
+        s.apply_note_format(NoteFormat::Heading(2))
+            .then_some(())
+            .unwrap()
+    });
+    assert_eq!(ui.state().note_editor.text, "## ~~abc~~");
+}
+
+// ── Image previews & switcher thumbnails ───────────────────────────────────
+
+#[test]
+fn file_image_preview_renders_real_pixels_with_dimensions() {
+    let mut ui = Ui::with(Opts {
+        image_preview: true,
+        ..Opts::default()
+    });
+    ui.run(|s| s.push_mode(PaletteMode::FileSearch));
+    ui.settle();
+    assert!(ui.state().selectable_count() > 0, "mock recent files");
+    assert!(matches!(
+        ui.state().preview.content,
+        PreviewContent::Image { .. }
+    ));
+    assert_eq!(ui.count_trace(PREVIEW_IMAGE_TRACE), 1);
+    assert!(ui.has("preview-image-dims"));
+    assert!(ui.shows_text("1920 × 1080"));
+    assert_eq!(ui.state().preview_image_cache.borrow().len(), 1);
+
+    // Quick Look shows the same texture enlarged.
+    ui.press(Key::Command('y'), ctrl());
+    ui.settle();
+    assert!(ui.state().quick_look_open);
+    assert_eq!(ui.count_trace(PREVIEW_IMAGE_TRACE), 2);
+    assert_eq!(
+        ui.state().preview_image_cache.borrow().len(),
+        1,
+        "one upload"
+    );
+
+    // Released while hidden (checked before the next frame would upload it again).
+    ui.rt.update(|s, _| {
+        s.release_idle_caches();
+        assert!(s.preview_image_cache.borrow().is_empty());
+    });
+    assert!(ui.logged("release-idle"));
+}
+
+#[test]
+fn switcher_cards_show_live_thumbnails_and_drop_them_on_leave() {
+    let mut ui = Ui::with(Opts {
+        thumbnails: true,
+        ..Opts::default()
+    });
+    ui.run(|s| s.open_window(FridayWindowKind::WindowSwitcher));
+    ui.settle();
+    let n = ui.state().backend.switcher_windows().len();
+    assert!(n > 0);
+    let shown = n.min(6);
+    assert_eq!(ui.count_trace(WINDOW_THUMB_TRACE), shown);
+    assert!(ui.has("switch-thumb-0") && ui.has("switch-thumb-icon-0"));
+    assert!(ui.logged("thumb "), "requested at 320×200");
+    assert!(ui.log.borrow().iter().any(|e| e.ends_with("320x200")));
+    assert_eq!(ui.state().thumbnail_cache.borrow().len(), shown);
+    let mut dirty = false;
+    ui.run(|s| dirty = s.poll_backend());
+    assert!(dirty, "a finished capture repaints");
+
+    ui.run(|s| s.open_window(FridayWindowKind::Palette));
+    assert!(ui.state().thumbnail_cache.borrow().is_empty());
+}
+
+#[test]
+fn switcher_without_captures_keeps_mock_cards() {
+    let mut ui = Ui::new();
+    ui.run(|s| s.open_window(FridayWindowKind::WindowSwitcher));
+    ui.settle();
+    assert_eq!(ui.count_trace(WINDOW_THUMB_TRACE), 0);
+    assert!(ui.has("switch-card-0"));
+}
+
+// ── Idle cache release ─────────────────────────────────────────────────────
+
+#[test]
+fn hiding_releases_idle_caches_once_per_hide() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        let mut cache = s.icon_cache.borrow_mut();
+        for i in 0..100 {
+            cache.pixels_for(&bitmap(i, 2, 2));
+        }
+    });
+    assert_eq!(ui.state().icon_cache.borrow().len(), 100);
+    ui.run(|s| {
+        s.window_visible = false;
+        s.poll_backend();
+        s.poll_backend();
+    });
+    assert_eq!(
+        ui.log
+            .borrow()
+            .iter()
+            .filter(|e| *e == "release-idle")
+            .count(),
+        1
+    );
+    assert_eq!(
+        ui.state().icon_cache.borrow().len(),
+        crate::state::IDLE_ICON_CACHE_CAPACITY
+    );
+    // The most recently used icons survive the trim.
+    assert!(ui.state().icon_cache.borrow().contains(99));
+    assert!(!ui.state().icon_cache.borrow().contains(0));
+
+    ui.run(|s| {
+        s.window_visible = true;
+        s.poll_backend();
+        s.window_visible = false;
+        s.poll_backend();
+    });
+    assert_eq!(
+        ui.log
+            .borrow()
+            .iter()
+            .filter(|e| *e == "release-idle")
+            .count(),
+        2
+    );
+}
+
+// ── Tile Launcher editing ──────────────────────────────────────────────────
+
+fn tiles_ui() -> Ui {
+    Ui::with(Opts {
+        size: Some((
+            crate::tokens::dim::TILE_WINDOW_WIDTH,
+            crate::tokens::dim::TILE_WINDOW_HEIGHT,
+        )),
+        ..Opts::default()
+    })
+}
+
+fn settings_ui() -> Ui {
+    Ui::with(Opts {
+        size: Some((
+            crate::tokens::dim::SETTINGS_WIDTH,
+            crate::tokens::dim::SETTINGS_HEIGHT,
+        )),
+        ..Opts::default()
+    })
+}
+
+fn open_tiles(ui: &mut Ui) -> usize {
+    ui.run(|s| s.open_window(FridayWindowKind::TileLauncher));
+    ui.settle();
+    ui.state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_none))
+        .expect("an empty slot")
+}
+
+#[test]
+fn clicking_an_empty_tile_adds_it_through_the_inline_form() {
+    let mut ui = tiles_ui();
+    let empty = open_tiles(&mut ui);
+    ui.click(&format!("tile-{empty}"));
+    ui.settle();
+    assert!(ui.has("tile-editor"));
+    assert!(ui.state().tile_editor.as_ref().is_some_and(|e| e.is_new));
+
+    // An empty path is refused.
+    ui.click("tile-editor-save");
+    assert!(ui.hud().is_some_and(|(_, err)| err));
+    assert!(ui.state().tile_editor.is_some());
+
+    ui.run(|s| {
+        let ed = s.tile_editor.as_mut().unwrap();
+        ed.path.replace_text("C:\\Tools\\report.xlsx".to_owned());
+    });
+    ui.click("tile-editor-save");
+    let slot = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots[empty].clone())
+        .expect("saved");
+    assert_eq!(
+        slot.name, "report.xlsx",
+        "name defaults to the path's last part"
+    );
+    assert_eq!(
+        slot.icon,
+        friday_core::models::IconHint::FileExt("xlsx".to_owned())
+    );
+    assert!(ui.logged("tiles-changed"));
+    assert!(ui.state().tile_editor.is_none());
+}
+
+#[test]
+fn tiles_edit_delete_and_move_from_keyboard_and_footer() {
+    let mut ui = tiles_ui();
+    let empty = open_tiles(&mut ui);
+    let filled = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .expect("a filled slot");
+    let name = ui.state().current_tile_tab().unwrap().slots[filled]
+        .as_ref()
+        .unwrap()
+        .name
+        .clone();
+
+    // F2 edits the selected tile; Esc closes the form.
+    ui.run(|s| s.selected_tile_slot = filled);
+    ui.key(Key::Function(2));
+    let ed = ui.state().tile_editor.as_ref().expect("editor");
+    assert!(!ed.is_new && ed.name.text == name);
+    ui.run(|s| {
+        s.tile_editor
+            .as_mut()
+            .unwrap()
+            .name
+            .replace_text("改名".to_owned())
+    });
+    ui.run(|s| {
+        s.save_tile_editor();
+    });
+    assert_eq!(
+        ui.state().current_tile_tab().unwrap().slots[filled]
+            .as_ref()
+            .unwrap()
+            .name,
+        "改名"
+    );
+
+    // Click-to-move: 移動 then the empty slot.
+    ui.run(|s| s.selected_tile_slot = filled);
+    ui.settle();
+    ui.click("tile-move");
+    assert_eq!(ui.state().tile_move_from, Some(filled));
+    assert!(ui.has("tiles-move-hint"));
+    ui.click(&format!("tile-{empty}"));
+    let tab = ui.state().current_tile_tab().unwrap().clone();
+    assert!(tab.slots[filled].is_none());
+    assert_eq!(tab.slots[empty].as_ref().unwrap().name, "改名");
+    assert_eq!(ui.state().selected_tile_slot, empty);
+
+    // Ctrl+→ swaps with the next cell.
+    ui.take_log();
+    let cols = tab.columns;
+    let next = (empty + 1) % (cols * tab.rows);
+    ui.press(Key::Right, ctrl());
+    assert_eq!(
+        ui.state().current_tile_tab().unwrap().slots[next]
+            .as_ref()
+            .unwrap()
+            .name,
+        "改名"
+    );
+    assert!(ui.logged("tiles-changed"));
+
+    // Delete asks first: Enter / Esc keep the tile (Cancel is the default), 登録を解除 removes it.
+    ui.key(Key::Delete);
+    assert!(ui.has("tile-confirm"));
+    ui.key(Key::Enter);
+    assert!(ui.state().tile_dialog.is_none());
+    assert!(ui.state().current_tile_tab().unwrap().slots[next].is_some());
+    ui.key(Key::Delete);
+    ui.click("tile-confirm-ok");
+    assert!(ui.state().current_tile_tab().unwrap().slots[next].is_none());
+}
+
+#[test]
+fn tile_tabs_rename_in_place() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| s.begin_tile_tab_rename(0));
+    ui.settle();
+    assert!(ui.has("tile-tab-rename-input"));
+    ui.run(|s| {
+        s.tile_tab_rename
+            .as_mut()
+            .unwrap()
+            .1
+            .replace_text("仕事".to_owned())
+    });
+    ui.run(|s| {
+        assert!(s.commit_tile_tab_rename());
+    });
+    assert_eq!(ui.state().backend.tile_tabs()[0].name, "仕事");
+    assert!(ui.logged("tiles-changed"));
+}
+
+// ── Settings wiring ────────────────────────────────────────────────────────
+
+fn open_settings(ui: &mut Ui, cat: SettingsCategory) {
+    ui.run(move |s| {
+        s.open_window(FridayWindowKind::Settings);
+        s.navigate_settings(cat);
+    });
+    ui.settle();
+}
+
+#[test]
+fn quicklinks_list_toggle_add_and_delete() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::Quicklinks);
+    assert!(ui.has("ql-0") && ui.shows_text("社内ポータル"));
+    assert!(!ui.shows_text("モック"));
+    ui.run(|s| s.toggle_quicklink_enabled("ql:portal"));
+    assert!(ui.logged("save-quicklink ql:portal 社内ポータル"));
+    assert!(ui.log.borrow().iter().any(|e| e.ends_with(" false")));
+
+    ui.run(|s| s.toggle_settings_form(SettingsFormKind::Quicklink));
+    ui.settle();
+    assert!(ui.has("settings-form-Quicklink"));
+    // Required fields are checked first.
+    ui.run(|s| {
+        assert!(!s.submit_settings_form());
+    });
+    ui.run(|s| {
+        s.settings_form_fields[0].replace_text("Wiki".to_owned());
+        s.settings_form_fields[1].replace_text("https://wiki.example.com".to_owned());
+    });
+    ui.run(|s| {
+        assert!(s.submit_settings_form());
+    });
+    assert!(ui.logged("save-quicklink ql:user-1 Wiki https://wiki.example.com true"));
+    assert!(ui.state().settings_form.is_none());
+    ui.settle();
+    assert!(ui.has("ql-1"));
+
+    ui.click("ql-0-delete");
+    assert!(ui.logged("delete-quicklink ql:portal"));
+}
+
+#[test]
+fn commands_and_snippets_are_managed_through_the_backend() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::Commands);
+    assert!(ui.has("cmd-empty"));
+    ui.run(|s| {
+        s.toggle_settings_form(SettingsFormKind::Command);
+        s.settings_form_fields[0].replace_text("ログ".to_owned());
+        s.settings_form_fields[1].replace_text("notepad.exe".to_owned());
+        s.settings_form_fields[2].replace_text("app.log".to_owned());
+        s.submit_settings_form();
+    });
+    assert!(ui.logged("save-command cmd:user-1 ログ notepad.exe app.log"));
+    ui.settle();
+    assert!(ui.has("cmd-0"));
+    ui.click("cmd-0-delete");
+    assert!(ui.logged("delete-command cmd:user-1"));
+
+    open_settings(&mut ui, SettingsCategory::Snippets);
+    assert!(ui.has("snip-0") && ui.has("snip-0-switch"));
+    let first = ui.state().backend.search_snippets("")[0].clone();
+    assert!(first.enabled);
+    ui.click("snip-0-switch");
+    assert!(ui.logged(&format!("snippet-enabled {} false", first.id.0)));
+    // Search now skips it, but Settings keeps it listed (switch off) so it can come back.
+    assert!(
+        !ui.state()
+            .backend
+            .search_snippets("")
+            .iter()
+            .any(|s| s.id == first.id)
+    );
+    let listed = ui.state().settings_snippets();
+    let pos = listed
+        .iter()
+        .position(|s| s.id == first.id)
+        .expect("still listed");
+    assert!(!listed[pos].enabled);
+    ui.click(&format!("snip-{pos}-switch"));
+    assert!(ui.logged(&format!("snippet-enabled {} true", first.id.0)));
+    assert!(
+        ui.state()
+            .settings_snippets()
+            .iter()
+            .any(|s| s.id == first.id && s.enabled)
+    );
+    ui.run(|s| {
+        s.toggle_settings_form(SettingsFormKind::Snippet);
+        s.settings_form_fields[0].replace_text("挨拶".to_owned());
+        s.settings_form_fields[2].replace_text("こんにちは".to_owned());
+        s.submit_settings_form();
+    });
+    assert!(ui.logged("save-snippet snip:user-1 挨拶 None こんにちは"));
+    ui.run(|s| s.delete_snippet("snip:sig"));
+    assert!(ui.logged("delete-snippet snip:sig"));
+}
+
+#[test]
+fn snippet_global_expand_and_window_cycle_mode_are_real_settings() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::Snippets);
+    let idx = catalog::rows(SettingsCategory::Snippets)
+        .iter()
+        .position(|r| r.title == "キーワードで展開する")
+        .unwrap();
+    let before = ui.state().backend.settings().snippets_global_expand;
+    ui.click(&format!("setting-Snippets-{idx}-control"));
+    assert_eq!(
+        ui.state().backend.settings().snippets_global_expand,
+        !before
+    );
+    assert!(ui.logged("settings-saved"));
+
+    ui.run(|s| s.navigate_settings(SettingsCategory::WindowManagement));
+    ui.settle();
+    let idx = catalog::rows(SettingsCategory::WindowManagement)
+        .iter()
+        .position(|r| r.title == "同じ操作を繰り返したとき")
+        .unwrap();
+    assert_eq!(
+        ui.state().backend.settings().window_cycle_mode,
+        WindowCycleMode::Sizes
+    );
+    ui.click(&format!("setting-WindowManagement-{idx}-control"));
+    assert_eq!(
+        ui.state().backend.settings().window_cycle_mode,
+        WindowCycleMode::Displays
+    );
+    ui.click(&format!("setting-WindowManagement-{idx}-control"));
+    assert_eq!(
+        ui.state().backend.settings().window_cycle_mode,
+        WindowCycleMode::Off
+    );
+}
+
+#[test]
+fn backup_import_reads_the_typed_path() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::Backup);
+    assert!(ui.has("backup-import-path"));
+    ui.run(|s| {
+        assert!(!s.import_backup(), "empty path refused");
+    });
+    assert!(ui.hud().is_some_and(|(_, err)| err));
+    ui.run(|s| {
+        s.backup_import_path
+            .replace_text("\"D:\\backup\\friday-backup.json\"".to_owned())
+    });
+    let idx = catalog::rows(SettingsCategory::Backup)
+        .iter()
+        .position(|r| r.title == "ファイルから読み込む")
+        .unwrap();
+    ui.click(&format!("setting-Backup-{idx}-control-run"));
+    assert!(ui.logged("import D:\\backup\\friday-backup.json"));
+    assert!(ui.state().backup_import_path.text.is_empty());
+}
+
+#[test]
+fn implemented_settings_rows_have_no_mock_controls() {
+    use catalog::Control;
+    for (cat, title) in [
+        (SettingsCategory::Snippets, "キーワードで展開する"),
+        (
+            SettingsCategory::WindowManagement,
+            "同じ操作を繰り返したとき",
+        ),
+        (SettingsCategory::Backup, "ファイルから読み込む"),
+    ] {
+        let row = catalog::rows(cat)
+            .iter()
+            .find(|r| r.title == title)
+            .unwrap_or_else(|| panic!("{title}"));
+        assert!(
+            !matches!(row.control, Control::Mock(..) | Control::Button(_)),
+            "{title} is still a stub"
+        );
+    }
+    for cat in [SettingsCategory::Quicklinks, SettingsCategory::Commands] {
+        assert!(
+            catalog::rows(cat)
+                .iter()
+                .all(|r| !matches!(r.control, Control::Mock(..) | Control::Button(_))),
+            "{cat:?} still has stub rows"
+        );
+    }
+}
+
+// ── Per-window views ───────────────────────────────────────────────────────
+
+#[test]
+fn per_window_views_render_their_surface_independently() {
+    let mut rt = Runtime::new(
+        FridayUiState::new(),
+        palette_view,
+        (750.0, 475.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("palette-root"))
+    );
+
+    let mut rt = Runtime::new(
+        FridayUiState::new(),
+        settings_view,
+        (900.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("settings-root"))
+    );
+
+    let mut rt = Runtime::new(
+        FridayUiState::new(),
+        switcher_view,
+        (750.0, 440.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("switcher-root"))
+    );
+}
+
+// ── POLISH-UI-CLAUDE-02: Launcher → folder drill-in + breadcrumb ─────────────
+
+/// Launcher with `query` typed and the mock folder row (`W:\営業部\見積`) selected.
+fn launcher_on_folder(ui: &mut Ui, query: &str) -> (usize, String) {
+    let q = query.to_owned();
+    ui.run(move |s| {
+        s.set_query(&q);
+        s.refresh_results();
+    });
+    let idx = (0..ui.state().selectable_count())
+        .find(|&i| {
+            let mut probe = None;
+            ui.rt.update(|s, _| {
+                s.selected = i;
+                probe = s.selected_folder_path();
+            });
+            probe.is_some()
+        })
+        .expect("a folder row in the Launcher results");
+    ui.run(move |s| s.select(idx));
+    let path = ui.state().selected_folder_path().unwrap();
+    // The caret sits at the end of the typed query, as after typing.
+    ui.run(|s| {
+        let end = s.query.text.len();
+        s.query.set_caret(end);
+    });
+    (idx, path)
+}
+
+#[test]
+fn launcher_right_arrow_enters_folder_and_left_returns_with_query_and_selection() {
+    let mut ui = Ui::new();
+    let (idx, path) = launcher_on_folder(&mut ui, "見積");
+    assert!(ui.key(Key::Right), "→ at the end of the query is claimed");
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch);
+    assert_eq!(ui.state().folder_drilldown.as_deref(), Some(path.as_str()));
+    assert!(ui.state().folder_from_launcher);
+    assert_eq!(ui.state().file_filter, FileTypeFilter::All);
+    assert!(ui.state().query.text.is_empty() && ui.state().folder_stack.is_empty());
+    assert_eq!(
+        ui.state().launcher_return_state,
+        Some(("見積".to_owned(), idx))
+    );
+    ui.settle();
+    assert!(ui.has("folder-breadcrumb-bar") && ui.has("folder-crumb-active"));
+    assert!(ui.has("folder-back-hint"));
+    // `W:\営業部\見積`: the drive and 営業部 are clickable ancestors.
+    assert!(ui.has("folder-crumb-0") && ui.has("folder-crumb-1"));
+    assert!(ui.shows_text(crate::state::folder_display_name(&path)));
+
+    // ← at the start of the (empty) query climbs straight back to the Launcher.
+    assert!(ui.key(Key::Left));
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    assert_eq!(ui.state().query.text, "見積");
+    assert_eq!(ui.state().selected, idx);
+    assert!(ui.state().folder_drilldown.is_none() && !ui.state().folder_from_launcher);
+    assert!(ui.state().launcher_return_state.is_none());
+}
+
+#[test]
+fn launcher_tab_enters_folder_and_shift_tab_or_esc_return() {
+    let mut ui = Ui::new();
+    let (idx, path) = launcher_on_folder(&mut ui, "見積");
+    ui.key(Key::Tab);
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch);
+    assert_eq!(ui.state().folder_drilldown.as_deref(), Some(path.as_str()));
+    ui.press(
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    assert_eq!(
+        (ui.state().query.text.as_str(), ui.state().selected),
+        ("見積", idx)
+    );
+
+    // Esc on the empty folder query returns too; a typed filter is cleared first.
+    ui.run(|s| {
+        let end = s.query.text.len();
+        s.query.set_caret(end);
+    });
+    ui.key(Key::Right);
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch);
+    ui.run(|s| {
+        s.set_query("xlsx");
+        s.refresh_results();
+    });
+    ui.key(Key::Escape);
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch, "Esc clears first");
+    assert!(ui.state().query.text.is_empty());
+    ui.key(Key::Escape);
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    assert_eq!(ui.state().query.text, "見積");
+
+    // Empty-query Backspace climbs out as well.
+    ui.run(|s| {
+        let end = s.query.text.len();
+        s.query.set_caret(end);
+    });
+    ui.key(Key::Right);
+    ui.key(Key::Backspace);
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    assert_eq!(ui.state().selected, idx);
+}
+
+#[test]
+fn launcher_folder_drill_climbs_nested_levels_before_the_launcher() {
+    let mut ui = Ui::new();
+    let (_, path) = launcher_on_folder(&mut ui, "見積");
+    ui.key(Key::Right);
+    let child = format!(r"{path}\2026");
+    ui.run(|s| s.set_query("見"));
+    ui.run(|s| s.enter_folder(&child));
+    assert_eq!(ui.state().folder_stack.len(), 1);
+    ui.key(Key::Left);
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch);
+    assert_eq!(ui.state().folder_drilldown.as_deref(), Some(path.as_str()));
+    assert_eq!(
+        ui.state().query.text,
+        "見",
+        "the parent level's filter comes back"
+    );
+
+    // Breadcrumb: clicking an ancestor not on the stack drills straight into it.
+    ui.settle();
+    ui.click("folder-crumb-1");
+    assert_eq!(ui.state().folder_drilldown.as_deref(), Some(r"W:\営業部"));
+    // …and clicking back on the (now stacked) level restores it.
+    ui.run(|s| s.jump_to_folder(&path));
+    assert_eq!(ui.state().folder_drilldown.as_deref(), Some(path.as_str()));
+}
+
+#[test]
+fn right_arrow_mid_query_or_on_a_file_row_keeps_text_editing() {
+    let mut ui = Ui::new();
+    launcher_on_folder(&mut ui, "見積");
+    ui.run(|s| s.query.set_caret(0));
+    assert!(
+        !ui.key(Key::Right),
+        "caret not at the end: the editor moves it"
+    );
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    ui.run(|s| {
+        let end = s.query.text.len();
+        s.query.set_selection(0, end);
+    });
+    assert!(!ui.key(Key::Right), "a selection collapses in the editor");
+    // ← at position 0 outside a folder is plain caret movement.
+    ui.run(|s| s.query.set_caret(0));
+    assert!(!ui.key(Key::Left));
+
+    // A non-folder row: → is left to the editor, Tab keeps Quick AI.
+    ui.run(|s| {
+        s.set_query("Visual");
+        s.refresh_results();
+        s.select(0);
+        let end = s.query.text.len();
+        s.query.set_caret(end);
+    });
+    assert!(ui.state().selected_folder_path().is_none());
+    assert!(!ui.key(Key::Right));
+    ui.key(Key::Tab);
+    assert_eq!(
+        ui.state().mode,
+        PaletteMode::Ai,
+        "Tab still hands off to AI"
+    );
+}
+
+#[test]
+fn missing_launcher_folder_shows_danger_hud_and_stays() {
+    let mut ui = Ui::with(Opts {
+        missing_folders: true,
+        ..Opts::default()
+    });
+    let (idx, path) = launcher_on_folder(&mut ui, "見積");
+    assert!(ui.key(Key::Right));
+    assert!(ui.logged(&format!("folder-exists {path}")));
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    assert_eq!(ui.state().selected, idx);
+    assert!(ui.state().folder_drilldown.is_none() && ui.state().launcher_return_state.is_none());
+    assert_eq!(
+        ui.hud(),
+        Some(("フォルダが見つかりません".to_owned(), true))
+    );
+}
+
+#[test]
+fn folder_breadcrumb_segments_handle_drives_unc_and_trailing_separators() {
+    use crate::state::folder_breadcrumb;
+    let crumbs = folder_breadcrumb(r"W:\営業部\見積\");
+    let labels: Vec<&str> = crumbs.iter().map(|c| c.0.as_str()).collect();
+    let paths: Vec<&str> = crumbs.iter().map(|c| c.1.as_str()).collect();
+    assert_eq!(labels, ["W:", "営業部", "見積"]);
+    assert_eq!(paths, [r"W:\", r"W:\営業部", r"W:\営業部\見積"]);
+
+    let unc = folder_breadcrumb(r"\\fs01\share\部署\2026");
+    let paths: Vec<&str> = unc.iter().map(|c| c.1.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            r"\\fs01\share",
+            r"\\fs01\share\部署",
+            r"\\fs01\share\部署\2026"
+        ]
+    );
+    assert_eq!(unc[0].0, r"fs01\share");
+    assert_eq!(folder_breadcrumb("C:/Users//me").len(), 3);
+}
+
+// ── POLISH-UI-CLAUDE-02: Settings polish ────────────────────────────────────
+
+impl Ui {
+    /// Every on-screen key ending with `suffix`, in paint order.
+    fn keys_ending(&self, suffix: &str) -> Vec<String> {
+        self.rt
+            .elements()
+            .iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key.clone())
+            .filter(|k| k.ends_with(suffix))
+            .collect()
+    }
+
+    fn key_ending(&self, suffix: &str) -> String {
+        let keys = self.keys_ending(suffix);
+        assert_eq!(keys.len(), 1, "one key ending {suffix}: {keys:?}");
+        keys[0].clone()
+    }
+
+    /// Scrolls `key` into view (as `click` does) without pressing it, and returns its rect.
+    fn reveal(&mut self, key: &str) -> [f32; 4] {
+        self.settle();
+        let bottom = self.height;
+        for _ in 0..40 {
+            let r = self.rect(key);
+            if r[1] >= 48.0 && r[1] + r[3] <= bottom {
+                return r;
+            }
+            let dy = if r[1] + r[3] > bottom { -120.0 } else { 120.0 };
+            self.rt.pointer_move(r[0] + r[2] / 2.0, bottom / 2.0);
+            self.rt.wheel(r[0] + r[2] / 2.0, bottom / 2.0, dy);
+            self.settle();
+        }
+        self.rect(key)
+    }
+}
+
+#[test]
+fn theme_mode_cards_switch_the_theme_with_one_selected_card() {
+    use friday_core::settings::ThemeMode;
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::General);
+    let light = ui.key_ending("-control-Light");
+    let system = ui.key_ending("-control-System");
+    let dark = ui.key_ending("-control-Dark");
+    assert_eq!(ui.state().backend.settings().theme, ThemeMode::Dark);
+    ui.click(&light);
+    assert_eq!(ui.state().backend.settings().theme, ThemeMode::Light);
+    assert!(ui.logged("settings-saved"));
+    ui.click(&system);
+    assert_eq!(ui.state().backend.settings().theme, ThemeMode::System);
+    ui.click(&dark);
+    assert_eq!(ui.state().backend.settings().theme, ThemeMode::Dark);
+}
+
+#[test]
+fn palette_cards_mark_the_applied_row_and_cue_the_other_appearance() {
+    use friday_core::settings::{DarkPalette, LightPalette};
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::General);
+    // Dark theme: the ダーク row is the applied one.
+    assert_eq!(ui.keys_ending("-dark-applied").len(), 1);
+    assert!(ui.keys_ending("-light-applied").is_empty());
+    assert!(ui.shows_text("適用中"));
+
+    let midnight = ui.key_ending("-dark-midnight");
+    ui.click(&midnight);
+    assert_eq!(
+        ui.state().backend.settings().dark_palette,
+        DarkPalette::Midnight
+    );
+    assert!(
+        ui.hud().is_none(),
+        "a palette of the shown appearance applies silently"
+    );
+
+    // A light palette while dark: saved, with a cue saying when it shows.
+    let light = LightPalette::ALL[1];
+    let key = ui.key_ending(&format!("-light-{}", light.id()));
+    ui.click(&key);
+    assert_eq!(ui.state().backend.settings().light_palette, light);
+    let (msg, err) = ui.hud().expect("cue");
+    assert!(
+        !err && msg.contains("ライトテーマのときに使われます"),
+        "{msg}"
+    );
+}
+
+#[test]
+fn acrylic_slider_click_and_drag_set_clamped_values_and_save_once() {
+    use crate::state::AcrylicParam;
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::General);
+    let tracks = ui.keys_ending("-track");
+    assert_eq!(tracks.len(), 2, "{tracks:?}");
+    // The old stepper buttons are still there (2 × − / +).
+    assert_eq!(ui.keys_ending("-plus").len(), 2);
+    assert_eq!(ui.keys_ending("-minus").len(), 2);
+
+    // A plain click in the middle of アクリルの濃さ (20…90) sets 55 and saves once.
+    let r = ui.reveal(&tracks[0]);
+    let y = r[1] + r[3] / 2.0;
+    ui.take_log();
+    ui.rt.pointer_move(r[0] + r[2] * 0.5, y);
+    ui.rt.pointer_down(r[0] + r[2] * 0.5, y);
+    ui.frame();
+    assert_eq!(ui.state().acrylic_dragging, Some(AcrylicParam::Opacity));
+    assert_eq!(ui.state().backend.settings().acrylic_opacity, 55.0);
+    ui.rt.pointer_up(r[0] + r[2] * 0.5, y);
+    ui.frame();
+    assert_eq!(ui.state().acrylic_dragging, None);
+    assert_eq!(ui.state().backend.settings().acrylic_opacity, 55.0);
+    assert_eq!(
+        ui.take_log()
+            .iter()
+            .filter(|e| *e == "settings-saved")
+            .count(),
+        1
+    );
+
+    // Dragging updates live, clamps past the end, and saves once on release.
+    ui.rt.pointer_move(r[0] + 4.0, y);
+    ui.rt.pointer_down(r[0] + 4.0, y);
+    ui.frame();
+    for x in [0.25_f32, 0.6, 0.9] {
+        ui.rt.pointer_move(r[0] + r[2] * x, y);
+        ui.frame();
+    }
+    let mid = ui.state().backend.settings().acrylic_opacity;
+    assert!(
+        (mid - (20.0_f32 + 0.9 * 70.0).round()).abs() < 1.01,
+        "{mid}"
+    );
+    ui.rt.pointer_move(r[0] + r[2] + 80.0, y);
+    ui.frame();
+    assert_eq!(
+        ui.state().backend.settings().acrylic_opacity,
+        90.0,
+        "max 90%"
+    );
+    ui.rt.pointer_move(r[0] - 200.0, y);
+    ui.frame();
+    assert_eq!(
+        ui.state().backend.settings().acrylic_opacity,
+        20.0,
+        "min 20%"
+    );
+    ui.rt.pointer_up(r[0] - 200.0, y);
+    ui.frame();
+    let saves = ui
+        .take_log()
+        .iter()
+        .filter(|e| *e == "settings-saved")
+        .count();
+    assert_eq!(saves, 1, "the drag saves once, on release");
+
+    // 輝度バランス (40…100): a click near the right end.
+    let r = ui.reveal(&tracks[1]);
+    let y = r[1] + r[3] / 2.0;
+    ui.rt.pointer_move(r[0] + r[2] - 1.0, y);
+    ui.rt.pointer_down(r[0] + r[2] - 1.0, y);
+    ui.rt.pointer_up(r[0] + r[2] - 1.0, y);
+    ui.frame();
+    let lum = ui.state().backend.settings().acrylic_luminosity;
+    assert!((99.0..=100.0).contains(&lum), "{lum}");
+
+    // The value helper clamps to the range.
+    assert_eq!(
+        crate::settings_view::controls::slider_value_at(AcrylicParam::Luminosity, -5.0, 100.0),
+        40.0
+    );
+}
+
+#[test]
+fn hotkey_recorder_clear_reset_presets_and_live_modifiers() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::General);
+    ui.run(|s| s.backend.settings_mut().palette_hotkey = "Ctrl+Q".to_owned());
+    ui.settle();
+    let recorder = ui.key_ending("-recorder");
+    let field = recorder.trim_end_matches("-recorder").to_owned();
+
+    // ↺ 既定に戻す appears while the chord differs from Alt+Space.
+    ui.click(&format!("{field}-reset"));
+    assert_eq!(ui.state().backend.settings().palette_hotkey, "Alt+Space");
+    ui.settle();
+    assert!(!ui.has(&format!("{field}-reset")), "already the default");
+
+    // ✕ unbinds immediately and the well invites a click.
+    ui.click(&format!("{field}-clear"));
+    assert!(ui.state().backend.settings().palette_hotkey.is_empty());
+    ui.settle();
+    assert!(ui.shows_text("未設定 — クリックして設定"));
+    assert!(!ui.has(&format!("{field}-clear")));
+
+    // Recording: callout with presets and a live modifier preview.
+    ui.click(&field);
+    assert!(ui.state().recording_hotkey);
+    assert!(ui.has("hotkey-callout") && ui.has("hotkey-presets"));
+    assert!(ui.shows_text("記録中… キーを押してください"));
+    ui.press(
+        Key::Modifier {
+            modifier: rune::Modifier::ControlLeft,
+            pressed: true,
+        },
+        ctrl(),
+    );
+    assert!(ui.state().hotkey_held_mods.ctrl && ui.state().recording_hotkey);
+    ui.settle();
+    assert!(ui.has("hotkey-live-preview"));
+    ui.click("hotkey-preset-1");
+    assert_eq!(ui.state().backend.settings().palette_hotkey, "Ctrl+Space");
+    assert!(!ui.state().recording_hotkey);
+    assert_eq!(ui.state().hotkey_held_mods, Mods::default());
+
+    // キャンセル, Esc and a press on empty page space all stop recording, chord untouched.
+    ui.click(&field);
+    ui.click("hotkey-cancel");
+    assert!(!ui.state().recording_hotkey);
+    ui.click(&field);
+    ui.key(Key::Escape);
+    assert!(!ui.state().recording_hotkey);
+    assert_eq!(ui.state().active_window, FridayWindowKind::Settings);
+    ui.click(&field);
+    // Empty space at the bottom-right corner of the page (padding, no control).
+    let d = ui.rect("settings-detail");
+    let (x, y) = (d[0] + d[2] - 3.0, d[1] + d[3] - 3.0);
+    ui.rt.pointer_move(x, y);
+    ui.rt.pointer_down(x, y);
+    ui.rt.pointer_up(x, y);
+    ui.frame();
+    assert!(!ui.state().recording_hotkey);
+    assert_eq!(ui.state().backend.settings().palette_hotkey, "Ctrl+Space");
+
+    // Moving into the settings search ends recording, so typing reaches the field.
+    ui.click(&field);
+    assert!(ui.state().recording_hotkey);
+    // (The sidebar field sits above the 48pt titlebar line `click` scrolls below.)
+    let r = ui.rect("settings-search");
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    ui.rt.pointer_move(x, y);
+    ui.rt.pointer_down(x, y);
+    ui.rt.pointer_up(x, y);
+    ui.frame();
+    assert!(!ui.state().recording_hotkey);
+
+    // 解除 inside the callout unbinds too.
+    ui.click(&field);
+    ui.click("hotkey-unbind");
+    assert!(ui.state().backend.settings().palette_hotkey.is_empty());
+    assert!(!ui.state().recording_hotkey);
+}
+
+#[test]
+fn hotkey_preset_used_elsewhere_is_refused() {
+    let mut ui = settings_ui();
+    ui.run(|s| {
+        s.backend.settings_mut().file_search_hotkey = "Alt+C".to_owned();
+        s.open_window(FridayWindowKind::Settings);
+        s.navigate_settings(SettingsCategory::Clipboard);
+        s.toggle_hotkey_recording(HotkeyTarget::Clipboard);
+    });
+    ui.settle();
+    assert!(ui.has("hotkey-preset-0"));
+    ui.click("hotkey-preset-0");
+    let (msg, err) = ui.hud().expect("conflict");
+    assert!(err && msg.contains("ファイル検索"), "{msg}");
+    assert!(ui.state().backend.settings().clipboard_hotkey.is_empty());
+}
+
+#[test]
+fn general_resets_palette_positions_and_tiles_add_raw_input_rows() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::General);
+    assert!(ui.shows_text("パレット位置をリセット"));
+    let reset = ui
+        .keys_ending("-control-run")
+        .into_iter()
+        .find(|k| {
+            let idx = catalog::rows(SettingsCategory::General)
+                .iter()
+                .position(|r| r.title == "パレット位置をリセット")
+                .unwrap();
+            *k == format!("setting-General-{idx}-control-run")
+        })
+        .expect("reset button");
+    ui.click(&reset);
+    assert!(ui.logged("reset-palette-positions"));
+    assert!(ui.hud().is_some_and(|(_, err)| !err));
+
+    open_settings(&mut ui, SettingsCategory::TileLauncher);
+    assert!(ui.shows_text("デスクトップの空き領域をダブルクリックで表示"));
+    assert!(ui.shows_text("グローバルフックを使わない安全な Raw Input で検出"));
+    assert!(ui.shows_text("カーソル位置を中心に開く"));
+    let rows = catalog::rows(SettingsCategory::TileLauncher);
+    let dbl = rows
+        .iter()
+        .position(|r| r.title == "デスクトップの空き領域をダブルクリックで表示")
+        .unwrap();
+    let cursor = rows
+        .iter()
+        .position(|r| r.title == "カーソル位置を中心に開く")
+        .unwrap();
+    assert!(ui.state().backend.settings().tile_desktop_double_click);
+    ui.click(&format!("setting-TileLauncher-{dbl}-control"));
+    assert!(!ui.state().backend.settings().tile_desktop_double_click);
+    assert!(ui.state().backend.settings().tile_open_at_cursor);
+    ui.click(&format!("setting-TileLauncher-{cursor}-control"));
+    assert!(!ui.state().backend.settings().tile_open_at_cursor);
+}
+
+// ── POLISH-UI-CLAUDE-02: Tile Launcher overhaul ─────────────────────────────
+
+#[test]
+fn tile_tabs_add_switch_rename_and_close_with_confirmation() {
+    use crate::state::TileDialog;
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let tabs = ui.state().backend.tile_tabs().len();
+    ui.click("tile-tab-add");
+    assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
+    let new = ui.state().active_tile_tab;
+    assert_eq!(new, tabs);
+    ui.settle();
+    assert!(
+        ui.has("tile-empty-prompt"),
+        "a new tab shows the calm onboarding line"
+    );
+    // ✕ shows on the active tab only (until another is hovered).
+    assert!(ui.has(&format!("tile-tab-close-{new}")) && !ui.has("tile-tab-close-0"));
+
+    ui.click("tile-tab-0");
+    assert_eq!(ui.state().active_tile_tab, 0);
+    assert!(!ui.has("tile-empty-prompt"));
+
+    // ⋯ › タブ名を変更 opens the in-window rename dialog.
+    ui.click("tiles-menu");
+    assert!(ui.state().tile_menu_open && ui.has("tile-menu-rename-tab"));
+    ui.click("tile-menu-rename-tab");
+    assert!(!ui.state().tile_menu_open);
+    assert!(ui.has("tile-tab-rename") && ui.has("tile-tab-rename-input"));
+    ui.run(|s| {
+        s.tile_tab_rename
+            .as_mut()
+            .unwrap()
+            .1
+            .replace_text("よく使う".to_owned())
+    });
+    ui.click("tile-tab-rename-save");
+    assert_eq!(ui.state().backend.tile_tabs()[0].name, "よく使う");
+
+    // Closing a tab with registered tiles asks first; キャンセル keeps it.
+    ui.settle();
+    ui.click("tile-tab-close-0");
+    assert_eq!(
+        ui.state().tile_dialog,
+        Some(TileDialog::ConfirmCloseTab { tab: 0 })
+    );
+    ui.click("tile-confirm-cancel");
+    assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
+    ui.run(|s| s.request_close_tile_tab(0));
+    ui.click("tile-confirm-ok");
+    assert_eq!(ui.state().backend.tile_tabs().len(), tabs);
+
+    // An empty tab closes straight away.
+    let empty = ui.state().backend.tile_tabs().len() - 1;
+    ui.run(move |s| s.select_tile_tab(empty));
+    ui.settle();
+    ui.click(&format!("tile-tab-close-{empty}"));
+    assert!(ui.state().tile_dialog.is_none());
+    assert_eq!(ui.state().backend.tile_tabs().len(), tabs - 1);
+}
+
+#[test]
+fn tile_tabs_page_with_arrows_and_cap_at_64() {
+    use crate::state::TILE_MAX_TABS;
+    use crate::windows_view::tiles::TAB_PAGE;
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    while ui.state().backend.tile_tabs().len() < TAB_PAGE + 2 {
+        ui.run(|s| s.add_tile_tab());
+    }
+    ui.settle();
+    // The newest (last) tab is active and visible: `<` on the left, `+` at the end.
+    assert!(ui.has("tile-tab-prev") && ui.has("tile-tab-add") && !ui.has("tile-tab-next"));
+    ui.click("tile-tab-prev");
+    ui.settle();
+    assert!(
+        ui.has("tile-tab-next"),
+        "> replaces + while tabs remain on the right"
+    );
+    ui.click("tile-tab-next");
+    ui.settle();
+    assert!(ui.has("tile-tab-add"));
+    // Ids stay unique.
+    let mut ids: Vec<String> = ui
+        .state()
+        .backend
+        .tile_tabs()
+        .iter()
+        .map(|t| t.id.clone())
+        .collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), ui.state().backend.tile_tabs().len());
+
+    while ui.state().backend.tile_tabs().len() < TILE_MAX_TABS {
+        ui.run(|s| s.add_tile_tab());
+    }
+    ui.run(|s| s.add_tile_tab());
+    assert_eq!(ui.state().backend.tile_tabs().len(), TILE_MAX_TABS);
+    assert!(ui.hud().is_some_and(|(m, err)| err && m.contains("64")));
+}
+
+#[test]
+fn tile_grid_dialog_resizes_keeping_positions_and_refuses_lossy_shrinks() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let (cols, rows) = {
+        let tab = ui.state().current_tile_tab().unwrap();
+        (tab.columns, tab.rows)
+    };
+    let filled: Vec<(usize, usize, String)> = ui
+        .state()
+        .current_tile_tab()
+        .unwrap()
+        .slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.as_ref().map(|s| (i / cols, i % cols, s.name.clone())))
+        .collect();
+    assert!(!filled.is_empty());
+
+    ui.click("tiles-menu");
+    ui.click("tile-menu-grid");
+    assert!(ui.has("tile-grid-dialog"));
+    ui.click("tile-grid-cols-inc");
+    ui.click("tile-grid-rows-inc");
+    let tab = ui.state().current_tile_tab().unwrap().clone();
+    assert_eq!((tab.columns, tab.rows), (cols + 1, rows + 1));
+    assert_eq!(tab.slots.len(), (cols + 1) * (rows + 1));
+    for (r, c, name) in &filled {
+        assert_eq!(
+            tab.slots[r * tab.columns + c]
+                .as_ref()
+                .map(|s| s.name.as_str()),
+            Some(name.as_str()),
+            "({r},{c}) keeps its tile"
+        );
+    }
+    assert!(ui.logged("tiles-changed"));
+
+    // Density applies live from the same dialog.
+    ui.click("tile-size-Small");
+    assert_eq!(
+        ui.state().current_tile_tab().unwrap().size,
+        friday_core::models::TileSize::Small
+    );
+
+    // Put a tile in the last column, then try to drop that column: refused, nothing lost.
+    let last_col = tab.columns - 1;
+    ui.run(move |s| {
+        let tab = s.active_tile_tab;
+        let t = &mut s.backend.tile_tabs_mut()[tab];
+        t.slots[last_col] = t.slots.iter().flatten().next().cloned();
+    });
+    ui.click("tile-grid-cols-dec");
+    assert_eq!(ui.state().current_tile_tab().unwrap().columns, cols + 1);
+    assert!(ui.has("tile-dialog-error"));
+    // Rows can still shrink (the extra row is empty).
+    ui.click("tile-grid-rows-dec");
+    assert_eq!(ui.state().current_tile_tab().unwrap().rows, rows);
+    assert!(!ui.has("tile-dialog-error"));
+    ui.key(Key::Enter);
+    assert!(ui.state().tile_dialog.is_none());
+}
+
+#[test]
+fn relayout_keeps_row_and_column_and_detects_loss() {
+    use crate::state::relayout_tile_slots;
+    use friday_core::models::{IconHint, TileSlot};
+    let tile = |n: &str| {
+        Some(TileSlot {
+            name: n.to_owned(),
+            path: format!("C:\\{n}"),
+            icon: IconHint::Folder,
+            folder: Some(true),
+        })
+    };
+    // 3×2: a at (0,0), b at (1,2).
+    let slots = vec![tile("a"), None, None, None, None, tile("b")];
+    let wide = relayout_tile_slots(&slots, 3, 4, 2).unwrap();
+    assert_eq!(wide.len(), 8);
+    assert!(wide[0].is_some() && wide[4 + 2].is_some());
+    assert!(
+        relayout_tile_slots(&slots, 3, 2, 2).is_none(),
+        "b would fall off"
+    );
+    assert!(relayout_tile_slots(&slots, 3, 3, 1).is_none());
+    assert_eq!(relayout_tile_slots(&slots, 3, 3, 3).unwrap().len(), 9);
+}
+
+#[test]
+fn tile_search_is_bottom_anchored_and_esc_exits_search_first() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.press(Key::Command('f'), ctrl());
+    assert!(ui.state().tile_search_open);
+    ui.settle();
+    assert!(ui.count_prefix("tile-result-") > 0);
+    let input = ui.rect("tile-search-input");
+    let first = ui.rect("tile-result-0");
+    assert!(input[1] > first[1], "the field sits below the results");
+    assert!(
+        input[1] + input[3] > crate::tokens::dim::TILE_WINDOW_HEIGHT - 60.0,
+        "anchored to the bottom edge: {input:?}"
+    );
+    ui.run(|s| s.tile_search.replace_text("存在しないタイル".to_owned()));
+    assert!(ui.has("tile-search-empty"));
+    ui.key(Key::Escape);
+    assert!(!ui.state().tile_search_open);
+    assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
+    ui.key(Key::Escape);
+    assert_eq!(ui.state().active_window, FridayWindowKind::Palette);
+}
+
+#[test]
+fn tile_pin_toggles_and_hides_without_auto_hide() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    assert!(ui.has("tiles-pin"));
+    ui.click("tiles-pin");
+    assert!(ui.state().tile_pinned);
+    ui.click("tiles-pin");
+    assert!(!ui.state().tile_pinned);
+    ui.run(|s| s.backend.settings_mut().tile_auto_hide = false);
+    ui.settle();
+    assert!(
+        !ui.has("tiles-pin"),
+        "no pin without 「マウスが窓から出たら隠す」"
+    );
+    assert!(ui.has("tiles-menu") && ui.has("tiles-close"));
+}
+
+#[test]
+fn tile_context_menu_moves_a_tile_to_another_tab() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    if ui.state().backend.tile_tabs().len() < 2 {
+        ui.run(|s| {
+            s.add_tile_tab();
+            s.select_tile_tab(0);
+        });
+    }
+    let filled = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    let name = ui.state().current_tile_tab().unwrap().slots[filled]
+        .as_ref()
+        .unwrap()
+        .name
+        .clone();
+    ui.run(move |s| s.open_tile_context(filled, [120.0, 160.0]));
+    ui.settle();
+    assert!(ui.has("tile-context") && ui.has("tile-ctx-delete"));
+    ui.click("tile-ctx-move-tab");
+    assert!(ui.has("tile-move-dialog"));
+    let Some(crate::state::TileDialog::MoveTile { tab, target, .. }) = ui.state().tile_dialog
+    else {
+        panic!("move dialog");
+    };
+    assert_eq!(tab, 1);
+    ui.take_log();
+    ui.click("tile-move-apply");
+    assert_eq!(ui.state().active_tile_tab, 1, "follows the tile");
+    assert_eq!(ui.state().selected_tile_slot, target);
+    assert_eq!(
+        ui.state().backend.tile_tabs()[1].slots[target]
+            .as_ref()
+            .map(|s| s.name.clone()),
+        Some(name)
+    );
+    assert!(ui.state().backend.tile_tabs()[0].slots[filled].is_none());
+    assert!(ui.logged("tiles-changed"));
+
+    // The context menu's 登録を解除 confirms too; Esc closes a context menu.
+    ui.run(move |s| s.open_tile_context(target, [100.0, 100.0]));
+    ui.key(Key::Escape);
+    assert!(ui.state().tile_context.is_none());
+}
+
+#[test]
+fn tile_menu_items_and_ctrl_comma_open_settings() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.click("tiles-menu");
+    for item in crate::state::TileMenuItem::ALL {
+        assert!(ui.has(&format!("tile-menu-{}", item.id())), "{item:?}");
+    }
+    // A press outside closes the menu (it is a dismissible modal).
+    ui.click("tiles-lockup");
+    assert!(!ui.state().tile_menu_open);
+    // 空きマスに登録 opens the add form on the first empty slot.
+    ui.click("tiles-menu");
+    ui.click("tile-menu-add-empty");
+    let ed = ui.state().tile_editor.as_ref().expect("add form");
+    assert!(ed.is_new);
+    assert!(ui.has("tile-editor"));
+    ui.key(Key::Escape);
+    ui.press(Key::Command(','), ctrl());
+    assert_eq!(ui.state().active_window, FridayWindowKind::Settings);
+    assert_eq!(ui.state().settings_tab, SettingsCategory::TileLauncher);
+}
+
+#[test]
+fn tile_errors_float_in_a_bottom_pill_and_successes_stay_quiet() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let grid = ui.rect("tile-grid-wrap");
+    ui.run(|s| s.set_hud("「メモ」を追加しました", false));
+    ui.settle();
+    assert!(!ui.has("tiles-status"), "successful actions show no text");
+    ui.run(|s| s.set_hud("開けませんでした", true));
+    ui.settle();
+    assert!(ui.has("tiles-status"));
+    assert_eq!(
+        ui.rect("tile-grid-wrap"),
+        grid,
+        "the pill never resizes the grid"
+    );
+    ui.click("tiles-status");
+    assert!(ui.state().hud.is_none());
+}
+
+impl Ui {
+    fn focused_key(&self) -> Option<String> {
+        self.rt
+            .elements()
+            .iter()
+            .find(|e| e.focused && !e.exiting)
+            .and_then(|e| e.key.clone())
+    }
+}
+
+#[test]
+fn tile_dialogs_are_modal_and_focus_cancel_or_the_first_field() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let filled = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    ui.run(move |s| s.request_delete_tile(filled));
+    ui.settle();
+    assert_eq!(ui.focused_key().as_deref(), Some("tile-confirm-cancel"));
+    // The grid behind is inert: pressing a tile there does nothing.
+    let other = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_none))
+        .unwrap();
+    let r = ui.rect(&format!("tile-{other}"));
+    ui.rt.pointer_move(r[0] + 4.0, r[1] + 4.0);
+    ui.rt.pointer_down(r[0] + 4.0, r[1] + 4.0);
+    ui.rt.pointer_up(r[0] + 4.0, r[1] + 4.0);
+    ui.frame();
+    assert!(
+        ui.state().tile_editor.is_none(),
+        "no add form behind the dialog"
+    );
+    assert!(ui.state().tile_dialog.is_some());
+    ui.click("tile-confirm-cancel");
+    assert!(ui.state().tile_dialog.is_none());
+    assert!(ui.state().current_tile_tab().unwrap().slots[filled].is_some());
+
+    // The add form focuses its first field.
+    ui.run(move |s| s.open_tile_editor(other));
+    ui.settle();
+    assert_eq!(ui.focused_key().as_deref(), Some("tile-editor-name"));
+    ui.run(|s| s.dismiss_tile_modal());
+    assert!(ui.state().tile_editor.is_none());
+}
+
+#[test]
+fn file_search_right_arrow_drills_into_a_folder_row() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.push_mode(PaletteMode::FileSearch);
+        s.set_query("見積");
+        s.refresh_results();
+    });
+    let idx = ui
+        .state()
+        .search_page
+        .items
+        .iter()
+        .position(|i| i.kind == friday_core::models::ItemKind::Folder)
+        .expect("a folder row");
+    ui.run(move |s| {
+        s.select(idx);
+        let end = s.query.text.len();
+        s.query.set_caret(end);
+    });
+    let path = ui.state().selected_folder_path().unwrap();
+    assert!(ui.key(Key::Right));
+    assert_eq!(ui.state().folder_drilldown.as_deref(), Some(path.as_str()));
+    assert_eq!(ui.state().folder_stack.len(), 1);
+    assert!(!ui.state().folder_from_launcher);
+    // ← at the start climbs back to the File Search level with its query.
+    assert!(ui.key(Key::Left));
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch);
+    assert_eq!(ui.state().query.text, "見積");
+    assert!(ui.state().folder_drilldown.is_none());
+}
