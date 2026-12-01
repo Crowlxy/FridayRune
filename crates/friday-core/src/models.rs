@@ -124,6 +124,18 @@ impl ItemKind {
     }
 }
 
+/// Decoded straight-alpha sRGB RGBA8 icon bitmap (`rgba.len() == width * height * 4`).
+///
+/// The monotonic `id` lets UI layers cache a single GPU texture / `rune::Pixels` handle per unique
+/// icon (for example, all `.rs` rows share one cached `IconBitmap` and upload once to the atlas).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconBitmap {
+    pub id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<[u8]>,
+}
+
 /// Visual icon hint for an item row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IconHint {
@@ -428,12 +440,14 @@ pub struct TileTab {
     pub slots: Vec<Option<TileSlot>>,
 }
 
-/// Mock window entry for Alt+Tab Window Switcher.
+/// Window entry for Alt+Tab Window Switcher.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitcherWindowItem {
     pub id: String,
     pub title: String,
     pub app_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exe_path: Option<String>,
     pub tone: TileTone,
     pub aspect_ratio: u16, // ratio * 100
     pub badge_key: String,

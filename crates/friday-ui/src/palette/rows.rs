@@ -2,10 +2,13 @@
 
 use friday_core::calculator::{CalcCard, ColorCard};
 use friday_core::models::{
-    FridayWindowKind, IconHint, MatchRange, SearchItem, SearchStatus, TileTone,
+    FridayWindowKind, IconHint, ItemKind, MatchRange, SearchItem, SearchStatus, TileTone,
 };
 use rune::tok::motion;
-use rune::{Color, El, ScrollFade, ScrollSpec, Span, TextStyle, col, el, rich, row, spacer, text};
+use rune::{
+    Color, El, Pixels, ScrollFade, ScrollSpec, Span, SurfaceFit, TextStyle, col, el, rich, row,
+    spacer, text,
+};
 
 use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
@@ -95,14 +98,14 @@ pub fn launcher_list(s: &FridayUiState, t: &FridayTheme) -> El {
             first_section = false;
             last_section = item.section.clone();
         }
-        list = list.child(item_row(item, s.selected == row_idx, row_idx, t));
+        list = list.child(item_row(s, item, s.selected == row_idx, row_idx, t));
         row_idx += 1;
     }
 
     if let Some(first) = s.search_page.fallbacks.first() {
         list = list.child(fallback_header(&first.section, first_section, t));
         for fb in &s.search_page.fallbacks {
-            list = list.child(item_row(fb, s.selected == row_idx, row_idx, t));
+            list = list.child(item_row(s, fb, s.selected == row_idx, row_idx, t));
             row_idx += 1;
         }
     }
@@ -266,7 +269,13 @@ fn row_shell(key: String, label: &str, selected: bool, idx: usize, t: &FridayThe
 }
 
 /// Launcher row: [24 icon] title [location] … kind.
-pub fn item_row(item: &SearchItem, selected: bool, idx: usize, t: &FridayTheme) -> El {
+pub fn item_row(
+    s: &FridayUiState,
+    item: &SearchItem,
+    selected: bool,
+    idx: usize,
+    t: &FridayTheme,
+) -> El {
     let mut main = row()
         .grow(1.0)
         .min_w(0.0)
@@ -290,7 +299,14 @@ pub fn item_row(item: &SearchItem, selected: bool, idx: usize, t: &FridayTheme) 
         idx,
         t,
     )
-    .child(render_icon(&item.icon, t))
+    .child(render_item_icon(
+        s,
+        item.kind,
+        &item.target_path,
+        &item.icon,
+        24.0,
+        t,
+    ))
     .child(main)
     .child(
         text(item.kind.label())
@@ -328,6 +344,33 @@ pub fn list_row(r: ListRow<'_>, selected: bool, idx: usize, t: &FridayTheme) -> 
         el_row = el_row.child(tr);
     }
     el_row
+}
+
+/// `trace_name` of every real OS icon element (lets tests find them in the element tree).
+pub const OS_ICON_TRACE: &str = "os-icon";
+
+/// A real OS icon at `size` points: drawn at its own proportions with no tile fill or clip, so
+/// shaped Windows 11 app / folder icons keep their silhouette.
+pub fn os_icon(pixels: &Pixels, size: f32) -> El {
+    el().size(size, size)
+        .trace_name(OS_ICON_TRACE)
+        .pixels_fit(pixels, SurfaceFit::Fit)
+}
+
+/// The item's real OS icon when the backend has it, else the vector `fallback` (instantly, while
+/// extraction runs in the background or for items that have no OS icon).
+pub fn render_item_icon(
+    s: &FridayUiState,
+    kind: ItemKind,
+    target_path: &str,
+    fallback: &IconHint,
+    size: f32,
+    t: &FridayTheme,
+) -> El {
+    match s.resolve_icon_pixels(kind, target_path, size) {
+        Some(pixels) => os_icon(&pixels, size),
+        None => render_icon_sized(fallback, size, t),
+    }
 }
 
 pub fn render_icon(hint: &IconHint, t: &FridayTheme) -> El {

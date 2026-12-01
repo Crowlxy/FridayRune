@@ -3,15 +3,16 @@
 //!
 //! Keyboard routing lives in `crate::keys`; this file owns data and the operations views call.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use friday_core::calculator::{CalcCard, ColorCard, try_evaluate_calc, try_parse_color};
 use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, ClipboardEntry, ClipboardTypeFilter, ConfirmDialog, FileTypeFilter,
-    FridayWindowKind, HudNotice, IconHint, ItemId, ItemKind, PaletteMode, PreviewContent,
-    PreviewData, SearchItem, SearchPage, SearchStatus, SnippetEntry, TaskEntry, TileSize,
+    FridayWindowKind, HudNotice, IconBitmap, IconHint, ItemId, ItemKind, PaletteMode,
+    PreviewContent, PreviewData, SearchItem, SearchPage, SearchStatus, SnippetEntry, TaskEntry,
+    TileSize,
 };
 use friday_core::navigation::is_compact_collapsed;
 use friday_core::services::{ActionResult, FridayBackend};
@@ -73,6 +74,77 @@ impl SettingsCategory {
         Self::Backup,
         Self::About,
     ];
+}
+
+/// Most unique OS icons kept as live `rune::Pixels` handles (each one owns an atlas slot).
+pub const ICON_CACHE_CAPACITY: usize = 512;
+
+/// Bounded LRU map from `IconBitmap::id` to the `rune::Pixels` handle that shows it.
+///
+/// Every row sharing an icon (all `.rs` files, all folders) gets the same `Pixels`, so Rune
+/// uploads each unique icon once and reuses its atlas slot across rows and frames. A hit never
+/// calls `Pixels::set` again: that would bump the image generation, re-upload, and wake the
+/// window every frame.
+#[derive(Default)]
+pub struct IconTextureCache {
+    entries: HashMap<u64, (rune::Pixels, u64)>,
+    tick: u64,
+}
+
+impl IconTextureCache {
+    /// The cached handle for `bitmap`, uploading it on a miss (evicting the least recently used
+    /// entry past [`ICON_CACHE_CAPACITY`]). `None` for an empty or malformed bitmap.
+    pub fn pixels_for(&mut self, bitmap: &IconBitmap) -> Option<rune::Pixels> {
+        self.tick += 1;
+        if let Some((px, used)) = self.entries.get_mut(&bitmap.id) {
+            *used = self.tick;
+            return Some(px.clone());
+        }
+        let expected = (bitmap.width as usize)
+            .checked_mul(bitmap.height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if bitmap.width == 0 || bitmap.height == 0 || expected != Some(bitmap.rgba.len()) {
+            return None;
+        }
+        if self.entries.len() >= ICON_CACHE_CAPACITY
+            && let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(id, _)| *id)
+        {
+            self.entries.remove(&oldest);
+        }
+        let px = rune::Pixels::new();
+        px.set(bitmap.width, bitmap.height, bitmap.rgba.to_vec());
+        self.entries.insert(bitmap.id, (px.clone(), self.tick));
+        Some(px)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn contains(&self, id: u64) -> bool {
+        self.entries.contains_key(&id)
+    }
+
+    /// `(bitmap id, Pixels signature)` of every entry, sorted: a changed generation means the
+    /// image was set again (re-uploaded).
+    #[cfg(test)]
+    pub(crate) fn signatures(&self) -> Vec<(u64, (u64, u64))> {
+        let mut out: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(id, (px, _))| (*id, px.signature()))
+            .collect();
+        out.sort_unstable();
+        out
+    }
 }
 
 /// Complete UI state driven by Rune `App<FridayUiState>`.
@@ -175,6 +247,15 @@ pub struct FridayUiState {
     pub last_drawn_height: Cell<Option<f32>>,
     /// Window the spring last stepped for: a window switch lands the height at once.
     pub spring_window: FridayWindowKind,
+
+    // Real OS icons (ADR-0023)
+    /// Unique icon bitmaps shown as `rune::Pixels`, keyed by `IconBitmap::id`.
+    pub icon_cache: RefCell<IconTextureCache>,
+    /// Primary display scale read once (`rune::primary_display_scale` re-queries monitors).
+    pub icon_scale: Cell<Option<f32>>,
+    /// Bumped when the backend reports newly extracted icons (a version for any `rune::memo`
+    /// subtree that shows them; plain rows, `virtual_rows` included, rebuild on the repaint).
+    pub icon_epoch: u64,
 }
 
 impl Default for FridayUiState {
@@ -278,6 +359,9 @@ impl FridayUiState {
             has_animated_frame: false,
             last_drawn_height: Cell::new(None),
             spring_window: FridayWindowKind::Palette,
+            icon_cache: RefCell::new(IconTextureCache::default()),
+            icon_scale: Cell::new(None),
+            icon_epoch: 0,
         };
         s.refresh_results();
         s
@@ -285,11 +369,54 @@ impl FridayUiState {
 
     /// Polls background backend updates (index load completion, clipboard changes) and refreshes UI.
     pub fn poll_backend(&mut self) -> bool {
+        let mut dirty = false;
         if self.backend.poll_background() {
             self.refresh_results();
-            return true;
+            dirty = true;
         }
-        false
+        // Newly extracted icons only need a repaint: never re-run the search for them.
+        if self.backend.poll_icons_ready() {
+            self.icon_epoch = self.icon_epoch.wrapping_add(1);
+            dirty = true;
+        }
+        dirty
+    }
+
+    /// Device pixels per point used to size OS icon requests (clamped to 1–3×).
+    pub fn icon_scale(&self) -> f32 {
+        if let Some(scale) = self.icon_scale.get() {
+            return scale;
+        }
+        let scale = rune::primary_display_scale()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0)
+            .clamp(1.0, 3.0);
+        self.icon_scale.set(Some(scale));
+        scale
+    }
+
+    /// The real OS icon for `target_path` drawn at `size_pt` points, or `None` while it is
+    /// still being extracted (or when the item keeps its vector glyph).
+    pub fn resolve_icon_pixels(
+        &self,
+        kind: ItemKind,
+        target_path: &str,
+        size_pt: f32,
+    ) -> Option<rune::Pixels> {
+        let target_px = (size_pt * self.icon_scale()).round().clamp(16.0, 128.0) as u32;
+        let bitmap = self.backend.resolve_icon(kind, target_path, target_px)?;
+        self.icon_cache.borrow_mut().pixels_for(&bitmap)
+    }
+
+    /// Kind and path of the selected Launcher / File Search item (for its real OS icon);
+    /// `None` on the calculator / color cards and in other modes.
+    pub fn selected_icon_target(&self) -> Option<(ItemKind, &str)> {
+        match self.mode {
+            PaletteMode::Launcher | PaletteMode::FileSearch => self
+                .selected_search_item()
+                .map(|i| (i.kind, i.target_path.as_str())),
+            _ => None,
+        }
     }
 
     /// Returns and clears any pending hide request (triggered by Esc at root or item launch).

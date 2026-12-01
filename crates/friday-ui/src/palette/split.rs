@@ -10,7 +10,9 @@ use rune::{
     spacer, text,
 };
 
-use super::rows::{self, ListRow, empty_row, list_row, render_icon, section_header};
+use super::rows::{
+    self, ListRow, empty_row, list_row, render_icon, render_item_icon, section_header,
+};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{FridayUiState, clipboard_icon};
@@ -116,7 +118,14 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
                         prefix,
                         ranges: &item.match_ranges,
                         trailing: None,
-                        icon: render_icon(&item.icon, &theme),
+                        icon: render_item_icon(
+                            s,
+                            item.kind,
+                            &item.target_path,
+                            &item.icon,
+                            24.0,
+                            &theme,
+                        ),
                     },
                     idx == s.selected,
                     idx,
@@ -421,6 +430,43 @@ fn template_variables(template: &str) -> Vec<String> {
 /// Stage frame behind image / chart previews. Per Apple Liquid Glass HIG and `rust-glass`,
 /// inline content containers stay quiet and recessed (`card_fill` + hairline stroke) while
 /// floating overlays (Quick Look, popovers, pills) carry refractive Liquid Glass.
+/// Extensions whose OS icon lives in each file itself (the backend reads the real path for
+/// these), so a synthetic `file.<ext>` would queue a bogus extraction: keep the badge instead.
+const PER_FILE_ICON_EXTS: [&str; 14] = [
+    "exe",
+    "lnk",
+    "ico",
+    "cur",
+    "ani",
+    "url",
+    "appref-ms",
+    "msi",
+    "scr",
+    "cpl",
+    "dll",
+    "ocx",
+    "pif",
+    "msc",
+];
+
+/// Real OS icon for a folder-preview child, keyed only by kind / extension (no disk I/O).
+pub(crate) fn folder_child_icon(
+    s: &FridayUiState,
+    is_dir: bool,
+    ext: &str,
+) -> Option<rune::Pixels> {
+    if is_dir {
+        return s.resolve_icon_pixels(ItemKind::Folder, "folder", 16.0);
+    }
+    if PER_FILE_ICON_EXTS
+        .iter()
+        .any(|e| e.eq_ignore_ascii_case(ext))
+    {
+        return None;
+    }
+    s.resolve_icon_pixels(ItemKind::File, &format!("file.{ext}"), 16.0)
+}
+
 fn stage_card(t: &FridayTheme, large: bool) -> El {
     let stage = el()
         .key("preview-stage")
@@ -541,10 +587,10 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             for (i, child) in items.iter().take(8).enumerate() {
                 let name = child.name.clone();
                 let is_dir = child.is_dir;
-                let icon = if is_dir {
-                    glyph(glyphs::FOLDER, 16.0, fixed::FOLDER_YELLOW)
-                } else {
-                    rows::file_badge(&child.ext, 16.0)
+                let icon = match folder_child_icon(s, is_dir, &child.ext) {
+                    Some(pixels) => rows::os_icon(&pixels, 16.0),
+                    None if is_dir => glyph(glyphs::FOLDER, 16.0, fixed::FOLDER_YELLOW),
+                    None => rows::file_badge(&child.ext, 16.0),
                 };
                 list = list.child(
                     row()

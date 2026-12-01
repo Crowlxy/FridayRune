@@ -9,7 +9,7 @@ use friday_core::models::{
 use friday_core::settings::{ThemeMode, WindowMode};
 use rune::{Color, El, ScrollFade, ScrollSpec, TextStyle, col, el, row, spacer, text};
 
-use super::rows::render_icon;
+use super::rows::{render_icon, render_item_icon};
 use super::split::preview_pane;
 use crate::glass::{Glass, glass_surface};
 use crate::glyphs;
@@ -320,7 +320,10 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
         .px(14.0)
         .gap(10.0)
         .center_y()
-        .child(render_icon(&icon, t))
+        .child(match s.selected_icon_target() {
+            Some((kind, path)) => render_item_icon(s, kind, path, &icon, 24.0, t),
+            None => render_icon(&icon, t),
+        })
         .child(
             text(title)
                 .grow(1.0)

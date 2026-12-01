@@ -3,7 +3,7 @@
 //! of tactile rounded tile cards (neutral 1.5px focus ring, recessed empty slots that reveal
 //! 「+ 追加」 on hover/selection), a palette-style status footer, and Ctrl+F search.
 
-use friday_core::models::{FridayWindowKind, IconHint, TileSize, TileSlot};
+use friday_core::models::{FridayWindowKind, IconHint, ItemKind, TileSize, TileSlot};
 use rune::{
     Color, Cx, El, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text, text_input,
 };
@@ -12,7 +12,7 @@ use super::surface_window;
 use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
-use crate::palette::rows::render_icon_sized;
+use crate::palette::rows::{os_icon, render_icon_sized};
 use crate::state::FridayUiState;
 use crate::tokens::{self, FridayTheme, dim, fixed, typo};
 use crate::widgets::{badge, glyph, glyph_button, hairline};
@@ -292,14 +292,36 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         .child(sizes)
 }
 
-/// Tile icon presented on a consistent optical size: folders use the 24/32 symbol grid, coloured
-/// app/web tiles get a rounder continuous container, file badges keep their paper shape.
-fn tile_icon(icon: &IconHint, size: TileSize, t: &FridayTheme) -> El {
+/// Item kind for a tile's real OS icon, inferred in memory (no disk I/O). Web URLs resolve to
+/// no OS icon in the backend and keep their glyph.
+pub(crate) fn tile_icon_kind(slot: &TileSlot) -> ItemKind {
+    if slot.folder == Some(true) || matches!(slot.icon, IconHint::Folder) {
+        return ItemKind::Folder;
+    }
+    let path = slot.path.trim().to_ascii_lowercase();
+    if [".lnk", ".exe", ".appref-ms"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+    {
+        ItemKind::Application
+    } else {
+        ItemKind::File
+    }
+}
+
+/// Tile icon presented on a consistent optical size: the real OS icon when extracted (shaped,
+/// unclipped), else folders use the 24/32 symbol grid, coloured app/web tiles get a rounder
+/// continuous container, file badges keep their paper shape.
+fn tile_icon(s: &FridayUiState, slot: &TileSlot, size: TileSize, t: &FridayTheme) -> El {
     let (bx, folder_px) = match size {
         TileSize::Small => (28.0, 24.0),
         TileSize::Standard => (36.0, 32.0),
         TileSize::Large => (44.0, 32.0),
     };
+    if let Some(pixels) = s.resolve_icon_pixels(tile_icon_kind(slot), &slot.path, bx) {
+        return os_icon(&pixels, bx);
+    }
+    let icon = &slot.icon;
     match icon {
         IconHint::Folder => {
             el().size(bx, bx)
@@ -387,7 +409,7 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                         .hover_border(t.outline)
                     };
                     base.label(slot.name.as_str())
-                        .child(tile_icon(&slot.icon, tab.size, t))
+                        .child(tile_icon(s, &slot, tab.size, t))
                         .child(
                             text(slot.name.as_str())
                                 .max_w(cw - 14.0)
@@ -608,7 +630,7 @@ fn search_results(s: &FridayUiState, t: &FridayTheme) -> El {
                         s.tile_search_open = false;
                         s.activate_tile(si);
                     })
-                    .child(tile_icon(&slot.icon, TileSize::Small, t))
+                    .child(tile_icon(s, slot, TileSize::Small, t))
                     .child(
                         col()
                             .grow(1.0)

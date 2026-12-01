@@ -4,7 +4,7 @@
 
 mod notes;
 mod switcher;
-mod tiles;
+pub(crate) mod tiles;
 
 pub use notes::notes_view;
 pub use switcher::switcher_view;

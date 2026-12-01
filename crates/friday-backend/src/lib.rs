@@ -8,6 +8,7 @@
 pub mod catalog;
 pub mod clipboard;
 mod direct_path;
+pub mod icons;
 pub mod paths;
 pub mod preview;
 pub mod storage;
@@ -24,9 +25,9 @@ use std::thread;
 use friday_core::bench::{self, Detail};
 use friday_core::models::{
     ActionEntry, AiTurn, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
-    IconHint, ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData,
-    SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
-    TileTone,
+    IconBitmap, IconHint, ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode, PreviewContent,
+    PreviewData, SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry,
+    TileTab, TileTone,
 };
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -45,6 +46,7 @@ use crate::catalog::{
 };
 use crate::clipboard::ClipboardStore;
 use crate::direct_path::{DirectPath, Lookup};
+use crate::icons::IconService;
 use crate::paths::{FridayPaths, now_unix};
 use crate::preview::{build_clipboard_preview, build_file_preview, build_snippet_preview};
 use crate::storage::{
@@ -66,6 +68,7 @@ pub struct RealBackend {
     manual_items: HashMap<String, SearchItem>,
     manual_order: Vec<String>,
     clipboard: ClipboardStore,
+    icons: IconService,
     wake: Option<Wake>,
     wake_lookup: Option<Wake>,
     browse: Lookup<(DirectPath, FileTypeFilter), Vec<friday_search::ranking::Hit>>,
@@ -191,6 +194,7 @@ impl RealBackend {
             manual_items,
             manual_order,
             clipboard,
+            icons: IconService::new(wake.clone()),
             wake,
             wake_lookup,
             browse: Lookup::new(|(path, filter): &(DirectPath, FileTypeFilter)| {
@@ -1373,6 +1377,19 @@ impl FridayBackend for RealBackend {
             changed = true;
         }
         changed
+    }
+
+    fn poll_icons_ready(&mut self) -> bool {
+        self.icons.take_dirty()
+    }
+
+    fn resolve_icon(
+        &self,
+        kind: ItemKind,
+        target_path: &str,
+        target_px: u32,
+    ) -> Option<IconBitmap> {
+        self.icons.resolve(kind, target_path, target_px)
     }
 
     fn notify_settings_changed(&mut self) {

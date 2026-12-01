@@ -2,13 +2,14 @@
 //! number keycap) over a thumbnail, a 3px neutral-accent ring offset outward on the selected card,
 //! and a footer with the page indicator plus key hints (Tab / ←→ / ↵ / Esc).
 
-use friday_core::models::{FridayWindowKind, HudNotice, SwitcherWindowItem};
+use friday_core::models::{FridayWindowKind, HudNotice, ItemKind, SwitcherWindowItem};
 use rune::{Color, Cx, El, col, el, row, spacer, text};
 
 use super::surface_window;
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::keys::SWITCHER_COLUMNS;
+use crate::palette::rows::os_icon;
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, fixed, tile_tone_color, typo};
 use crate::widgets::{glyph, hairline};
@@ -51,7 +52,7 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
             match wins.get(idx) {
                 Some(w) => {
                     any = true;
-                    line = line.child(card(idx, w, idx == sel, t));
+                    line = line.child(card(s, idx, w, idx == sel, t));
                 }
                 None => line = line.child(el().grow(1.0).w(0.0)),
             }
@@ -127,22 +128,35 @@ fn hint(keys: &[&str], label: &str, t: &FridayTheme) -> El {
     )
 }
 
-fn card(idx: usize, w: &SwitcherWindowItem, selected: bool, t: &FridayTheme) -> El {
+fn card(
+    s: &FridayUiState,
+    idx: usize,
+    w: &SwitcherWindowItem,
+    selected: bool,
+    t: &FridayTheme,
+) -> El {
     let tone = tile_tone_color(w.tone);
     let title = w.title.clone();
+    let app_icon = match w
+        .exe_path
+        .as_deref()
+        .and_then(|path| s.resolve_icon_pixels(ItemKind::Application, path, 16.0))
+    {
+        Some(pixels) => os_icon(&pixels, 16.0),
+        None => el()
+            .size(16.0, 16.0)
+            .radius(4.0)
+            .fill(tone)
+            .center()
+            .child(glyph(glyphs::APPLICATION, 12.0, fixed::TILE_GLYPH)),
+    };
     let band = row()
         .w_full()
         .h(40.0)
         .px(10.0)
         .gap(8.0)
         .center_y()
-        .child(
-            el().size(16.0, 16.0)
-                .radius(4.0)
-                .fill(tone)
-                .center()
-                .child(glyph(glyphs::APPLICATION, 12.0, fixed::TILE_GLYPH)),
-        )
+        .child(app_icon)
         .child(
             col()
                 .grow(1.0)

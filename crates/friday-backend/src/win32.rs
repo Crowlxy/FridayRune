@@ -11,6 +11,7 @@ pub struct NativeWindow {
     pub hwnd: isize,
     pub title: String,
     pub app_name: String,
+    pub exe_path: Option<String>,
     pub width: i32,
     pub height: i32,
 }
@@ -421,30 +422,31 @@ mod imp {
         }
     }
 
-    fn process_name_for_hwnd(hwnd: Hwnd) -> String {
+    fn process_info_for_hwnd(hwnd: Hwnd) -> (String, Option<String>) {
         let mut pid: u32 = 0;
         // SAFETY: Valid HWND and output pointer; handles are closed before returning.
         unsafe {
             let _ = GetWindowThreadProcessId(hwnd, &mut pid);
             if pid == 0 {
-                return "App".to_owned();
+                return ("App".to_owned(), None);
             }
             let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if proc == 0 {
-                return "App".to_owned();
+                return ("App".to_owned(), None);
             }
             let mut buf = [0u16; 512];
             let mut size = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut size);
             let _ = CloseHandle(proc);
             if ok == 0 || size == 0 {
-                return "App".to_owned();
+                return ("App".to_owned(), None);
             }
             let path = String::from_utf16_lossy(&buf[..size as usize]);
-            std::path::Path::new(&path)
+            let app_name = std::path::Path::new(&path)
                 .file_stem()
                 .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "App".to_owned())
+                .unwrap_or_else(|| "App".to_owned());
+            (app_name, Some(path))
         }
     }
 
@@ -501,11 +503,12 @@ mod imp {
                 if width < 80 || height < 60 {
                     return 1;
                 }
-                let app_name = process_name_for_hwnd(hwnd);
+                let (app_name, exe_path) = process_info_for_hwnd(hwnd);
                 ctx.out.push(NativeWindow {
                     hwnd,
                     title,
                     app_name,
+                    exe_path,
                     width,
                     height,
                 });
@@ -707,6 +710,7 @@ pub fn to_switcher_items(windows: &[NativeWindow]) -> Vec<SwitcherWindowItem> {
                 id: format!("hwnd:{}", w.hwnd),
                 title: w.title.clone(),
                 app_name: w.app_name.clone(),
+                exe_path: w.exe_path.clone(),
                 tone,
                 aspect_ratio: ratio,
                 badge_key,

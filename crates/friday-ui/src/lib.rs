@@ -16,6 +16,8 @@ pub mod widgets;
 pub mod windows_view;
 
 #[cfg(test)]
+mod icon_tests;
+#[cfg(test)]
 mod idle_tests;
 #[cfg(test)]
 mod preview_tests;

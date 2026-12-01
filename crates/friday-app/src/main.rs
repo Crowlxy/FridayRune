@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use friday_backend::RealBackend;
+use friday_backend::{RealBackend, paths::FridayPaths};
 #[cfg(feature = "bench")]
 use friday_core::bench::{self as trace, Detail};
 #[cfg(feature = "bench")]
@@ -29,8 +29,9 @@ use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, root_view};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut, Tray,
-    TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions, WindowsWindowOptions,
+    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut, ShortcutId,
+    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
+    WindowsWindowOptions,
 };
 
 #[cfg(windows)]
@@ -54,6 +55,10 @@ const FONT_SYM_32: &[u8] =
 const TRIM_COOLDOWN: Duration = Duration::from_secs(15);
 /// Give startup GPU and index work a chance to finish before trimming scratch pages.
 const STARTUP_TRIM_DELAY: Duration = Duration::from_millis(2500);
+/// Ignore transient Win32 focus-loss events right after an explicit hotkey / tray show (e.g.
+/// releasing the `Alt` key of `Alt+Space` or DWM uncloak) so the freshly opened palette never
+/// hides itself before the user sees it.
+const SHOW_FOCUS_GRACE: Duration = Duration::from_millis(200);
 /// Returns unused physical pages (startup shader compiler & init scratch buffers) to Windows
 /// without freeing committed allocations (parity with Friday ADR-0130 `Win32.TrimWorkingSet`).
 #[cfg(target_os = "windows")]
@@ -78,10 +83,15 @@ struct LiveWindowBridge {
     #[cfg(feature = "bench")]
     disable_ws_trim: bool,
     started_at: Instant,
+    app_handle: Mutex<Option<AppHandle<FridayUiState>>>,
     window: Mutex<Option<WindowHandle>>,
+    tray: Mutex<Option<std::sync::Arc<Tray>>>,
+    registered_shortcuts: Mutex<Vec<ShortcutId>>,
+    had_shortcut_conflict: AtomicBool,
     last_window_size: Mutex<(f32, f32)>,
     startup_trim_done: Mutex<bool>,
     last_trim_at: Mutex<Option<Instant>>,
+    last_shown_at: Mutex<Option<Instant>>,
     ever_focused: AtomicBool,
     focused_now: AtomicBool,
     activate_on_show: AtomicBool,
@@ -238,6 +248,16 @@ fn on_focus(s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
         bridge.ever_focused.store(true, Ordering::Relaxed);
         return;
     }
+    // Ignore transient focus-loss immediately after an explicit show (Alt release / DWM uncloak).
+    if bridge
+        .last_shown_at
+        .lock()
+        .ok()
+        .and_then(|t| *t)
+        .is_some_and(|shown_at| shown_at.elapsed() < SHOW_FOCUS_GRACE)
+    {
+        return;
+    }
     // Dismiss transient Palette / TileLauncher / WindowSwitcher on focus loss (once focused at
     // least once), while keeping Settings and Notes open when switching to other apps.
     if bridge.ever_focused.load(Ordering::Relaxed)
@@ -287,6 +307,9 @@ fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) 
     #[cfg(feature = "bench")]
     trace::record("window_open_called", Detail::None);
     if let Some(bridge) = WINDOW_BRIDGE.get() {
+        if let Ok(mut shown) = bridge.last_shown_at.lock() {
+            *shown = Some(Instant::now());
+        }
         if was_visible {
             activate_live_window(bridge);
         } else {
@@ -298,6 +321,18 @@ fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) 
 
 fn on_modifiers(s: &mut FridayUiState, mods: Mods, _tx: &mut Tx) {
     s.ctrl_held = mods.ctrl;
+}
+
+fn on_reopen(s: &mut FridayUiState, _has_visible: bool, tx: &mut Tx) -> bool {
+    let Some(handle) = WINDOW_BRIDGE
+        .get()
+        .and_then(|b| b.app_handle.lock().ok().and_then(|h| h.clone()))
+    else {
+        return false;
+    };
+    maybe_retry_conflicted_shortcuts(&handle, s.backend.settings());
+    open_palette_mode(s, tx, &handle, PaletteMode::Launcher);
+    true
 }
 
 /// Generates a crisp 32×32 RGBA Friday `:(` squircle icon for the Windows notification tray.
@@ -357,35 +392,62 @@ fn build_friday_tray_icon() -> TrayIcon {
     TrayIcon::rgba(W as u32, H as u32, px)
 }
 
-fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
-    let menu = vec![
-        TrayItem::action("open-palette", "Friday パレットを開く"),
+fn build_tray_menu(palette_label: &str) -> Vec<TrayItem> {
+    vec![
+        TrayItem::action("open-palette", palette_label),
         TrayItem::action("open-files", "ファイル検索"),
         TrayItem::action("open-clipboard", "クリップボード履歴"),
         TrayItem::action("open-tiles", "タイルランチャー"),
         TrayItem::action("open-notes", "Notes"),
         TrayItem::action("open-switcher", "ウィンドウ切り替え"),
         TrayItem::Separator,
+        TrayItem::action("rebind-hotkeys", "ホットキーを再登録"),
         TrayItem::action("open-settings", "設定…"),
         TrayItem::Separator,
         TrayItem::action("quit", "Friday を終了"),
-    ];
+    ]
+}
+
+fn maybe_retry_conflicted_shortcuts(handle: &AppHandle<FridayUiState>, st: &FridaySettings) {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return;
+    };
+    if !bridge.had_shortcut_conflict.load(Ordering::Relaxed) {
+        return;
+    }
+    let tray = bridge.tray.lock().ok().and_then(|t| t.clone());
+    register_configured_shortcuts(handle, tray.as_deref(), st);
+}
+
+fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
     let spec = TraySpec::new("jp.friday.launcher", "Friday", build_friday_tray_icon())
         .tooltip("Friday")
-        .menu(menu);
+        .menu(build_tray_menu("Friday パレットを開く"));
 
     Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => {
             let h = handle.clone();
             handle.update_urgent(move |s, tx| {
+                maybe_retry_conflicted_shortcuts(&h, s.backend.settings());
                 toggle_palette_from_hotkey(s, tx, &h);
             });
         }
         TrayEvent::Menu(id) => match id.as_str() {
             "quit" => handle.quit(),
+            "rebind-hotkeys" => {
+                let h = handle.clone();
+                handle.update_if(move |s, _tx| {
+                    let tray = WINDOW_BRIDGE
+                        .get()
+                        .and_then(|b| b.tray.lock().ok().and_then(|t| t.clone()));
+                    register_configured_shortcuts(&h, tray.as_deref(), s.backend.settings());
+                    false
+                });
+            }
             "open-palette" => {
                 let h = handle.clone();
                 handle.update_urgent(move |s, tx| {
+                    maybe_retry_conflicted_shortcuts(&h, s.backend.settings());
                     open_palette_mode(s, tx, &h, PaletteMode::Launcher);
                 });
             }
@@ -484,6 +546,15 @@ fn register_configured_shortcuts(
     tray: Option<&Tray>,
     st: &FridaySettings,
 ) {
+    // Release any previously registered shortcuts first so re-registration never self-conflicts.
+    if let Some(bridge) = WINDOW_BRIDGE.get()
+        && let Ok(mut prev) = bridge.registered_shortcuts.lock()
+    {
+        for id in prev.drain(..) {
+            let _ = handle.unregister_shortcut(id);
+        }
+    }
+
     let palette = palette_hotkey(&st.palette_hotkey);
     let default: Shortcut = DEFAULT_PALETTE_HOTKEY
         .parse()
@@ -493,6 +564,16 @@ fn register_configured_shortcuts(
         .expect("valid fallback hotkey");
     let mut active_palette = None;
     let mut failed = Vec::new();
+    let mut registered_ids = Vec::new();
+    let mut log_lines = vec![format!(
+        "pid={} palette_setting={:?} file={:?} clip={:?} snip={:?}",
+        std::process::id(),
+        st.palette_hotkey,
+        st.file_search_hotkey,
+        st.clipboard_hotkey,
+        st.snippet_hotkey
+    )];
+
     for (chord, mode) in [
         (palette, PaletteMode::Launcher),
         (st.file_search_hotkey.trim(), PaletteMode::FileSearch),
@@ -517,28 +598,58 @@ fn register_configured_shortcuts(
         let shortcut = chord.parse::<Shortcut>();
         let default_palette =
             mode == PaletteMode::Launcher && shortcut.as_ref().ok() == Some(&default);
-        if let Err(err) = shortcut.and_then(register) {
-            eprintln!("Friday shortcut {chord}: {err}");
-            if default_palette
-                && matches!(err, rune::ShortcutError::Conflict)
-                && ![
-                    &st.file_search_hotkey,
-                    &st.clipboard_hotkey,
-                    &st.snippet_hotkey,
-                ]
-                .iter()
-                .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(&fallback))
-            {
-                match register(fallback.clone()) {
-                    Ok(_) => active_palette = Some(FALLBACK_PALETTE_HOTKEY),
-                    Err(err) => eprintln!("Friday shortcut {FALLBACK_PALETTE_HOTKEY}: {err}"),
+        match shortcut.and_then(register) {
+            Ok(id) => {
+                registered_ids.push(id);
+                log_lines.push(format!("{mode:?} {chord} -> OK"));
+                if mode == PaletteMode::Launcher {
+                    active_palette = Some(palette);
                 }
             }
-            failed.push(chord);
-        } else if mode == PaletteMode::Launcher {
-            active_palette = Some(palette);
+            Err(err) => {
+                eprintln!("Friday shortcut {chord}: {err}");
+                log_lines.push(format!("{mode:?} {chord} -> ERR: {err}"));
+                if default_palette
+                    && matches!(err, rune::ShortcutError::Conflict)
+                    && ![
+                        &st.file_search_hotkey,
+                        &st.clipboard_hotkey,
+                        &st.snippet_hotkey,
+                    ]
+                    .iter()
+                    .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(&fallback))
+                {
+                    match register(fallback.clone()) {
+                        Ok(id) => {
+                            registered_ids.push(id);
+                            active_palette = Some(FALLBACK_PALETTE_HOTKEY);
+                            log_lines
+                                .push(format!("{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> OK"));
+                        }
+                        Err(err) => {
+                            eprintln!("Friday shortcut {FALLBACK_PALETTE_HOTKEY}: {err}");
+                            log_lines.push(format!(
+                                "{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> ERR: {err}"
+                            ));
+                        }
+                    }
+                }
+                failed.push(chord);
+            }
         }
     }
+
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        bridge
+            .had_shortcut_conflict
+            .store(!failed.is_empty(), Ordering::Relaxed);
+        if let Ok(mut slots) = bridge.registered_shortcuts.lock() {
+            *slots = registered_ids;
+        }
+    }
+
+    write_hotkey_diag_log(&log_lines);
+
     #[cfg(feature = "bench")]
     trace::record(
         "shortcuts_ready",
@@ -556,7 +667,24 @@ fn register_configured_shortcuts(
             tooltip.push_str(&format!("（利用不可: {}）", failed.join(", ")));
         }
         tray.set_tooltip(tooltip);
+        let menu_label = match (active_palette, failed.is_empty()) {
+            (Some(chord), true) => format!("Friday パレットを開く ({chord})"),
+            (Some(chord), false) => {
+                format!(
+                    "Friday パレットを開く ({chord} / 競合: {})",
+                    failed.join(", ")
+                )
+            }
+            (None, _) => format!("Friday パレットを開く（競合: {}）", failed.join(", ")),
+        };
+        tray.set_menu(build_tray_menu(&menu_label));
     }
+}
+
+fn write_hotkey_diag_log(lines: &[String]) {
+    let paths = FridayPaths::resolve();
+    let _ = std::fs::create_dir_all(&paths.local);
+    let _ = std::fs::write(paths.local.join("friday-hotkeys.log"), lines.join("\n"));
 }
 
 fn main() {
@@ -572,10 +700,15 @@ fn main() {
         #[cfg(feature = "bench")]
         disable_ws_trim: std::env::var("FRIDAY_DISABLE_WS_TRIM").as_deref() == Ok("1"),
         started_at: Instant::now(),
+        app_handle: Mutex::new(None),
         window: Mutex::new(None),
+        tray: Mutex::new(None),
+        registered_shortcuts: Mutex::new(Vec::new()),
+        had_shortcut_conflict: AtomicBool::new(false),
         last_window_size: Mutex::new((dim::PANEL_WIDTH, dim::PANEL_HEIGHT)),
         startup_trim_done: Mutex::new(false),
         last_trim_at: Mutex::new(None),
+        last_shown_at: Mutex::new(None),
         ever_focused: AtomicBool::new(false),
         focused_now: AtomicBool::new(false),
         activate_on_show: AtomicBool::new(false),
@@ -806,6 +939,15 @@ fn main() {
         options.visible = tray.is_none();
         let visible = options.visible;
         let tray = tray.map(std::sync::Arc::new);
+        if let Some(bridge) = WINDOW_BRIDGE.get() {
+            if let Ok(mut slot) = bridge.app_handle.lock() {
+                *slot = Some(handle.clone());
+            }
+            if let Ok(mut slot) = bridge.tray.lock() {
+                *slot = tray.clone();
+            }
+        }
+        app = app.on_reopen(on_reopen);
         // The first startup update runs after Rune attaches its shortcut service, before
         // it opens or waits for the initial transparent window and its GPU.
         let ready_handle = handle.clone();

@@ -2,8 +2,9 @@
 //! implementations (Phase 3-5) and deterministic Phase 2 mocks (`crate::mock`).
 
 use crate::models::{
-    ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, ItemId, NoteDocument,
-    PaletteMode, PreviewData, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
+    ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, IconBitmap, ItemId,
+    ItemKind, NoteDocument, PaletteMode, PreviewData, SearchPage, SnippetEntry, SwitcherWindowItem,
+    TaskEntry, TileTab,
 };
 use crate::settings::FridaySettings;
 
@@ -76,6 +77,27 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Returns `true` when the UI should refresh its visible results.
     fn poll_background(&mut self) -> bool {
         false
+    }
+
+    /// Non-blocking poll hook reporting whether asynchronous icon extraction completed since the
+    /// last frame. Unlike [`Self::poll_background`], this only requests a view repaint (it must
+    /// not re-run search queries).
+    fn poll_icons_ready(&mut self) -> bool {
+        false
+    }
+
+    /// Non-blocking lookup for a real OS icon bitmap (straight-alpha sRGB RGBA8) at `target_px`
+    /// device pixels.
+    ///
+    /// Returns `Some(IconBitmap)` immediately on cache hit, or `None` while extracting in the
+    /// background (or when the item should keep its vector glyph fallback).
+    fn resolve_icon(
+        &self,
+        _kind: ItemKind,
+        _target_path: &str,
+        _target_px: u32,
+    ) -> Option<IconBitmap> {
+        None
     }
 
     /// Persist settings changes atomically to disk (and update live runtime bindings).

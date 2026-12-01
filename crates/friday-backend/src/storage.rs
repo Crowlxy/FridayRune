@@ -64,7 +64,7 @@ impl LoadedSettings {
     pub fn load(paths: &FridayPaths) -> Self {
         let raw: Map<String, Value> = fs::read_to_string(paths.settings_json())
             .ok()
-            .and_then(|txt| serde_json::from_str::<Value>(&txt).ok())
+            .and_then(|txt| serde_json::from_str::<Value>(txt.trim_start_matches('\u{FEFF}')).ok())
             .and_then(|v| v.as_object().cloned())
             .unwrap_or_default();
 

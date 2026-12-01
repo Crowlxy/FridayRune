@@ -234,7 +234,10 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
 
     if has_args {
         if let Some((_, icon)) = s.selected_title() {
-            bar = bar.child(rows::render_icon_sized(&icon, 26.0, t));
+            bar = bar.child(match s.selected_icon_target() {
+                Some((kind, path)) => rows::render_item_icon(s, kind, path, &icon, 26.0, t),
+                None => rows::render_icon_sized(&icon, 26.0, t),
+            });
         }
         for (i, (name, edit)) in s.active_args.iter().enumerate() {
             bar = bar.child(arg_field(s, i, name, edit.text.is_empty(), t));

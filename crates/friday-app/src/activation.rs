@@ -14,9 +14,26 @@ unsafe extern "system" {
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn BringWindowToTop(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
+    fn IsIconic(hwnd: isize) -> i32;
+    fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        hwnd_insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
     fn GetWindowThreadProcessId(hwnd: isize, process: *mut u32) -> u32;
     fn AttachThreadInput(from: u32, to: u32, attach: i32) -> i32;
 }
+
+const HWND_TOPMOST: isize = -1;
+const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SW_RESTORE: i32 = 9;
 
 pub(super) fn is_visible(window: &WindowHandle) -> bool {
     window
@@ -39,6 +56,18 @@ pub(super) fn bring_to_front(window: &WindowHandle) {
         // SAFETY: This runs on the UI thread while Rune holds the HWND alive. A successful
         // attachment is detached before returning, including when foreground activation fails.
         unsafe {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
             SetForegroundWindow(hwnd);
             let previous = GetForegroundWindow();
             if previous == hwnd || previous == 0 {

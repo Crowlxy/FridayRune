@@ -77,3 +77,10 @@
 - 同一 FSN2 307,824 件で初回 Launcher（トリム ON）を p50 429.233 → 50.814 ms、反復 `*.rs` の確定→描画を p50 13.660 → 3.764 ms と測定。表示→描画→非表示は 1,000/1,000。メモリの ON/OFF、GPU、およびスクロールの計測結果は [BENCHMARKS.md](BENCHMARKS.md)。
 - 隔離 GUI で Acrylic / 不透明、ばね展開、非同期ディレクトリ・プレビュー、Tab 補完を確認。旧 PID 7456 は受動採取のみ。1 時間アイドルは未測定（60分実測は未実施・推測補完なし）。
 - fmt、Clippy 通常／bench、全ワークスペーステスト、通常 release が通過。配布先 `G:\マイドライブ\friday.exe`、26,339,328 B、SHA-256 `b8217a4bec394ad4de9d646555ad693b24c8212ac91f6e6a950e46d3fc5c6267`。
+
+## 2026-12-01 — Phase 4 実 OS アイコン抽出・描画 & ホットキー再登録対応
+
+- **実アイコン抽出（`friday-core` / `friday-backend`）**: `IShellItemImageFactory` + `SHGetImageList`（フォールバック `SHGetFileInfoW`）による Win32 実アイコン抽出、ADR-0023 準拠の余白トリミング・視覚補正・単一パス面積平均縮小（premultiplied 演算 → straight-alpha sRGB RGBA8）、遅延起動 COM STA ワーカー（非同期・待機時 CPU 0%）、512 件 LRU キャッシュ（フォルダ・一般拡張子・UNC は共有キーでディスク I/O ゼロ、アプリ／`.exe`／`.lnk` 等は固有アイコン）、および `SwitcherWindowItem.exe_path` を実装。
+- **Rune UI 統合（`friday-ui`）**: `IconTextureCache`（512 件 LRU、`bitmap.id` 共有で GPU アトラスへ 1 回のみアップロード・ヒット時再アップロードなし）と検索を再実行しない `poll_icons_ready()` を接続。Launcher（行・引数ヘッダー・Ctrl+K ヘッダー）、ファイル検索（行・フォルダプレビュー子項目）、タイルランチャー（グリッド・Ctrl+F 検索）、ウィンドウスイッチャー（各ウィンドウ実アプリアイコン）に反映し、静止時アイドル 0 フレームを維持。
+- **ホットキー堅牢化（`friday-app` / `friday-backend`）**: 競合時のトレイ自動再取得＆「ホットキーを再登録」メニュー追加、トレイメニューへの現在キー／競合表示＋ `%LOCALAPPDATA%\Friday\friday-hotkeys.log` 診断出力、表示直後 200 ms のフォーカス喪失保護、`HWND_TOPMOST` 最前面化、二重起動 `.on_reopen` 表示、`settings.json` の UTF-8 BOM 除去を追加。
+- **検証・配布**: `cargo fmt --all -- --check`、Clippy（通常／`--features bench`、`-D warnings`）、全ワークスペーステスト **262/262 件 PASS**（新規テスト 13 件含む）。通常リリース `target\release\friday.exe`（26,404,864 B、bench マーカー 0 件）を `G:\マイドライブ\friday.exe` へ配布し、SHA-256 `fc3c736aee4d771b9369ae337d16df61e38bc8c2bb531e6b5d3dca99905ceee8` の一致を確認。
