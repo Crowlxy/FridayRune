@@ -9,7 +9,7 @@ use friday_core::window_layout::{
 use friday_core::window_switch::{
     FOOTER_HEIGHT, FlowLayout, HEADER_HEIGHT, PAD_X, PAD_Y, TITLE_HEIGHT, flow,
 };
-use rune::{Color, Cx, El, Shortcut, SurfaceFit, col, el, row, text, text_input};
+use rune::{Color, Cx, El, Shortcut, SurfaceFit, TextStyle, col, el, row, text, text_input};
 
 use super::surface_window;
 use crate::glyphs;
@@ -266,23 +266,41 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
     let layout = s.switcher_layout(&wins);
     let page = layout.slots.get(selected).map_or(0, |slot| slot.page);
     let header_height = s.switcher_header_height() as f32;
-    let mut header = row()
-        .key("switcher-header")
-        .w_full()
-        .h(header_height)
-        .px(PAD_X as f32)
-        .gap(8.0)
+    let hidden = header_height == 0.0;
+    // C# `Ui/TextField` (TileFieldHeight 28, TileFieldFontSize 13, inset 10, ControlCornerRadius
+    // 8). The field always holds focus here: SelectionBrush face and a NeutralAccent border.
+    // While the header is collapsed it stays focused but takes no space (C# header Opacity 0).
+    let field = row()
+        .key("switcher-query-field")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(if hidden { 0.0 } else { dim::TILE_FIELD_HEIGHT })
+        .px(dim::TILE_FIELD_INSET)
         .center_y()
+        .radius(dim::RADIUS_CONTROL)
+        .continuous_corners()
+        .fill(if hidden {
+            Color::TRANSPARENT
+        } else {
+            t.selection
+        })
+        .border(
+            1.0,
+            if hidden {
+                Color::TRANSPARENT
+            } else {
+                t.neutral_accent
+            },
+        )
+        .opacity(if hidden { 0.0 } else { 1.0 })
         .child(
-            text_input(&s.switcher.query, typo::row_title())
+            text_input(&s.switcher.query, TextStyle::new(13.0, 400.0).lh(18.0))
                 .key("switcher-query")
                 .label("ウィンドウを絞り込む")
-                .placeholder("入力して絞り込み（題名・アプリ名）", t.text_secondary)
+                .placeholder("入力して絞り込み（題名・アプリ名）", t.text_tertiary)
                 .grow(1.0)
-                .h(if header_height == 0.0 { 0.0 } else { 32.0 })
-                .px(10.0)
-                .radius(dim::RADIUS_ROW)
-                .fill(t.card_fill)
+                .min_w(0.0)
+                .h(if hidden { 0.0 } else { 18.0 })
                 .color(t.text_primary)
                 .autofocus()
                 .single_line()
@@ -293,6 +311,14 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
                     tx.wake_after(Duration::ZERO);
                 }),
         );
+    let mut header = row()
+        .key("switcher-header")
+        .w_full()
+        .h(header_height)
+        .px(PAD_X as f32)
+        .gap(8.0)
+        .center_y()
+        .child(field);
     if s.switcher.monitor_only {
         header = header.child(chip("このモニターだけ ✕", true, t));
     }
@@ -317,7 +343,8 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
             text(message)
                 .key("switcher-empty")
                 .pin(Some(PAD_X as f32), Some(48.0), None, None)
-                .font(typo::row_title())
+                // A plain C# TextBlock: 14 px, regular weight.
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
                 .color(t.text_secondary),
         );
     }
@@ -371,7 +398,8 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
                 .child(
                     text(hint)
                         .key("switcher-page")
-                        .font(typo::subtitle())
+                        // C# `BarFontSize` (13).
+                        .font(typo::row_subtitle())
                         .color(t.text_secondary),
                 ),
         );
@@ -384,9 +412,10 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
 }
 
 fn chip(label: &str, monitor: bool, t: &FridayTheme) -> El {
+    // C# `ConfigureChip`: TileFieldHeight 28, PaletteRowRadius 6, BarFontSize 13.
     el().role("button")
         .label(label)
-        .h(32.0)
+        .h(dim::TILE_FIELD_HEIGHT)
         .px(10.0)
         .radius(dim::RADIUS_ROW)
         .fill(t.neutral_accent)
@@ -394,7 +423,7 @@ fn chip(label: &str, monitor: bool, t: &FridayTheme) -> El {
         .on_press(move |s: &mut FridayUiState| s.switcher_toggle_filter(monitor))
         .child(
             text(label)
-                .font(typo::subtitle())
+                .font(typo::row_subtitle())
                 .color(t.on_neutral_accent),
         )
 }
@@ -476,11 +505,12 @@ fn card(
         thumb = thumb.child(app_icon(32.0));
     }
 
+    // C# card: ControlCornerRadius 8 on ControlSurfaceBrush.
     let card = col()
         .w_full()
-        .radius(dim::RADIUS_CARD)
-        .clip_rounded(dim::RADIUS_CARD)
-        .fill(t.card_fill)
+        .radius(dim::RADIUS_CONTROL)
+        .clip_rounded(dim::RADIUS_CONTROL)
+        .fill(t.control_surface)
         .child(band)
         .child(thumb);
     let label = if window.minimized {
@@ -494,7 +524,7 @@ fn card(
         .help(label)
         .checked(selected)
         .padding(RING_OFFSET)
-        .radius(dim::RADIUS_CARD + RING_OFFSET - 3.0)
+        .radius(dim::RADIUS_CONTROL + RING_OFFSET - 3.0)
         .border(
             3.0,
             if selected {

@@ -2458,6 +2458,10 @@ fn main() {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::WindowManagement;
             }),
+            ("settings-navigation", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::Navigation;
+            }),
             ("settings-ai", |s| {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::Ai;
@@ -2529,6 +2533,12 @@ fn main() {
                 s.open_window(FridayWindowKind::WindowSwitcher);
                 s.switcher.holding = true;
             }),
+            ("switcher-chips", |s| {
+                s.open_window(FridayWindowKind::WindowSwitcher);
+                s.switcher.monitor = s.switcher_matches().first().map_or(0, |w| w.monitor);
+                s.switcher_toggle_filter(false);
+                s.switcher_toggle_filter(true);
+            }),
             ("switcher-filter", |s| {
                 s.open_window(FridayWindowKind::WindowSwitcher);
                 s.switcher_set_query("社内".into());
@@ -2562,6 +2572,10 @@ fn main() {
                 && let Ok(mut win) = bridge.window.lock()
             {
                 *win = Some(handle.clone());
+            }
+            #[cfg(windows)]
+            if let Some(hwnd) = activation::raw_hwnd(handle) {
+                friday_backend::win32::set_palette_window(hwnd);
             }
             place_palette_window(handle);
         })

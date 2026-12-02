@@ -1658,15 +1658,18 @@ impl ActionService for RealBackend {
                         separator_before: false,
                     });
                 }
-                actions.push(ActionEntry {
-                    id: "copy-path".to_owned(),
-                    label: "パスをコピー".to_owned(),
-                    glyph: '\u{F2CA}',
-                    shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "C".to_owned()],
-                    destructive: false,
-                    requires_confirm: false,
-                    separator_before: true,
-                });
+                // C# offers no path copy for window commands (MainWindow.Palette.cs:1141).
+                if !id.0.starts_with("friday:window:") {
+                    actions.push(ActionEntry {
+                        id: "copy-path".to_owned(),
+                        label: "パスをコピー".to_owned(),
+                        glyph: '\u{F2CA}',
+                        shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "C".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    });
+                }
                 actions.push(ActionEntry {
                     id: "favorite".to_owned(),
                     label: "お気に入りを切り替え".to_owned(),
@@ -1700,8 +1703,10 @@ impl ActionService for RealBackend {
             let result = if action_id == "close-window" {
                 win32::close_switcher_window(hwnd)
             } else {
+                // C# `Commit` releases the DWM thumbnails first: a minimized window restored
+                // while still registered can stay black.
                 switcher_thumbnails::clear();
-                win32::activate_window(hwnd)
+                win32::focus_switcher_window(hwnd)
             };
             return match result {
                 Ok(()) => ActionResult::Success {
@@ -2554,7 +2559,7 @@ impl FridayBackend for RealBackend {
     }
 
     fn remember_foreground_window(&mut self) {
-        self.window_management_target = win32::raw_foreground_window();
+        self.window_management_target = win32::window_management_target();
         if let Some(fg) = win32::foreground_window() {
             self.last_foreground = Some(fg);
         }

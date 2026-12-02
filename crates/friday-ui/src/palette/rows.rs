@@ -2,7 +2,7 @@
 
 use friday_core::calculator::{CalcCard, ColorCard};
 use friday_core::models::{
-    FridayWindowKind, IconHint, ItemKind, MatchRange, SearchItem, SearchStatus, TileTone,
+    FridayWindowKind, IconHint, ItemKind, MatchRange, SearchItem, SearchStatus,
 };
 use rune::tok::motion;
 use rune::{

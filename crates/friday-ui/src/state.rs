@@ -2241,11 +2241,17 @@ impl FridayUiState {
             ActionResult::Success { notice } => {
                 self.popover_open = false;
                 self.confirm_dialog = None;
-                self.hud = Some(HudNotice {
-                    message: notice,
-                    is_error: false,
-                });
+                // C# `ExecuteWindowCommand(fromPalette: true)` hides the palette after placing
+                // (or minimizing) the window and shows no notice.
+                let window_command = target.0.starts_with("friday:window:");
+                if !window_command {
+                    self.hud = Some(HudNotice {
+                        message: notice,
+                        is_error: false,
+                    });
+                }
                 let hides = matches!(action_id, "paste" | "paste_plain" | "paste_snippet")
+                    || window_command
                     || (action_id == "copy-text"
                         && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
                 if hides && self.active_window == FridayWindowKind::Palette {
@@ -3982,16 +3988,14 @@ impl FridayUiState {
                 self.dismiss_switcher();
                 true
             }
-            ActionResult::Error { message } | ActionResult::NeedsConfirmation { message, .. } => {
+            // C# `Commit`: the window closed between selecting and committing. Re-read the list
+            // and stay open, without a notice.
+            ActionResult::Error { .. } | ActionResult::NeedsConfirmation { .. } => {
                 self.backend.refresh_switcher_windows();
                 self.switcher.holding = false;
                 self.switcher_selected = self
                     .switcher_selected
                     .min(self.switcher_matches().len().saturating_sub(1));
-                self.hud = Some(HudNotice {
-                    message,
-                    is_error: true,
-                });
                 false
             }
         }

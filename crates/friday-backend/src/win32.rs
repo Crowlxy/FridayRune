@@ -1953,6 +1953,17 @@ mod imp {
         out
     }
 
+    /// Switcher commit (C# `WindowFocus.Activate`): fails only when the window has gone away.
+    /// A refused foreground change still counts as switched, so the switcher closes.
+    pub fn focus_switcher_window(hwnd: isize) -> Result<(), String> {
+        let result = activate_window(hwnd);
+        // SAFETY: IsWindow accepts any HWND value and has no side effects.
+        if result.is_err() && hwnd != 0 && unsafe { IsWindow(hwnd) } != 0 {
+            return Ok(());
+        }
+        result
+    }
+
     pub fn activate_window(hwnd: isize) -> Result<(), String> {
         // SAFETY: IsWindow validates the handle without operating on the window.
         if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
@@ -2022,8 +2033,11 @@ mod imp {
         let _dpi = PerMonitorDpi::enter();
         let hwnd = target_hwnd.unwrap_or_else(raw_foreground_window);
         // SAFETY: Win32 validates the handle. GA_ROOT is 2; child windows cannot be managed.
+        // The palette itself is never a target (C# `CanManageWindow`: `window != Hwnd`); Friday's
+        // Settings and Notes windows stay manageable.
         let eligible = unsafe {
             hwnd != 0
+                && hwnd != super::palette_window()
                 && IsWindow(hwnd) != 0
                 && IsIconic(hwnd) == 0
                 && GetAncestor(hwnd, 2) == hwnd
@@ -2069,6 +2083,9 @@ mod imp {
                 .ok_or_else(|| "ディスプレイ情報を取得できませんでした".to_owned())?;
             monitors.push((monitor, area));
         }
+        // C# `ReadDisplays`: displays are ordered left to right, then top to bottom, so
+        // next/previous display and the display cycle follow the physical arrangement.
+        monitors.sort_by_key(|(_, area)| (area.bounds.left, area.bounds.top));
         let current_idx = monitors
             .iter()
             .position(|(h, _)| *h == monitor)
@@ -2450,6 +2467,9 @@ mod imp {
     pub fn activate_window(_hwnd: isize) -> Result<(), String> {
         Ok(())
     }
+    pub fn focus_switcher_window(_hwnd: isize) -> Result<(), String> {
+        Ok(())
+    }
     pub fn snap_window(
         _target_hwnd: Option<isize>,
         _layout: &str,
@@ -2463,6 +2483,29 @@ mod imp {
 }
 
 pub use imp::*;
+
+static PALETTE_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Records the palette's HWND. Window management never targets it (C# `CanManageWindow`).
+pub fn set_palette_window(hwnd: isize) {
+    PALETTE_WINDOW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The palette's HWND, or 0 before it exists.
+pub fn palette_window() -> isize {
+    PALETTE_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The window the palette's window commands act on (C# `CaptureWindowManagementTarget`):
+/// the foreground window, or 0 when the palette itself is in front.
+pub fn window_management_target() -> isize {
+    let foreground = raw_foreground_window();
+    if foreground == palette_window() {
+        0
+    } else {
+        foreground
+    }
+}
 
 /// Converts enumerated native windows into `friday_core::models::SwitcherWindowItem` cards.
 pub fn to_switcher_items(windows: &[NativeWindow]) -> Vec<SwitcherWindowItem> {

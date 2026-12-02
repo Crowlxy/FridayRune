@@ -1810,7 +1810,7 @@ mod tests {
 
     #[test]
     fn window_settings_round_trip_the_csharp_profile() {
-        let paths = FridayPaths::from_root(&crate::tests::temp_root("window-profile"));
+        let paths = FridayPaths::from_root(crate::tests::temp_root("window-profile"));
         write_atomic(
             &paths.settings_json(),
             br#"{

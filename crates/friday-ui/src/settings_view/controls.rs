@@ -50,9 +50,16 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
         while i < rows.len() && rows[i].section == section {
             i += 1;
         }
+        // C# Navigation page: each shortcut sits in its own card, 8 px apart
+        // (SettingsWindow.xaml:1297-1316), followed by the `SettingsHint` paragraph.
+        let split = cat == SettingsCategory::Navigation && !section.is_empty();
+        let mut cards = col().w_full().gap(8.0);
         let mut card = settings_card(format!("settings-card-{cat:?}-{start}"), t);
         for (n, spec) in rows[start..i].iter().enumerate() {
-            if n > 0 {
+            if n > 0 && split {
+                cards = cards.child(card);
+                card = settings_card(format!("settings-card-{cat:?}-{}", start + n), t);
+            } else if n > 0 {
                 card = card.child(inset_divider(t));
             }
             let head = section.is_empty() && n == 0 && matches!(spec.control, Control::Bool(_));
@@ -64,11 +71,24 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
                 card = card.child(recorder_callout(s, target, t));
             }
         }
+        cards = cards.child(card);
         let mut block = col().w_full().gap(7.0);
         if !section.is_empty() {
             block = block.child(caption(section, t).px(6.0));
         }
-        block = block.child(card);
+        block = block.child(cards);
+        if split {
+            // `SettingsHint`: 12 px, TextSecondary, wrapping, margin 2,4,0,0 under the cards.
+            block = block.child(
+                text(NAVIGATION_HINT)
+                    .key("navigation-hint")
+                    .w_full()
+                    .wrap()
+                    .pl(2.0)
+                    .font(typo::subtitle())
+                    .color(t.text_secondary),
+            );
+        }
         if head_off && !section.is_empty() {
             block = block.opacity(0.5);
         }
@@ -90,6 +110,9 @@ pub fn settings_card(key: impl Into<String>, t: &FridayTheme) -> El {
 }
 
 pub const SETTINGS_CARD_RADIUS: f32 = 12.0;
+
+/// SettingsWindow.xaml:1317, under the Navigation shortcuts.
+pub const NAVIGATION_HINT: &str = "修飾キー（Alt など）を押したままキーを繰り返し押すと次のウィンドウへ進み、離すと切り替わります。開いたらそのまま文字を打つと、題名・アプリ名で絞り込めます（押したままでも打てます）。絞り込み欄が空のときは、数字キーでカードの番号の窓へ飛べます。Tab・矢印で選び、Enter で切り替え、Esc で閉じます。";
 
 /// Row divider inset 14px on both sides so it never collides with the card's rounded corners.
 pub fn inset_divider(t: &FridayTheme) -> El {
@@ -241,6 +264,11 @@ fn setting_row(
         .center_y();
     if head {
         r = r.pl(16.0).child(sidebar_tile(cat, 34.0));
+    }
+    // C# `WindowManagementLauncherRow.Opacity = 0.5` while the feature is off (rows in the
+    // other sections dim with their whole block).
+    if !enabled && spec.section.is_empty() {
+        r = r.opacity(0.5);
     }
     r.child(labels).child(control)
 }

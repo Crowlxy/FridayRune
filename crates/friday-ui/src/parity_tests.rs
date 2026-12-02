@@ -1751,3 +1751,40 @@ fn folder_preview_rows_explain_what_a_click_does() {
         "{helps:?}"
     );
 }
+
+/// Every chord the C# `HotkeyParser` accepts (and the C# recorder writes into
+/// `windowManagement.hotkeys` / `navigation.*Hotkey`) must register here too.
+#[test]
+fn csharp_hotkey_strings_parse_as_shortcuts() {
+    for chord in [
+        "Ctrl+Alt+Space",
+        "Alt+Enter",
+        "Ctrl+Tab",
+        "Ctrl+Esc",
+        "Ctrl+Escape",
+        "Ctrl+Backspace",
+        "Ctrl+Insert",
+        "Ctrl+Delete",
+        "Ctrl+Home",
+        "Ctrl+End",
+        "Ctrl+PageUp",
+        "Ctrl+PageDown",
+        "Win+Shift+A",
+        "Control+Alt+0",
+        "Alt+F24",
+        "Ctrl+Shift+F1",
+    ] {
+        assert!(chord.parse::<rune::Shortcut>().is_ok(), "{chord}");
+    }
+}
+
+/// C# `ExecuteWindowCommand(fromPalette: true)`: the palette closes after placing (or
+/// minimizing) the target window, and no notice is shown.
+#[test]
+fn palette_window_command_hides_the_palette_without_a_notice() {
+    let mut s = FridayUiState::with_backend(Box::new(MockBackend::new()));
+    s.hud = None;
+    assert!(s.run_action("open", &ItemId::from("friday:window:minimize"), false));
+    assert!(s.hide_requested);
+    assert!(s.hud.is_none());
+}
