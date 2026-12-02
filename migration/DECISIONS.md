@@ -124,3 +124,4 @@
   4. **通常パレットの `content:`**: C# `IsContentSearch` と同じくランチャーのまま File Search の非同期本文検索（種類すべて・範囲なし）へ振り分け、計算/色カード・AI へ Tab を出さない。
   5. **タイルランチャー**: 起動しない原因はフォーカス喪失で即閉じる処理（C# はポインター離脱 150 ms で隠す）、前面化の欠如、同一ウィンドウキーの非同期破棄衝突、Rune 既定最小サイズ。全入口を共通経路に統一し、窓サイズは `TileGridSizing` 移植（rust-anything `tiles-rs` 1,718/1,718）でマス数から算出。UI・文言・メニュー・検索・タブ操作を `TileWindow.xaml(.cs)` / `Theme.xaml` に合わせた。
   6. **監査体制**: 機能は Codex が rust-anything（`update-core-rs` 1,538、`audit-functional-rs` 1,334、`audit-pointer-rs` 728 全一致）で、UI/UX は Opus 5.5 が PNG 目視で監査し、劣る点が無くなるまで修正を反復。
+  7. **第 2 ラウンド（v0.2.0 確定分）**: フォルダ一覧の自然順は C# `CurrentCultureIgnoreCase`（.NET 5+ は Windows の `icu.dll`）と同じ ICU 照合器で比較（`culture_order.rs`、無い環境は小文字比較へフォールバック）。「タブを追加」は C# `PageNameAsync` と同じ名前入力ダイアログ、空きマスは OS のファイル/フォルダ選択、選択枠はキー操作後のみ（WinUI `FocusState.Keyboard`）、ブラウザからのドロップは `UniformResourceLocatorW` / `UniformResourceLocator` / 単一 http(s) URL の `CF_UNICODETEXT` を受理しファイルを優先。「変更履歴」は同梱 CHANGELOG ではなく GitHub のリリースページを開く（意図的な差異）。
