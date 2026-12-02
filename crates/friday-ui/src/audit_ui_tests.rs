@@ -3069,3 +3069,25 @@ fn wheel_switches_tabs_while_the_search_bar_is_open() {
     assert_eq!(ui.state().active_tile_tab, 1);
     assert!(ui.state().tile_search_open);
 }
+
+#[test]
+fn esc_from_search_focuses_the_first_registered_tile() {
+    // C# `CloseSearch(focusTile: true)` -> `FocusFirstTile`; the next Esc hides the window.
+    let mut ui = tiles_ui();
+    let empty = open_tiles(&mut ui);
+    let first = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    ui.run(move |s| {
+        s.selected_tile_slot = empty;
+        s.open_tile_search();
+    });
+    ui.settle();
+    ui.key(Key::Escape);
+    assert!(!ui.state().tile_search_open && !ui.state().hide_requested);
+    assert_eq!(ui.state().selected_tile_slot, first);
+    ui.key(Key::Escape);
+    assert!(ui.state().hide_requested);
+}

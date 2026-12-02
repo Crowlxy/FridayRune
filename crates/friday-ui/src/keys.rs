@@ -808,7 +808,15 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         // Esc ends the search first, then hides the window.
         // C# `OnKeyDown`: the window only hides (it does not bring up the palette).
         if s.tile_search_open {
+            // C# `CloseSearch(focusTile: true)` -> `FocusFirstTile`: the first registered tile (or
+            // the first cell) takes the focus, programmatically (no ring).
             s.close_tile_search();
+            s.selected_tile_slot = s
+                .current_tile_tab()
+                .and_then(|t| t.slots.iter().position(Option::is_some))
+                .unwrap_or(0);
+            s.tile_keyboard_focus = false;
+            tx.blur();
         } else {
             s.hide_requested = true;
         }
