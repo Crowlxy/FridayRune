@@ -16,8 +16,8 @@
 use friday_core::models::{FridayWindowKind, IconHint, ItemId, ItemKind, TileSize, TileSlot};
 use friday_core::tile_sizing::{is_web_target, tile_window_dip_size};
 use rune::{
-    Align, Beat, Color, Curve, Cx, Easing, El, KeyEvent, LineCap, ScrollSpec, Sequence, Shape,
-    TextStyle, Tx, WheelEvent, canvas, col, el, row, spacer, text, text_input,
+    Align, Beat, Color, Curve, Cx, Drag, Easing, El, KeyEvent, LineCap, Phase, ScrollSpec,
+    Sequence, Shape, TextStyle, Tx, WheelEvent, canvas, col, el, row, spacer, text, text_input,
 };
 
 use super::surface_window;
@@ -25,9 +25,11 @@ use crate::glass::{Glass, glass_layer, glass_surface};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::palette::rows::{os_icon, render_icon_sized};
-use crate::state::{FridayUiState, TILE_GRID_MAX, TileDialog, TileEditor, TileMenuItem};
+use crate::state::{
+    FridayUiState, TILE_GRID_MAX, TileDialog, TileDrag, TileEditor, TileMenuItem,
+};
 use crate::tokens::{self, FridayTheme, dim, fixed, typo};
-use crate::widgets::{form_field, glyph, glyph_button, text_button, toggle_switch};
+use crate::widgets::{combo, form_field, glyph, glyph_button};
 
 const GRID_GAP: f32 = dim::TILE_BOARD_GAP;
 const BOARD_PAD: f32 = dim::TILE_BOARD_PADDING;
@@ -78,6 +80,9 @@ pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
     } else if let Some(pill) = status_pill(s, t) {
         root = root.child(pill);
     }
+    if let Some(ghost) = drag_ghost(s, t) {
+        root = root.child(ghost);
+    }
     if let Some((slot, at)) = s.tile_context {
         root = root.child(context_menu(s, slot, at, t));
     }
@@ -94,7 +99,7 @@ pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
     } else if let Some(dialog) = s.tile_dialog {
         root = root.child(match dialog {
             TileDialog::GridSize => grid_dialog(s, t),
-            TileDialog::MoveTile { slot, tab, target } => move_dialog(s, slot, tab, target, t),
+            TileDialog::MoveTile { slot, target, open } => move_dialog(s, slot, target, open, t),
             TileDialog::ConfirmDeleteTile { slot } => confirm_delete_tile(s, slot, t),
             TileDialog::ConfirmCloseTab { tab } => confirm_close_tab(s, tab, t),
         });
@@ -377,7 +382,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         strip = strip.child(tab_nav_button(
             "tile-tab-prev",
             glyphs::BACK,
-            "前のタブ",
+            "左のタブへ",
             t,
             |s: &mut FridayUiState| s.page_tile_tabs(-1, TAB_PAGE),
         ));
@@ -400,7 +405,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         strip = strip.child(tab_nav_button(
             "tile-tab-next",
             glyphs::FORWARD,
-            "次のタブ",
+            "右のタブへ",
             t,
             |s: &mut FridayUiState| s.page_tile_tabs(1, TAB_PAGE),
         ));
@@ -409,7 +414,7 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         strip = strip.child(tab_nav_button(
             "tile-tab-add",
             glyphs::ADD,
-            "タブを追加 (Ctrl+T)",
+            "タブを追加",
             t,
             |s: &mut FridayUiState| s.begin_tile_tab_add(),
         ));
@@ -468,7 +473,6 @@ fn tab_el(
         .key(format!("tile-tab-{i}"))
         .role("tab")
         .label(name)
-        .help(name)
         .checked(on)
         .focusable(true)
         .min_w(tab_max_w.min(64.0))
@@ -492,7 +496,6 @@ fn tab_el(
         })
         .on_press(move |s: &mut FridayUiState| s.select_tile_tab(i))
         .on_double_press(move |s: &mut FridayUiState| s.begin_tile_tab_rename(i))
-        .on_middle_press(move |s: &mut FridayUiState, _tx: &mut Tx| s.request_close_tile_tab(i))
         .on_secondary_press(move |s: &mut FridayUiState, p, _tx: &mut Tx| {
             s.open_tile_tab_context(i, [p.x, p.y]);
         })
@@ -533,7 +536,6 @@ fn tab_el(
             el().key(format!("tile-tab-close-{i}"))
                 .role("button")
                 .label(format!("タブ「{name}」を閉じる"))
-                .help(format!("タブ「{name}」を閉じる"))
                 // Centred in the right inset: (TileTabTextInset − TileTabCloseSize) / 2.
                 .pin(
                     None,
@@ -576,10 +578,8 @@ pub(crate) fn tile_icon_kind(slot: &TileSlot) -> ItemKind {
 /// Tile icon (`TileIconSize = 32px` on Standard/Large, `24px` on Small): real OS icon when
 /// extracted, else folder symbol or crisp glyph badge.
 fn tile_icon(s: &FridayUiState, slot: &TileSlot, size: TileSize, t: &FridayTheme) -> El {
-    let bx = match size {
-        TileSize::Small => 24.0,
-        TileSize::Standard | TileSize::Large => dim::TILE_ICON_SIZE,
-    };
+    let _ = size;
+    let bx = dim::TILE_ICON_SIZE;
     if let Some(pixels) = s.resolve_icon_pixels(tile_icon_kind(slot), &slot.path, bx) {
         return os_icon(&pixels, bx);
     }
@@ -606,39 +606,197 @@ fn tile_icon(s: &FridayUiState, slot: &TileSlot, size: TileSize, t: &FridayTheme
     }
 }
 
-/// Small glyph button of the selected tile's hover-only quick-action bar.
-fn quick_action(
-    key: &str,
-    g: &str,
-    label: &str,
-    color: Color,
-    t: &FridayTheme,
-    action: impl Fn(&mut FridayUiState) + 'static,
-) -> El {
-    el().key(key.to_owned())
-        .role("button")
-        .label(label)
-        .help(label)
-        .size(18.0, 18.0)
-        .radius(4.0)
-        .hover(t.row_hover)
-        .center()
-        .on_press(action)
-        .child(glyph(g, 11.0, color))
+/// Enter / a click on a Ctrl+F result (C# `OpenFromSearchAsync` -> `OpenAsync(hit.Entry)`): the
+/// entry opens without changing the tab; a launch that works hides the window.
+pub(crate) fn open_tile_from_search(s: &mut FridayUiState, tab: usize, slot: usize) {
+    s.open_tile_entry_at(tab, slot);
+    if !s.hud.as_ref().is_some_and(|h| h.is_error) {
+        s.hide_requested = true;
+    }
 }
 
 /// Launches an occupied tile or opens the add dialog on an empty cell.
 /// Launching an occupied tile hides the window unless Ctrl is held or execution failed.
 pub(crate) fn activate_tile_and_maybe_hide(s: &mut FridayUiState, idx: usize) {
-    let was_moving = s.tile_move_from.is_some();
     let was_occupied = s
         .current_tile_tab()
         .and_then(|tab| tab.slots.get(idx))
         .is_some_and(Option::is_some);
     s.activate_tile(idx);
-    if !was_moving && was_occupied && !s.ctrl_held && !s.hud.as_ref().is_some_and(|h| h.is_error) {
+    if was_occupied && !s.ctrl_held && !s.hud.as_ref().is_some_and(|h| h.is_error) {
         s.hide_requested = true;
     }
+}
+
+/// Overlay painted over the cell a dragged tile is over (C# `PointerOver`: `RowHoverBrush`).
+fn drop_face(t: &FridayTheme) -> El {
+    el().key("tile-drop-face")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .radius(TILE_RADIUS)
+        .continuous_corners()
+        .fill(t.row_hover)
+}
+
+/// C# `TileDragThreshold`: the pointer must travel this far (either axis) before the drag starts.
+const TILE_DRAG_THRESHOLD: f32 = dim::TILE_DRAG_THRESHOLD;
+
+/// What the pointer is over while dragging: a cell of the active tab, or a tab.
+fn drag_pick_target(key: &str) -> (Option<usize>, Option<usize>) {
+    if let Some(rest) = key
+        .strip_prefix("tile-tab-close-")
+        .or_else(|| key.strip_prefix("tile-tab-"))
+    {
+        return (None, rest.parse().ok());
+    }
+    (key.strip_prefix("tile-").and_then(|n| n.parse().ok()), None)
+}
+
+/// Looks under the dragged tile's pointer for the drop cell and the tab being hovered (C#
+/// `DragOver` + `TabIndexAtScreenPoint`). The answer arrives on the next frame.
+fn probe_tile_drag(tx: &mut Tx, point: [f32; 2]) {
+    tx.element_at_in_with(
+        "tiles-root",
+        point[0],
+        point[1],
+        rune::Pick::default().interactive(true),
+        |s: &mut FridayUiState, picked, _| {
+            let Some(drag) = s.tile_drag.as_mut() else {
+                return;
+            };
+            let (slot, tab) = picked
+                .and_then(|p| p.key().map(drag_pick_target))
+                .unwrap_or((None, None));
+            drag.over_slot = slot;
+            match tab {
+                Some(i) if drag.over_tab.map(|(t, _)| t) != Some(i) => {
+                    drag.over_tab = Some((i, std::time::Instant::now()));
+                }
+                Some(_) => {}
+                None => drag.over_tab = None,
+            }
+        },
+    );
+}
+
+/// `on_drag` of a registered tile: press -> (after `TileDragThreshold`) drag -> drop swaps the two
+/// cells (C# `DragStarting` / `Drop` -> `MoveTileAsync` -> `TileBoard.Swap`). A drop outside the
+/// window carries nothing (C# puts only the `FridayTile` marker on the data), so nothing happens;
+/// Esc / a lost pointer cancels.
+fn tile_drag_event(s: &mut FridayUiState, idx: usize, d: &mut Drag, tx: &mut Tx) {
+    match d.phase {
+        Phase::Down => {
+            s.tile_drag = (!s.tile_modal_open() && !s.tile_search_open).then_some(TileDrag {
+                tab: s.active_tile_tab,
+                slot: idx,
+                pointer: d.window_point(),
+                grab: [d.x, d.y],
+                started: false,
+                over_slot: None,
+                over_tab: None,
+            });
+        }
+        Phase::Move => {
+            let Some(drag) = s.tile_drag.as_mut() else {
+                return;
+            };
+            drag.pointer = d.window_point();
+            if !drag.started {
+                if d.dx.abs() < TILE_DRAG_THRESHOLD && d.dy.abs() < TILE_DRAG_THRESHOLD {
+                    return;
+                }
+                drag.started = true;
+                s.tile_context = None;
+                s.tile_context_sub = false;
+            }
+            probe_tile_drag(tx, d.window_point());
+        }
+        Phase::Up => {
+            let Some(drag) = s.tile_drag.take() else {
+                return;
+            };
+            if !drag.started || d.cancelled() {
+                return;
+            }
+            if let Some(target) = drag.over_slot {
+                let to = (s.active_tile_tab, target);
+                if s.swap_tiles((drag.tab, drag.slot), to) {
+                    s.selected_tile_slot = target;
+                }
+            }
+        }
+    }
+}
+
+impl FridayUiState {
+    /// Run by the window's poll while a tile is dragged (C# `DragWatchTick`, every 100 ms): the
+    /// pointer resting on another tab for 500 ms (`TabHoverMilliseconds`) switches to it, then the
+    /// drop cell is looked up again in that tab's grid.
+    pub fn tile_drag_tick(&mut self, tx: &mut Tx) -> bool {
+        const TAB_HOVER: std::time::Duration = std::time::Duration::from_millis(500);
+        let Some(drag) = self.tile_drag.filter(|d| d.started) else {
+            return false;
+        };
+        if let Some((tab, since)) = drag.over_tab
+            && tab != self.active_tile_tab
+            && since.elapsed() >= TAB_HOVER
+        {
+            self.select_tile_tab(tab);
+            if let Some(d) = self.tile_drag.as_mut() {
+                d.over_tab = Some((tab, std::time::Instant::now()));
+                d.over_slot = None;
+            }
+        }
+        probe_tile_drag(tx, drag.pointer);
+        tx.wake_after(std::time::Duration::from_millis(100));
+        true
+    }
+}
+
+/// The image dragged along with the pointer (C# shows the system drag visual: a translucent
+/// snapshot of the tile).
+fn drag_ghost(s: &FridayUiState, t: &FridayTheme) -> Option<El> {
+    let drag = s.tile_drag.filter(|d| d.started)?;
+    let slot = s
+        .backend
+        .tile_tabs()
+        .get(drag.tab)?
+        .slots
+        .get(drag.slot)
+        .cloned()
+        .flatten()?;
+    let size = s.backend.tile_tabs().get(drag.tab)?.size;
+    let (cw, ch) = size.cell_dims();
+    let x = drag.pointer[0] - drag.grab[0];
+    let y = drag.pointer[1] - drag.grab[1];
+    Some(
+        col()
+            .key("tile-drag-ghost")
+            .pin(Some(x), Some(y), None, None)
+            .size(cw, ch)
+            .radius(TILE_RADIUS)
+            .continuous_corners()
+            .fill(t.control_surface)
+            .px(2.0)
+            .py(4.0)
+            .opacity(0.8)
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .center()
+                    .child(tile_icon(s, &slot, size, t)),
+            )
+            .child(
+                row().w_full().justify_center().child(
+                    text(slot.name.as_str())
+                        .max_w(cw - 6.0)
+                        .truncate()
+                        .font(typo::tile_name())
+                        .color(t.text_primary),
+                ),
+            ),
+    )
 }
 
 fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -653,7 +811,7 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
     let face = t.control_surface;
     let empty_fill = face.alpha(face.a * 0.30);
     let empty_hover = face;
-    let moving_any = s.tile_move_from.is_some();
+    let drag = s.tile_drag.filter(|d| d.started);
     let mut g = col()
         .key("tile-grid")
         .role("grid")
@@ -665,16 +823,17 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
             let idx = r * tab.columns + c;
             let slot = tab.slots.get(idx).cloned().flatten();
             let selected = idx == s.selected_tile_slot;
-            // The selection ring is a keyboard-focus visual (C# `FocusState.Keyboard`).
+            // The focus ring is a keyboard-focus visual (C# `FocusState.Keyboard`, system focus
+            // visual with `FocusVisualMargin` -2).
             let ring_visible = selected && s.tile_keyboard_focus;
-            let moving = s.tile_move_from == Some(idx);
-            let ring = if moving {
-                t.neutral_accent
-            } else if ring_visible {
+            let ring = if ring_visible {
                 t.neutral_accent.alpha(0.75)
             } else {
                 Color::TRANSPARENT
             };
+            // While a tile is dragged, the cell under it takes the PointerOver face (C#
+            // `DragEnter` → `GoToState("PointerOver")`).
+            let drop_target = drag.is_some_and(|d| d.over_slot == Some(idx));
             let mut cell = col()
                 .key(format!("tile-{idx}"))
                 .role("gridcell")
@@ -683,8 +842,7 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                 .size(cw, ch)
                 .radius(TILE_RADIUS)
                 .continuous_corners()
-                .border(if moving { 2.0 } else { 1.5 }, ring)
-                .press_scale(0.96)
+                .border(1.5, ring)
                 .hover_group()
                 .on_press(move |s: &mut FridayUiState| {
                     s.tile_keyboard_focus = false;
@@ -701,12 +859,20 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                         s.tile_hovered_slot = None;
                     }
                 });
+            if slot.is_some() {
+                // C# `CreateTileButton`: a pointer that travels 6 DIP with the primary button
+                // down starts the drag of a registered tile.
+                cell = cell.on_drag(move |s: &mut FridayUiState, d: &mut Drag, tx: &mut Tx| {
+                    tile_drag_event(s, idx, d, tx);
+                });
+            }
             cell = match slot {
                 Some(slot) => {
                     // Borderless registered tile: control surface, 32px icon, 11px label (Theme.xaml).
                     cell = cell
                         .label(slot.name.as_str())
-                        .help(format!("{}\n{}", slot.name, slot.path))
+                        .help(format!("{}
+{}", slot.name, slot.path))
                         .fill(face)
                         // `TileButton`: hover RowHover, pressed SelectionBrush.
                         .hover(t.row_hover)
@@ -730,49 +896,11 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                                     .color(t.text_primary),
                             ),
                         );
-                    if moving {
-                        cell = cell.opacity(0.55);
-                    }
-                    if selected && !moving_any {
-                        cell = cell.child(
-                            row()
-                                .key("tile-quick-actions")
-                                .pin(None, Some(3.0), Some(3.0), None)
-                                .gap(1.0)
-                                .padding(1.0)
-                                .radius(5.0)
-                                .fill(tokens::raised_fill(t))
-                                .border(1.0, tokens::raised_stroke(t))
-                                .group_opacity(0.0, 1.0)
-                                .child(quick_action(
-                                    "tile-edit",
-                                    glyphs::EDIT,
-                                    "編集 (F2)",
-                                    t.text_secondary,
-                                    t,
-                                    move |s: &mut FridayUiState| s.open_tile_editor(idx),
-                                ))
-                                .child(quick_action(
-                                    "tile-move",
-                                    glyphs::ARROW_RIGHT,
-                                    "移動 (Ctrl+矢印)",
-                                    t.text_secondary,
-                                    t,
-                                    move |s: &mut FridayUiState| s.start_tile_move(idx),
-                                ))
-                                .child(quick_action(
-                                    "tile-delete",
-                                    glyphs::TRASH,
-                                    "登録を解除 (Delete)",
-                                    fixed::DESTRUCTIVE,
-                                    t,
-                                    move |s: &mut FridayUiState| s.request_delete_tile(idx),
-                                )),
-                        );
+                    if drop_target {
+                        cell = cell.child(drop_face(t));
                     }
                     cell
                 }
-                // Calm empty slot: 30% control surface, brightens on hover (no `+` glyph, Theme.xaml).
                 None => cell
                     .label(format!("空きマス {} に登録", idx + 1))
                     .help("ドラッグして登録、またはクリックして選ぶ")
@@ -784,6 +912,9 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                     .hover_fill(empty_hover)
                     .press(t.selection),
             };
+            if drop_target && tab.slots.get(idx).is_none_or(Option::is_none) {
+                cell = cell.fill(empty_hover).child(drop_face(t));
+            }
             line = line.child(cell);
         }
         g = g.child(line);
@@ -864,26 +995,7 @@ fn status_pill(s: &FridayUiState, t: &FridayTheme) -> Option<El> {
             .border(1.0, t.card_stroke)
             .no_window_drag()
     };
-    let body = if s.tile_move_from.is_some() {
-        bar("tiles-move-hint")
-            .label("移動先のマスを選んでください")
-            .child(glyph(glyphs::ARROW_RIGHT, 12.0, t.text_secondary))
-            .child(
-                text("移動先のマスを選んでください")
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate()
-                    .font(typo::subtitle())
-                    .color(t.text_secondary),
-            )
-            .child(spacer())
-            .child(keycap("Esc", KeycapKind::Standard, t))
-            .child(
-                text("で取り消し")
-                    .font(typo::subtitle())
-                    .color(t.text_tertiary),
-            )
-    } else {
+    let body = {
         let hud = s.hud.as_ref().filter(|h| h.is_error)?;
         bar("tiles-status")
             .label(hud.message.as_str())
@@ -911,18 +1023,24 @@ fn status_pill(s: &FridayUiState, t: &FridayTheme) -> Option<El> {
 pub const TILE_SEARCH_LIMIT: usize = 50;
 
 /// Registered tiles across every tab matching the Ctrl+F query (name or path), as
-/// `(tab, slot)` in tab then reading order, at most [`TILE_SEARCH_LIMIT`]. An empty query lists
-/// nothing (C# `UpdateSearch` collapses the results until something is typed).
+/// `(tab, slot)`: the current tab first, then the following ones around the ring, each in reading
+/// order, at most [`TILE_SEARCH_LIMIT`] (C# `TileTarget.Find`). Case, width and kana are not told
+/// apart (`TextMatch`, ADR-0099: the search core's `normalize`). An empty query lists nothing.
 pub(crate) fn tile_search_hits(s: &FridayUiState) -> Vec<(usize, usize)> {
-    let q = s.tile_search.text.trim().to_lowercase();
+    let query = friday_search::relevance::normalize(s.tile_search.text.trim());
     let mut out = Vec::new();
-    if q.is_empty() {
+    if query.is_empty() {
         return out;
     }
-    for (ti, tab) in s.backend.tile_tabs().iter().enumerate() {
-        for (si, slot) in tab.slots.iter().enumerate() {
+    let tabs = s.backend.tile_tabs();
+    let count = tabs.len();
+    for step in 0..count {
+        let ti = (s.active_tile_tab + step) % count;
+        for (si, slot) in tabs[ti].slots.iter().enumerate() {
             let Some(slot) = slot else { continue };
-            if slot.name.to_lowercase().contains(&q) || slot.path.to_lowercase().contains(&q) {
+            if friday_search::relevance::normalize(&slot.name).contains(&query)
+                || friday_search::relevance::normalize(&slot.path).contains(&query)
+            {
                 out.push((ti, si));
                 if out.len() == TILE_SEARCH_LIMIT {
                     return out;
@@ -989,25 +1107,16 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
                     .fill(if on { t.selection } else { Color::TRANSPARENT })
                     .hover(t.row_hover)
                     .on_press(move |s: &mut FridayUiState| {
-                        s.select_tile_tab(ti);
                         s.close_tile_search();
-                        activate_tile_and_maybe_hide(s, si);
+                        open_tile_from_search(s, ti, si);
                     })
-                    .child(tile_icon(s, slot, TileSize::Small, t))
                     .child(
-                        text(slot.name.as_str())
+                        text(format!("{}\u{3000}·\u{3000}{}", slot.name, tab.name))
                             .grow(1.0)
                             .min_w(0.0)
                             .truncate()
                             .font(typo::row_subtitle())
                             .color(t.text_primary),
-                    )
-                    .child(
-                        text(tab.name.as_str())
-                            .max_w(96.0)
-                            .truncate()
-                            .font(typo::subtitle())
-                            .color(t.text_secondary),
                     ),
             );
         }
@@ -1091,7 +1200,21 @@ fn menu_item(
     t: &FridayTheme,
     action: impl Fn(&mut FridayUiState) + 'static,
 ) -> El {
-    row()
+    menu_item_state(key, label, destructive, true, false, t, action)
+}
+
+/// A `MenuFlyoutItem`: `enabled = false` greys it out and drops the hover / press (C# disabled
+/// items stay in the menu), `submenu` ends it with the chevron of a `MenuFlyoutSubItem`.
+fn menu_item_state(
+    key: String,
+    label: &str,
+    destructive: bool,
+    enabled: bool,
+    submenu: bool,
+    t: &FridayTheme,
+    action: impl Fn(&mut FridayUiState) + 'static,
+) -> El {
+    let mut item = row()
         .key(key)
         .role("menuitem")
         .label(label)
@@ -1102,8 +1225,6 @@ fn menu_item(
         .center_y()
         .radius(dim::RADIUS_POPOVER_ROW)
         .continuous_corners()
-        .hover(t.row_hover)
-        .on_press(action)
         .child(
             text(label)
                 .grow(1.0)
@@ -1115,7 +1236,15 @@ fn menu_item(
                 } else {
                     t.text_primary
                 }),
-        )
+        );
+    if submenu {
+        item = item.child(glyph(glyphs::FORWARD, 12.0, t.text_secondary));
+    }
+    if enabled {
+        item.hover(t.row_hover).on_press(action)
+    } else {
+        item.opacity(0.4)
+    }
 }
 
 fn menu_separator(t: &FridayTheme) -> El {
@@ -1123,19 +1252,18 @@ fn menu_separator(t: &FridayTheme) -> El {
 }
 
 fn menu_card(key: &str, label: &str, width: f32, t: &FridayTheme, items: El) -> El {
+    menu_stack(key, vec![menu_panel(key, label, width, t, items)], false)
+}
+
+/// One glass menu panel (no modal scope of its own).
+fn menu_panel(key: &str, label: &str, width: f32, t: &FridayTheme, items: El) -> El {
     glass_surface(
         col()
             .key(key.to_owned())
             .role("menu")
             .label(label)
             .w(width)
-            .no_window_drag()
-            // A press outside or Esc closes the menu; the window behind stays inert meanwhile.
-            .modal(true, |s: &mut FridayUiState| {
-                s.tile_menu_open = false;
-                s.tile_context = None;
-                s.tile_tab_context = None;
-            }),
+            .no_window_drag(),
         format!("{key}-glass"),
         Glass::Thick,
         dim::RADIUS_POPOVER,
@@ -1145,42 +1273,81 @@ fn menu_card(key: &str, label: &str, width: f32, t: &FridayTheme, items: El) -> 
     )
 }
 
-/// ⋯ overflow menu anchored below the tab-row menu button.
+/// The menu panel(s) side by side under one modal scope: a press outside or Esc closes the
+/// menu; the window behind stays inert meanwhile. A submenu panel sits beside its parent
+/// (`MenuFlyoutSubItem`), top-aligned with the item that opened it via the `dy` of its wrapper.
+fn menu_stack(key: &str, panels: Vec<El>, _left: bool) -> El {
+    row()
+        .key(format!("{key}-stack"))
+        .items_start()
+        .gap(2.0)
+        .no_window_drag()
+        .modal(true, |s: &mut FridayUiState| {
+            s.tile_menu_open = false;
+            s.tile_context = None;
+            s.tile_tab_context = None;
+            s.tile_context_sub = false;
+        })
+        .children(panels)
+}
+
+/// Vertical offset of the n-th row (28 px) and `seps` separators (7 px) inside a menu panel.
+fn menu_row_offset(rows: usize, seps: usize) -> f32 {
+    dim::POPOVER_INSET + rows as f32 * 28.0 + seps as f32 * 7.0
+}
+
+/// ⋯ overflow menu anchored below the tab-row menu button (C# `MenuButton.Flyout`): 空きマスに登録
+/// ▸ (submenu), 登録を探す… (Ctrl F), マスの数と大きさ…, ─, タブを追加… / タブ名を変更… / タブを削除…
+/// (disabled at the limits, never hidden), ─, 設定 (Ctrl ,).
 fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
+    let tabs = s.backend.tile_tabs().len();
+    let first_empty = s.first_empty_slot(s.active_tile_tab);
     let mut items = col();
-    let can_close = s.backend.tile_tabs().len() > 1;
     for item in TileMenuItem::ALL {
         if matches!(item, TileMenuItem::NewTab | TileMenuItem::Settings) {
             items = items.child(menu_separator(t));
         }
-        if item == TileMenuItem::CloseTab && !can_close {
-            continue;
-        }
-        let mut entry = if item == TileMenuItem::Search {
+        let key = format!("tile-menu-{}", item.id());
+        let mut entry = match item {
             // Like Ctrl+F, the field takes the focus (C# `SearchBox.Focus`).
-            menu_item(
-                format!("tile-menu-{}", item.id()),
+            TileMenuItem::Search => menu_item(key, item.label(), false, t, |_: &mut FridayUiState| {})
+                .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
+                    s.run_tile_menu(TileMenuItem::Search);
+                    tx.focus("tile-search-input", false);
+                }),
+            TileMenuItem::AddToEmpty => menu_item_state(
+                key,
                 item.label(),
                 false,
+                first_empty.is_some(),
+                true,
                 t,
-                |_: &mut FridayUiState| {},
-            )
-            .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
-                s.run_tile_menu(TileMenuItem::Search);
-                tx.focus("tile-search-input", false);
-            })
-        } else {
-            menu_item(
-                format!("tile-menu-{}", item.id()),
+                |s: &mut FridayUiState| s.tile_context_sub = !s.tile_context_sub,
+            ),
+            TileMenuItem::NewTab => menu_item_state(
+                key,
                 item.label(),
-                item == TileMenuItem::CloseTab,
+                false,
+                tabs < crate::state::TILE_MAX_TABS,
+                false,
                 t,
                 move |s: &mut FridayUiState| s.run_tile_menu(item),
-            )
+            ),
+            TileMenuItem::CloseTab => menu_item_state(
+                key,
+                item.label(),
+                false,
+                tabs > 1,
+                false,
+                t,
+                move |s: &mut FridayUiState| s.run_tile_menu(item),
+            ),
+            _ => menu_item(key, item.label(), false, t, move |s: &mut FridayUiState| {
+                s.run_tile_menu(item);
+            }),
         };
         let keys: &[&str] = match item {
             TileMenuItem::Search => &["Ctrl", "F"],
-            TileMenuItem::NewTab => &["Ctrl", "T"],
             TileMenuItem::Settings => &["Ctrl", ","],
             _ => &[],
         };
@@ -1189,6 +1356,49 @@ fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
         }
         items = items.child(entry);
     }
+    let mut panels = Vec::new();
+    // `RegisterButton` submenu: the first empty slot gets ファイル / フォルダ / URL・パス.
+    if s.tile_context_sub
+        && let Some(slot) = first_empty
+    {
+        panels.push(
+            col().mt(menu_row_offset(0, 0)).child(menu_panel(
+                "tiles-menu-sub",
+                "空きマスに登録",
+                200.0,
+                t,
+                col()
+                    .child(menu_item(
+                        "tile-menu-sub-file".to_owned(),
+                        "ファイルを選ぶ…",
+                        false,
+                        t,
+                        move |s: &mut FridayUiState| s.begin_tile_pick(slot, false),
+                    ))
+                    .child(menu_item(
+                        "tile-menu-sub-folder".to_owned(),
+                        "フォルダを選ぶ…",
+                        false,
+                        t,
+                        move |s: &mut FridayUiState| s.begin_tile_pick(slot, true),
+                    ))
+                    .child(menu_item(
+                        "tile-menu-sub-text".to_owned(),
+                        "URL・パスを入力…",
+                        false,
+                        t,
+                        move |s: &mut FridayUiState| s.open_tile_editor(slot),
+                    )),
+            )),
+        );
+    }
+    panels.push(menu_panel(
+        "tiles-menu-popover",
+        "タイルランチャーのメニュー",
+        216.0,
+        t,
+        items,
+    ));
     el().key("tiles-menu-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .child(
@@ -1199,13 +1409,7 @@ fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                     Some(BOARD_PAD),
                     None,
                 )
-                .child(menu_card(
-                    "tiles-menu-popover",
-                    "タイルランチャーのメニュー",
-                    216.0,
-                    t,
-                    items,
-                )),
+                .child(menu_stack("tiles-menu", panels, true)),
         )
 }
 
@@ -1249,11 +1453,12 @@ fn tab_context_menu(s: &FridayUiState, tab: usize, at: [f32; 2], t: &FridayTheme
         )))
 }
 
-/// Right-click menu on a tile (`TileWindow.xaml.cs` order):
+/// Right-click menu on a tile (`TileWindow.xaml.cs` `TileMenu` / `ShowRegisterChoices`):
 /// - Occupied: `場所を開く` (local/UNC only) → `URL をコピー` / `パスをコピー` → sep →
-///   `名前・登録先を変更…` → `別のマスへ移動…` → `別のタブへ移動…` → sep → `登録を解除`
-/// - Empty (C# `ShowRegisterChoices`): `ファイルを選ぶ…` → `フォルダを選ぶ…`, plus
-///   `URL・パスを入力…` on right-click and ⋯ (not on a plain click).
+///   `名前・登録先を変更…` → `別のマスへ移動…` → `別のタブへ移動` ▸ (tab names, only with 2+ tabs)
+///   → sep → `登録を解除…`
+/// - Empty: `ファイルを選ぶ…` → `フォルダを選ぶ…`, plus `URL・パスを入力…` on right-click and ⋯
+///   (not on a plain click).
 fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -> El {
     let entry = s
         .current_tile_tab()
@@ -1261,12 +1466,14 @@ fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -
         .cloned()
         .flatten();
     let mut items = col();
+    let mut panels = Vec::new();
     let menu_est_h = if let Some(tile) = entry {
         let web = is_web_target(&tile.path);
         let path_reveal = tile.path.clone();
         let path_copy = tile.path;
         let mut count = 0usize;
         if !web {
+            // C# `RevealAsync` leaves the window up; it hides only when the pointer leaves.
             items = items.child(menu_item(
                 "tile-ctx-reveal".to_owned(),
                 "場所を開く",
@@ -1275,9 +1482,6 @@ fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -
                 move |s: &mut FridayUiState| {
                     s.tile_context = None;
                     s.run_action("reveal", &ItemId(path_reveal.clone()), false);
-                    if !s.hud.as_ref().is_some_and(|h| h.is_error) {
-                        s.hide_requested = true;
-                    }
                 },
             ));
             count += 1;
@@ -1310,23 +1514,54 @@ fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -
                 "別のマスへ移動…",
                 false,
                 t,
-                move |s: &mut FridayUiState| s.open_tile_move_dialog(slot, false),
+                move |s: &mut FridayUiState| s.open_tile_move_dialog(slot),
             ));
         count += 3;
+        let tab_names: Vec<(usize, String)> = s
+            .backend
+            .tile_tabs()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != s.active_tile_tab)
+            .map(|(i, tab)| (i, tab.name.clone()))
+            .collect();
         if s.backend.tile_tabs().len() > 1 {
-            items = items.child(menu_item(
+            // `MenuFlyoutSubItem`: the other tabs; choosing one moves into its first empty slot.
+            let sub_y = menu_row_offset(count, 1);
+            items = items.child(menu_item_state(
                 "tile-ctx-move-tab".to_owned(),
-                "別のタブへ移動…",
+                "別のタブへ移動",
                 false,
+                true,
+                true,
                 t,
-                move |s: &mut FridayUiState| s.open_tile_move_dialog(slot, true),
+                |s: &mut FridayUiState| s.tile_context_sub = !s.tile_context_sub,
             ));
             count += 1;
+            if s.tile_context_sub {
+                let mut sub = col();
+                for (dest, name) in tab_names {
+                    sub = sub.child(menu_item(
+                        format!("tile-ctx-move-tab-{dest}"),
+                        &name,
+                        false,
+                        t,
+                        move |s: &mut FridayUiState| {
+                            s.move_tile_to_tab(slot, dest);
+                        },
+                    ));
+                }
+                panels.push(
+                    col()
+                        .mt(sub_y)
+                        .child(menu_panel("tile-ctx-sub", "別のタブへ移動", 200.0, t, sub)),
+                );
+            }
         }
         items = items.child(menu_separator(t)).child(menu_item(
             "tile-ctx-delete".to_owned(),
-            "登録を解除",
-            true,
+            "登録を解除…",
+            false,
             t,
             move |s: &mut FridayUiState| s.request_delete_tile(slot),
         ));
@@ -1363,17 +1598,17 @@ fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -
     };
     let (win_w, win_h) = current_window_dip(s);
     let menu_w = 216.0;
-    let x = at[0].clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
+    let total_w = menu_w + if panels.is_empty() { 0.0 } else { 202.0 };
+    let x = at[0].clamp(8.0, (win_w - total_w - 8.0).max(8.0));
     let y = at[1].clamp(8.0, (win_h - menu_est_h - 8.0).max(8.0));
+    panels.insert(0, menu_panel("tile-context", "タイルのメニュー", menu_w, t, items));
     el().key("tile-context-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .child(col().pin(Some(x), Some(y), None, None).child(menu_card(
-            "tile-context",
-            "タイルのメニュー",
-            menu_w,
-            t,
-            items,
-        )))
+        .child(
+            col()
+                .pin(Some(x), Some(y), None, None)
+                .child(menu_stack("tile-context", panels, false)),
+        )
 }
 
 // ── Dialogs (TileWindow.xaml InWindowDialog, max 320px, scrollable body) ───
@@ -1576,43 +1811,15 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
                     .min_w(0.0),
                 ),
         )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text("フォルダとして開く")
-                        .font(typo::row_subtitle())
-                        .color(t.text_primary),
-                )
-                .child(spacer())
-                .child(toggle_switch(
-                    "tile-editor-folder",
-                    "フォルダとして開く",
-                    ed.folder,
-                    t,
-                    |s: &mut FridayUiState| {
-                        if let Some(e) = &mut s.tile_editor {
-                            e.folder = !e.folder;
-                        }
-                    },
-                )),
-        );
-    let mut actions = row().w_full().gap(6.0).center_y();
-    if !ed.is_new {
-        let slot = ed.slot;
-        actions = actions.child(text_button(
-            "tile-editor-delete",
-            "登録を解除",
-            t,
-            move |s: &mut FridayUiState| {
-                s.tile_editor = None;
-                s.request_delete_tile(slot);
-            },
-        ));
-    }
-    actions = actions
+        ;
+    let body = match dialog_error(s) {
+        Some(err) => body.child(err),
+        None => body,
+    };
+    let actions = row()
+        .w_full()
+        .gap(6.0)
+        .center_y()
         .child(spacer())
         .child(dialog_button(
             "tile-editor-cancel",
@@ -1764,13 +1971,13 @@ fn number_stepper(
         .child(btn("inc", "+", value < hi, Box::new(inc)))
 }
 
-/// マスの数と大きさ: columns / rows (1…20) and the 小・標準・大 density, all applied live; a
-/// shrink that would drop a registered tile is refused with a red note.
+/// マスの数と大きさ (C# `Layout_Click`): マスの大きさ (小 / 標準 / 大), 列数, 行数 (1…20) edit a
+/// draft; 適用 commits it, and a shrink that would push a registered tile out of range is refused
+/// with the message under the fields.
 fn grid_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
-    let Some(tab) = s.current_tile_tab() else {
+    let Some((cols, rows, size)) = s.tile_grid_draft else {
         return el();
     };
-    let size = tab.size;
     let mut sizes = row()
         .key("tile-size")
         .role("radiogroup")
@@ -1783,7 +1990,6 @@ fn grid_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
         .child(glass_layer("tile-size-glass", Glass::Regular, 8.0, t, 0.0));
     for sz in [TileSize::Small, TileSize::Standard, TileSize::Large] {
         let on = sz == size;
-        let (w, h) = sz.cell_dims();
         let mut seg = col()
             .key(format!("tile-size-{sz:?}"))
             .role("radio")
@@ -1791,13 +1997,12 @@ fn grid_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
             .checked(on)
             .focusable(true)
             .grow(1.0)
-            .h(34.0)
+            .h(dim::TILE_FIELD_HEIGHT - 6.0)
             .radius(6.0)
             .continuous_corners()
             .center()
             .no_window_drag()
-            .press_scale(0.97)
-            .on_press(move |s: &mut FridayUiState| s.set_tile_size(sz));
+            .on_press(move |s: &mut FridayUiState| s.set_tile_grid_draft_size(sz));
         seg = if on {
             seg.child(glass_layer(
                 "tile-size-active-glass",
@@ -1818,21 +2023,23 @@ fn grid_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
                         typo::row_subtitle()
                     })
                     .color(if on { t.text_primary } else { t.text_secondary }),
-            )
-            .child(
-                text(format!("{w:.0}×{h:.0}"))
-                    .font(typo::preview_info())
-                    .color(t.text_tertiary),
             ),
         );
     }
     let mut body = col()
         .w_full()
-        .gap(8.0)
+        .gap(dim::TILE_DIALOG_GAP)
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(field_caption("マスの大きさ", t))
+                .child(sizes),
+        )
         .child(number_stepper(
             "tile-grid-cols",
-            "列",
-            tab.columns,
+            "列数",
+            cols,
             (1, TILE_GRID_MAX),
             t,
             |s: &mut FridayUiState| {
@@ -1844,8 +2051,8 @@ fn grid_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
         ))
         .child(number_stepper(
             "tile-grid-rows",
-            "行",
-            tab.rows,
+            "行数",
+            rows,
             (1, TILE_GRID_MAX),
             t,
             |s: &mut FridayUiState| {
@@ -1854,172 +2061,120 @@ fn grid_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
             |s: &mut FridayUiState| {
                 s.step_tile_grid(0, 1);
             },
-        ))
-        .child(
-            col()
-                .w_full()
-                .gap(4.0)
-                .child(field_caption("マスの大きさ", t))
-                .child(sizes),
-        );
+        ));
     if let Some(err) = dialog_error(s) {
         body = body.child(err);
     }
-    let actions = row().w_full().child(spacer()).child(dialog_button(
-        "tile-grid-done",
-        "完了",
-        ButtonStyle::Primary,
-        t,
-        |s: &mut FridayUiState| s.cancel_tile_dialog(),
-    ));
+    let actions = row()
+        .w_full()
+        .gap(6.0)
+        .child(spacer())
+        .child(dialog_button(
+            "tile-grid-cancel",
+            "キャンセル",
+            ButtonStyle::Plain,
+            t,
+            |s: &mut FridayUiState| s.cancel_tile_dialog(),
+        ))
+        .child(dialog_button(
+            "tile-grid-done",
+            "適用",
+            ButtonStyle::Primary,
+            t,
+            |s: &mut FridayUiState| {
+                s.apply_tile_grid();
+            },
+        ));
     dialog_layer(s, "tile-grid-dialog", "マスの数と大きさ", body, actions, t)
 }
 
-/// 別のマス・タブへ移動: destination tab (`<` name `>`), mini map of its grid, and row/column
-/// steppers.
-fn move_dialog(s: &FridayUiState, slot: usize, tab: usize, target: usize, t: &FridayTheme) -> El {
-    let tabs = s.backend.tile_tabs();
-    let Some(dst) = tabs.get(tab) else {
+
+/// 別のマスへ移動 (C# `MoveAsync`): 「移動先のマス」 is a ComboBox of every slot of the tab, listed
+/// as `N 行 M 列 · 名前` (or 空き), preset to the tile's own slot; 移動 swaps the two slots.
+fn move_dialog(s: &FridayUiState, slot: usize, target: usize, open: bool, t: &FridayTheme) -> El {
+    let Some(tab) = s.current_tile_tab() else {
         return el();
     };
-    let name = s
-        .current_tile_tab()
-        .and_then(|cur| cur.slots.get(slot).cloned().flatten())
-        .map(|x| x.name)
-        .unwrap_or_default();
-    let cols = dst.columns.max(1);
-    let (tr, tc) = (target / cols, target % cols);
-    let mut tab_pick = row()
-        .key("tile-move-tab")
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(
-            text("タブ")
-                .font(typo::row_subtitle())
-                .color(t.text_primary),
+    let cols = tab.columns.max(1);
+    let label_of = |i: usize| {
+        format!(
+            "{} 行 {} 列 · {}",
+            i / cols + 1,
+            i % cols + 1,
+            tab.slots
+                .get(i)
+                .and_then(|x| x.as_ref())
+                .map_or("空き", |x| x.name.as_str())
         )
-        .child(spacer());
-    if tabs.len() > 1 {
-        tab_pick = tab_pick.child(tab_nav_button(
-            "tile-move-tab-prev",
-            glyphs::BACK,
-            "前のタブ",
+    };
+    let cells = (tab.columns * tab.rows).max(tab.slots.len());
+    let mut picker = col().w_full().gap(2.0).child(
+        combo(
+            "tile-move-combo",
+            &label_of(target),
             t,
-            |s: &mut FridayUiState| s.step_tile_move_tab(-1),
-        ));
-    }
-    tab_pick = tab_pick.child(
-        text(dst.name.as_str())
-            .key("tile-move-tab-name")
-            .truncate()
-            .max_w(140.0)
-            .font(TextStyle::new(12.5, 600.0).lh(16.0))
-            .color(t.text_primary),
+            move |s: &mut FridayUiState| {
+                if let Some(TileDialog::MoveTile { slot, target, open }) = s.tile_dialog {
+                    s.tile_dialog = Some(TileDialog::MoveTile {
+                        slot,
+                        target,
+                        open: !open,
+                    });
+                }
+            },
+        )
+        .w_full(),
     );
-    if tabs.len() > 1 {
-        tab_pick = tab_pick.child(tab_nav_button(
-            "tile-move-tab-next",
-            glyphs::FORWARD,
-            "次のタブ",
-            t,
-            |s: &mut FridayUiState| s.step_tile_move_tab(1),
-        ));
-    }
-    // Mini map: compact cells fitting comfortably inside the 320px dialog width.
-    let cell = (260.0 / cols as f32 - 3.0).clamp(6.0, 12.0);
-    let mut map = col().key("tile-move-map").gap(2.0);
-    for r in 0..dst.rows {
-        let mut line = row().gap(2.0);
-        for c in 0..cols {
-            let i = r * cols + c;
-            let occupied = dst.slots.get(i).is_some_and(Option::is_some);
-            let is_source = tab == s.active_tile_tab && i == slot;
+    if open {
+        let mut list = col()
+            .key("tile-move-list")
+            .role("listbox")
+            .label("移動先のマス")
+            .w_full()
+            .max_h(160.0)
+            .scroll(ScrollSpec::default())
+            .scroll_edge_fade(12.0);
+        for i in 0..cells {
             let on = i == target;
-            line = line.child(
-                el().key(format!("tile-move-cell-{i}"))
-                    .role("button")
-                    .label(format!("{} 行 {} 列", r + 1, c + 1))
-                    .size(cell, cell)
-                    .radius(2.5)
-                    .fill(if on {
-                        t.neutral_accent
-                    } else if occupied && !is_source {
-                        t.text_secondary.alpha(0.45)
-                    } else {
-                        t.control_surface
-                    })
-                    .border(
-                        1.0,
-                        if is_source {
-                            t.neutral_accent
-                        } else {
-                            Color::TRANSPARENT
-                        },
-                    )
+            list = list.child(
+                row()
+                    .key(format!("tile-move-item-{i}"))
+                    .role("option")
+                    .label(label_of(i))
+                    .checked(on)
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(dim::RADIUS_POPOVER_ROW)
+                    .continuous_corners()
+                    .fill(if on { t.selection } else { Color::TRANSPARENT })
                     .hover(t.row_hover)
                     .on_press(move |s: &mut FridayUiState| {
-                        if let Some(TileDialog::MoveTile { slot, tab, .. }) = s.tile_dialog {
+                        if let Some(TileDialog::MoveTile { slot, .. }) = s.tile_dialog {
                             s.tile_dialog = Some(TileDialog::MoveTile {
                                 slot,
-                                tab,
                                 target: i,
+                                open: false,
                             });
-                            s.tile_dialog_error = None;
                         }
-                    }),
+                    })
+                    .child(
+                        text(label_of(i))
+                            .truncate()
+                            .font(typo::row_subtitle())
+                            .color(t.text_primary),
+                    ),
             );
         }
-        map = map.child(line);
+        picker = picker.child(list);
     }
-    let swap_with = dst
-        .slots
-        .get(target)
-        .cloned()
-        .flatten()
-        .filter(|_| !(tab == s.active_tile_tab && target == slot))
-        .map(|x| x.name);
-    let summary = match swap_with {
-        Some(other) => format!("{} 行 {} 列 ・ 「{other}」と入れ替え", tr + 1, tc + 1),
-        None => format!("{} 行 {} 列 ・ 空き", tr + 1, tc + 1),
-    };
-    let mut body = col()
+    let _ = slot;
+    let body = col()
         .w_full()
-        .gap(6.0)
-        .child(
-            text(format!("「{name}」の移動先"))
-                .font(typo::subtitle())
-                .color(t.text_secondary),
-        )
-        .child(tab_pick)
-        .child(row().w_full().justify_center().child(map))
-        .child(number_stepper(
-            "tile-move-row",
-            "行",
-            tr + 1,
-            (1, dst.rows),
-            t,
-            |s: &mut FridayUiState| s.step_tile_move_target(0, -1),
-            |s: &mut FridayUiState| s.step_tile_move_target(0, 1),
-        ))
-        .child(number_stepper(
-            "tile-move-col",
-            "列",
-            tc + 1,
-            (1, cols),
-            t,
-            |s: &mut FridayUiState| s.step_tile_move_target(-1, 0),
-            |s: &mut FridayUiState| s.step_tile_move_target(1, 0),
-        ))
-        .child(
-            text(summary)
-                .key("tile-move-summary")
-                .font(typo::subtitle())
-                .color(t.text_secondary),
-        );
-    if let Some(err) = dialog_error(s) {
-        body = body.child(err);
-    }
+        .gap(4.0)
+        .child(field_caption("移動先のマス", t))
+        .child(picker);
     let actions = row()
         .w_full()
         .gap(6.0)
@@ -2040,14 +2195,7 @@ fn move_dialog(s: &FridayUiState, slot: usize, tab: usize, target: usize, t: &Fr
                 s.apply_tile_move();
             },
         ));
-    dialog_layer(
-        s,
-        "tile-move-dialog",
-        "別のマス・タブへ移動",
-        body,
-        actions,
-        t,
-    )
+    dialog_layer(s, "tile-move-dialog", "別のマスへ移動", body, actions, t)
 }
 
 /// Destructive confirmation with キャンセル as the default (first, accent-ringed) button.

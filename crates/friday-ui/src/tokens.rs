@@ -45,6 +45,8 @@ pub mod dim {
     pub const TILE_BOARD_GAP: f32 = 4.0;
     pub const TILE_BOARD_PADDING: f32 = 8.0;
     pub const TILE_ICON_SIZE: f32 = 32.0;
+    /// `TileDragThreshold` (Theme.xaml:422): the pointer travel that starts a tile drag.
+    pub const TILE_DRAG_THRESHOLD: f32 = 6.0;
     pub const TILE_DIALOG_MAX_WIDTH: f32 = 320.0;
     pub const TILE_DIALOG_PADDING: f32 = 14.0;
     pub const TILE_DIALOG_GAP: f32 = 10.0;

@@ -40,9 +40,8 @@ use friday_core::settings::{
     DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
 };
 use friday_core::tile_sizing::{
-    PointerLeaveTracker, TileDirection, TileWindowLayout, add_tile_slots,
-    compute_tile_window_layout, default_tile_name, is_web_target, tile_nav_next,
-    tile_window_dip_size,
+    PointerLeaveTracker, TileWindowLayout, add_tile_slots, compute_tile_window_layout,
+    default_tile_name, is_supported_tile_path, is_web_target, tile_window_dip_size,
 };
 #[cfg(windows)]
 use friday_core::tile_sizing::{compact_tile_slots, tile_grid_for_extent};
@@ -53,7 +52,7 @@ use friday_ui::{
 };
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, Key, KeyEvent, Mods,
+    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods,
     Shortcut, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle,
     WindowOptions, WindowSpec, WindowsWindowOptions,
 };
@@ -1214,58 +1213,7 @@ fn tiles_overlay_open(s: &FridayUiState) -> bool {
 }
 
 fn tiles_on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let ctrl = ev.mods.ctrl || ev.mods.cmd;
-    let plain = !ctrl && !ev.mods.alt && !ev.mods.shift;
-    let handled = if !tiles_overlay_open(s) {
-        if !s.tile_search_open
-            && plain
-            && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
-        {
-            if let Some((cols, total)) = s
-                .current_tile_tab()
-                .map(|t| (t.columns, t.columns * t.rows))
-                && total > 0
-            {
-                let cur = s.selected_tile_slot.min(total - 1);
-                let dir = match ev.key {
-                    Key::Left => TileDirection::Left,
-                    Key::Right => TileDirection::Right,
-                    Key::Up => TileDirection::Up,
-                    _ => TileDirection::Down,
-                };
-                if let Some(next) = tile_nav_next(cur, dir, cols, total) {
-                    s.selected_tile_slot = next;
-                }
-                // C# `OnKeyDown` → `next.Focus(FocusState.Keyboard)`: the ring shows from now on.
-                s.tile_keyboard_focus = true;
-            }
-            true
-        } else if !s.tile_search_open && ev.key == Key::Enter && !ev.mods.alt && !ev.mods.shift {
-            if let Some(total) = s.current_tile_tab().map(|t| t.columns * t.rows)
-                && total > 0
-            {
-                let cur = s.selected_tile_slot.min(total - 1);
-                let was_moving = s.tile_move_from.is_some();
-                let was_occupied = s
-                    .current_tile_tab()
-                    .and_then(|t| t.slots.get(cur))
-                    .is_some_and(Option::is_some);
-                s.activate_tile(cur);
-                if !was_moving
-                    && was_occupied
-                    && !ctrl
-                    && !s.hud.as_ref().is_some_and(|h| h.is_error)
-                {
-                    s.hide_requested = true;
-                }
-            }
-            true
-        } else {
-            s.handle_key(ev, tx)
-        }
-    } else {
-        s.handle_key(ev, tx)
-    };
+    let handled = s.handle_key(ev, tx);
     if s.active_window == FridayWindowKind::Settings {
         let tab = s.settings_tab;
         s.active_window = FridayWindowKind::TileLauncher;
@@ -1344,7 +1292,7 @@ fn drive_tile_pick(s: &mut FridayUiState, tx: &mut Tx) -> bool {
 }
 
 fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
-    let dirty = s.poll_backend() | drive_tile_pick(s, tx);
+    let dirty = s.poll_backend() | drive_tile_pick(s, tx) | s.tile_drag_tick(tx);
     if s.active_window == FridayWindowKind::Settings {
         let tab = s.settings_tab;
         s.active_window = FridayWindowKind::TileLauncher;
@@ -1389,7 +1337,7 @@ fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
     // ADR-0161 / ADR-0171: hide-on-mouse-leave uses pointer-leave grace (150ms after cursor
     // enters then exits the window), NEVER focus-loss.
     if s.backend.settings().tile_auto_hide {
-        let blocked = s.tile_pinned || tiles_overlay_open(s) || s.tile_move_from.is_some();
+        let blocked = s.tile_pinned || tiles_overlay_open(s) || s.tile_drag.is_some();
         #[cfg(windows)]
         let blocked = blocked || activation::mouse_button_down();
         let inside = {
@@ -1490,8 +1438,7 @@ fn register_dropped_tile_paths(s: &mut FridayUiState, slot: usize, paths: &[std:
         .iter()
         .map(|path| {
             let target = path.to_str()?;
-            if !path.is_absolute() || target.starts_with("\\\\?\\") || target.starts_with("\\\\.\\")
-            {
+            if !is_supported_tile_path(target) {
                 return None;
             }
             let folder = path.is_dir();
@@ -2676,6 +2623,7 @@ fn main() {
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;
+    use rune::Key;
 
     #[test]
     fn parses_default_and_legacy_palette_chords() {

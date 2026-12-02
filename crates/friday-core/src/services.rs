@@ -117,6 +117,12 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Persist modified tile launcher tabs atomically to disk.
     fn notify_tiles_changed(&mut self) {}
 
+    /// Returns `true` when `tiles.json` exists but could not be read or parsed, so the Tile
+    /// Launcher stays read-only to protect the existing file (C# `TileWindow._readOnly`).
+    fn tiles_read_only(&self) -> bool {
+        false
+    }
+
     /// Refresh live desktop windows before displaying the Window Switcher.
     fn refresh_switcher_windows(&mut self) {}
 

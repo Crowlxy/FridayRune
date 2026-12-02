@@ -317,14 +317,18 @@ pub struct FridayUiState {
     pub tile_search_selected: (usize, String),
     /// Inline add / edit form for one tile slot (`None` while closed).
     pub tile_editor: Option<TileEditor>,
-    /// Click-to-move mode: the slot being moved; the next slot pressed swaps with it.
-    pub tile_move_from: Option<usize>,
+    /// A tile being dragged with the mouse (C# `_dragSource`); `None` outside a drag.
+    pub tile_drag: Option<TileDrag>,
+    /// The 「別のタブへ移動」 submenu of the tile menu is open (C# `MenuFlyoutSubItem`).
+    pub tile_context_sub: bool,
     /// Tab being renamed in place and its draft name.
     pub tile_tab_rename: Option<(usize, TextEdit)>,
     /// Titlebar ⋯ overflow menu (登録 / マスの数と大きさ / タブ / 設定).
     pub tile_menu_open: bool,
     /// In-window glass dialog over the grid (grid size, move, destructive confirmations).
     pub tile_dialog: Option<TileDialog>,
+    /// 「マスの数と大きさ」 draft (columns, rows, size) until 適用.
+    pub tile_grid_draft: Option<(usize, usize, TileSize)>,
     /// Inline validation message of the open tile dialog (red, the dialog stays open).
     pub tile_dialog_error: Option<String>,
     /// Right-click menu on a tile: its slot and anchor in window points.
@@ -516,7 +520,9 @@ impl FridayUiState {
             tile_search: TextEdit::new(""),
             tile_search_selected: (0, String::new()),
             tile_editor: None,
-            tile_move_from: None,
+            tile_drag: None,
+            tile_grid_draft: None,
+            tile_context_sub: false,
             tile_tab_rename: None,
             tile_menu_open: false,
             tile_dialog: None,
@@ -3317,7 +3323,7 @@ impl FridayUiState {
         }
         self.tile_menu_open = false;
         self.tile_tab_context = None;
-        self.tile_move_from = None;
+        self.tile_context_sub = false;
         self.selected_tile_slot = idx;
         let at = at.unwrap_or_else(|| self.tile_cell_anchor(idx));
         self.tile_context_text = include_text;
@@ -3403,7 +3409,8 @@ impl FridayUiState {
                 };
                 let picked = paths[0].clone();
                 ed.path.replace_text(picked.clone());
-                ed.folder = pick.folder;
+                ed.known_path = Some(picked.clone());
+                ed.known_folder = Some(pick.folder);
                 if ed.name.text.trim().is_empty() {
                     ed.name
                         .replace_text(friday_core::tile_sizing::default_tile_name(
@@ -3453,7 +3460,7 @@ impl FridayUiState {
     /// Right-click on slot `idx`: selects it and opens its context menu at `at`.
     pub fn open_tile_context(&mut self, idx: usize, at: [f32; 2]) {
         self.tile_menu_open = false;
-        self.tile_move_from = None;
+        self.tile_context_sub = false;
         self.selected_tile_slot = idx;
         self.tile_context_text = true;
         self.tile_context = Some((idx, at));
@@ -3533,9 +3540,52 @@ impl FridayUiState {
         self.tile_dialog_error = None;
     }
 
+    /// 「マスの数と大きさ…」 (C# `Layout_Click`): the dialog edits a draft that 適用 commits.
     pub fn open_tile_grid_dialog(&mut self) {
         self.close_tile_overlays();
+        self.tile_grid_draft = self
+            .current_tile_tab()
+            .map(|t| (t.columns, t.rows, t.size));
         self.tile_dialog = Some(TileDialog::GridSize);
+    }
+
+    /// 小 / 標準 / 大 in the dialog (draft only).
+    pub fn set_tile_grid_draft_size(&mut self, size: TileSize) {
+        if let Some(draft) = self.tile_grid_draft.as_mut() {
+            draft.2 = size;
+            self.tile_dialog_error = None;
+        }
+    }
+
+    /// 適用 (C# `Layout_Click` `Validate` + `Resize`): a shrink that would push a registered tile
+    /// out of range is refused in the dialog; otherwise the tab is resized in place (positions
+    /// kept) and the dialog closes.
+    pub fn apply_tile_grid(&mut self) -> bool {
+        let Some((cols, rows, size)) = self.tile_grid_draft else {
+            return false;
+        };
+        let idx = self.active_tile_tab;
+        let Some(tab) = self.backend.tile_tabs().get(idx) else {
+            return false;
+        };
+        let Some(slots) = relayout_tile_slots(&tab.slots, tab.columns, cols, rows) else {
+            self.tile_dialog_error = Some(
+                "登録済みのマスが範囲外になります。先に別のマスへ移動してください。".to_owned(),
+            );
+            return false;
+        };
+        let (old_cols, old_sel) = (tab.columns.max(1), self.selected_tile_slot);
+        if let Some(tab) = self.backend.tile_tabs_mut().get_mut(idx) {
+            tab.columns = cols;
+            tab.rows = rows;
+            tab.size = size;
+            tab.slots = slots;
+        }
+        self.selected_tile_slot = (old_sel / old_cols).min(rows - 1) * cols + (old_sel % old_cols).min(cols - 1);
+        self.tile_grid_draft = None;
+        self.cancel_tile_dialog();
+        self.backend.notify_tiles_changed();
+        true
     }
 
     /// Resizes the active tab to `cols` × `rows` (each 1…20), keeping every tile's row and
@@ -3570,44 +3620,35 @@ impl FridayUiState {
         true
     }
 
-    /// Grid dialog steppers: adds `dc` columns and `dr` rows.
+    /// Grid dialog steppers: adds `dc` columns and `dr` rows to the draft (1…20 each).
     pub fn step_tile_grid(&mut self, dc: isize, dr: isize) -> bool {
-        let Some((c, r)) = self.current_tile_tab().map(|t| (t.columns, t.rows)) else {
+        let Some((c, r, size)) = self.tile_grid_draft else {
             return false;
         };
-        let cols = c.saturating_add_signed(dc).max(1);
-        let rows = r.saturating_add_signed(dr).max(1);
-        self.set_tile_grid(cols, rows)
+        let cols = c.saturating_add_signed(dc).clamp(1, TILE_GRID_MAX);
+        let rows = r.saturating_add_signed(dr).clamp(1, TILE_GRID_MAX);
+        self.tile_grid_draft = Some((cols, rows, size));
+        self.tile_dialog_error = None;
+        (cols, rows) != (c, r)
     }
 
-    /// 別のマス・タブへ移動…: opens the move dialog for slot `idx` (destination preset to this
-    /// tab and slot, or the next tab's first empty slot with `other_tab`).
-    pub fn open_tile_move_dialog(&mut self, idx: usize, other_tab: bool) {
+    /// 「別のマスへ移動…」 (C# `MoveAsync`): the destination list preset to the tile's own slot.
+    pub fn open_tile_move_dialog(&mut self, idx: usize) {
         let occupied = self
             .current_tile_tab()
             .and_then(|t| t.slots.get(idx))
             .is_some_and(Option::is_some);
         self.tile_context = None;
+        self.tile_context_sub = false;
         if !occupied {
             return;
         }
-        let n = self.backend.tile_tabs().len();
-        let tab = if other_tab && n > 1 {
-            (self.active_tile_tab + 1) % n
-        } else {
-            self.active_tile_tab
-        };
-        let target = if tab == self.active_tile_tab {
-            idx
-        } else {
-            self.first_empty_slot(tab).unwrap_or(0)
-        };
         self.selected_tile_slot = idx;
         self.tile_dialog_error = None;
         self.tile_dialog = Some(TileDialog::MoveTile {
             slot: idx,
-            tab,
-            target,
+            target: idx,
+            open: false,
         });
     }
 
@@ -3617,94 +3658,53 @@ impl FridayUiState {
         (0..t.columns * t.rows).find(|i| t.slots.get(*i).is_none_or(Option::is_none))
     }
 
-    /// Move dialog: cycles the destination tab by `delta` (its first empty slot preselected).
-    pub fn step_tile_move_tab(&mut self, delta: isize) {
-        let n = self.backend.tile_tabs().len();
-        let Some(TileDialog::MoveTile { slot, tab, .. }) = self.tile_dialog else {
-            return;
-        };
-        if n == 0 {
-            return;
-        }
-        let next = (tab as isize + delta).rem_euclid(n as isize) as usize;
-        let target = if next == self.active_tile_tab {
-            slot
-        } else {
-            self.first_empty_slot(next).unwrap_or(0)
-        };
-        self.tile_dialog = Some(TileDialog::MoveTile {
-            slot,
-            tab: next,
-            target,
-        });
-        self.tile_dialog_error = None;
-    }
-
-    /// Move dialog: moves the destination by `dr` rows / `dc` columns inside its tab's grid.
-    pub fn step_tile_move_target(&mut self, dc: isize, dr: isize) {
-        let Some(TileDialog::MoveTile { slot, tab, target }) = self.tile_dialog else {
-            return;
-        };
-        let Some(cols_rows) = self
-            .backend
-            .tile_tabs()
-            .get(tab)
-            .map(|t| (t.columns, t.rows))
-        else {
-            return;
-        };
-        let (cols, rows) = (cols_rows.0.max(1), cols_rows.1.max(1));
-        let r = (target / cols).saturating_add_signed(dr).min(rows - 1);
-        let c = (target % cols).saturating_add_signed(dc).min(cols - 1);
-        self.tile_dialog = Some(TileDialog::MoveTile {
-            slot,
-            tab,
-            target: r * cols + c,
-        });
-        self.tile_dialog_error = None;
-    }
-
-    /// Move dialog 移動: within the tab the two slots swap; to another tab the tile goes into
-    /// the destination slot (swapping with what is there).
+    /// The move dialog's 移動 (C# `MoveAsync`): the two slots of the tab swap (an empty target
+    /// just receives the tile); the position of the other tiles never changes.
     pub fn apply_tile_move(&mut self) -> bool {
-        let Some(TileDialog::MoveTile { slot, tab, target }) = self.tile_dialog else {
+        let Some(TileDialog::MoveTile { slot, target, .. }) = self.tile_dialog else {
             return false;
         };
-        let from_tab = self.active_tile_tab;
-        if tab == from_tab {
-            if slot == target {
-                self.cancel_tile_dialog();
-                return false;
-            }
-            self.cancel_tile_dialog();
-            return self.move_tile(slot, target);
+        self.cancel_tile_dialog();
+        let tab = self.active_tile_tab;
+        self.swap_tiles((tab, slot), (tab, target))
+    }
+
+    /// 「別のタブへ移動」 (C# `TileMenu`): the tile goes to the first empty slot of tab `dest`;
+    /// without one the status bar says so and nothing changes.
+    pub fn move_tile_to_tab(&mut self, slot: usize, dest: usize) -> bool {
+        self.tile_context = None;
+        self.tile_context_sub = false;
+        let from = self.active_tile_tab;
+        let Some(empty) = self.first_empty_slot(dest) else {
+            self.set_hud("空きマスが足りません。別のタブへ登録してください。", true);
+            return false;
+        };
+        self.swap_tiles((from, slot), (dest, empty))
+    }
+
+    /// C# `TileBoard.Swap`: exchanges two slots, possibly of different tabs (grows a short slot
+    /// list to its grid first). Never compacts; the selected tab does not change.
+    pub fn swap_tiles(&mut self, from: (usize, usize), to: (usize, usize)) -> bool {
+        if from == to {
+            return false;
         }
-        let moved = {
-            let tabs = self.backend.tile_tabs_mut();
-            let (Some(src), Some(dst)) = (tabs.get(from_tab), tabs.get(tab)) else {
+        let tabs = self.backend.tile_tabs_mut();
+        for (tab, slot) in [from, to] {
+            let Some(t) = tabs.get_mut(tab) else {
                 return false;
             };
-            let dst_cells = (dst.columns * dst.rows).max(dst.slots.len());
-            if target >= dst_cells || src.slots.get(slot).is_none_or(Option::is_none) {
-                false
-            } else {
-                if tabs[tab].slots.len() < dst_cells {
-                    tabs[tab].slots.resize(dst_cells, None);
-                }
-                let tile = tabs[from_tab].slots[slot].take();
-                let displaced = std::mem::replace(&mut tabs[tab].slots[target], tile);
-                tabs[from_tab].slots[slot] = displaced;
-                true
+            let cells = (t.columns * t.rows).max(t.slots.len());
+            if slot >= cells {
+                return false;
             }
-        };
-        if !moved {
-            self.tile_dialog_error = Some("移動先のマスがありません".to_owned());
-            return false;
+            if t.slots.len() < cells {
+                t.slots.resize(cells, None);
+            }
         }
-        self.cancel_tile_dialog();
+        let moved = tabs[from.0].slots[from.1].take();
+        let displaced = std::mem::replace(&mut tabs[to.0].slots[to.1], moved);
+        tabs[from.0].slots[from.1] = displaced;
         self.backend.notify_tiles_changed();
-        self.select_tile_tab(tab);
-        self.selected_tile_slot = target;
         true
     }
 
@@ -3741,7 +3741,6 @@ impl FridayUiState {
         self.active_tile_tab = idx;
         self.selected_tile_slot = 0;
         self.tile_hovered_slot = None;
-        self.tile_move_from = None;
         self.tile_editor = None;
         self.tile_context = None;
         self.tile_tab_context = None;
@@ -3775,7 +3774,6 @@ impl FridayUiState {
             .current_tile_tab()
             .and_then(|t| t.slots.get(idx).cloned().flatten());
         self.selected_tile_slot = idx;
-        self.tile_move_from = None;
         self.tile_menu_open = false;
         self.tile_context = None;
         let mut name = TextEdit::new(existing.as_ref().map_or("", |s| s.name.as_str()));
@@ -3785,33 +3783,43 @@ impl FridayUiState {
             slot: idx,
             name,
             path: TextEdit::new(existing.as_ref().map_or("", |s| s.path.as_str())),
-            folder: existing
-                .as_ref()
-                .is_some_and(|s| s.folder == Some(true) || matches!(s.icon, IconHint::Folder)),
+            known_path: existing.as_ref().map(|s| s.path.clone()),
+            known_folder: existing.as_ref().and_then(|s| s.folder),
             is_new: existing.is_none(),
         });
     }
 
-    /// Saves the tile form into its slot and persists the tabs (`notify_tiles_changed`).
+    /// 保存 in the 登録 form (C# `EditAsync`): the target must be a supported path or web URL
+    /// (the message stays in the dialog), the name falls back to `TileTarget.DefaultName`, and the
+    /// kind is kept only for a path the picker / the old entry vouched for.
     pub fn save_tile_editor(&mut self) -> bool {
         let Some(ed) = self.tile_editor.as_ref() else {
             return false;
         };
         let path = ed.path.text.trim().trim_matches('"').to_owned();
-        if path.is_empty() {
-            self.set_hud("パスまたは URL を入力してください", true);
+        if !friday_core::tile_sizing::is_supported_tile_target(&path) {
+            self.tile_dialog_error = Some(
+                "絶対パス、または http / https の URL を入力してください。共有フォルダのパスも使えます。"
+                    .to_owned(),
+            );
             return false;
         }
+        let web = friday_core::tile_sizing::is_web_target(&path);
+        let folder = if web || ed.known_path.as_deref() != Some(path.as_str()) {
+            None
+        } else {
+            ed.known_folder
+        };
         let name = match ed.name.text.trim() {
-            "" => folder_display_name(&path).to_owned(),
+            "" => friday_core::tile_sizing::default_tile_name(&path, folder == Some(true)),
             n => n.to_owned(),
         };
-        let (tab, slot_idx, folder, is_new) = (ed.tab, ed.slot, ed.folder, ed.is_new);
+        let (tab, slot_idx) = (ed.tab, ed.slot);
         let slot = friday_core::models::TileSlot {
-            icon: tile_icon_hint(&name, &path, folder),
-            name: name.clone(),
+            icon: tile_icon_hint(&name, &path, folder == Some(true)),
+            name,
             path,
-            folder: folder.then_some(true),
+            folder,
         };
         self.active_tile_tab = tab;
         let Some(cell) = self.tile_slot_mut(slot_idx) else {
@@ -3821,9 +3829,8 @@ impl FridayUiState {
         *cell = Some(slot);
         self.backend.notify_tiles_changed();
         self.tile_editor = None;
+        self.tile_dialog_error = None;
         self.selected_tile_slot = slot_idx;
-        let verb = if is_new { "追加" } else { "保存" };
-        self.set_hud(format!("「{name}」を{verb}しました"), false);
         true
     }
 
@@ -3839,43 +3846,6 @@ impl FridayUiState {
         self.tile_editor = None;
         self.set_hud(format!("「{}」を削除しました", old.name), false);
         true
-    }
-
-    /// Swaps slots `from` and `to` of the active tab (moving into an empty slot leaves `from`
-    /// empty); the selection follows the moved tile.
-    pub fn move_tile(&mut self, from: usize, to: usize) -> bool {
-        self.tile_move_from = None;
-        if from == to {
-            return false;
-        }
-        let tab_idx = self.active_tile_tab;
-        // Grow the slot list to its grid first so both ends exist.
-        if self.tile_slot_mut(from.max(to)).is_none() {
-            return false;
-        }
-        let Some(tab) = self.backend.tile_tabs_mut().get_mut(tab_idx) else {
-            return false;
-        };
-        if tab.slots[from].is_none() {
-            return false;
-        }
-        tab.slots.swap(from, to);
-        self.backend.notify_tiles_changed();
-        self.selected_tile_slot = to;
-        true
-    }
-
-    /// Click-to-move: arms moving the selected (occupied) slot; the next slot pressed swaps.
-    pub fn start_tile_move(&mut self, idx: usize) {
-        let occupied = self
-            .current_tile_tab()
-            .and_then(|t| t.slots.get(idx))
-            .is_some_and(Option::is_some);
-        if occupied {
-            self.tile_editor = None;
-            self.tile_move_from = Some(idx);
-            self.selected_tile_slot = idx;
-        }
     }
 
     /// Starts renaming tab `idx` in place.
@@ -3926,31 +3896,40 @@ impl FridayUiState {
     }
 
     pub fn activate_tile(&mut self, idx: usize) {
-        // Click-to-move: the press picks the destination.
-        if let Some(from) = self.tile_move_from {
-            self.move_tile(from, idx);
-            return;
-        }
         self.selected_tile_slot = idx;
-        let slot = self
+        let occupied = self
             .current_tile_tab()
-            .and_then(|t| t.slots.get(idx).cloned().flatten());
-        match slot {
-            Some(s) => {
-                if std::path::Path::new(&s.path).is_absolute()
-                    || s.path.starts_with("http://")
-                    || s.path.starts_with("https://")
-                {
-                    self.run_action("open", &ItemId(s.path.clone()), false);
-                } else {
-                    self.hud = Some(HudNotice {
-                        message: format!("{} を開きました", s.name),
-                        is_error: false,
-                    });
-                }
-            }
+            .and_then(|t| t.slots.get(idx))
+            .is_some_and(Option::is_some);
+        if occupied {
+            self.open_tile_entry_at(self.active_tile_tab, idx);
+        } else {
             // C# `TileButton.Click` on an empty slot: the ファイル / フォルダ choices at the slot.
-            None => self.open_tile_register_choices(idx, None, false),
+            self.open_tile_register_choices(idx, None, false);
+        }
+    }
+
+    /// Opens the entry in slot `idx` of tab `tab` (C# `OpenAsync`); the tab need not be the
+    /// shown one (a Ctrl+F result opens without switching).
+    pub fn open_tile_entry_at(&mut self, tab: usize, idx: usize) {
+        let slot = self
+            .backend
+            .tile_tabs()
+            .get(tab)
+            .and_then(|t| t.slots.get(idx).cloned().flatten());
+        let Some(s) = slot else {
+            return;
+        };
+        if std::path::Path::new(&s.path).is_absolute()
+            || s.path.starts_with("http://")
+            || s.path.starts_with("https://")
+        {
+            self.run_action("open", &ItemId(s.path.clone()), false);
+        } else {
+            self.hud = Some(HudNotice {
+                message: format!("{} を開きました", s.name),
+                is_error: false,
+            });
         }
     }
 
@@ -4015,10 +3994,30 @@ pub struct TileEditor {
     pub slot: usize,
     pub name: TextEdit,
     pub path: TextEdit,
-    /// Registered as a folder (opens in Explorer, folder icon).
-    pub folder: bool,
+    /// The path the kind below was learned for (C# `knownPath`): from the picker, or the entry's
+    /// own path when the form opened. Typing a different path forgets the kind.
+    pub known_path: Option<String>,
+    /// Folder (`Some(true)`) / file (`Some(false)`) as far as known (C# `knownFolder`).
+    pub known_folder: Option<bool>,
     /// The slot was empty (「追加」) rather than occupied (「編集」).
     pub is_new: bool,
+}
+
+/// A tile being dragged with the mouse (C# `_dragSource` + `DragWatchTick`).
+#[derive(Clone, Copy, Debug)]
+pub struct TileDrag {
+    /// Tab and slot the drag started on.
+    pub tab: usize,
+    pub slot: usize,
+    /// Pointer in window points and where inside the tile it grabbed (for the drag image).
+    pub pointer: [f32; 2],
+    pub grab: [f32; 2],
+    /// Moved past `TileDragThreshold` (6 DIP): before that it is still a plain press.
+    pub started: bool,
+    /// Slot of the active tab under the pointer (the drop target).
+    pub over_slot: Option<usize>,
+    /// Tab under the pointer and since when (500 ms there switches to it).
+    pub over_tab: Option<(usize, std::time::Instant)>,
 }
 
 /// What an OS picker answer fills (C# `PickAsync` vs `EditAsync.ChooseAsync`).
@@ -4040,25 +4039,19 @@ pub struct TilePick {
     pub shown: bool,
 }
 
-/// C# `TileBoard.IsSupportedPath`: a fully qualified path that is not a `\\?\` / `\\.\` device
-/// path.
-fn is_supported_tile_path(path: &str) -> bool {
-    !path.trim().is_empty()
-        && std::path::Path::new(path).is_absolute()
-        && !path.starts_with(r"\\?\")
-        && !path.starts_with(r"\\.\")
-}
+use friday_core::tile_sizing::is_supported_tile_path;
 
 /// In-window Tile Launcher dialogs (ADR-0175): drawn over a dark scrim inside the tile window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileDialog {
     /// マスの数と大きさ: columns / rows steppers and the 小・標準・大 density, applied live.
     GridSize,
-    /// 別のマス・タブへ移動: destination tab and slot for the tile in `slot` of the active tab.
+    /// 別のマスへ移動: the destination slot list (C# `ComboBox`, `open` = list expanded) for the
+    /// tile in `slot` of the active tab.
     MoveTile {
         slot: usize,
-        tab: usize,
         target: usize,
+        open: bool,
     },
     /// 登録を解除 confirmation (Cancel is the default; Esc cancels).
     ConfirmDeleteTile { slot: usize },

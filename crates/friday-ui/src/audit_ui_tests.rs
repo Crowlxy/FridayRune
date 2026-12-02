@@ -1178,9 +1178,11 @@ fn tiles_edit_delete_and_move_from_keyboard_and_footer() {
         .name
         .clone();
 
-    // F2 edits the selected tile; Esc closes the form.
+    // 編集 (context menu) opens the form for the tile; F2 is not a Friday key.
     ui.run(|s| s.selected_tile_slot = filled);
     ui.key(Key::Function(2));
+    assert!(ui.state().tile_editor.is_none(), "F2 does nothing (C# has no such key)");
+    ui.run(move |s| s.open_tile_editor(filled));
     let ed = ui.state().tile_editor.as_ref().expect("editor");
     assert!(!ed.is_new && ed.name.text == name);
     ui.run(|s| {
@@ -1201,41 +1203,50 @@ fn tiles_edit_delete_and_move_from_keyboard_and_footer() {
         "改名"
     );
 
-    // Click-to-move: 移動 then the empty slot.
+    // 別のマスへ移動 (context menu): the combo picks the empty slot, 移動 swaps the two.
     ui.run(|s| s.selected_tile_slot = filled);
     ui.settle();
-    ui.click("tile-move");
-    assert_eq!(ui.state().tile_move_from, Some(filled));
-    assert!(ui.has("tiles-move-hint"));
-    ui.click(&format!("tile-{empty}"));
+    ui.run(move |s| s.open_tile_move_dialog(filled));
+    ui.settle();
+    assert!(ui.has("tile-move-dialog"));
+    ui.run(move |s| {
+        s.tile_dialog = Some(crate::state::TileDialog::MoveTile {
+            slot: filled,
+            target: empty,
+            open: false,
+        });
+    });
+    ui.click("tile-move-apply");
     let tab = ui.state().current_tile_tab().unwrap().clone();
     assert!(tab.slots[filled].is_none());
     assert_eq!(tab.slots[empty].as_ref().unwrap().name, "改名");
-    assert_eq!(ui.state().selected_tile_slot, empty);
+    ui.run(move |s| s.selected_tile_slot = empty);
 
-    // Ctrl+→ swaps with the next cell.
+    // Ctrl+→ is only a selection step now (C# arrows ignore modifiers); nothing swaps.
     ui.take_log();
     let cols = tab.columns;
     let next = (empty + 1) % (cols * tab.rows);
     ui.press(Key::Right, ctrl());
     assert_eq!(
-        ui.state().current_tile_tab().unwrap().slots[next]
+        ui.state().current_tile_tab().unwrap().slots[empty]
             .as_ref()
             .unwrap()
             .name,
         "改名"
     );
-    assert!(ui.logged("tiles-changed"));
+    assert!(!ui.logged("tiles-changed"));
+    ui.run(move |s| s.selected_tile_slot = empty);
+    let _ = next;
 
     // Delete asks first: Enter / Esc keep the tile (Cancel is the default), 登録を解除 removes it.
     ui.key(Key::Delete);
     assert!(ui.has("tile-confirm"));
     ui.key(Key::Enter);
     assert!(ui.state().tile_dialog.is_none());
-    assert!(ui.state().current_tile_tab().unwrap().slots[next].is_some());
+    assert!(ui.state().current_tile_tab().unwrap().slots[empty].is_some());
     ui.key(Key::Delete);
     ui.click("tile-confirm-ok");
-    assert!(ui.state().current_tile_tab().unwrap().slots[next].is_none());
+    assert!(ui.state().current_tile_tab().unwrap().slots[empty].is_none());
 }
 
 #[test]
@@ -2280,17 +2291,14 @@ fn tile_context_menu_moves_a_tile_to_another_tab() {
     ui.run(move |s| s.open_tile_context(filled, [120.0, 160.0]));
     ui.settle();
     assert!(ui.has("tile-context") && ui.has("tile-ctx-delete"));
+    // C# `MenuFlyoutSubItem`: the sub-menu lists the other tabs; the tile goes to the first
+    // empty slot there and the shown tab does not change.
+    let target = ui.state().first_empty_slot(1).expect("empty slot");
     ui.click("tile-ctx-move-tab");
-    assert!(ui.has("tile-move-dialog"));
-    let Some(crate::state::TileDialog::MoveTile { tab, target, .. }) = ui.state().tile_dialog
-    else {
-        panic!("move dialog");
-    };
-    assert_eq!(tab, 1);
+    assert!(ui.has("tile-ctx-sub"));
     ui.take_log();
-    ui.click("tile-move-apply");
-    assert_eq!(ui.state().active_tile_tab, 1, "follows the tile");
-    assert_eq!(ui.state().selected_tile_slot, target);
+    ui.click("tile-ctx-move-tab-1");
+    assert_eq!(ui.state().active_tile_tab, 0, "the shown tab stays");
     assert_eq!(
         ui.state().backend.tile_tabs()[1].slots[target]
             .as_ref()
@@ -2894,7 +2902,7 @@ fn tile_editor_pickers_fill_path_and_default_name() {
     let ed = ui.state().tile_editor.as_ref().unwrap();
     assert_eq!(ed.path.text, r"D:\Projects\Friday");
     assert_eq!(ed.name.text, "Friday");
-    assert!(ed.folder);
+    assert_eq!(ed.known_folder, Some(true));
     // A typed name is kept.
     ui.run(|s| {
         s.tile_editor
@@ -2906,7 +2914,7 @@ fn tile_editor_pickers_fill_path_and_default_name() {
     ui.click("tile-editor-pick-file");
     ui.run(|s| s.finish_tile_pick(Ok(vec![r"D:\a.txt".to_owned()])));
     let ed = ui.state().tile_editor.as_ref().unwrap();
-    assert_eq!((ed.name.text.as_str(), ed.folder), ("作業", false));
+    assert_eq!((ed.name.text.as_str(), ed.known_folder), ("作業", Some(false)));
 }
 
 #[test]
