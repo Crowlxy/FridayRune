@@ -18,7 +18,7 @@ use rune::{
 use crate::activation;
 use crate::{
     FRIDAY_FAMILIES, FRIDAY_FONTS, OpenSecondaryWindows, SharedBackendHub, UI_WINDOWS,
-    WINDOW_BRIDGE, on_secondary_closed, register_configured_shortcuts, sync_secondary_count,
+    WINDOW_BRIDGE, on_secondary_closed, register_shortcuts, sync_secondary_count,
 };
 
 fn switcher_modifiers_down(key: &Shortcut) -> bool {
@@ -118,7 +118,8 @@ fn refresh_switcher_shortcut_registration(settings: &FridaySettings) {
         && let Some(app) = bridge.app_handle.lock().ok().and_then(|h| h.clone())
     {
         let tray = bridge.tray.lock().ok().and_then(|t| t.clone());
-        register_configured_shortcuts(&app, tray.as_deref(), settings);
+        // Leave the two switcher hotkeys registered while suspending or restoring the rest.
+        register_shortcuts(&app, tray.as_deref(), settings, true);
     }
 }
 
@@ -255,8 +256,9 @@ fn make_switcher_window(
             switcher_view,
         )
     };
+    // Rune's release_gpu_when_closed also destroys the HWND, which delays the next Alt+key.
+    // Keep the window as WinUI does. DWM thumbnails, item data, and image caches clear on hide.
     let app = App::new(spec)
-        .release_gpu_when_closed()
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
             block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
         })

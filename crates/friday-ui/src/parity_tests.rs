@@ -761,6 +761,27 @@ fn switcher_ime_number_uses_the_list_before_inserting_the_digit() {
 }
 
 #[test]
+fn switcher_drops_alt_code_text_while_waiting_for_modifier_release() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        s.switcher.holding = true;
+        s.switcher.shortcut = Some("Alt+F19".parse().unwrap());
+    });
+    for text in ["A", " "] {
+        ui.rt.key(KeyEvent {
+            key: Key::Text(text.into()),
+            mods: Mods::default(),
+        });
+        ui.frame();
+    }
+    assert!(ui.state().switcher.holding);
+    assert!(ui.state().switcher.query.text.is_empty());
+    ui.with(|s| s.switcher_release());
+    assert!(ui.executed("execute focus w2"));
+}
+
+#[test]
 fn switcher_palette_menu_action_opens_the_switcher() {
     let mut ui = Ui::new();
     ui.with(|s| {

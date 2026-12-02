@@ -9,8 +9,8 @@
 //!   - Settings & Notes: independent non-topmost normal windows (visible in Taskbar & Alt+Tab,
 //!     `CpuFirst::Only` + `release_gpu_when_closed` = 0 GPU VRAM; Notes stays open beside
 //!     Palette and accepts direct paste from Palette!)
-//!   - Tile Launcher & Window Switcher: independent floating translucent windows
-//!     (`release_gpu_when_closed` = 0 GPU VRAM once closed)
+//!   - Tile Launcher: independent floating translucent window, releasing GPU state on close
+//!   - Window Switcher: retained floating translucent window for fast hotkey reopen
 //! - Windows native system fonts (`Segoe UI Variable Text`, `Yu Gothic UI`) with Rune's
 //!   `WindfoilChromium` TrueType-hinted rasterizer
 //! - Configurable global hotkeys, Raw Input double-Ctrl tile trigger & global
@@ -148,7 +148,7 @@ struct LiveWindowBridge {
     app_handle: Mutex<Option<AppHandle<FridayUiState>>>,
     window: Mutex<Option<WindowHandle>>,
     tray: Mutex<Option<Arc<Tray>>>,
-    registered_shortcuts: Mutex<Vec<ShortcutId>>,
+    registered_shortcuts: Mutex<Vec<(ShortcutId, Option<bool>)>>,
     last_hotkey_revision: AtomicU64,
     last_hotkey_signature: Mutex<String>,
     had_shortcut_conflict: AtomicBool,
@@ -2037,15 +2037,31 @@ fn register_configured_shortcuts(
     tray: Option<&Tray>,
     st: &FridaySettings,
 ) {
+    register_shortcuts(handle, tray, st, false);
+}
+
+fn register_shortcuts(
+    handle: &AppHandle<FridayUiState>,
+    tray: Option<&Tray>,
+    st: &FridaySettings,
+    preserve_switcher: bool,
+) {
     let switcher_only = WINDOW_BRIDGE
         .get()
         .and_then(|bridge| bridge.switcher_shown_at.lock().ok())
         .is_some_and(|shown| shown.is_some());
+    let mut retained_switchers = [false; 2];
     if let Some(bridge) = WINDOW_BRIDGE.get() {
         if let Ok(mut prev) = bridge.registered_shortcuts.lock() {
-            for id in prev.drain(..) {
-                let _ = handle.unregister_shortcut(id);
-            }
+            prev.retain(|&(id, switcher_scope)| {
+                if preserve_switcher && let Some(same_app) = switcher_scope {
+                    retained_switchers[usize::from(same_app)] = true;
+                    true
+                } else {
+                    let _ = handle.unregister_shortcut(id);
+                    false
+                }
+            });
         }
         if let Ok(mut sig) = bridge.last_hotkey_signature.lock() {
             *sig = hotkey_signature(st);
@@ -2105,7 +2121,7 @@ fn register_configured_shortcuts(
             mode == PaletteMode::Launcher && shortcut.as_ref().ok() == Some(&default);
         match shortcut.and_then(register) {
             Ok(id) => {
-                registered_ids.push(id);
+                registered_ids.push((id, None));
                 log_lines.push(format!("{mode:?} {chord} -> OK"));
                 if mode == PaletteMode::Launcher {
                     active_palette = Some(palette);
@@ -2132,7 +2148,7 @@ fn register_configured_shortcuts(
                 {
                     match register(fallback.clone()) {
                         Ok(id) => {
-                            registered_ids.push(id);
+                            registered_ids.push((id, None));
                             active_palette = Some(FALLBACK_PALETTE_HOTKEY);
                             log_lines
                                 .push(format!("{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> OK"));
@@ -2176,7 +2192,7 @@ fn register_configured_shortcuts(
             })
         }) {
             Ok(id) => {
-                registered_ids.push(id);
+                registered_ids.push((id, None));
                 log_lines.push(format!("{window_kind:?} {chord} -> OK"));
             }
             Err(err) => {
@@ -2194,6 +2210,10 @@ fn register_configured_shortcuts(
         if !st.navigation_enabled || chord.trim().is_empty() {
             continue;
         }
+        if retained_switchers[usize::from(same_app)] {
+            log_lines.push(format!("WindowSwitcher {chord} -> OK"));
+            continue;
+        }
         match window_shortcut(chord).and_then(|key| {
             handle.register_shortcut(key.clone(), move |_, _| {
                 UI_WINDOWS.with(|cell| {
@@ -2205,7 +2225,7 @@ fn register_configured_shortcuts(
             })
         }) {
             Ok(id) => {
-                registered_ids.push(id);
+                registered_ids.push((id, Some(same_app)));
                 log_lines.push(format!("WindowSwitcher {chord} -> OK"));
             }
             Err(err) => {
@@ -2235,7 +2255,7 @@ fn register_configured_shortcuts(
                 })
             }) {
                 Ok(id) => {
-                    registered_ids.push(id);
+                    registered_ids.push((id, None));
                     log_lines.push(format!("{} {chord} -> OK", cmd.short_id));
                 }
                 Err(err) => {
@@ -2251,7 +2271,7 @@ fn register_configured_shortcuts(
             .had_shortcut_conflict
             .store(!failed.is_empty(), Ordering::Relaxed);
         if let Ok(mut slots) = bridge.registered_shortcuts.lock() {
-            *slots = registered_ids;
+            slots.extend(registered_ids);
         }
     }
 

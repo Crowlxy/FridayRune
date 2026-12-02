@@ -937,6 +937,9 @@ fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
     });
     let empty = s.switcher.query.text.is_empty();
     let holding = s.switcher.holding;
+    // A Windows Alt-code can arrive as a text event with no key or modifiers.
+    let typed_key =
+        physical.is_some() || ev.mods.ctrl || ev.mods.alt || ev.mods.shift || ev.mods.logo;
     let single_char = |key: &str| {
         let mut chars = key.chars();
         chars.next().filter(|_| chars.next().is_none())
@@ -964,13 +967,13 @@ fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
                 return true;
             }
         }
-        if holding && ch == ' ' {
+        if holding && typed_key && ch == ' ' {
             s.switcher.holding = false;
             s.switcher.searching = true;
             tx.wake_after(std::time::Duration::ZERO);
             return true;
         }
-        if holding && !is_shortcut_key && ch.is_ascii_alphanumeric() {
+        if holding && typed_key && !is_shortcut_key && ch.is_ascii_alphanumeric() {
             let ch = if ev.mods.shift {
                 ch.to_ascii_uppercase()
             } else {
