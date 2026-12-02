@@ -2990,3 +2990,82 @@ fn tile_pin_plays_its_storyboard_only_after_a_press() {
     ui.click("tiles-pin");
     assert!(!ui.state().tile_pinned && ui.has("tiles-pin-upright-2"));
 }
+
+#[test]
+fn focused_tab_arrows_move_the_tab_selection() {
+    // C# `Pages` is a single-selection ListView: ← / → / Home / End on a focused tab select the
+    // neighbouring tab and stop at the ends.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| {
+        while s.backend.tile_tabs().len() < 3 {
+            s.add_tile_tab();
+        }
+        s.select_tile_tab(0);
+    });
+    ui.settle();
+    ui.click("tile-tab-0");
+    ui.key(Key::Left);
+    assert_eq!(ui.state().active_tile_tab, 0, "stops at the first tab");
+    ui.key(Key::Right);
+    assert_eq!(ui.state().active_tile_tab, 1);
+    ui.key(Key::End);
+    let last = ui.state().backend.tile_tabs().len() - 1;
+    assert_eq!(ui.state().active_tile_tab, last);
+    ui.key(Key::Right);
+    assert_eq!(ui.state().active_tile_tab, last, "stops at the last tab");
+    ui.key(Key::Home);
+    assert_eq!(ui.state().active_tile_tab, 0);
+}
+
+#[test]
+fn tab_close_selects_that_tab_first() {
+    // C# ✕: `Pages.SelectedIndex = index` before `RemovePageAsync`, so the confirmation shows over
+    // that tab and the tab after it is selected once it is gone.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| {
+        while s.backend.tile_tabs().len() < 3 {
+            s.add_tile_tab();
+        }
+        s.select_tile_tab(0);
+    });
+    let empty_tab = ui.state().backend.tile_tabs().len() - 1;
+    let before = ui.state().backend.tile_tabs().len();
+    ui.run(move |s| s.request_close_tile_tab(empty_tab));
+    assert_eq!(ui.state().backend.tile_tabs().len(), before - 1);
+    assert_eq!(ui.state().active_tile_tab, empty_tab - 1);
+    let filled = ui
+        .state()
+        .backend
+        .tile_tabs()
+        .iter()
+        .position(|t| t.slots.iter().any(Option::is_some))
+        .unwrap();
+    ui.run(move |s| {
+        s.select_tile_tab(if filled == 0 { 1 } else { 0 });
+        s.request_close_tile_tab(filled);
+    });
+    assert_eq!(ui.state().active_tile_tab, filled);
+    assert!(matches!(
+        ui.state().tile_dialog,
+        Some(crate::state::TileDialog::ConfirmCloseTab { tab }) if tab == filled
+    ));
+}
+
+#[test]
+fn wheel_switches_tabs_while_the_search_bar_is_open() {
+    // C# `OnWheel` leaves only the wheel over `SearchPanel` to the panel.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| {
+        if s.backend.tile_tabs().len() < 2 {
+            s.add_tile_tab();
+        }
+        s.select_tile_tab(0);
+        s.open_tile_search();
+        assert!(s.wheel_tiles(-120.0, false, false, false));
+    });
+    assert_eq!(ui.state().active_tile_tab, 1);
+    assert!(ui.state().tile_search_open);
+}

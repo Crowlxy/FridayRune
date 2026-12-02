@@ -3210,9 +3210,10 @@ impl FridayUiState {
     }
 
     /// Mouse wheel over the Tile Launcher (C# `Root_PointerWheelChanged`): Ctrl steps the tile
-    /// size, otherwise the wheel switches tabs (up = previous). Menus, the search panel and
-    /// dialogs keep the wheel, as does a grid that scrolls when `over_grid`. `dy` is positive when
-    /// the wheel turns up. Returns whether the wheel was consumed.
+    /// size, otherwise the wheel switches tabs (up = previous). Menus and dialogs keep the wheel,
+    /// as does a grid that scrolls when `over_grid`. The open search bar keeps only the wheel over
+    /// itself (it is not inside the content that routes here), like C#'s `SearchPanel` check.
+    /// `dy` is positive when the wheel turns up. Returns whether the wheel was consumed.
     pub fn wheel_tiles(&mut self, dy: f32, ctrl: bool, precise: bool, over_grid: bool) -> bool {
         const PRECISE_STEP: f32 = 48.0;
         if dy == 0.0
@@ -3220,7 +3221,6 @@ impl FridayUiState {
             || self.tile_menu_open
             || self.tile_context.is_some()
             || self.tile_tab_context.is_some()
-            || self.tile_search_open
         {
             return false;
         }
@@ -3554,7 +3554,13 @@ impl FridayUiState {
             self.set_hud("最後のタブは削除できません", true);
             return;
         }
-        if tab.slots.iter().any(Option::is_some) {
+        let occupied = tab.slots.iter().any(Option::is_some);
+        // C# ✕: the tab is selected first, so its confirmation shows over its own tiles and the
+        // tab after it (or the last one) is selected once it is gone.
+        if self.active_tile_tab != idx {
+            self.select_tile_tab(idx);
+        }
+        if occupied {
             self.tile_menu_open = false;
             self.tile_dialog_error = None;
             self.tile_dialog = Some(TileDialog::ConfirmCloseTab { tab: idx });
@@ -3842,7 +3848,12 @@ impl FridayUiState {
 
     pub fn select_tile_tab(&mut self, idx: usize) {
         self.active_tile_tab = idx;
-        self.selected_tile_slot = 0;
+        // C# reuses the tile buttons across tabs, so the focused cell keeps its index (clamped to
+        // the new tab's grid).
+        let cells = self
+            .current_tile_tab()
+            .map_or(1, |t| (t.columns * t.rows).max(1));
+        self.selected_tile_slot = self.selected_tile_slot.min(cells - 1);
         self.tile_hovered_slot = None;
         self.tile_editor = None;
         self.tile_context = None;

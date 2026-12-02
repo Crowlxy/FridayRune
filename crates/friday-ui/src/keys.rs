@@ -841,6 +841,26 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
             _ => return false,
         }
     }
+    // A focused tab is an item of C#'s single-selection `Pages` ListView: ← / → / Home / End move
+    // the selection (and the focus) along the tabs, stopping at the ends.
+    if let Some(tab) = tx
+        .focused()
+        .and_then(|k| k.strip_prefix("tile-tab-")?.parse::<usize>().ok())
+    {
+        let last = s.backend.tile_tabs().len().saturating_sub(1);
+        let next = match ev.key {
+            Key::Left => tab.saturating_sub(1),
+            Key::Right => (tab + 1).min(last),
+            Key::Home => 0,
+            Key::End => last,
+            _ => return false,
+        };
+        if next != s.active_tile_tab {
+            s.select_tile_tab(next);
+        }
+        tx.focus(format!("tile-tab-{next}"), true);
+        return true;
+    }
     let Some((cols, rows)) = s.current_tile_tab().map(|t| (t.columns, t.rows)) else {
         return false;
     };

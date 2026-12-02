@@ -707,7 +707,8 @@ fn probe_tile_drag(tx: &mut Tx, point: [f32; 2]) {
 fn tile_drag_event(s: &mut FridayUiState, idx: usize, d: &mut Drag, tx: &mut Tx) {
     match d.phase {
         Phase::Down => {
-            let can_drag = !s.tile_modal_open() && !s.tile_search_open && !s.tiles_read_only();
+            // C# starts a drag unless busy (a dialog) or read-only; the search bar does not stop it.
+            let can_drag = !s.tile_modal_open() && !s.tiles_read_only();
             s.tile_drag = can_drag.then_some(TileDrag {
                 tab: s.active_tile_tab,
                 slot: idx,
