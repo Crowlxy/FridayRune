@@ -126,3 +126,14 @@
   6. **監査体制**: 機能は Codex が rust-anything（`update-core-rs` 1,538、`audit-functional-rs` 1,334、`audit-pointer-rs` 728 全一致）で、UI/UX は Opus 5.5 が PNG 目視で監査し、劣る点が無くなるまで修正を反復。
   7. **第 2 ラウンド（v0.2.0 確定分）**: フォルダ一覧の自然順は C# `CurrentCultureIgnoreCase`（.NET 5+ は Windows の `icu.dll`）と同じ ICU 照合器で比較（`culture_order.rs`、無い環境は小文字比較へフォールバック）。「タブを追加」は C# `PageNameAsync` と同じ名前入力ダイアログ、空きマスは OS のファイル/フォルダ選択、選択枠はキー操作後のみ（WinUI `FocusState.Keyboard`）、ブラウザからのドロップは `UniformResourceLocatorW` / `UniformResourceLocator` / 単一 http(s) URL の `CF_UNICODETEXT` を受理しファイルを優先。「変更履歴」は同梱 CHANGELOG ではなく GitHub のリリースページを開く（意図的な差異）。
   8. **v0.2.1**: タイルの窓は移動だけでは大きさ・位置を変えない（C# と同じ）。大きさの再計算は辺のドラッグ・DPI 変更・タブ/グリッド変更時だけ。ホイールでのタブ切り替えと Ctrl+ホイールでの大きさ変更は C# `Root_PointerWheelChanged` に合わせた。
+
+## DEC-0013: メインパネル（パレット）挙動を C# MainWindow に合わせる
+
+- **日付**: 2026-12-03
+- **背景**: ユーザー指示「メインパネルを C# MainWindow と同じ挙動に」。差分と状態は `migration/MAIN_PANEL_PARITY.md`。
+- **決定**:
+  1. **縮小は即時（P5）**: DEC-0006 でユーザーが求めたのは 64→475 の展開のばねだけ。縮小にもばねを掛けていたのは実装側の判断だったので、C# `UpdateShape`（`ResizeToPanel(animate: !collapsed && IsVisible)`）に合わせて縮小と非表示中の形の変化は即時にした。
+  2. **PageUp/PageDown/Home/End（K8）**: C# は検索欄に任せ、一覧を動かさない。Rust 独自の一覧ジャンプ（dc9cca1）にユーザー承認の記録が無いので、C# に合わせて削除した。
+  3. **残す差異**: Tab の「AI に聞く」ピル（DEC-0005）と、表示直後 200 ms のフォーカス喪失猶予（Win32 で前面化が確定する前の一時的な通知で閉じないため）。
+  4. **H5（AI ホットキーの選択文字読み取り）は未対応**: AI Actions 機能と選択文字の読み取りが未移植なので、AI Actions の移植と一緒に行う。
+
