@@ -3518,6 +3518,14 @@ impl FridayUiState {
 
     /// Right-click on slot `idx`: selects it and opens its context menu at `at`.
     pub fn open_tile_context(&mut self, idx: usize, at: [f32; 2]) {
+        // C# `ContextRequested`: an empty cell offers only registering, so read-only shows nothing.
+        let occupied = self
+            .current_tile_tab()
+            .and_then(|t| t.slots.get(idx))
+            .is_some_and(Option::is_some);
+        if !occupied && self.tiles_read_only() {
+            return;
+        }
         self.tile_menu_open = false;
         self.tile_context_sub = false;
         self.selected_tile_slot = idx;

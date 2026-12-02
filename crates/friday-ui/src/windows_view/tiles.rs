@@ -2529,6 +2529,7 @@ mod tile_parity_tests {
         s.open_tile_grid_dialog();
         s.begin_tile_tab_add();
         s.activate_tile(empty);
+        s.open_tile_context(empty, [10.0, 10.0]);
         assert!(!s.swap_tiles((0, filled), (0, empty)));
         assert!(s.tile_dialog.is_none() && s.tile_editor.is_none());
         assert!(s.tile_tab_rename.is_none() && s.tile_context.is_none());
