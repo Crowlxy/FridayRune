@@ -250,6 +250,7 @@ fn secondary_windows_render_their_chrome() {
     ui.with(|s| s.open_tile_grid_dialog());
     assert!(ui.has("tile-size-Standard"));
     ui.click("tile-size-Large");
+    ui.click("tile-grid-done");
     assert_eq!(
         ui.state().current_tile_tab().map(|t| t.size),
         Some(friday_core::models::TileSize::Large)

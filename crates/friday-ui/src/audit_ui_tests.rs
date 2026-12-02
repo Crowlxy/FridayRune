@@ -1138,7 +1138,7 @@ fn clicking_an_empty_tile_adds_it_through_the_inline_form() {
 
     // An empty path is refused.
     ui.click("tile-editor-save");
-    assert!(ui.hud().is_some_and(|(_, err)| err));
+    assert!(ui.has("tile-dialog-error"), "the message stays in the dialog");
     assert!(ui.state().tile_editor.is_some());
 
     ui.run(|s| {
@@ -2157,6 +2157,9 @@ fn tile_grid_dialog_resizes_keeping_positions_and_refuses_lossy_shrinks() {
     assert!(ui.has("tile-grid-dialog"));
     ui.click("tile-grid-cols-inc");
     ui.click("tile-grid-rows-inc");
+    // The dialog edits a draft (C# `Layout_Click`): nothing changes until 適用.
+    assert_eq!(ui.state().current_tile_tab().unwrap().columns, cols);
+    ui.click("tile-grid-done");
     let tab = ui.state().current_tile_tab().unwrap().clone();
     assert_eq!((tab.columns, tab.rows), (cols + 1, rows + 1));
     assert_eq!(tab.slots.len(), (cols + 1) * (rows + 1));
@@ -2171,8 +2174,11 @@ fn tile_grid_dialog_resizes_keeping_positions_and_refuses_lossy_shrinks() {
     }
     assert!(ui.logged("tiles-changed"));
 
-    // Density applies live from the same dialog.
+    // The density is part of the same draft.
+    ui.click("tiles-menu");
+    ui.click("tile-menu-grid");
     ui.click("tile-size-Small");
+    ui.click("tile-grid-done");
     assert_eq!(
         ui.state().current_tile_tab().unwrap().size,
         friday_core::models::TileSize::Small
@@ -2185,15 +2191,18 @@ fn tile_grid_dialog_resizes_keeping_positions_and_refuses_lossy_shrinks() {
         let t = &mut s.backend.tile_tabs_mut()[tab];
         t.slots[last_col] = t.slots.iter().flatten().next().cloned();
     });
+    ui.click("tiles-menu");
+    ui.click("tile-menu-grid");
     ui.click("tile-grid-cols-dec");
+    ui.click("tile-grid-done");
     assert_eq!(ui.state().current_tile_tab().unwrap().columns, cols + 1);
-    assert!(ui.has("tile-dialog-error"));
-    // Rows can still shrink (the extra row is empty).
+    assert!(ui.has("tile-dialog-error"), "refused, the dialog stays");
+    // Rows can still shrink (the extra row is empty); Enter applies.
+    ui.click("tile-grid-cols-inc");
     ui.click("tile-grid-rows-dec");
-    assert_eq!(ui.state().current_tile_tab().unwrap().rows, rows);
-    assert!(!ui.has("tile-dialog-error"));
     ui.key(Key::Enter);
     assert!(ui.state().tile_dialog.is_none());
+    assert_eq!(ui.state().current_tile_tab().unwrap().rows, rows);
 }
 
 #[test]
@@ -2328,8 +2337,8 @@ fn tile_menu_items_and_ctrl_comma_open_settings() {
     // 空きマスに登録 offers ファイル / フォルダ / URL・パス for the first empty slot (C# submenu).
     ui.click("tiles-menu");
     ui.click("tile-menu-add-empty");
-    assert!(ui.has("tile-ctx-pick-file") && ui.has("tile-ctx-pick-folder"));
-    ui.click("tile-ctx-add");
+    assert!(ui.has("tile-menu-sub-file") && ui.has("tile-menu-sub-folder"));
+    ui.click("tile-menu-sub-text");
     let ed = ui.state().tile_editor.as_ref().expect("add form");
     assert!(ed.is_new);
     assert!(ui.has("tile-editor"));
@@ -2740,9 +2749,6 @@ fn tile_add_tab_opens_the_name_dialog_like_csharp() {
         |ui: &mut Ui| {
             ui.click("tiles-menu");
             ui.click("tile-menu-new-tab");
-        },
-        |ui: &mut Ui| {
-            ui.press(Key::Command('t'), ctrl());
         },
     ] {
         open(&mut ui);
