@@ -4,10 +4,10 @@
 //! shortcuts go through [`command_char`], never a bare `Key::Text` comparison.
 
 use friday_core::models::{FridayWindowKind, HudNotice, PaletteMode};
-use friday_core::tile_sizing::{TileDirection, tile_nav_next};
 use friday_core::navigation::{
     EscapeContext, EscapeOutcome, evaluate_empty_backspace, evaluate_escape,
 };
+use friday_core::tile_sizing::{TileDirection, tile_nav_next};
 use friday_core::window_layout::{window_switch_index_of_number, window_switch_step};
 use rune::{Key, KeyEvent, Tx};
 
@@ -744,7 +744,10 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         match (dialog, &ev.key) {
             (_, Key::Escape) => s.cancel_tile_dialog(),
             // Destructive confirmations default to キャンセル: Enter never deletes.
-            (TileDialog::ConfirmDeleteTile { .. } | TileDialog::ConfirmCloseTab { .. }, Key::Enter) => {
+            (
+                TileDialog::ConfirmDeleteTile { .. } | TileDialog::ConfirmCloseTab { .. },
+                Key::Enter,
+            ) => {
                 s.cancel_tile_dialog();
             }
             // The fields' `Submitted += Dialog.Confirm`: Enter applies / moves.
@@ -803,10 +806,11 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
     }
     if ev.key == Key::Escape {
         // Esc ends the search first, then hides the window.
+        // C# `OnKeyDown`: the window only hides (it does not bring up the palette).
         if s.tile_search_open {
             s.close_tile_search();
         } else {
-            s.open_window(FridayWindowKind::Palette);
+            s.hide_requested = true;
         }
         return true;
     }

@@ -705,6 +705,13 @@ impl FridayUiState {
     }
 
     /// Shows a transient HUD toast (`is_error` tints it as an error).
+    /// `tiles.json` could not be read: the Tile Launcher shows what it has but edits nothing
+    /// (C# `TileWindow._readOnly`; every change, drag, drop and register entry is a no-op).
+    #[must_use]
+    pub fn tiles_read_only(&self) -> bool {
+        self.backend.tiles_read_only()
+    }
+
     pub fn set_hud(&mut self, message: impl Into<String>, is_error: bool) {
         self.hud = Some(HudNotice {
             message: message.into(),
@@ -1306,6 +1313,10 @@ impl FridayUiState {
         {
             self.note_editor = TextEdit::new(doc.body.clone());
             self.note_dirty = false;
+        }
+        // C# `ShowBoard`: `SetStatus(_readOnly ? ReadOnlyMessage : "")` on every show.
+        if window == FridayWindowKind::TileLauncher && self.tiles_read_only() {
+            self.set_hud(TILE_READ_ONLY_MESSAGE, true);
         }
         if window == FridayWindowKind::WindowSwitcher {
             self.backend.refresh_switcher_windows();
@@ -3087,6 +3098,9 @@ impl FridayUiState {
     }
 
     pub fn set_tile_size(&mut self, size: TileSize) {
+        if self.tiles_read_only() {
+            return;
+        }
         let idx = self.active_tile_tab;
         if let Some(tab) = self.backend.tile_tabs_mut().get_mut(idx) {
             tab.size = size;
@@ -3104,6 +3118,9 @@ impl FridayUiState {
     /// (C# `TileWindow.PageNameAsync(create: true)`, TileWindow.xaml.cs:1288). The dialog's target
     /// index is the new tab's (`tabs.len()`), so [`Self::commit_tile_tab_rename`] creates it.
     pub fn begin_tile_tab_add(&mut self) {
+        if self.tiles_read_only() {
+            return;
+        }
         let n = self.backend.tile_tabs().len();
         if n >= TILE_MAX_TABS {
             self.tile_menu_open = false;
@@ -3289,6 +3306,9 @@ impl FridayUiState {
 
     /// Right-click on tab `idx` (ADR-0198): selects it, then offers rename / delete.
     pub fn open_tile_tab_context(&mut self, idx: usize, at: [f32; 2]) {
+        if self.tiles_read_only() {
+            return;
+        }
         self.tile_menu_open = false;
         self.tile_context = None;
         self.select_tile_tab(idx);
@@ -3325,6 +3345,9 @@ impl FridayUiState {
         at: Option<[f32; 2]>,
         include_text: bool,
     ) {
+        if self.tiles_read_only() {
+            return;
+        }
         if self.tile_pick.is_some() {
             return;
         }
@@ -3357,6 +3380,9 @@ impl FridayUiState {
     /// ファイルを選ぶ… / フォルダを選ぶ… on empty slot `slot` (C# `PickAsync`): files allow several
     /// at once (filled into the empty slots from `slot` on), folders one.
     pub fn begin_tile_pick(&mut self, slot: usize, folder: bool) {
+        if self.tiles_read_only() {
+            return;
+        }
         self.tile_context = None;
         self.tile_menu_open = false;
         if self.tile_pick.is_some() || self.tile_modal_open() {
@@ -3375,6 +3401,9 @@ impl FridayUiState {
 
     /// ファイルを選ぶ… / フォルダを選ぶ… inside the 登録 form (C# `EditAsync.ChooseAsync`): one path.
     pub fn begin_tile_editor_pick(&mut self, folder: bool) {
+        if self.tiles_read_only() {
+            return;
+        }
         if self.tile_pick.is_some() || self.tile_editor.is_none() {
             return;
         }
@@ -3475,6 +3504,9 @@ impl FridayUiState {
 
     /// Delete / 登録を解除: asks first (the default button is Cancel). Empty slots do nothing.
     pub fn request_delete_tile(&mut self, idx: usize) {
+        if self.tiles_read_only() {
+            return;
+        }
         let occupied = self
             .current_tile_tab()
             .and_then(|t| t.slots.get(idx))
@@ -3489,6 +3521,9 @@ impl FridayUiState {
 
     /// Tab ✕ / タブを削除: a tab with registered tiles asks first; an empty tab just closes.
     pub fn request_close_tile_tab(&mut self, idx: usize) {
+        if self.tiles_read_only() {
+            return;
+        }
         let Some(tab) = self.backend.tile_tabs().get(idx) else {
             return;
         };
@@ -3508,6 +3543,9 @@ impl FridayUiState {
     /// 「タブを削除…」 from the ⋯ menu or a tab's right-click menu: always asks first, even for an
     /// empty tab (C# `RemovePageAsync(confirmEmpty: true)`; only the ✕ skips it for empty tabs).
     pub fn request_close_tile_tab_confirmed(&mut self, idx: usize) {
+        if self.tiles_read_only() {
+            return;
+        }
         if self.backend.tile_tabs().get(idx).is_none() {
             return;
         }
@@ -3549,10 +3587,11 @@ impl FridayUiState {
 
     /// 「マスの数と大きさ…」 (C# `Layout_Click`): the dialog edits a draft that 適用 commits.
     pub fn open_tile_grid_dialog(&mut self) {
+        if self.tiles_read_only() {
+            return;
+        }
         self.close_tile_overlays();
-        self.tile_grid_draft = self
-            .current_tile_tab()
-            .map(|t| (t.columns, t.rows, t.size));
+        self.tile_grid_draft = self.current_tile_tab().map(|t| (t.columns, t.rows, t.size));
         self.tile_dialog = Some(TileDialog::GridSize);
     }
 
@@ -3588,7 +3627,8 @@ impl FridayUiState {
             tab.size = size;
             tab.slots = slots;
         }
-        self.selected_tile_slot = (old_sel / old_cols).min(rows - 1) * cols + (old_sel % old_cols).min(cols - 1);
+        self.selected_tile_slot =
+            (old_sel / old_cols).min(rows - 1) * cols + (old_sel % old_cols).min(cols - 1);
         self.tile_grid_draft = None;
         self.cancel_tile_dialog();
         self.backend.notify_tiles_changed();
@@ -3641,6 +3681,9 @@ impl FridayUiState {
 
     /// 「別のマスへ移動…」 (C# `MoveAsync`): the destination list preset to the tile's own slot.
     pub fn open_tile_move_dialog(&mut self, idx: usize) {
+        if self.tiles_read_only() {
+            return;
+        }
         let occupied = self
             .current_tile_tab()
             .and_then(|t| t.slots.get(idx))
@@ -3679,6 +3722,9 @@ impl FridayUiState {
     /// 「別のタブへ移動」 (C# `TileMenu`): the tile goes to the first empty slot of tab `dest`;
     /// without one the status bar says so and nothing changes.
     pub fn move_tile_to_tab(&mut self, slot: usize, dest: usize) -> bool {
+        if self.tiles_read_only() {
+            return false;
+        }
         self.tile_context = None;
         self.tile_context_sub = false;
         let from = self.active_tile_tab;
@@ -3692,6 +3738,9 @@ impl FridayUiState {
     /// C# `TileBoard.Swap`: exchanges two slots, possibly of different tabs (grows a short slot
     /// list to its grid first). Never compacts; the selected tab does not change.
     pub fn swap_tiles(&mut self, from: (usize, usize), to: (usize, usize)) -> bool {
+        if self.tiles_read_only() {
+            return false;
+        }
         if from == to {
             return false;
         }
@@ -3731,7 +3780,11 @@ impl FridayUiState {
     pub fn tile_tab_overflow(&self) -> (bool, bool, bool) {
         let (offset, max, viewport) = self.tile_tab_scroll();
         let overflow = viewport > 0.0 && max > 0.5;
-        (overflow, overflow && offset > 0.5, overflow && offset < max - 0.5)
+        (
+            overflow,
+            overflow && offset > 0.5,
+            overflow && offset < max - 0.5,
+        )
     }
 
     /// Run by the window's poll: brings the chosen tab into view once the strip has been laid out
@@ -3741,7 +3794,10 @@ impl FridayUiState {
             return false;
         }
         self.tile_tab_reveal = false;
-        tx.scroll_into_view_in("tiles-tab-scroll", format!("tile-tab-{}", self.active_tile_tab));
+        tx.scroll_into_view_in(
+            "tiles-tab-scroll",
+            format!("tile-tab-{}", self.active_tile_tab),
+        );
         true
     }
 
@@ -3792,6 +3848,9 @@ impl FridayUiState {
 
     /// Opens the add / edit form for slot `idx` of the active tab (prefilled when occupied).
     pub fn open_tile_editor(&mut self, idx: usize) {
+        if self.tiles_read_only() {
+            return;
+        }
         let existing = self
             .current_tile_tab()
             .and_then(|t| t.slots.get(idx).cloned().flatten());
@@ -3872,6 +3931,9 @@ impl FridayUiState {
 
     /// Starts renaming tab `idx` in place.
     pub fn begin_tile_tab_rename(&mut self, idx: usize) {
+        if self.tiles_read_only() {
+            return;
+        }
         let Some(name) = self.backend.tile_tabs().get(idx).map(|t| t.name.clone()) else {
             return;
         };
@@ -4080,6 +4142,10 @@ pub enum TileDialog {
     /// タブを削除 confirmation for a tab that still has registered tiles.
     ConfirmCloseTab { tab: usize },
 }
+
+/// Status line of the read-only Tile Launcher (C# `TileWindow.ReadOnlyMessage`).
+pub const TILE_READ_ONLY_MESSAGE: &str =
+    "tiles.json を読めません。既存のファイルを保護するため編集を止めています。";
 
 /// Items of the Tile Launcher ⋯ overflow menu, in menu order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

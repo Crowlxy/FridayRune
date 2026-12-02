@@ -552,7 +552,9 @@ pub fn is_supported_tile_path(path: &str) -> bool {
 pub fn is_supported_tile_target(target: &str) -> bool {
     is_supported_tile_path(target)
         || (!target.trim().is_empty()
-            && target.chars().all(|c| !c.is_whitespace() && !c.is_control())
+            && target
+                .chars()
+                .all(|c| !c.is_whitespace() && !c.is_control())
             && is_web_target(target))
 }
 

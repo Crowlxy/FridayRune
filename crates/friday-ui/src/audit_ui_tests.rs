@@ -1138,7 +1138,10 @@ fn clicking_an_empty_tile_adds_it_through_the_inline_form() {
 
     // An empty path is refused.
     ui.click("tile-editor-save");
-    assert!(ui.has("tile-dialog-error"), "the message stays in the dialog");
+    assert!(
+        ui.has("tile-dialog-error"),
+        "the message stays in the dialog"
+    );
     assert!(ui.state().tile_editor.is_some());
 
     ui.run(|s| {
@@ -1181,7 +1184,10 @@ fn tiles_edit_delete_and_move_from_keyboard_and_footer() {
     // 編集 (context menu) opens the form for the tile; F2 is not a Friday key.
     ui.run(|s| s.selected_tile_slot = filled);
     ui.key(Key::Function(2));
-    assert!(ui.state().tile_editor.is_none(), "F2 does nothing (C# has no such key)");
+    assert!(
+        ui.state().tile_editor.is_none(),
+        "F2 does nothing (C# has no such key)"
+    );
     ui.run(move |s| s.open_tile_editor(filled));
     let ed = ui.state().tile_editor.as_ref().expect("editor");
     assert!(!ed.is_new && ed.name.text == name);
@@ -2103,7 +2109,10 @@ fn tile_tabs_scroll_with_arrows_and_cap_at_64() {
     ui.settle();
     // The tabs overflow: the right button is `>` (not `＋`) while tabs remain on that side, and
     // there is no `<` at the left end (C# `UpdateTabScroll`).
-    assert!(ui.state().tile_tab_overflow().0, "14 tabs overflow the strip");
+    assert!(
+        ui.state().tile_tab_overflow().0,
+        "14 tabs overflow the strip"
+    );
     assert!(ui.has("tile-tab-next") && !ui.has("tile-tab-add") && !ui.has("tile-tab-prev"));
     for _ in 0..12 {
         if !ui.has("tile-tab-next") {
@@ -2924,7 +2933,10 @@ fn tile_editor_pickers_fill_path_and_default_name() {
     ui.click("tile-editor-pick-file");
     ui.run(|s| s.finish_tile_pick(Ok(vec![r"D:\a.txt".to_owned()])));
     let ed = ui.state().tile_editor.as_ref().unwrap();
-    assert_eq!((ed.name.text.as_str(), ed.known_folder), ("作業", Some(false)));
+    assert_eq!(
+        (ed.name.text.as_str(), ed.known_folder),
+        ("作業", Some(false))
+    );
 }
 
 #[test]

@@ -365,6 +365,14 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.wake_all();
     }
 
+    fn tiles_read_only(&self) -> bool {
+        self.hub.backend.borrow().tiles_read_only()
+    }
+
+    fn tile_browser_executable(&self) -> Option<String> {
+        self.hub.backend.borrow().tile_browser_executable()
+    }
+
     fn refresh_switcher_windows(&mut self) {
         {
             let mut guard = self.hub.backend.borrow_mut();

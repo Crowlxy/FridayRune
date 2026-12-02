@@ -470,6 +470,21 @@ pub fn form_field(
     edit: impl for<'a> Fn(&'a mut FridayUiState) -> &'a mut TextEdit + 'static,
     submit: impl Fn(&mut FridayUiState) + 'static,
 ) -> El {
+    form_field_tx(key, label, placeholder, value, t, edit, move |s, _| {
+        submit(s)
+    })
+}
+
+/// [`form_field`] whose Enter handler also gets the `Tx` (e.g. to move the focus on).
+pub fn form_field_tx(
+    key: impl Into<String>,
+    label: &str,
+    placeholder: &str,
+    value: &TextEdit,
+    t: &FridayTheme,
+    edit: impl for<'a> Fn(&'a mut FridayUiState) -> &'a mut TextEdit + 'static,
+    submit: impl Fn(&mut FridayUiState, &mut Tx) + 'static,
+) -> El {
     let key = key.into();
     row()
         .key(format!("{key}-box"))
@@ -500,7 +515,7 @@ pub fn form_field(
                 .color(t.text_primary)
                 .placeholder(placeholder, t.text_tertiary)
                 .on_edit(edit)
-                .on_submit(move |s: &mut FridayUiState, _tx: &mut Tx| submit(s))
+                .on_submit(move |s: &mut FridayUiState, tx: &mut Tx| submit(s, tx))
                 .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
                     s.handle_key(ev, tx)
                 }),

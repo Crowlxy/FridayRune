@@ -123,6 +123,12 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         false
     }
 
+    /// Executable of the browser a web tile opens with (the `browser` setting, else Windows'
+    /// default), for the tile's icon (C# `BrowserIcon`). `None` when it cannot be found.
+    fn tile_browser_executable(&self) -> Option<String> {
+        None
+    }
+
     /// Refresh live desktop windows before displaying the Window Switcher.
     fn refresh_switcher_windows(&mut self) {}
 

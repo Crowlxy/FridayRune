@@ -52,9 +52,9 @@ use friday_ui::{
 };
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods,
-    Shortcut, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle,
-    WindowOptions, WindowSpec, WindowsWindowOptions,
+    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut,
+    ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
+    WindowSpec, WindowsWindowOptions,
 };
 
 #[cfg(windows)]
@@ -1292,7 +1292,8 @@ fn drive_tile_pick(s: &mut FridayUiState, tx: &mut Tx) -> bool {
 }
 
 fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
-    let dirty = s.poll_backend() | drive_tile_pick(s, tx) | s.tile_drag_tick(tx) | s.tile_tab_tick(tx);
+    let dirty =
+        s.poll_backend() | drive_tile_pick(s, tx) | s.tile_drag_tick(tx) | s.tile_tab_tick(tx);
     if s.active_window == FridayWindowKind::Settings {
         let tab = s.settings_tab;
         s.active_window = FridayWindowKind::TileLauncher;
@@ -1388,8 +1389,10 @@ fn live_tiles_view(s: &FridayUiState, cx: &mut rune::Cx<FridayUiState>) -> rune:
         .on_drop_url(|s: &mut FridayUiState, url, tx| {
             let url = url.to_owned();
             with_tile_drop_slot(s, tx, move |s, slot| {
+                // C# `DropAsync`: `IsSupportedTarget` + `IsWeb`, else the status line says why.
                 if !is_web_target(&url) || url.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
+                    s.set_hud("http / https の Web リンクだけ登録できます。", true);
                     return;
                 }
                 let name = default_tile_name(&url, false);
@@ -1416,7 +1419,13 @@ fn with_tile_drop_slot(
     tx: &mut Tx,
     register: impl FnOnce(&mut FridayUiState, usize) + 'static,
 ) {
-    if s.tile_modal_open() || s.tile_menu_open || s.tile_context.is_some() || s.tile_search_open {
+    // C# `AcceptsDrop`: nothing is accepted while read-only.
+    if s.tile_modal_open()
+        || s.tile_menu_open
+        || s.tile_context.is_some()
+        || s.tile_search_open
+        || s.tiles_read_only()
+    {
         return;
     }
     let Some(p) = tx.drop_point() else { return };
@@ -1468,7 +1477,8 @@ fn register_dropped_tiles(s: &mut FridayUiState, slot: usize, entries: Vec<TileS
     if add_tile_slots(&mut tab.slots, slot, entries) {
         s.backend.notify_tiles_changed();
     } else {
-        s.set_hud("空きマスが足りません", true);
+        // C# `ChangeAsync` when the change does not fit.
+        s.set_hud("空きマスが足りません。別のタブへ登録してください。", true);
     }
 }
 
@@ -1490,6 +1500,16 @@ fn snap_tiles_grid(
 
 #[cfg(windows)]
 fn resize_tile_grid(s: &mut FridayUiState, cols: usize, rows: usize, size: TileSize) {
+    if s.tiles_read_only() {
+        // C# `CompleteGridResizeAsync`: the change is refused, so the window is fitted back to
+        // the tab's grid (the next poll sees a changed grid and refits).
+        if let Some(bridge) = WINDOW_BRIDGE.get()
+            && let Ok(mut last) = bridge.tiles_last_grid.lock()
+        {
+            *last = None;
+        }
+        return;
+    }
     let Some(tab) = s.backend.tile_tabs_mut().get_mut(s.active_tile_tab) else {
         return;
     };
@@ -1518,40 +1538,44 @@ fn add_tile_resize_grips(board: rune::El, s: &FridayUiState) -> rune::El {
         return board;
     }
     use rune::ResizeEdge::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+    // C# `TileResizeGrip` (6 DIP) along every edge; a press within twice that of a corner
+    // (`NoteSizingStart`, 12 DIP) sizes from the corner.
+    const GRIP: f32 = 6.0;
+    const CORNER: f32 = GRIP * 2.0;
     let edge = Some(0.0);
-    let inset = Some(8.0);
+    let inset = Some(CORNER);
     board.children([
         rune::el()
             .pin(inset, edge, inset, None)
-            .h(4.0)
+            .h(GRIP)
             .window_resize(North),
         rune::el()
             .pin(inset, None, inset, edge)
-            .h(4.0)
+            .h(GRIP)
             .window_resize(South),
         rune::el()
             .pin(edge, inset, None, inset)
-            .w(4.0)
+            .w(GRIP)
             .window_resize(West),
         rune::el()
             .pin(None, inset, edge, inset)
-            .w(4.0)
+            .w(GRIP)
             .window_resize(East),
         rune::el()
             .pin(edge, edge, None, None)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(NorthWest),
         rune::el()
             .pin(None, edge, edge, None)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(NorthEast),
         rune::el()
             .pin(edge, None, None, edge)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(SouthWest),
         rune::el()
             .pin(None, None, edge, edge)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(SouthEast),
     ])
 }

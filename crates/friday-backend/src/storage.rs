@@ -1200,6 +1200,13 @@ pub fn load_tiles(paths: &FridayPaths) -> Vec<TileTab> {
         .collect()
 }
 
+/// `tiles.json` exists but cannot be read or parsed (C# `TileWindow._readOnly`): the launcher
+/// then shows the defaults read-only and never overwrites the file.
+#[must_use]
+pub fn tiles_file_unreadable(paths: &FridayPaths) -> bool {
+    read_tiles_file(paths).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+}
+
 fn read_tiles_file(paths: &FridayPaths) -> std::io::Result<TilesFile> {
     let text = fs::read_to_string(paths.tiles_json())?;
     serde_json::from_str(text.trim_start_matches('\u{feff}'))

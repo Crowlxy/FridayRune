@@ -84,7 +84,7 @@ use crate::preview::{
 use crate::storage::{
     LoadedSettings, RegisteredFolder, export_backup_bundle, extract_tasks, import_backup_bundle,
     load_learning, load_notes, load_snippets, load_tiles, load_usage, notes_dir, save_learning,
-    save_note, save_snippets, save_tiles, save_usage, toggle_task_in_notes,
+    save_note, save_snippets, save_tiles, save_usage, tiles_file_unreadable, toggle_task_in_notes,
 };
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -183,6 +183,10 @@ pub struct RealBackend {
     notes: Vec<NoteDocument>,
     tasks: Vec<TaskEntry>,
     tile_tabs: Vec<TileTab>,
+    /// `tiles.json` could not be read when the tiles were loaded (C# `_readOnly`).
+    tiles_read_only: bool,
+    /// Browser executable for web tile icons, per `browser` setting (looked up once).
+    tile_browser: Mutex<Option<(Option<String>, Option<String>)>>,
     switcher_windows: Vec<SwitcherWindowItem>,
     ai_turns: Vec<AiTurn>,
     favorites: HashMap<String, bool>,
@@ -219,6 +223,7 @@ impl RealBackend {
         let notes = load_notes(&notes_root);
         let tasks = extract_tasks(&notes);
         let tile_tabs = load_tiles(&paths);
+        let tiles_read_only = tiles_file_unreadable(&paths);
         let snippets = load_snippets(&paths);
         let mut clipboard = ClipboardStore::open(paths.clipboard_db());
         let _ = clipboard.prune_expired(loaded_settings.settings.clipboard_retention_days);
@@ -351,6 +356,8 @@ impl RealBackend {
             notes,
             tasks,
             tile_tabs,
+            tiles_read_only,
+            tile_browser: Mutex::new(None),
             switcher_windows: Vec::new(),
             ai_turns: Vec::new(),
             favorites,
@@ -2163,7 +2170,30 @@ impl FridayBackend for RealBackend {
         if let Err(error) = save_tiles(&self.paths, &self.tile_tabs) {
             eprintln!("タイルの登録データを保存できません: {error}");
             self.tile_tabs = load_tiles(&self.paths);
+            self.tiles_read_only = tiles_file_unreadable(&self.paths);
         }
+    }
+
+    fn tiles_read_only(&self) -> bool {
+        self.tiles_read_only
+    }
+
+    fn tile_browser_executable(&self) -> Option<String> {
+        let key = self
+            .loaded_settings
+            .raw
+            .get("browser")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        let mut cache = self.tile_browser.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_key, exe)) = cache.as_ref()
+            && *cached_key == key
+        {
+            return exe.clone();
+        }
+        let exe = win32::browser_executable(key.as_deref());
+        *cache = Some((key, exe.clone()));
+        exe
     }
 
     fn refresh_switcher_windows(&mut self) {
@@ -2372,6 +2402,7 @@ impl FridayBackend for RealBackend {
         let parts = import_backup_bundle(&self.paths, source)?;
         if parts.tiles {
             self.tile_tabs = load_tiles(&self.paths);
+            self.tiles_read_only = tiles_file_unreadable(&self.paths);
         }
         if parts.snippets {
             self.snippets = load_snippets(&self.paths);

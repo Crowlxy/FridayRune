@@ -13,7 +13,7 @@
 //!   hidden until something is typed), full context menu (`場所を開く`, `パス/URL をコピー`,
 //!   `変更…`, move, delete), tab right-click menu (ADR-0198), and a full-width bottom status bar.
 
-use friday_core::models::{FridayWindowKind, IconHint, ItemId, ItemKind, TileSize, TileSlot};
+use friday_core::models::{IconHint, ItemId, ItemKind, TileSize, TileSlot};
 use friday_core::tile_sizing::{is_web_target, tile_window_dip_size};
 use rune::{
     Align, Beat, Color, Curve, Cx, Drag, Easing, El, KeyEvent, LineCap, Phase, ScrollSpec,
@@ -25,11 +25,9 @@ use crate::glass::{Glass, glass_layer, glass_surface};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::palette::rows::{os_icon, render_icon_sized};
-use crate::state::{
-    FridayUiState, TILE_GRID_MAX, TileDialog, TileDrag, TileEditor, TileMenuItem,
-};
+use crate::state::{FridayUiState, TILE_GRID_MAX, TileDialog, TileDrag, TileEditor, TileMenuItem};
 use crate::tokens::{self, FridayTheme, dim, fixed, typo};
-use crate::widgets::{combo, form_field, glyph, glyph_button};
+use crate::widgets::{combo, form_field, form_field_tx, glyph, glyph_button};
 
 const GRID_GAP: f32 = dim::TILE_BOARD_GAP;
 const BOARD_PAD: f32 = dim::TILE_BOARD_PADDING;
@@ -155,9 +153,10 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
         "閉じる (Esc)",
         false,
         t,
+        // C# `AppWindow.Closing` -> `Hide()`: the window just hides.
         |s: &mut FridayUiState| {
             s.close_tile_overlays();
-            s.open_window(FridayWindowKind::Palette);
+            s.hide_requested = true;
         },
     ))
 }
@@ -333,14 +332,18 @@ fn tab_bar_row(s: &FridayUiState, t: &FridayTheme) -> El {
         .items_end()
         .window_drag()
         .child(tab_strip(s, t))
-        .child(glyph_button(
-            "tiles-menu",
-            glyphs::OPTIONS,
-            "メニュー",
-            s.tile_menu_open,
-            t,
-            |s: &mut FridayUiState| s.toggle_tile_menu(),
-        ))
+        // C# `MenuButton`: named 「タイルのメニュー」, tooltip 「メニュー」.
+        .child(
+            glyph_button(
+                "tiles-menu",
+                glyphs::OPTIONS,
+                "タイルのメニュー",
+                s.tile_menu_open,
+                t,
+                |s: &mut FridayUiState| s.toggle_tile_menu(),
+            )
+            .help("メニュー"),
+        )
 }
 
 fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -371,7 +374,9 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
                 },
             ));
         }
-        content = content.child(tab_el(s, i, &tab.name, n > 1, tab_max_w, t));
+        // C# `CreatePageTab.Apply`: the ✕ exists only with 2+ tabs and while editable.
+        let can_close = n > 1 && !s.tiles_read_only();
+        content = content.child(tab_el(s, i, &tab.name, can_close, tab_max_w, t));
     }
     let scroller = row()
         .key("tiles-tab-scroll")
@@ -413,8 +418,9 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
             t,
             |s: &mut FridayUiState, tx: &mut Tx| scroll_tabs(s, tx, 1.0),
         ));
-    } else {
-        // C# `AddPageTabButton` 「タブを追加」 → the name dialog (`PageNameAsync`).
+    } else if !s.tiles_read_only() {
+        // C# `AddPageTabButton` 「タブを追加」 → the name dialog (`PageNameAsync`); read-only
+        // hides it unless it pages the tabs.
         strip = strip.child(tab_nav_button(
             "tile-tab-add",
             glyphs::ADD,
@@ -445,6 +451,8 @@ fn tab_nav_button(
     el().key(key.to_owned())
         .role("button")
         .label(label)
+        // C# `ToolTipService.ToolTip` = the name (「左のタブへ」「右のタブへ」「タブを追加」).
+        .help(label)
         // `ToolbarNavButton`: borderless 28×28, radius 8, 16px glyph; hover RowHover,
         // pressed Selection.
         .size(28.0, 28.0)
@@ -589,7 +597,16 @@ pub(crate) fn tile_icon_kind(slot: &TileSlot) -> ItemKind {
 fn tile_icon(s: &FridayUiState, slot: &TileSlot, size: TileSize, t: &FridayTheme) -> El {
     let _ = size;
     let bx = dim::TILE_ICON_SIZE;
-    if let Some(pixels) = s.resolve_icon_pixels(tile_icon_kind(slot), &slot.path, bx) {
+    // C# `LoadIconAsync`: a web tile shows the icon of the browser it opens with
+    // (`BrowserIcon`); the rest their own shell icon. The glyph stands in until it loads.
+    let pixels = if is_web_target(&slot.path) {
+        s.backend
+            .tile_browser_executable()
+            .and_then(|exe| s.resolve_icon_pixels(ItemKind::Application, &exe, bx))
+    } else {
+        s.resolve_icon_pixels(tile_icon_kind(slot), &slot.path, bx)
+    };
+    if let Some(pixels) = pixels {
         return os_icon(&pixels, bx);
     }
     let icon = if is_web_target(&slot.path) {
@@ -694,7 +711,8 @@ fn probe_tile_drag(tx: &mut Tx, point: [f32; 2]) {
 fn tile_drag_event(s: &mut FridayUiState, idx: usize, d: &mut Drag, tx: &mut Tx) {
     match d.phase {
         Phase::Down => {
-            s.tile_drag = (!s.tile_modal_open() && !s.tile_search_open).then_some(TileDrag {
+            let can_drag = !s.tile_modal_open() && !s.tile_search_open && !s.tiles_read_only();
+            s.tile_drag = can_drag.then_some(TileDrag {
                 tab: s.active_tile_tab,
                 slot: idx,
                 pointer: d.window_point(),
@@ -853,6 +871,12 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                 .continuous_corners()
                 .border(1.5, ring)
                 .hover_group()
+                // `TileButton` / `TileEmptyButton`: the face cross-fades over `InteractionDuration`
+                // (`BrushTransition`, 0.1 s).
+                .hover_motion(
+                    Curve::tween(0.1, Easing::LINEAR),
+                    Curve::tween(0.1, Easing::LINEAR),
+                )
                 .on_press(move |s: &mut FridayUiState| {
                     s.tile_keyboard_focus = false;
                     activate_tile_and_maybe_hide(s, idx);
@@ -880,8 +904,11 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                     // Borderless registered tile: control surface, 32px icon, 11px label (Theme.xaml).
                     cell = cell
                         .label(slot.name.as_str())
-                        .help(format!("{}
-{}", slot.name, slot.path))
+                        .help(format!(
+                            "{}
+{}",
+                            slot.name, slot.path
+                        ))
                         .fill(face)
                         // `TileButton`: hover RowHover, pressed SelectionBrush.
                         .hover(t.row_hover)
@@ -949,7 +976,8 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
         .min_h(0.0)
         .child(scroll);
 
-    if tab.slots.iter().all(Option::is_none) {
+    // C# `EmptyHint`: only on an empty, editable tab.
+    if tab.slots.iter().all(Option::is_none) && !s.tiles_read_only() {
         // A narrow grid (4-column Small) cannot hold the second line: break it at the comma
         // rather than leave one character on a line of its own or run past the edge.
         let board_w = current_window_dip(s).0 - BOARD_PAD * 2.0;
@@ -1310,6 +1338,7 @@ fn menu_row_offset(rows: usize, seps: usize) -> f32 {
 /// (disabled at the limits, never hidden), ─, 設定 (Ctrl ,).
 fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
     let tabs = s.backend.tile_tabs().len();
+    let read_only = s.tiles_read_only();
     let first_empty = s.first_empty_slot(s.active_tile_tab);
     let mut items = col();
     for item in TileMenuItem::ALL {
@@ -1319,16 +1348,19 @@ fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
         let key = format!("tile-menu-{}", item.id());
         let mut entry = match item {
             // Like Ctrl+F, the field takes the focus (C# `SearchBox.Focus`).
-            TileMenuItem::Search => menu_item(key, item.label(), false, t, |_: &mut FridayUiState| {})
-                .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
-                    s.run_tile_menu(TileMenuItem::Search);
-                    tx.focus("tile-search-input", false);
-                }),
+            TileMenuItem::Search => {
+                menu_item(key, item.label(), false, t, |_: &mut FridayUiState| {}).on_press_tx(
+                    |s: &mut FridayUiState, tx: &mut Tx| {
+                        s.run_tile_menu(TileMenuItem::Search);
+                        tx.focus("tile-search-input", false);
+                    },
+                )
+            }
             TileMenuItem::AddToEmpty => menu_item_state(
                 key,
                 item.label(),
                 false,
-                first_empty.is_some(),
+                !read_only && first_empty.is_some(),
                 true,
                 t,
                 |s: &mut FridayUiState| s.tile_context_sub = !s.tile_context_sub,
@@ -1337,7 +1369,7 @@ fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                 key,
                 item.label(),
                 false,
-                tabs < crate::state::TILE_MAX_TABS,
+                !read_only && tabs < crate::state::TILE_MAX_TABS,
                 false,
                 t,
                 move |s: &mut FridayUiState| s.run_tile_menu(item),
@@ -1346,7 +1378,16 @@ fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                 key,
                 item.label(),
                 false,
-                tabs > 1,
+                !read_only && tabs > 1,
+                false,
+                t,
+                move |s: &mut FridayUiState| s.run_tile_menu(item),
+            ),
+            TileMenuItem::RenameTab => menu_item_state(
+                key,
+                item.label(),
+                false,
+                !read_only,
                 false,
                 t,
                 move |s: &mut FridayUiState| s.run_tile_menu(item),
@@ -1368,6 +1409,7 @@ fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut panels = Vec::new();
     // `RegisterButton` submenu: the first empty slot gets ファイル / フォルダ / URL・パス.
     if s.tile_context_sub
+        && !read_only
         && let Some(slot) = first_empty
     {
         panels.push(
@@ -1560,11 +1602,13 @@ fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -
                         },
                     ));
                 }
-                panels.push(
-                    col()
-                        .mt(sub_y)
-                        .child(menu_panel("tile-ctx-sub", "別のタブへ移動", 200.0, t, sub)),
-                );
+                panels.push(col().mt(sub_y).child(menu_panel(
+                    "tile-ctx-sub",
+                    "別のタブへ移動",
+                    200.0,
+                    t,
+                    sub,
+                )));
             }
         }
         items = items.child(menu_separator(t)).child(menu_item(
@@ -1610,14 +1654,17 @@ fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -
     let total_w = menu_w + if panels.is_empty() { 0.0 } else { 202.0 };
     let x = at[0].clamp(8.0, (win_w - total_w - 8.0).max(8.0));
     let y = at[1].clamp(8.0, (win_h - menu_est_h - 8.0).max(8.0));
-    panels.insert(0, menu_panel("tile-context", "タイルのメニュー", menu_w, t, items));
+    panels.insert(
+        0,
+        menu_panel("tile-context", "タイルのメニュー", menu_w, t, items),
+    );
     el().key("tile-context-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .child(
-            col()
-                .pin(Some(x), Some(y), None, None)
-                .child(menu_stack("tile-context", panels, false)),
-        )
+        .child(col().pin(Some(x), Some(y), None, None).child(menu_stack(
+            "tile-context",
+            panels,
+            false,
+        )))
 }
 
 // ── Dialogs (TileWindow.xaml InWindowDialog, max 320px, scrollable body) ───
@@ -1754,7 +1801,8 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
                 .w_full()
                 .gap(4.0)
                 .child(field_caption("表示名", t))
-                .child(form_field(
+                // C# `name.Submitted += () => path.FocusAndSelect()`: Enter moves on to the path.
+                .child(form_field_tx(
                     "tile-editor-name",
                     "表示名",
                     "空なら自動",
@@ -1764,8 +1812,8 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
                         Some(e) => &mut e.name,
                         None => &mut s.scratch_edit,
                     },
-                    |s: &mut FridayUiState| {
-                        s.save_tile_editor();
+                    |_: &mut FridayUiState, tx: &mut Tx| {
+                        tx.focus("tile-editor-path", true);
                     },
                 )),
         )
@@ -1819,8 +1867,7 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
                     .grow(1.0)
                     .min_w(0.0),
                 ),
-        )
-        ;
+        );
     let body = match dialog_error(s) {
         Some(err) => body.child(err),
         None => body,
@@ -2097,7 +2144,6 @@ fn grid_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
     dialog_layer(s, "tile-grid-dialog", "マスの数と大きさ", body, actions, t)
 }
 
-
 /// 別のマスへ移動 (C# `MoveAsync`): 「移動先のマス」 is a ComboBox of every slot of the tab, listed
 /// as `N 行 M 列 · 名前` (or 空き), preset to the tile's own slot; 移動 swaps the two slots.
 fn move_dialog(s: &FridayUiState, slot: usize, target: usize, open: bool, t: &FridayTheme) -> El {
@@ -2291,6 +2337,7 @@ fn confirm_close_tab(s: &FridayUiState, tab: usize, t: &FridayTheme) -> El {
 mod tile_parity_tests {
     use super::*;
     use crate::root_view;
+    use friday_core::models::FridayWindowKind;
     use rune::{Env, Runtime};
 
     fn render_tiles(s: FridayUiState) -> Runtime<FridayUiState> {

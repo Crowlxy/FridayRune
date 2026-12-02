@@ -422,6 +422,18 @@ mod imp {
         fn SHEmptyRecycleBinW(hwnd: Hwnd, psz_root_path: *const u16, dw_flags: u32) -> i32;
     }
 
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn AssocQueryStringW(
+            flags: u32,
+            str_kind: u32,
+            psz_assoc: *const u16,
+            psz_extra: *const u16,
+            psz_out: *mut u16,
+            pcch_out: *mut u32,
+        ) -> i32;
+    }
+
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn RegOpenKeyExW(
@@ -584,6 +596,42 @@ mod imp {
         }
         let args = format!("\"{}\"", target.replace('"', "%22"));
         shell_open_with(&exe, Some(&args), None)
+    }
+
+    /// The browser a web tile opens with (C# `BrowserIcon.ExecutableFor`): the configured browser
+    /// (no silent fallback when it is missing), else Windows' default for https → http → .html.
+    pub(crate) fn browser_executable(browser: Option<&str>) -> Option<String> {
+        if let Some(key) = browser.filter(|key| !key.trim().is_empty()) {
+            return registered_browser(key);
+        }
+        const ASSOCSTR_EXECUTABLE: u32 = 2;
+        const CAPACITY: u32 = 520;
+        let verb = to_wide_null("open");
+        for association in ["https", "http", ".html"] {
+            let assoc = to_wide_null(association);
+            let mut buffer = vec![0u16; CAPACITY as usize];
+            let mut length = CAPACITY;
+            // SAFETY: Both strings are NUL-terminated, `buffer` holds `length` u16s and
+            // `length` is a valid in/out pointer for the duration of the call.
+            let hr = unsafe {
+                AssocQueryStringW(
+                    0,
+                    ASSOCSTR_EXECUTABLE,
+                    assoc.as_ptr(),
+                    verb.as_ptr(),
+                    buffer.as_mut_ptr(),
+                    &mut length,
+                )
+            };
+            if hr < 0 || length <= 1 {
+                continue;
+            }
+            let path = String::from_utf16_lossy(&buffer[..(length as usize - 1).min(buffer.len())]);
+            if std::path::Path::new(&path).is_file() {
+                return Some(path);
+            }
+        }
+        None
     }
 
     fn registered_browser(key: &str) -> Option<String> {
@@ -2054,6 +2102,9 @@ mod imp {
     }
     pub(crate) fn open_web_target(target: &str, _browser: Option<&str>) -> Result<(), String> {
         shell_open(target)
+    }
+    pub(crate) fn browser_executable(_browser: Option<&str>) -> Option<String> {
+        None
     }
     pub fn shell_open_with(
         target: &str,
