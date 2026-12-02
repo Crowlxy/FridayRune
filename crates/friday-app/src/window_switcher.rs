@@ -73,6 +73,10 @@ pub(super) fn open_switcher(
         state.switcher.work_area = work_area;
         state.switcher.holding = holding;
         state.switcher.shortcut = shortcut;
+        #[cfg(windows)]
+        {
+            state.switcher.native_previews = Some(Vec::new());
+        }
         state.switcher_land(same_app, foreground);
         state.window_visible = true;
     };
@@ -87,7 +91,6 @@ pub(super) fn open_switcher(
         window.show();
         #[cfg(windows)]
         activation::bring_to_front(window);
-        #[cfg(not(windows))]
         window.focus();
         sync_secondary_count(reg);
         refresh_switcher_shortcut_registration(hub.proxy().settings());
@@ -130,7 +133,7 @@ pub(super) fn hide_switcher_on_ui() {
         let mut reg = cell.borrow_mut();
         reg.switcher_visible = false;
         if let Some((_, window)) = reg.switcher.as_ref() {
-            window.hide();
+            window.hide_now();
         }
         sync_secondary_count(&reg);
         reg.hub.clone()
@@ -188,7 +191,11 @@ fn make_switcher_window(
                 s.backend.clear_switcher_windows();
                 s.release_idle_caches();
                 hide_switcher_on_ui();
-                return dirty;
+                if let Some(hwnd) = s.backend.take_window_activation() {
+                    let _ = win32::set_foreground(hwnd);
+                    win32::redraw_activated_window(hwnd);
+                }
+                return true;
             }
             let size = s.switcher_size();
             if s.switcher.last_window_size != Some(size) {
@@ -269,8 +276,12 @@ fn make_switcher_window(
         .init(move || state)
         .on_ready(|window| {
             #[cfg(windows)]
-            activation::bring_to_front(window);
-            #[cfg(not(windows))]
+            {
+                activation::bring_to_front(window);
+                if activation::is_foreground(window) {
+                    return;
+                }
+            }
             window.focus();
         })
         .on_focus(|s, focused, tx| {

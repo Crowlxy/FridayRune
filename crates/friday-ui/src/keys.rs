@@ -8,7 +8,7 @@ use friday_core::navigation::{
     EscapeContext, EscapeOutcome, evaluate_empty_backspace, evaluate_escape,
 };
 use friday_core::window_layout::window_switch_index_of_number;
-use rune::{Key, KeyEvent, Tx};
+use rune::{Key, KeyEvent, PhysicalKeyCode, Tx};
 
 use crate::palette::overlays::LEFT_MENU_ITEMS;
 use crate::state::{FridayUiState, NoteFormat, TileDialog};
@@ -624,7 +624,17 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
             Key::Delete => Some("Delete".into()),
             _ => None,
         };
-        let has_mod = ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd;
+        let window_hotkey = matches!(
+            s.hotkey_target,
+            crate::state::HotkeyTarget::Switcher
+                | crate::state::HotkeyTarget::SwitcherApp
+                | crate::state::HotkeyTarget::WindowCommand(_)
+        );
+        let has_mod = ev.mods.ctrl
+            || ev.mods.alt
+            || ev.mods.logo
+            || ev.mods.cmd
+            || (ev.mods.shift && window_hotkey);
         if let Some(k) = key_name
             && (has_mod || matches!(ev.key, Key::Function(_)))
         {
@@ -920,43 +930,28 @@ fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
         _ => None,
     };
     let physical = tx.physical_key();
-    if ev.mods.shift
-        && let Some(shortcut) = &s.switcher.shortcut
-        && (physical == Some(shortcut.physical_key())
+    let is_shortcut_key = s.switcher.shortcut.as_ref().is_some_and(|shortcut| {
+        physical == Some(shortcut.physical_key())
             || (physical.is_none()
-                && shortcut.to_string().rsplit('+').next() == logical_key.as_deref()))
-    {
-        s.switcher_move(-1);
-        return true;
-    }
+                && shortcut.to_string().rsplit('+').next() == logical_key.as_deref())
+    });
     let empty = s.switcher.query.text.is_empty();
     let holding = s.switcher.holding;
-    let key_name = if holding {
-        tx.key_base()
-            .map(|c| c.to_ascii_lowercase().to_string())
-            .or_else(|| {
-                physical
-                    .and_then(|key| {
-                        rune::Shortcut::from_physical_key(key, rune::Mods::default()).ok()
-                    })
-                    .map(|key| key.to_string())
-                    .map(|key| if key == "space" { " ".to_owned() } else { key })
-            })
-            .or(logical_key)
-    } else {
-        logical_key
+    let single_char = |key: &str| {
+        let mut chars = key.chars();
+        chars.next().filter(|_| chars.next().is_none())
     };
+    let base = tx
+        .key_base()
+        .or_else(|| (physical == Some(PhysicalKeyCode::Space)).then_some(' '))
+        .or_else(|| logical_key.as_deref().and_then(single_char));
     let plain = !ev.mods.ctrl
         || (holding
             && s.switcher
                 .shortcut
                 .as_ref()
                 .is_some_and(|key| key.modifiers().ctrl));
-    if plain
-        && let Some(key) = &key_name
-        && key.len() == 1
-    {
-        let ch = key.as_bytes()[0] as char;
+    if plain && let Some(ch) = base {
         if empty && ch.is_ascii_digit() {
             if let Some(idx) = window_switch_index_of_number(ch, s.switcher_matches().len()) {
                 s.switcher_selected = idx;
@@ -975,11 +970,11 @@ fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
             tx.wake_after(std::time::Duration::ZERO);
             return true;
         }
-        if holding && ch.is_ascii_alphanumeric() {
+        if holding && !is_shortcut_key && ch.is_ascii_alphanumeric() {
             let ch = if ev.mods.shift {
                 ch.to_ascii_uppercase()
             } else {
-                ch
+                ch.to_ascii_lowercase()
             };
             let value = format!("{}{ch}", s.switcher.query.text);
             s.switcher_set_query(value);
@@ -1021,6 +1016,7 @@ fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
                 s.switcher_close_selected();
                 tx.wake_after(std::time::Duration::from_millis(300));
             }
+            _ if ev.mods.shift && is_shortcut_key => s.switcher_move(-1),
             _ => return holding && matches!(ev.key, Key::Text(_) | Key::Command(_)),
         },
     }

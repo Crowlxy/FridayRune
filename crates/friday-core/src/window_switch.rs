@@ -1,5 +1,6 @@
 //! Flow and placement for the Windows-style switcher.
 
+pub const COMMAND_ID: &str = "friday:switch-windows";
 pub const GAP: f64 = 26.0;
 pub const PAD_X: f64 = 58.0;
 pub const PAD_Y: f64 = 16.0;

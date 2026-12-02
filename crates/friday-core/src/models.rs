@@ -102,7 +102,7 @@ impl ItemKind {
             Self::WindowsSetting => "Windows 設定",
             Self::SystemAction => "システム操作",
             Self::BuiltinFeature => "機能",
-            Self::WindowCommand => "ウィンドウ管理",
+            Self::WindowCommand => "Command",
             Self::WebFallback => "Web 検索",
             Self::FileSearchFallback => "ファイル検索",
             Self::AiFallback => "AI",

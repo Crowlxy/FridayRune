@@ -40,8 +40,12 @@ pub struct SwitcherSession {
 
 impl FridayUiState {
     pub fn switcher_matches(&self) -> Vec<&SwitcherWindowItem> {
+        self.switcher_matches_query(&self.switcher.query.text)
+    }
+
+    fn switcher_matches_query(&self, query: &str) -> Vec<&SwitcherWindowItem> {
         let session = &self.switcher;
-        let query: Vec<_> = session.query.text.trim().encode_utf16().collect();
+        let query: Vec<_> = query.trim().encode_utf16().collect();
         self.backend
             .switcher_windows()
             .iter()
@@ -94,7 +98,7 @@ impl FridayUiState {
             && query.len() == 1
             && let Some(index) = window_switch_index_of_number(
                 query.as_bytes()[0] as char,
-                self.switcher_matches().len(),
+                self.switcher_matches_query("").len(),
             )
         {
             self.switcher.query.clear();
@@ -362,13 +366,30 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
                 layout.thumb_height as f32,
                 t,
             )
-            .w(slot.width as f32 + 2.0 * RING_OFFSET)
+            .w(slot.width as f32)
             .pin(
-                Some(PAD_X as f32 + slot.x as f32 - RING_OFFSET),
-                Some(y + slot.y as f32 - RING_OFFSET),
+                Some(PAD_X as f32 + slot.x as f32),
+                Some(y + slot.y as f32),
                 None,
                 None,
             ),
+        );
+    }
+    if let Some(slot) = layout.slots.get(selected) {
+        grid = grid.child(
+            el().key("switcher-selection-ring")
+                .size(
+                    slot.width as f32 + 2.0 * RING_OFFSET,
+                    (TITLE_HEIGHT + layout.thumb_height) as f32 + 2.0 * RING_OFFSET,
+                )
+                .pin(
+                    Some(PAD_X as f32 + slot.x as f32 - RING_OFFSET),
+                    Some(y + slot.y as f32 - RING_OFFSET),
+                    None,
+                    None,
+                )
+                .radius(dim::RADIUS_CONTROL + RING_OFFSET - 3.0)
+                .border(3.0, t.neutral_accent),
         );
     }
 
@@ -404,11 +425,7 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
                 ),
         );
     }
-    let mut root = surface_window("switcher-root", "ウィンドウ切り替え", s, t, content);
-    if let Some(h) = &s.hud {
-        root = root.child(crate::palette::overlays::hud_toast(h, false, t));
-    }
-    root
+    surface_window("switcher-root", "ウィンドウ切り替え", s, t, content)
 }
 
 fn chip(label: &str, monitor: bool, t: &FridayTheme) -> El {
@@ -436,12 +453,12 @@ fn card(
     thumb_height: f32,
     t: &FridayTheme,
 ) -> El {
-    let app_icon = |size: f32| match window
+    let pixels = window
         .exe_path
         .as_deref()
-        .and_then(|path| s.resolve_icon_pixels(ItemKind::Application, path, size))
-    {
-        Some(pixels) => os_icon(&pixels, size),
+        .and_then(|path| s.resolve_icon_pixels(ItemKind::Application, path, 32.0));
+    let app_icon = |size: f32| match &pixels {
+        Some(pixels) => os_icon(pixels, size),
         None => el()
             .size(size, size)
             .radius(size / 4.0)
@@ -506,37 +523,25 @@ fn card(
     }
 
     // C# card: ControlCornerRadius 8 on ControlSurfaceBrush.
-    let card = col()
+    col()
+        .key(format!("switch-card-{idx}"))
+        .role("option")
+        .label(window.title.as_str())
+        .help(if window.minimized {
+            format!("{}\n{}・最小化", window.title, window.app_name)
+        } else {
+            format!("{}\n{}", window.title, window.app_name)
+        })
+        .checked(selected)
         .w_full()
         .radius(dim::RADIUS_CONTROL)
         .clip_rounded(dim::RADIUS_CONTROL)
         .fill(t.control_surface)
         .child(band)
-        .child(thumb);
-    let label = if window.minimized {
-        format!("{}\n{}・最小化", window.title, window.app_name)
-    } else {
-        format!("{}\n{}", window.title, window.app_name)
-    };
-    el().key(format!("switch-card-{idx}"))
-        .role("option")
-        .label(label.clone())
-        .help(label)
-        .checked(selected)
-        .padding(RING_OFFSET)
-        .radius(dim::RADIUS_CONTROL + RING_OFFSET - 3.0)
-        .border(
-            3.0,
-            if selected {
-                t.neutral_accent
-            } else {
-                Color::TRANSPARENT
-            },
-        )
+        .child(thumb)
         .on_hover(move |s: &mut FridayUiState| s.switcher_selected = idx)
         .on_press_tx(move |s: &mut FridayUiState, tx| {
             s.activate_switcher_window(idx);
             tx.wake_after(Duration::ZERO);
         })
-        .child(card)
 }

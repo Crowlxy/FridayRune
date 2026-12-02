@@ -1953,18 +1953,14 @@ mod imp {
         out
     }
 
-    /// Switcher commit (C# `WindowFocus.Activate`): fails only when the window has gone away.
-    /// A refused foreground change still counts as switched, so the switcher closes.
-    pub fn focus_switcher_window(hwnd: isize) -> Result<(), String> {
-        let result = activate_window(hwnd);
-        // SAFETY: IsWindow accepts any HWND value and has no side effects.
-        if result.is_err() && hwnd != 0 && unsafe { IsWindow(hwnd) } != 0 {
-            return Ok(());
-        }
-        result
+    /// Start the switcher commit. The host hides the switcher before retrying foreground.
+    pub fn begin_switcher_activation(hwnd: isize) -> Result<(), String> {
+        restore_for_activation(hwnd)?;
+        let _ = set_foreground(hwnd);
+        Ok(())
     }
 
-    pub fn activate_window(hwnd: isize) -> Result<(), String> {
+    fn restore_for_activation(hwnd: isize) -> Result<(), String> {
         // SAFETY: IsWindow validates the handle without operating on the window.
         if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
             return Err("対象ウィンドウが見つかりません".to_owned());
@@ -1978,13 +1974,22 @@ mod imp {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn activate_window(hwnd: isize) -> Result<(), String> {
+        restore_for_activation(hwnd)?;
         let result = set_foreground(hwnd).or_else(|_| set_foreground(hwnd));
-        // SAFETY: This queues a redraw for the validated window without waiting on its thread.
-        unsafe { RedrawWindow(hwnd, ptr::null(), 0, 0x0001 | 0x0004 | 0x0080) };
+        redraw_activated_window(hwnd);
         result
     }
 
-    fn set_foreground(hwnd: Hwnd) -> Result<(), String> {
+    pub fn redraw_activated_window(hwnd: isize) {
+        // SAFETY: This queues a redraw for the validated window without waiting on its thread.
+        unsafe { RedrawWindow(hwnd, ptr::null(), 0, 0x0001 | 0x0004 | 0x0080) };
+    }
+
+    pub fn set_foreground(hwnd: Hwnd) -> Result<(), String> {
         // SAFETY: All HWNDs are validated by the OS. The two input queues are always detached
         // after a successful attachment, even when Windows rejects the foreground change.
         unsafe {
@@ -2023,15 +2028,7 @@ mod imp {
         )
     }
 
-    pub(crate) fn snap_window_with_memory(
-        target_hwnd: Option<isize>,
-        layout: &str,
-        gap: i32,
-        cycle: CycleMode,
-        state: &mut WindowManagement,
-    ) -> Result<(), String> {
-        let _dpi = PerMonitorDpi::enter();
-        let hwnd = target_hwnd.unwrap_or_else(raw_foreground_window);
+    pub(crate) fn can_manage_window(hwnd: Hwnd) -> bool {
         // SAFETY: Win32 validates the handle. GA_ROOT is 2; child windows cannot be managed.
         // The palette itself is never a target (C# `CanManageWindow`: `window != Hwnd`); Friday's
         // Settings and Notes windows stay manageable.
@@ -2043,12 +2040,23 @@ mod imp {
                 && GetAncestor(hwnd, 2) == hwnd
                 && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0
         };
-        if !eligible
-            || matches!(
+        eligible
+            && !matches!(
                 window_class_name(hwnd).as_str(),
                 "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
             )
-        {
+    }
+
+    pub(crate) fn snap_window_with_memory(
+        target_hwnd: Option<isize>,
+        layout: &str,
+        gap: i32,
+        cycle: CycleMode,
+        state: &mut WindowManagement,
+    ) -> Result<(), String> {
+        let _dpi = PerMonitorDpi::enter();
+        let hwnd = target_hwnd.unwrap_or_else(raw_foreground_window);
+        if !can_manage_window(hwnd) {
             return Err("配置できるウィンドウが見つかりません".into());
         }
 
@@ -2150,10 +2158,10 @@ mod imp {
                     unsafe {
                         ShowWindow(hwnd, SW_RESTORE);
                     }
-                    if let Some((_, restored)) = window_frames(hwnd) {
-                        request.visible_bounds = restored;
-                        plan = calculate_window_layout(&request).map_err(str::to_owned)?;
-                    }
+                    let (_, restored) = window_frames(hwnd)
+                        .ok_or_else(|| "ウィンドウの位置を取得できません".to_owned())?;
+                    request.visible_bounds = restored;
+                    plan = calculate_window_layout(&request).map_err(str::to_owned)?;
                 }
                 place_visible_bounds(hwnd, plan.bounds, plan.anchor)?;
             }
@@ -2168,12 +2176,12 @@ mod imp {
                 decision,
                 now,
             );
-            if plan.action == WindowAction::Place {
-                if find_window_command(command_id).is_some_and(|command| command.is_partition) {
-                    state.partitions.insert(hwnd, command_id);
-                } else if !display_move {
-                    state.partitions.remove(&hwnd);
-                }
+        }
+        if plan.action == WindowAction::Place {
+            if find_window_command(command_id).is_some_and(|command| command.is_partition) {
+                state.partitions.insert(hwnd, command_id);
+            } else if !display_move {
+                state.partitions.remove(&hwnd);
             }
         }
         Ok(())
@@ -2467,8 +2475,15 @@ mod imp {
     pub fn activate_window(_hwnd: isize) -> Result<(), String> {
         Ok(())
     }
-    pub fn focus_switcher_window(_hwnd: isize) -> Result<(), String> {
+    pub fn begin_switcher_activation(_hwnd: isize) -> Result<(), String> {
         Ok(())
+    }
+    pub fn set_foreground(_hwnd: isize) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn redraw_activated_window(_hwnd: isize) {}
+    pub(crate) fn can_manage_window(hwnd: isize) -> bool {
+        hwnd != 0
     }
     pub fn snap_window(
         _target_hwnd: Option<isize>,

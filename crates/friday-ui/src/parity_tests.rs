@@ -750,6 +750,28 @@ fn switcher_number_keys_and_clicks_focus_the_real_window() {
     }
 }
 
+#[test]
+fn switcher_ime_number_uses_the_list_before_inserting_the_digit() {
+    let mut ui = Ui::new();
+    ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));
+    ui.rt.ime(rune::Ime::Commit("2".into()));
+    ui.frame();
+    assert!(ui.executed("execute focus w2"), "{:?}", ui.log());
+    assert!(ui.state().switcher.query.text.is_empty());
+}
+
+#[test]
+fn switcher_palette_menu_action_opens_the_switcher() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.popover_open = true;
+        let id = ItemId::from(friday_core::window_switch::COMMAND_ID);
+        assert!(s.run_action("open", &id, false));
+        assert!(!s.popover_open);
+        assert_eq!(s.active_window, FridayWindowKind::WindowSwitcher);
+    });
+}
+
 // ── High: cards, fallbacks, folders, AI ─────────────────────────────────────
 
 #[test]
@@ -1773,9 +1795,16 @@ fn csharp_hotkey_strings_parse_as_shortcuts() {
         "Control+Alt+0",
         "Alt+F24",
         "Ctrl+Shift+F1",
+        "Shift+Space",
+        "F03 + Control + + Ctrl",
     ] {
-        assert!(chord.parse::<rune::Shortcut>().is_ok(), "{chord}");
+        assert!(crate::state::window_shortcut(chord).is_ok(), "{chord}");
     }
+    assert!(crate::state::window_shortcut("Space").is_err());
+    assert_eq!(
+        crate::state::normalize_hotkey("F03 + Control + + Ctrl"),
+        "ctrl+f3"
+    );
 }
 
 /// C# `ExecuteWindowCommand(fromPalette: true)`: the palette closes after placing (or

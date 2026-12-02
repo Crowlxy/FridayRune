@@ -380,6 +380,10 @@ impl FridayBackend for SharedBackendProxy {
         self.switcher_rev = self.hub.switcher_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
 
+    fn take_window_activation(&mut self) -> Option<isize> {
+        self.hub.backend.borrow_mut().take_window_activation()
+    }
+
     fn resolve_window_thumbnail(
         &self,
         window_id: &str,

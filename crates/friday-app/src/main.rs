@@ -46,7 +46,7 @@ use friday_core::tile_sizing::{
 };
 #[cfg(windows)]
 use friday_core::tile_sizing::{compact_tile_slots, tile_grid_for_extent};
-use friday_ui::state::SettingsCategory;
+use friday_ui::state::{SettingsCategory, window_shortcut};
 use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, notes_view, palette_view, root_view, settings_view, tiles_view};
 use friday_ui_glass::UiGlassCompositor;
@@ -226,6 +226,26 @@ fn hide_live_window() {
     {
         handle.hide();
     }
+}
+
+fn dismiss_palette_if_requested(s: &mut FridayUiState) -> bool {
+    if !s.take_hide_request() {
+        return false;
+    }
+    s.commit_note_if_open();
+    s.window_visible = false;
+    if let Some(hwnd) = s.backend.take_window_activation() {
+        let window = WINDOW_BRIDGE
+            .get()
+            .and_then(|bridge| bridge.window.lock().ok()?.clone());
+        if let Some(window) = window {
+            window.hide_now();
+        }
+        let _ = win32::set_foreground(hwnd);
+    } else {
+        hide_live_window();
+    }
+    true
 }
 
 /// Places the primary Palette window on the active cursor monitor: restores a valid saved
@@ -767,11 +787,7 @@ fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if route_palette_window_switch(s) {
         return true;
     }
-    if s.take_hide_request() {
-        s.commit_note_if_open();
-        s.window_visible = false;
-        hide_live_window();
-    }
+    dismiss_palette_if_requested(s);
     handled
 }
 
@@ -793,11 +809,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if route_palette_window_switch(s) {
         dirty = true;
     }
-    if s.take_hide_request() {
-        s.commit_note_if_open();
-        s.window_visible = false;
-        hide_live_window();
-    }
+    dirty |= dismiss_palette_if_requested(s);
     let Some(bridge) = WINDOW_BRIDGE.get() else {
         return dirty;
     };
@@ -2076,6 +2088,7 @@ fn register_configured_shortcuts(
             continue;
         }
         let register = |shortcut: Shortcut| {
+            shortcut.require_modifier()?;
             let h = handle.clone();
             handle.register_shortcut(shortcut, move |s, tx| {
                 #[cfg(feature = "bench")]
@@ -2153,6 +2166,7 @@ fn register_configured_shortcuts(
             continue;
         }
         match chord.parse::<Shortcut>().and_then(|sc| {
+            sc.require_modifier()?;
             handle.register_shortcut(sc, move |s, _tx| match window_kind {
                 FridayWindowKind::TileLauncher => {
                     toggle_independent_tiles_on_ui(s.backend.settings().tile_open_at_cursor)
@@ -2180,7 +2194,7 @@ fn register_configured_shortcuts(
         if !st.navigation_enabled || chord.trim().is_empty() {
             continue;
         }
-        match chord.parse::<Shortcut>().and_then(|key| {
+        match window_shortcut(chord).and_then(|key| {
             handle.register_shortcut(key.clone(), move |_, _| {
                 UI_WINDOWS.with(|cell| {
                     let mut reg = cell.borrow_mut();
@@ -2211,7 +2225,7 @@ fn register_configured_shortcuts(
             else {
                 continue;
             };
-            match chord.parse::<Shortcut>().and_then(|key| {
+            match window_shortcut(chord).and_then(|key| {
                 handle.register_shortcut(key, move |s, _| {
                     let _ = s.backend.execute(
                         "window-hotkey",
@@ -2562,6 +2576,8 @@ fn main() {
     };
 
     let mut app = App::new(spec)
+        // Window management and switcher shortcuts accept Shift as the sole modifier.
+        .allow_unmodified_shortcuts()
         .windows_window(WindowsWindowOptions::default().tool_window(!headless))
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
             block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),

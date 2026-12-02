@@ -1695,10 +1695,23 @@ pub fn save_snippets(paths: &FridayPaths, entries: &[SnippetEntry]) -> Result<()
 // ---------- Usage & Learning (`usage.json`, `learning.json`) ----------
 
 pub fn load_usage(paths: &FridayPaths) -> Vec<UsageRecord> {
-    fs::read_to_string(paths.usage_json())
+    let mut records: Vec<UsageRecord> = fs::read_to_string(paths.usage_json())
         .ok()
         .and_then(|txt| serde_json::from_str(&txt).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if let Some(old) = records.iter().position(|r| r.id == "friday:switcher") {
+        let mut old = records.remove(old);
+        let canonical = friday_core::window_switch::COMMAND_ID;
+        if let Some(record) = records.iter_mut().find(|r| r.id == canonical) {
+            record.pinned |= old.pinned;
+            record.uses = record.uses.saturating_add(old.uses);
+            record.last_used_unix = record.last_used_unix.max(old.last_used_unix);
+        } else {
+            old.id = canonical.to_owned();
+            records.push(old);
+        }
+    }
+    records
 }
 
 pub fn save_usage(paths: &FridayPaths, records: &[UsageRecord]) -> std::io::Result<()> {
@@ -1840,6 +1853,36 @@ mod tests {
             saved.raw["windowManagement"]["hotkeys"]
                 .get("restore")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn switcher_command_keeps_favorites_from_the_earlier_rust_id() {
+        let paths = FridayPaths::from_root(crate::tests::temp_root("switcher-usage"));
+        let id = friday_core::window_switch::COMMAND_ID;
+        let records = [
+            UsageRecord {
+                id: "friday:switcher".into(),
+                uses: 3,
+                last_used_unix: Some(8),
+                pinned: true,
+            },
+            UsageRecord {
+                id: id.into(),
+                uses: 9,
+                last_used_unix: Some(21),
+                pinned: false,
+            },
+        ];
+        save_usage(&paths, &records).unwrap();
+        assert_eq!(
+            load_usage(&paths),
+            [UsageRecord {
+                id: id.into(),
+                uses: 12,
+                last_used_unix: Some(21),
+                pinned: true,
+            }]
         );
     }
 

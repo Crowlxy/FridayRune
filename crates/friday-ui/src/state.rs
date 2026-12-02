@@ -638,6 +638,9 @@ impl FridayUiState {
 
     /// Device pixels per point used to size OS icon requests (clamped to 1–3×).
     pub fn icon_scale(&self) -> f32 {
+        if let Some(area) = self.switcher.work_area {
+            return area.dpi as f32 / 96.0;
+        }
         if let Some(scale) = self.icon_scale.get() {
             return scale;
         }
@@ -1955,6 +1958,12 @@ impl FridayUiState {
             return;
         }
         if let Some(item) = self.selected_search_item().cloned() {
+            if item.id.0 == friday_core::window_switch::COMMAND_ID
+                || item.kind == ItemKind::WindowCommand
+            {
+                self.run_action("open", &item.id, false);
+                return;
+            }
             if alternate {
                 if self.run_action("reveal", &item.id, false) {
                     self.hide_requested = true;
@@ -2220,6 +2229,21 @@ impl FridayUiState {
     /// Runs `action_id` on `target`. Returns `true` on success. Paste actions (and copy-only in
     /// Clipboard / Snippets) dismiss the palette on success, as Friday does.
     pub fn run_action(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> bool {
+        let window_command = action_id == "open"
+            && (target.0.starts_with("friday:window:") || target.0.starts_with("win:"));
+        if action_id == "open" {
+            if target.0 == friday_core::window_switch::COMMAND_ID {
+                if !self.backend.settings().navigation_enabled {
+                    return false;
+                }
+                self.backend.record_launch(target, &self.query.text);
+                self.open_window(FridayWindowKind::WindowSwitcher);
+                return true;
+            }
+            if window_command {
+                self.backend.record_launch(target, &self.query.text);
+            }
+        }
         if action_id == "quicklook" {
             self.popover_open = false;
             self.quick_look_open = true;
@@ -2243,7 +2267,6 @@ impl FridayUiState {
                 self.confirm_dialog = None;
                 // C# `ExecuteWindowCommand(fromPalette: true)` hides the palette after placing
                 // (or minimizing) the window and shows no notice.
-                let window_command = target.0.starts_with("friday:window:");
                 if !window_command {
                     self.hud = Some(HudNotice {
                         message: notice,
@@ -2279,10 +2302,12 @@ impl FridayUiState {
                 false
             }
             ActionResult::Error { message } => {
-                self.hud = Some(HudNotice {
-                    message,
-                    is_error: true,
-                });
+                if !window_command {
+                    self.hud = Some(HudNotice {
+                        message,
+                        is_error: true,
+                    });
+                }
                 false
             }
         }
@@ -4355,6 +4380,8 @@ pub fn normalize_hotkey(chord: &str) -> String {
             "" => continue,
             "control" => "ctrl".to_owned(),
             "windows" | "super" | "meta" | "logo" => "win".to_owned(),
+            "esc" => "escape".to_owned(),
+            key if key.starts_with("f0") && key.len() == 3 => format!("f{}", &key[2..]),
             _ => part,
         };
         match MODS.iter().position(|m| *m == part) {
@@ -4370,6 +4397,18 @@ pub fn normalize_hotkey(chord: &str) -> String {
         .collect();
     out.extend(keys);
     out.join("+")
+}
+
+/// Accepts Friday's existing Rune shortcuts and older C# modifier order and spelling.
+pub fn window_shortcut(chord: &str) -> Result<rune::Shortcut, rune::ShortcutError> {
+    let key = chord
+        .parse::<rune::Shortcut>()
+        .or_else(|_| normalize_hotkey(chord).parse())?;
+    // C# also accepts Shift by itself as the modifier.
+    if !key.modifiers().shift {
+        key.require_modifier()?;
+    }
+    Ok(key)
 }
 
 /// One File Search level left behind by a folder drill-in (`FridayUiState::folder_stack`).
