@@ -75,22 +75,42 @@ pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
 
 fn empty_state(s: &FridayUiState, t: &FridayTheme) -> El {
     let q = s.query.text.trim();
+    if s.mode == PaletteMode::FileSearch {
+        if let Some(content) = friday_core::file_search::content_query(&s.query.text) {
+            if content.is_empty() {
+                return rows::hint_row(
+                    "files-hint",
+                    glyphs::FILE_SEARCH,
+                    friday_core::file_search::CONTENT_BLANK_MESSAGE,
+                    &[],
+                    t,
+                );
+            }
+            return empty_row(":?", friday_core::file_search::CONTENT_EMPTY_MESSAGE, t);
+        }
+        if s.folder_drilldown.is_some() {
+            let msg = s.search_page.status_notice.clone().unwrap_or_else(|| {
+                friday_core::file_search::folder_empty_message(q, s.file_filter, false)
+            });
+            return empty_row(":/", &msg, t);
+        }
+        if q.is_empty() {
+            return rows::hint_row(
+                "files-hint",
+                glyphs::FILE_SEARCH,
+                friday_core::file_search::BLANK_MESSAGE,
+                &[],
+                t,
+            );
+        }
+        let msg = friday_core::file_search::empty_message(s.file_filter);
+        return empty_row(":?", &msg, t);
+    }
     let what = match s.mode {
-        PaletteMode::FileSearch => "ファイル",
         PaletteMode::Clipboard => "クリップボードの履歴",
         _ => "スニペット",
     };
-    if q.is_empty() || q == "content:" {
-        let hint = match s.mode {
-            PaletteMode::FileSearch if q == "content:" => {
-                "content: に続けて、本文に含まれる語を入力"
-            }
-            PaletteMode::FileSearch => "入力して、ファイルとフォルダを検索",
-            _ => "",
-        };
-        if !hint.is_empty() {
-            return rows::hint_row("files-hint", glyphs::FILE_SEARCH, hint, &[], t);
-        }
+    if q.is_empty() {
         return empty_row(":/", &format!("{what}はありません"), t);
     }
     empty_row(":?", &format!("「{q}」に一致する項目はありません"), t)
@@ -98,8 +118,10 @@ fn empty_state(s: &FridayUiState, t: &FridayTheme) -> El {
 
 fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
     let header = match (&s.folder_drilldown, s.query.text.trim()) {
-        (Some(folder), _) => crate::state::folder_display_name(folder).to_owned(),
-        (None, q) if q.starts_with("content:") => "本文の一致".to_owned(),
+        (Some(folder), _) => friday_core::file_search::folder_name(folder).to_owned(),
+        (None, q) if friday_core::file_search::content_query(q).is_some() => {
+            "本文の一致".to_owned()
+        }
         (None, q) if !q.is_empty() => "検索結果".to_owned(),
         _ => "最近使った項目".to_owned(),
     };
@@ -119,10 +141,11 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
                 let Some(item) = s.search_page.items.get(idx) else {
                     return el();
                 };
-                // Folders are prefixed with their parent name (secondary) unless we're inside a folder.
+                // Folders are prefixed with their parent name (secondary) unless we're inside a folder
+                // (matching C# `FileSearch.ParentName`, verified 219/219 via `filesearch-rs`).
                 let prefix = (item.kind == ItemKind::Folder && s.folder_drilldown.is_none())
-                    .then(|| item.location.as_deref().and_then(|l| l.rsplit('\\').next()))
-                    .flatten();
+                    .then(|| friday_core::file_search::parent_name(&item.target_path))
+                    .filter(|p| !p.is_empty());
                 list_row(
                     ListRow {
                         title: &item.title,

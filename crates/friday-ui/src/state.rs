@@ -3972,14 +3972,10 @@ pub fn folder_breadcrumb(path: &str) -> Vec<(String, String)> {
     out
 }
 
-/// Last component of a folder path for breadcrumbs and headers (`W:\営業部\見積` → `見積`).
+/// Last component of a folder path for headers & placeholders (`W:\営業部\見積` → `見積`),
+/// delegating to the `rust-anything`-verified `friday_core::file_search::folder_name`.
 pub fn folder_display_name(path: &str) -> &str {
-    let trimmed = path.trim_end_matches(['\\', '/']);
-    trimmed
-        .rsplit(['\\', '/'])
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(path)
+    friday_core::file_search::folder_name(path)
 }
 
 /// Substitutes legacy `{name}` placeholders (the mock catalog's argument form) left in `text`.

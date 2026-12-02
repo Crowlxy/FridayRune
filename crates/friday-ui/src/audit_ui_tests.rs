@@ -1529,10 +1529,12 @@ fn launcher_right_arrow_enters_folder_and_left_returns_with_query_and_selection(
         Some(("見積".to_owned(), idx))
     );
     ui.settle();
-    assert!(ui.has("folder-breadcrumb-bar") && ui.has("folder-crumb-active"));
-    assert!(ui.has("folder-back-hint"));
-    // `W:\営業部\見積`: the drive and 営業部 are clickable ancestors.
-    assert!(ui.has("folder-crumb-0") && ui.has("folder-crumb-1"));
+    // C# Friday parity (MainWindow.xaml:685-763, MainWindow.FileSearch.cs:357-358):
+    // no breadcrumb bar in the header and no extra back-hint in the footer; the search input
+    // stays full-width and the section header shows the folder name.
+    assert!(!ui.has("folder-breadcrumb-bar") && !ui.has("folder-crumb-active"));
+    assert!(!ui.has("folder-back-hint"));
+    assert!(ui.has("search-input") && ui.has("filter-button"));
     assert!(ui.shows_text(crate::state::folder_display_name(&path)));
 
     // ← at the start of the (empty) query climbs straight back to the Launcher.
@@ -1611,11 +1613,9 @@ fn launcher_folder_drill_climbs_nested_levels_before_the_launcher() {
         "the parent level's filter comes back"
     );
 
-    // Breadcrumb: clicking an ancestor not on the stack drills straight into it.
-    ui.settle();
-    ui.click("folder-crumb-1");
+    // Jumping directly via state API still works cleanly when invoked programmatically.
+    ui.run(|s| s.jump_to_folder(r"W:\営業部"));
     assert_eq!(ui.state().folder_drilldown.as_deref(), Some(r"W:\営業部"));
-    // …and clicking back on the (now stacked) level restores it.
     ui.run(|s| s.jump_to_folder(&path));
     assert_eq!(ui.state().folder_drilldown.as_deref(), Some(path.as_str()));
 }

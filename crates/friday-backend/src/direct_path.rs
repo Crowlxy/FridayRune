@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use friday_core::file_search::{FOLDER_LIMIT, compare_folder_entries, matches_entry};
 use friday_core::models::FileTypeFilter;
 use friday_search::index::{Index, Item, ItemKind};
 use friday_search::ranking::{Hit, RankingParams, search};
@@ -13,6 +14,12 @@ use crate::{
 };
 
 const LIMIT: usize = 200;
+
+#[derive(Clone, Debug)]
+pub(crate) struct BrowseResult {
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) unreadable: bool,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DirectPath {
@@ -27,9 +34,12 @@ pub(crate) enum BrowseRequest {
 }
 
 impl BrowseRequest {
-    pub(crate) fn browse(&self) -> Vec<Hit> {
+    pub(crate) fn browse(&self) -> BrowseResult {
         match self {
-            Self::Path(path, filter) => path.browse(*filter),
+            Self::Path(path, filter) => BrowseResult {
+                hits: path.browse(*filter),
+                unreadable: false,
+            },
             Self::Folder(folder, query, filter) => search_folder(folder, query, *filter),
         }
     }
@@ -126,45 +136,94 @@ fn list(dir: &Path, prefix: &str, filter: FileTypeFilter) -> Vec<Hit> {
     best.into_values().collect()
 }
 
-fn search_folder(folder: &Path, query: &str, filter: FileTypeFilter) -> Vec<Hit> {
+fn is_hidden_or_system(entry: &fs::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+        const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
+        entry.metadata().is_ok_and(|meta| {
+            meta.file_attributes() & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM) != 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = entry;
+        false
+    }
+}
+
+fn search_folder(folder: &Path, query: &str, filter: FileTypeFilter) -> BrowseResult {
     let Ok(entries) = fs::read_dir(folder) else {
-        return Vec::new();
+        return BrowseResult {
+            hits: Vec::new(),
+            unreadable: true,
+        };
     };
-    let mut index = Index::new();
-    index.replace_all(
-        entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                entry_hit(entry, name)
-            })
-            .filter(|hit| matches_file_type_filter(hit, filter))
-            .map(|hit| Item::at_path(hit.kind, hit.path))
-            .collect(),
-    );
     let content = split_content_query(query).filter(|(_, needle)| !needle.is_empty());
-    let name_query = content.map_or(query, |(name, _)| name);
-    let effective = if name_query.is_empty() {
-        "kind:file,folder".to_owned()
-    } else {
-        build_file_search_query(name_query, filter, None)
-    };
-    let limit = if content.is_some() { 50_000 } else { LIMIT };
-    let hits = search(
-        &index,
-        &effective,
-        now_unix(),
-        limit,
-        &RankingParams::default(),
-    );
-    if let Some((_, needle)) = content {
+    if let Some((name_query, needle)) = content {
+        let mut index = Index::new();
+        index.replace_all(
+            entries
+                .flatten()
+                .filter(|entry| !is_hidden_or_system(entry))
+                .filter_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    entry_hit(entry, name)
+                })
+                .filter(|hit| matches_file_type_filter(hit, filter))
+                .map(|hit| Item::at_path(hit.kind, hit.path))
+                .collect(),
+        );
+        let effective = if name_query.is_empty() {
+            "kind:file,folder".to_owned()
+        } else {
+            build_file_search_query(name_query, filter, None)
+        };
+        let hits = search(
+            &index,
+            &effective,
+            now_unix(),
+            50_000,
+            &RankingParams::default(),
+        );
         let candidates = hits.into_iter().filter_map(|hit| {
             (hit.kind == ItemKind::File && friday_search::content::supports(&hit.name))
                 .then(|| (Item::at_path(hit.kind, hit.path), false))
         });
-        friday_search::content::search(candidates, needle, 120, || false)
-    } else {
-        hits
+        return BrowseResult {
+            hits: friday_search::content::search(candidates, needle, 120, || false),
+            unreadable: false,
+        };
+    }
+
+    // Matches C# `FolderReader.Read` + `FileSearch.MatchesEntry` + `FolderListing.Select`:
+    // direct children only, skip Hidden/System, filter by all whitespace terms + file type,
+    // sort folders first then natural order (`2` before `10`), cap at `FOLDER_LIMIT` (1000).
+    let mut matched: Vec<Hit> = entries
+        .flatten()
+        .filter(|entry| !is_hidden_or_system(entry))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let hit = entry_hit(entry, name)?;
+            let is_dir = hit.kind == ItemKind::Folder;
+            matches_entry(&hit.name, is_dir, query, filter).then_some(hit)
+        })
+        .collect();
+    matched.sort_by(|a, b| {
+        compare_folder_entries(
+            a.kind == ItemKind::Folder,
+            &a.name,
+            &a.path,
+            b.kind == ItemKind::Folder,
+            &b.name,
+            &b.path,
+        )
+    });
+    matched.truncate(FOLDER_LIMIT);
+    BrowseResult {
+        hits: matched,
+        unreadable: false,
     }
 }
 

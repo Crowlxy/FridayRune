@@ -138,3 +138,11 @@
   - **`content:` フリーズ/クラッシュ根絶＋全画面スケルトン UI**: `content:` 検索の完全非同期キャンセル化、Unicode 境界保証 `find_utf8_byte_matches`、ファイル検索・フォルダ読込・非同期プレビュー・ランチャー初回索引・AI 初回トークン待ちすべてに実画面準拠スケルトン UI を実装。
   - **設定 UI＆タイルランチャー全面改修**: テーマ/配色ビジュアルカード、ドラッグ＆クリック対応アクリル/輝度スライダー、修飾キーライブ表示＋プリセット＋クリア/復元付きホットキーレコーダー、DESIGN §10 準拠タイルランチャー（ホバー名切替ロゴ・赤頭画鋲・ブラウザ型タブ・枠線なし格子・下端固定 `Ctrl+F` 検索・窓内グラスダイアログ）。
 - **検証結果**: `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS、`cargo test --workspace` **442/442 PASS**（`friday-app` 2 / `friday-backend` 81 / `friday-core` 32 / `friday-search` 181 / `friday-ui` 143 / `friday-ui-glass` 3）。
+
+## 2026-12-02 — `rust-anything` (`filesearch-rs`) によるフォルダ掘り下げ C# パリティ修正
+
+- **`rust-anything` 検証 (`tmp/friday-ra/rust/filesearch-rs`)**: C# `src/Friday.Core/Palette/FileSearch.cs` を `bridge` → `record`（1,122 ケース）→ `port.rs` → `build` → `diff`（**1,122 / 1,122 exact 一致**）→ `gate` 全項目通過（緩和なし）。`FolderName` のドライブ文字・コロン境界（`a:b:c` / `ns:key.path` / `C:\` / `\\server\share\`）の差分も検出・解消。
+- **`friday-core::file_search`**: `gate` 通過済みの `content_query` / `limit` / `folder_name` / `parent_name` / `format_size` / `may_recycle` および `matches_entry` / `compare_natural` / `compare_folder_entries` / `folder_placeholder` / `folder_empty_message` を実装。
+- **`friday-backend`**: フォルダ掘り下げ時は C# `FolderReader` + ADR-0019 §9 と同じく常に実ディレクトリ直下のみ取得（隠し・システム除外、フォルダ先頭＋自然順、`FOLDER_LIMIT = 1000`、空フォルダ「このフォルダは空です」・読込不可「このフォルダを開けません」）。
+- **`friday-ui`**: C# `MainWindow.xaml` 準拠へ修正。独自追加していたヘッダーのパンくずバーとフッターの `← / Shift+Tab で戻る`・モード表記を撤去し、検索欄フル幅＋プレースホルダ `「<フォルダ名>」の中を絞り込む…` と一覧見出しのフォルダ名表示へ統一。
+- **検証結果**: `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS、`cargo test --workspace` **446/446 PASS**（`friday-app` 2 / `friday-backend` 81 / `friday-core` 36 / `friday-search` 181 / `friday-ui` 143 / `friday-ui-glass` 3）。

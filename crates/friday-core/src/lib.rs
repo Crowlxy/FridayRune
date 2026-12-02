@@ -8,6 +8,7 @@
 #[cfg(feature = "bench")]
 pub mod bench;
 pub mod calculator;
+pub mod file_search;
 pub mod mock;
 pub mod models;
 pub mod navigation;

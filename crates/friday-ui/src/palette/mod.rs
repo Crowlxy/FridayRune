@@ -15,7 +15,7 @@ use rune::{
 
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
-use crate::state::{FridayUiState, folder_display_name};
+use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, fixed, typo};
 use crate::widgets::{glyph, hairline};
 
@@ -163,7 +163,7 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     let has_args = !s.active_args.is_empty();
     let placeholder = match (&s.folder_drilldown, s.mode) {
         (Some(folder), PaletteMode::FileSearch) => {
-            format!("「{}」の中を絞り込む…", folder_display_name(folder))
+            friday_core::file_search::folder_placeholder(folder)
         }
         _ => s.mode.placeholder().to_owned(),
     };
@@ -213,10 +213,6 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .center_y()
         .child(glyph(icon_glyph, 24.0, t.text_secondary));
     bar = draggable(bar, s);
-
-    if let (Some(folder), PaletteMode::FileSearch) = (&s.folder_drilldown, s.mode) {
-        bar = bar.child(folder_breadcrumb_bar(folder, t));
-    }
     bar = bar.child(field);
 
     if has_args {
@@ -327,108 +323,6 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         _ => {}
     }
     bar
-}
-
-/// Ancestor segments shown before the active folder; deeper paths collapse the rest into `…`.
-const BREADCRUMB_VISIBLE_ANCESTORS: usize = 2;
-
-/// Folder hierarchy breadcrumb for a File Search drill-in: a `←` back button (one level up),
-/// clickable ancestor segments (`…` stands for the hidden outer ones) and the active folder
-/// as a raised pill. Every segment jumps straight to that level.
-fn folder_breadcrumb_bar(folder: &str, t: &FridayTheme) -> El {
-    let crumbs = crate::state::folder_breadcrumb(folder);
-    let active_name = folder_display_name(folder);
-    let mut bar = row()
-        .key("folder-breadcrumb-bar")
-        .role("navigation")
-        .label("フォルダの階層")
-        .h(28.0)
-        .gap(2.0)
-        .center_y()
-        .no_window_drag()
-        .child(
-            el().key("folder-breadcrumb")
-                .role("button")
-                .label(format!("{active_name} から戻る"))
-                .size(26.0, 26.0)
-                .radius(dim::RADIUS_ROW)
-                .hover(t.row_hover)
-                .center()
-                .on_press(|s: &mut FridayUiState| s.leave_folder())
-                .child(glyph(glyphs::BACK, 12.0, t.text_secondary)),
-        );
-    let separator = || {
-        text("›")
-            .font(TextStyle::new(13.0, 500.0).lh(17.0))
-            .color(t.text_tertiary)
-            .px(1.0)
-    };
-    let ancestors = crumbs.len().saturating_sub(1);
-    let first_shown = ancestors.saturating_sub(BREADCRUMB_VISIBLE_ANCESTORS);
-    if first_shown > 0 {
-        let hidden = crumbs[first_shown - 1].1.clone();
-        bar = bar
-            .child(crumb_segment(
-                "folder-crumb-more".to_owned(),
-                "…",
-                format!("{hidden} へ移動"),
-                hidden,
-                t,
-            ))
-            .child(separator());
-    }
-    for (i, (label, path)) in crumbs.iter().enumerate().take(ancestors).skip(first_shown) {
-        bar = bar
-            .child(crumb_segment(
-                format!("folder-crumb-{i}"),
-                label,
-                format!("{path} へ移動"),
-                path.clone(),
-                t,
-            ))
-            .child(separator());
-    }
-    bar.child(
-        row()
-            .key("folder-crumb-active")
-            .role("group")
-            .label(folder.to_owned())
-            .h(24.0)
-            .px(8.0)
-            .gap(5.0)
-            .center_y()
-            .radius(dim::RADIUS_ROW)
-            .fill(t.control_surface)
-            .child(glyph(glyphs::FOLDER, 12.0, fixed::FOLDER_YELLOW))
-            .child(
-                text(active_name)
-                    .truncate()
-                    .max_w(132.0)
-                    .font(TextStyle::new(13.0, 600.0).lh(17.0))
-                    .color(t.text_primary),
-            ),
-    )
-}
-
-/// One clickable ancestor segment of the folder breadcrumb.
-fn crumb_segment(key: String, label: &str, a11y: String, path: String, t: &FridayTheme) -> El {
-    row()
-        .key(key)
-        .role("link")
-        .label(a11y)
-        .h(24.0)
-        .px(6.0)
-        .center_y()
-        .radius(dim::RADIUS_ROW)
-        .hover(t.row_hover)
-        .on_press(move |s: &mut FridayUiState| s.jump_to_folder(&path))
-        .child(
-            text(label)
-                .truncate()
-                .max_w(84.0)
-                .font(typo::row_subtitle())
-                .color(t.text_secondary),
-        )
 }
 
 fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayTheme) -> El {
@@ -545,28 +439,6 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .child(el().size(8.0, 1.6).radius(1.0).fill(t.text_secondary)),
         );
     bar = draggable(bar, s);
-    if s.mode != PaletteMode::Launcher {
-        bar = bar.child(
-            text(s.mode.title())
-                .font(typo::subtitle())
-                .color(t.text_tertiary)
-                .ml(4.0),
-        );
-    }
-    if s.mode == PaletteMode::FileSearch && s.folder_drilldown.is_some() {
-        bar = bar.child(
-            row()
-                .key("folder-back-hint")
-                .gap(4.0)
-                .ml(8.0)
-                .center_y()
-                .child(keycap("←", KeycapKind::Standard, t))
-                .child(text("/").font(typo::subtitle()).color(t.text_tertiary))
-                .child(keycap("Shift", KeycapKind::Standard, t))
-                .child(keycap("Tab", KeycapKind::Standard, t))
-                .child(text("で戻る").font(typo::subtitle()).color(t.text_tertiary)),
-        );
-    }
     bar = bar.child(spacer());
 
     if let Some(primary) = s.primary_action_label() {

@@ -56,7 +56,7 @@ use crate::catalog::{
     system_actions_catalog, window_commands_catalog, windows_settings_catalog,
 };
 use crate::clipboard::ClipboardStore;
-use crate::direct_path::{BrowseRequest, CancellableLookup, DirectPath, Lookup};
+use crate::direct_path::{BrowseRequest, BrowseResult, CancellableLookup, DirectPath, Lookup};
 use crate::icons::IconService;
 use crate::paths::{FridayPaths, now_unix, write_atomic};
 use crate::preview::{
@@ -149,7 +149,7 @@ pub struct RealBackend {
     wake: Option<Wake>,
     wake_lookup: Option<Wake>,
     wake_preview: Option<Wake>,
-    browse: Lookup<BrowseRequest, Vec<friday_search::ranking::Hit>>,
+    browse: Lookup<BrowseRequest, BrowseResult>,
     preview: Lookup<(String, Option<String>), PreviewData>,
     clipboard_preview: Lookup<(ItemId, String), Option<IconBitmap>>,
     snippets: Vec<SnippetEntry>,
@@ -689,15 +689,24 @@ impl RealBackend {
         query: &str,
         content_needle: Option<&str>,
     ) -> SearchPage {
-        let hits = if let Some(wake) = &self.wake_lookup {
+        let folder_filter = match &request {
+            BrowseRequest::Folder(_, _, filter) => Some(*filter),
+            BrowseRequest::Path(_, _) => None,
+        };
+        let result = if let Some(wake) = &self.wake_lookup {
             self.browse.get(request, wake)
         } else {
             Ok(Some(Arc::new(request.browse())))
         };
-        let items: Vec<_> = hits
+        let unreadable = result
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .is_some_and(|r| r.unreadable);
+        let items: Vec<_> = result
             .iter()
-            .filter_map(|hits| hits.as_ref())
-            .flat_map(|hits| hits.iter())
+            .filter_map(|opt| opt.as_ref())
+            .flat_map(|r| r.hits.iter())
             .map(|hit| {
                 let section = if content_needle.is_some() {
                     "本文一致"
@@ -712,7 +721,7 @@ impl RealBackend {
         let total_count = items.len();
         SearchPage {
             generation,
-            status: if matches!(hits, Ok(None)) {
+            status: if matches!(result, Ok(None)) {
                 SearchStatus::LoadingContent
             } else if items.is_empty() {
                 SearchStatus::EmptyNoResults
@@ -722,15 +731,26 @@ impl RealBackend {
             total_count,
             items,
             fallbacks: Vec::new(),
-            status_notice: match hits {
+            status_notice: match result {
                 Ok(None) => Some(if content_needle.is_some() {
                     "本文を検索しています…".to_owned()
                 } else {
                     "フォルダを読み込んでいます…".to_owned()
                 }),
                 Err(_) => Some("パスを確認できませんでした".to_owned()),
-                Ok(Some(_)) => content_needle
-                    .map(|needle| format!("本文検索: \"{needle}\" ({total_count} 件)")),
+                Ok(Some(_)) => {
+                    if let Some(needle) = content_needle {
+                        Some(format!("本文検索: \"{needle}\" ({total_count} 件)"))
+                    } else if total_count == 0
+                        && let Some(filter) = folder_filter
+                    {
+                        Some(friday_core::file_search::folder_empty_message(
+                            query, filter, unreadable,
+                        ))
+                    } else {
+                        None
+                    }
+                }
             },
         }
     }
@@ -1312,29 +1332,10 @@ impl SearchService for RealBackend {
         // Leaving `content:` search immediately cancels any in-flight background file scan.
         self.content_search.clear();
 
-        if folder_scope.is_none()
-            && let Some(page) = self.search_direct_path(generation, q, filter)
-        {
-            return page;
-        }
-        let effective = build_file_search_query(q, filter, scope_query.as_deref());
-        let index = self.index.read().ok();
-        let mut hits = index.as_ref().map_or_else(Vec::new, |idx| {
-            core_search(idx, &effective, now, 200, &params)
-        });
-        hits.retain(|hit| {
-            matches!(hit.kind, CoreItemKind::File | CoreItemKind::Folder)
-                && matches_file_type_filter(hit, filter)
-                && folder_scope.is_none_or(|scope| starts_with_folder(&hit.path, scope))
-        });
-        if let Some((folder, scope_query)) = folder_scope.zip(scope_query.as_deref())
-            && hits.is_empty()
-            && (q.is_empty() && filter == FileTypeFilter::All
-                || index
-                    .as_ref()
-                    .is_none_or(|idx| !has_indexed_folder_contents(idx, scope_query, now, &params)))
-        {
-            drop(index);
+        // Inside a folder drill-in (ADR-0019 §9, `MainWindow.FileSearch.cs:385-391`),
+        // always read that folder's direct children from disk (folders first, natural order,
+        // hidden/system skipped, up to 1,000 entries) rather than querying the recursive index.
+        if let Some(folder) = folder_scope {
             return self.browse_page(
                 generation,
                 BrowseRequest::Folder(PathBuf::from(folder), q.to_owned(), filter),
@@ -1342,6 +1343,19 @@ impl SearchService for RealBackend {
                 None,
             );
         }
+
+        if let Some(page) = self.search_direct_path(generation, q, filter) {
+            return page;
+        }
+        let effective = build_file_search_query(q, filter, None);
+        let index = self.index.read().ok();
+        let mut hits = index.as_ref().map_or_else(Vec::new, |idx| {
+            core_search(idx, &effective, now, 200, &params)
+        });
+        hits.retain(|hit| {
+            matches!(hit.kind, CoreItemKind::File | CoreItemKind::Folder)
+                && matches_file_type_filter(hit, filter)
+        });
         drop(index);
         self.browse.clear();
         let items: Vec<SearchItem> = hits
@@ -2627,6 +2641,7 @@ fn matches_file_type_filter(hit: &friday_search::ranking::Hit, filter: FileTypeF
     }
 }
 
+#[cfg(test)]
 fn starts_with_folder(path: &str, scope: &str) -> bool {
     friday_search::index::within(path, scope.trim_end_matches(['\\', '/']))
 }
@@ -3085,42 +3100,63 @@ mod tests {
     }
 
     #[test]
-    fn folder_drilldown_prefers_indexed_children_and_keeps_folder_boundaries() {
+    fn folder_drilldown_reads_direct_children_in_natural_order_and_keeps_boundaries() {
         let root = temp_root("indexed-folder-scope");
         let folder = root.join("Folder");
+        let sub = folder.join("sub");
         let sibling = root.join("Folder other");
+        let empty = root.join("Empty");
         fs::create_dir(&folder).unwrap();
+        fs::create_dir(&sub).unwrap();
         fs::create_dir(&sibling).unwrap();
-        let indexed = folder.join("Indexed report.txt");
-        let disk_only = folder.join("Newest.txt");
+        fs::create_dir(&empty).unwrap();
+        let file2 = folder.join("item2.txt");
+        let file10 = folder.join("item10.txt");
+        let deep = sub.join("deep.txt");
         let outside = sibling.join("Outside report.txt");
-        for file in [&indexed, &outside, &disk_only] {
+        for file in [&file2, &file10, &deep, &outside] {
             fs::write(file, "").unwrap();
         }
         let backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
         backend.index.write().unwrap().replace_all(
-            [&indexed, &outside]
+            [&file2, &deep, &outside]
                 .into_iter()
                 .map(|file| {
                     SearchCoreItem::at_path(CoreItemKind::File, file.to_str().unwrap().to_owned())
                 })
                 .collect(),
         );
+        // C# Friday ADR-0019 §9: direct children from disk (folders first, natural order);
+        // nested grandchildren (`sub\deep.txt`) and sibling folders (`Folder other`) never leak in.
         let page = backend.search_files(1, "", FileTypeFilter::All, folder.to_str());
-        assert_eq!(page.total_count, 1);
-        assert_eq!(page.items[0].target_path, indexed.to_str().unwrap());
-        let page = backend.search_files(2, "report", FileTypeFilter::Document, folder.to_str());
-        assert_eq!(page.total_count, 1);
-        assert_eq!(page.items[0].target_path, indexed.to_str().unwrap());
-        let page = backend.search_files(3, "newest", FileTypeFilter::All, folder.to_str());
-        assert_eq!(page.status, SearchStatus::EmptyNoResults);
+        let names: Vec<&str> = page.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(names, ["sub", "item2.txt", "item10.txt"]);
+
+        let page = backend.search_files(2, "item", FileTypeFilter::Document, folder.to_str());
+        let names: Vec<&str> = page.items.iter().map(|i| i.title.as_str()).collect();
+        assert_eq!(names, ["item2.txt", "item10.txt"]);
+
         let page = backend.search_files(
-            4,
+            3,
             outside.to_str().unwrap(),
             FileTypeFilter::All,
             folder.to_str(),
         );
         assert!(page.items.is_empty());
+
+        // Empty folder and unreadable/missing folder produce exact C# Friday messages.
+        let page = backend.search_files(4, "", FileTypeFilter::All, empty.to_str());
+        assert_eq!(page.status, SearchStatus::EmptyNoResults);
+        assert_eq!(page.status_notice.as_deref(), Some("このフォルダは空です"));
+
+        let missing = root.join("DoesNotExist");
+        let page = backend.search_files(5, "", FileTypeFilter::All, missing.to_str());
+        assert_eq!(page.status, SearchStatus::EmptyNoResults);
+        assert_eq!(
+            page.status_notice.as_deref(),
+            Some("このフォルダを開けません")
+        );
+
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
