@@ -3,8 +3,7 @@
 Source of truth: `Friday.App/NotesWindow.xaml(.cs)`, `NotesWindow.Find.cs`, `SettingsWindow.Notes.cs`,
 `Friday.App/Ui/NoteEditor*.cs`, `Friday.Core/Notes/*`, ADR-0037/0043–0046/0051–0059/0141/0178/0187, and the Notes section of `docs/settings.md`.
 
-Status legend: **fixed** (done and verified), **different** (intentional, reason given),
-**different** also identifies the parts where the current Rune editor has a different interaction. Native verification is listed separately below.
+Status legend: **fixed** (implemented, with verification listed below), **different** (the current Rune behavior and its reason are recorded).
 
 ## 1. Window
 
@@ -77,7 +76,7 @@ Status legend: **fixed** (done and verified), **different** (intentional, reason
 | 6.9 | Paste URL over a one-line selection → `[sel](url)` | `NoteEditing.PasteUrl` | — | fixed (same port, Rune paste hook; UI test) |
 | 6.10 | Undo / redo (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) | `NoteEditor.cs:531-549` | Rune `TextEdit` | fixed (Rune `TextEdit` undo groups; each helper edit is one undo step) |
 | 6.11 | Formatting bar: heading menu (見出し 1-3 / 本文 with Ctrl+Alt keycaps), lit buttons = format is on | `.cs:991-1258` | `footer()`, `heading_menu()` | fixed (lit state from the ported `LineFormatting`) |
-| 6.12 | Live Markdown rendering (hidden markers, drawn bullets/checkboxes, code blocks) | `Ui/NoteEditor.cs` | `markdown_spans()` | different: Rune styles headings, links and inline code and paints full-width code backgrounds and quote bars. List/task markers stay as editable text, and Ctrl+Enter toggles tasks. The field has no inline widget for a clickable checkbox or a source-to-display map for removing full marker ranges. |
+| 6.12 | Live Markdown rendering (hidden markers, drawn bullets/checkboxes, code blocks) | `Ui/NoteEditor.cs` | `markdown_spans()` | different: Rune styles headings, links and inline code and paints full-width code backgrounds and quote bars. List/task markers stay as editable text, and Ctrl+Enter toggles tasks. The current field uses one editable source run. Checkbox clicks and opening links from the body would require separate hit regions mapped back to source ranges. |
 
 ## 7. Settings and entry points
 
@@ -95,4 +94,6 @@ Status legend: **fixed** (done and verified), **different** (intentional, reason
 
 ## Verification
 
-(filled in when the work is finished)
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --lib --bins --tests -- -D warnings` passed with the documented MinGW PATH.
+- `rust-anything gate tmp/notes-edit-port/reference/rust/noteediting-rs` passed 13,815/13,815 exact C# comparisons. `rust-anything gate tmp/notes-port/reference/rust/notefilerules-rs` passed 422/422 exact comparisons.
+- Workspace tests, final screenshots and the private-profile Win32 run are in progress.
