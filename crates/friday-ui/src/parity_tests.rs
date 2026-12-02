@@ -754,6 +754,9 @@ fn switcher_number_keys_and_clicks_focus_the_real_window() {
 fn switcher_ime_number_uses_the_list_before_inserting_the_digit() {
     let mut ui = Ui::new();
     ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));
+    ui.rt.window_focus(true);
+    ui.rt.update(|_, tx| tx.focus("switcher-query", false));
+    ui.frame();
     ui.rt.ime(rune::Ime::Commit("2".into()));
     ui.frame();
     assert!(ui.executed("execute focus w2"), "{:?}", ui.log());
@@ -768,6 +771,9 @@ fn switcher_drops_alt_code_text_while_waiting_for_modifier_release() {
         s.switcher.holding = true;
         s.switcher.shortcut = Some("Alt+F19".parse().unwrap());
     });
+    ui.rt.window_focus(true);
+    ui.rt.update(|_, tx| tx.focus("switcher-query", false));
+    ui.frame();
     for text in ["A", " "] {
         ui.rt.key(KeyEvent {
             key: Key::Text(text.into()),

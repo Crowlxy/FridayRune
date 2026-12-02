@@ -1429,10 +1429,7 @@ fn implemented_settings_rows_have_no_mock_controls() {
     use catalog::Control;
     for (cat, title) in [
         (SettingsCategory::Snippets, "キーワードで展開する"),
-        (
-            SettingsCategory::WindowManagement,
-            "同じ操作を繰り返したとき",
-        ),
+        (SettingsCategory::WindowManagement, "順次切り替え"),
         (SettingsCategory::Backup, "ファイルから読み込む"),
     ] {
         let row = catalog::rows(cat)

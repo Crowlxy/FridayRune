@@ -614,7 +614,7 @@ fn clipboard_search_backup_and_about_hooks() {
     assert!(ui.shows_text("7 日"), "default retention from settings");
     ui.click(&format!("{}-control", row_key(cat, "保存期間")));
     assert_eq!(ui.state().backend.settings().clipboard_retention_days, 30);
-    assert_eq!(ui.take_log(), ["settings gap=8 keep=30 engine=Google"]);
+    assert_eq!(ui.take_log(), ["settings gap=0 keep=30 engine=Google"]);
     ui.click(&format!("{}-control-run", row_key(cat, "履歴をクリア")));
     assert_eq!(ui.take_log(), ["clear-clipboard"]);
     assert_eq!(
