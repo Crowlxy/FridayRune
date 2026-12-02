@@ -39,8 +39,6 @@ const TAB_HEIGHT: f32 = dim::TILE_TAB_HEIGHT;
 /// Inactive tabs sit this much lower than the active one (`TileTabBackInset`).
 const TAB_BACK_INSET: f32 = dim::TILE_TAB_BACK_INSET;
 const TAB_RADIUS: f32 = dim::RADIUS_CONTROL;
-/// Tabs shown at once; more page with `<` / `>` (no scroll bar, DESIGN §10).
-pub const TAB_PAGE: usize = 4;
 const DIALOG_RADIUS: f32 = 12.0;
 
 /// Current tab's grid-fitted logical DIP window size (matches `TileWindow.Sizing`).
@@ -348,27 +346,40 @@ fn tab_bar_row(s: &FridayUiState, t: &FridayTheme) -> El {
 fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
     let tabs = s.backend.tile_tabs();
     let n = tabs.len();
-    let offset = s.tile_tab_offset.min(n.saturating_sub(TAB_PAGE));
-    let end = (offset + TAB_PAGE).min(n);
-    let visible = end.saturating_sub(offset).max(1);
     let active = s.active_tile_tab;
     let lit = |i: usize| i == active || s.tile_hovered_tab == Some(i);
+    let (overflow, can_left, can_right) = s.tile_tab_overflow();
+    // `TileTabMaxWidth` caps the name; the insets on both sides come on top (C# `CreatePageTab`).
+    let tab_max_w = dim::TILE_TAB_MAX_WIDTH + dim::TILE_TAB_TEXT_INSET * 2.0;
 
-    // Budget horizontal space so tabs + paging/add buttons + right-edge `⋯` fit cleanly even on
-    // narrow (4-column) windows without pushing controls off-screen.
-    let (win_w, _) = current_window_dip(s);
-    let nav_count = usize::from(offset > 0) + 1; // `<` (optional) + (`>` or `+`)
-    let reserved = BOARD_PAD * 2.0
-        + 28.0 // tiles-menu
-        + 4.0 // row gap
-        + nav_count as f32 * 28.0
-        + visible.saturating_sub(1) as f32;
-    // `TileTabMaxWidth` caps the name; the 24px insets on both sides come on top (C#
-    // `CreatePageTab`).
-    let tab_max_w = ((win_w - reserved) / visible as f32).clamp(
-        46.0,
-        dim::TILE_TAB_MAX_WIDTH + dim::TILE_TAB_TEXT_INSET * 2.0,
-    );
+    // The tabs scroll sideways inside their own viewport (C# `Pages` ListView, no scroll bar); the
+    // viewport shrinks first when the window is narrow.
+    let mut content = row()
+        .key("tiles-tab-content")
+        .h(TAB_HEIGHT)
+        .items_end()
+        .on_layout(|s: &mut FridayUiState, r: [f32; 4]| s.tile_tab_content = r);
+    for (i, tab) in tabs.iter().enumerate() {
+        if i > 0 {
+            // 1×16px separators only between two resting tabs (`TileTabSeparatorHeight`).
+            let show = !lit(i) && !lit(i - 1);
+            content = content.child(el().w(1.0).h(dim::TILE_TAB_SEPARATOR_HEIGHT).mb(5.0).fill(
+                if show {
+                    t.separator
+                } else {
+                    Color::TRANSPARENT
+                },
+            ));
+        }
+        content = content.child(tab_el(s, i, &tab.name, n > 1, tab_max_w, t));
+    }
+    let scroller = row()
+        .key("tiles-tab-scroll")
+        .min_w(0.0)
+        .h(TAB_HEIGHT)
+        .scroll_x()
+        .on_layout(|s: &mut FridayUiState, r: [f32; 4]| s.tile_tab_view = r)
+        .child(content);
 
     let mut strip = row()
         .key("tiles-tabs")
@@ -378,36 +389,29 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
         .h(TAB_HEIGHT)
         .items_end()
         .window_drag();
-    if offset > 0 {
-        strip = strip.child(tab_nav_button(
-            "tile-tab-prev",
-            glyphs::BACK,
-            "左のタブへ",
-            t,
-            |s: &mut FridayUiState| s.page_tile_tabs(-1, TAB_PAGE),
-        ));
+    if overflow {
+        // The `<` keeps its width the whole time the tabs overflow (the strip must not shift as it
+        // comes and goes); it is just not there to press at the left end.
+        strip = strip.child(if can_left {
+            tab_nav_button(
+                "tile-tab-prev",
+                glyphs::BACK,
+                "左のタブへ",
+                t,
+                |s: &mut FridayUiState, tx: &mut Tx| scroll_tabs(s, tx, -1.0),
+            )
+        } else {
+            el().size(28.0, 28.0).mb(1.0)
+        });
     }
-    for (i, tab) in tabs.iter().enumerate().take(end).skip(offset) {
-        if i > offset {
-            // 1×16px separators only between two resting tabs (`TileTabSeparatorHeight`).
-            let show = !lit(i) && !lit(i - 1);
-            strip = strip.child(el().w(1.0).h(dim::TILE_TAB_SEPARATOR_HEIGHT).mb(5.0).fill(
-                if show {
-                    t.separator
-                } else {
-                    Color::TRANSPARENT
-                },
-            ));
-        }
-        strip = strip.child(tab_el(s, i, &tab.name, n > 1, tab_max_w, t));
-    }
-    if end < n {
+    strip = strip.child(scroller);
+    if can_right {
         strip = strip.child(tab_nav_button(
             "tile-tab-next",
             glyphs::FORWARD,
             "右のタブへ",
             t,
-            |s: &mut FridayUiState| s.page_tile_tabs(1, TAB_PAGE),
+            |s: &mut FridayUiState, tx: &mut Tx| scroll_tabs(s, tx, 1.0),
         ));
     } else {
         // C# `AddPageTabButton` 「タブを追加」 → the name dialog (`PageNameAsync`).
@@ -416,10 +420,19 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
             glyphs::ADD,
             "タブを追加",
             t,
-            |s: &mut FridayUiState| s.begin_tile_tab_add(),
+            |s: &mut FridayUiState, _: &mut Tx| s.begin_tile_tab_add(),
         ));
     }
     strip.child(spacer())
+}
+
+/// C# `ScrollTabs`: a `<` / `>` press moves the tab list by 80% of its width.
+fn scroll_tabs(s: &FridayUiState, tx: &mut Tx, direction: f32) {
+    let (offset, max, viewport) = s.tile_tab_scroll();
+    tx.scroll_to_x(
+        "tiles-tab-scroll",
+        (offset + direction * viewport * 0.8).clamp(0.0, max),
+    );
 }
 
 fn tab_nav_button(
@@ -427,7 +440,7 @@ fn tab_nav_button(
     g: &str,
     label: &str,
     t: &FridayTheme,
-    action: impl Fn(&mut FridayUiState) + 'static,
+    action: impl Fn(&mut FridayUiState, &mut Tx) + 'static,
 ) -> El {
     el().key(key.to_owned())
         .role("button")
@@ -441,7 +454,7 @@ fn tab_nav_button(
         .press(t.selection)
         .center()
         .no_window_drag()
-        .on_press(action)
+        .on_press_tx(action)
         .child(glyph(g, 16.0, t.text_secondary))
 }
 
@@ -463,11 +476,7 @@ fn tab_el(
     } else {
         TAB_HEIGHT - TAB_BACK_INSET
     };
-    let text_inset = if tab_max_w >= 80.0 {
-        dim::TILE_TAB_TEXT_INSET
-    } else {
-        16.0
-    };
+    let text_inset = dim::TILE_TAB_TEXT_INSET;
     let face = t.control_surface;
     let mut tab = row()
         .key(format!("tile-tab-{i}"))

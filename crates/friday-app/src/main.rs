@@ -1292,7 +1292,7 @@ fn drive_tile_pick(s: &mut FridayUiState, tx: &mut Tx) -> bool {
 }
 
 fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
-    let dirty = s.poll_backend() | drive_tile_pick(s, tx) | s.tile_drag_tick(tx);
+    let dirty = s.poll_backend() | drive_tile_pick(s, tx) | s.tile_drag_tick(tx) | s.tile_tab_tick(tx);
     if s.active_window == FridayWindowKind::Settings {
         let tab = s.settings_tab;
         s.active_window = FridayWindowKind::TileLauncher;

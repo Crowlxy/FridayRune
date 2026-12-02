@@ -2093,26 +2093,30 @@ fn tile_tabs_add_switch_rename_and_close_with_confirmation() {
 }
 
 #[test]
-fn tile_tabs_page_with_arrows_and_cap_at_64() {
+fn tile_tabs_scroll_with_arrows_and_cap_at_64() {
     use crate::state::TILE_MAX_TABS;
-    use crate::windows_view::tiles::TAB_PAGE;
     let mut ui = tiles_ui();
     open_tiles(&mut ui);
-    while ui.state().backend.tile_tabs().len() < TAB_PAGE + 2 {
+    while ui.state().backend.tile_tabs().len() < 14 {
         ui.run(|s| s.add_tile_tab());
     }
     ui.settle();
-    // The newest (last) tab is active and visible: `<` on the left, `+` at the end.
-    assert!(ui.has("tile-tab-prev") && ui.has("tile-tab-add") && !ui.has("tile-tab-next"));
+    // The tabs overflow: the right button is `>` (not `＋`) while tabs remain on that side, and
+    // there is no `<` at the left end (C# `UpdateTabScroll`).
+    assert!(ui.state().tile_tab_overflow().0, "14 tabs overflow the strip");
+    assert!(ui.has("tile-tab-next") && !ui.has("tile-tab-add") && !ui.has("tile-tab-prev"));
+    for _ in 0..12 {
+        if !ui.has("tile-tab-next") {
+            break;
+        }
+        ui.click("tile-tab-next");
+        ui.settle();
+    }
+    assert!(ui.has("tile-tab-add"), "＋ returns at the right end");
+    assert!(ui.has("tile-tab-prev"), "< appears once scrolled");
     ui.click("tile-tab-prev");
     ui.settle();
-    assert!(
-        ui.has("tile-tab-next"),
-        "> replaces + while tabs remain on the right"
-    );
-    ui.click("tile-tab-next");
-    ui.settle();
-    assert!(ui.has("tile-tab-add"));
+    assert!(ui.has("tile-tab-next"));
     // Ids stay unique.
     let mut ids: Vec<String> = ui
         .state()

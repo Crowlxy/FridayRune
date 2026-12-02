@@ -341,8 +341,13 @@ pub struct FridayUiState {
     pub tile_pick: Option<TilePick>,
     /// Right-click menu on a tab (ADR-0198): its index and anchor in window points.
     pub tile_tab_context: Option<(usize, [f32; 2])>,
-    /// First tab shown in the strip while tabs overflow (`<` / `>` page through them).
-    pub tile_tab_offset: usize,
+    /// The tab list's viewport and its content as last laid out, `[x, y, w, h]` in window points
+    /// (C# `Pages` ScrollViewer: `HorizontalOffset` / `ExtentWidth`). Their difference is the scroll
+    /// offset; the `<` / `>` buttons follow it ([`Self::tile_tab_scroll`]).
+    pub tile_tab_view: [f32; 4],
+    pub tile_tab_content: [f32; 4],
+    /// The chosen tab is brought into view on the next poll (C# `SettleTabScroll`).
+    pub tile_tab_reveal: bool,
     /// Tab under the pointer: shows its ✕ and hides the separators next to it.
     pub tile_hovered_tab: Option<usize>,
     /// The tile grid is taller than its viewport (a grid bigger than the screen), so the wheel
@@ -530,7 +535,9 @@ impl FridayUiState {
             tile_context: None,
             tile_context_text: true,
             tile_pick: None,
-            tile_tab_offset: 0,
+            tile_tab_view: [0.0; 4],
+            tile_tab_content: [0.0; 4],
+            tile_tab_reveal: false,
             tile_tab_context: None,
             tile_hovered_tab: None,
             tile_grid_overflow: false,
@@ -3708,11 +3715,34 @@ impl FridayUiState {
         true
     }
 
-    /// `<` / `>` in the tab strip: pages the visible window of tabs.
-    pub fn page_tile_tabs(&mut self, delta: isize, visible: usize) {
-        let n = self.backend.tile_tabs().len();
-        let max = n.saturating_sub(visible.max(1));
-        self.tile_tab_offset = self.tile_tab_offset.saturating_add_signed(delta).min(max);
+    /// The tab list's scroll as `(offset, max, viewport)` in points (C# `HorizontalOffset`,
+    /// `ScrollableWidth`, `ViewportWidth`).
+    #[must_use]
+    pub fn tile_tab_scroll(&self) -> (f32, f32, f32) {
+        let offset = (self.tile_tab_view[0] - self.tile_tab_content[0]).max(0.0);
+        let max = (self.tile_tab_content[2] - self.tile_tab_view[2]).max(0.0);
+        (offset, max, self.tile_tab_view[2])
+    }
+
+    /// C# `UpdateTabScroll`: `(overflow, can_scroll_left, can_scroll_right)`. While the tabs
+    /// overflow, `<` takes its place (shown only when it can scroll) and `＋` becomes `>` until the
+    /// right end is reached.
+    #[must_use]
+    pub fn tile_tab_overflow(&self) -> (bool, bool, bool) {
+        let (offset, max, viewport) = self.tile_tab_scroll();
+        let overflow = viewport > 0.0 && max > 0.5;
+        (overflow, overflow && offset > 0.5, overflow && offset < max - 0.5)
+    }
+
+    /// Run by the window's poll: brings the chosen tab into view once the strip has been laid out
+    /// (C# `SettleTabScroll` -> `ScrollIntoView`).
+    pub fn tile_tab_tick(&mut self, tx: &mut Tx) -> bool {
+        if !self.tile_tab_reveal || self.tile_tab_view[2] <= 0.0 {
+            return false;
+        }
+        self.tile_tab_reveal = false;
+        tx.scroll_into_view_in("tiles-tab-scroll", format!("tile-tab-{}", self.active_tile_tab));
+        true
     }
 
     pub fn close_tile_tab(&mut self, idx: usize) {
@@ -3730,9 +3760,6 @@ impl FridayUiState {
             self.active_tile_tab = self.active_tile_tab.saturating_sub(1);
         }
         self.tile_hovered_tab = None;
-        self.tile_tab_offset = self
-            .tile_tab_offset
-            .min(new_len.saturating_sub(crate::windows_view::tiles::TAB_PAGE));
         self.selected_tile_slot = 0;
         self.backend.notify_tiles_changed();
     }
@@ -3744,13 +3771,8 @@ impl FridayUiState {
         self.tile_editor = None;
         self.tile_context = None;
         self.tile_tab_context = None;
-        // Keep the chosen tab inside the visible window of the strip.
-        let visible = crate::windows_view::tiles::TAB_PAGE;
-        if idx < self.tile_tab_offset {
-            self.tile_tab_offset = idx;
-        } else if idx >= self.tile_tab_offset + visible {
-            self.tile_tab_offset = idx + 1 - visible;
-        }
+        // Keep the chosen tab inside the visible part of the strip.
+        self.tile_tab_reveal = true;
     }
 
     /// Slot `idx` of the active tab, growing the tab's slot list to its grid first (a saved
