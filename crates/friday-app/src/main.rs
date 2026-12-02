@@ -2263,6 +2263,12 @@ fn write_hotkey_diag_log(lines: &[String]) {
 }
 
 /// First empty slot of the active tile tab, for headless scenes.
+fn scene_first_filled_tile(s: &FridayUiState) -> usize {
+    s.current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap_or(0)
+}
+
 fn scene_first_empty_tile(s: &FridayUiState) -> usize {
     s.current_tile_tab().map_or(0, |t| {
         t.slots
@@ -2497,6 +2503,59 @@ fn main() {
             ("tiles-pinned", |s| {
                 s.open_window(FridayWindowKind::TileLauncher);
                 s.tile_pinned = true;
+            }),
+            ("tiles-menu", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.toggle_tile_menu();
+                s.tile_context_sub = true;
+            }),
+            ("tiles-context", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.add_tile_tab();
+                s.select_tile_tab(0);
+                let filled = scene_first_filled_tile(s);
+                s.open_tile_context(filled, [24.0, 90.0]);
+                s.tile_context_sub = true;
+            }),
+            ("tiles-grid", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.open_tile_grid_dialog();
+            }),
+            ("tiles-move", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                let filled = scene_first_filled_tile(s);
+                s.open_tile_move_dialog(filled);
+                if let Some(friday_ui::state::TileDialog::MoveTile { slot, target, .. }) =
+                    s.tile_dialog
+                {
+                    s.tile_dialog = Some(friday_ui::state::TileDialog::MoveTile {
+                        slot,
+                        target,
+                        open: true,
+                    });
+                }
+            }),
+            ("tiles-overflow", |s| {
+                // Tabs wider than the strip: `<` / `>` page them (C# `UpdateTabScroll`).
+                s.open_window(FridayWindowKind::TileLauncher);
+                for _ in 0..8 {
+                    s.add_tile_tab();
+                }
+                s.select_tile_tab(0);
+            }),
+            ("tiles-drag", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                let filled = scene_first_filled_tile(s);
+                let empty = scene_first_empty_tile(s);
+                s.tile_drag = Some(friday_ui::state::TileDrag {
+                    tab: s.active_tile_tab,
+                    slot: filled,
+                    pointer: [150.0, 170.0],
+                    grab: [30.0, 30.0],
+                    started: true,
+                    over_slot: Some(empty),
+                    over_tab: None,
+                });
             }),
             ("settings-hotkey-record", |s| {
                 s.open_window(FridayWindowKind::Settings);

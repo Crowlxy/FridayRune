@@ -31,6 +31,8 @@ pub struct MockBackend {
     pub ai_turns: Vec<AiTurn>,
     pub simulate_content_loading: bool,
     pub simulate_share_disconnected: bool,
+    /// Behave as if `tiles.json` could not be read (the Tile Launcher turns read-only).
+    pub simulate_tiles_read_only: bool,
 }
 
 impl Default for MockBackend {
@@ -890,6 +892,7 @@ impl MockBackend {
             ai_turns,
             simulate_content_loading: false,
             simulate_share_disconnected: false,
+            simulate_tiles_read_only: false,
         }
     }
 
@@ -1666,6 +1669,10 @@ impl WorkspaceService for MockBackend {
 impl FridayBackend for MockBackend {
     fn set_simulate_content_loading(&mut self, enabled: bool) {
         self.simulate_content_loading = enabled;
+    }
+
+    fn tiles_read_only(&self) -> bool {
+        self.simulate_tiles_read_only
     }
 
     fn set_simulate_share_disconnected(&mut self, enabled: bool) {

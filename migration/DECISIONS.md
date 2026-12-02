@@ -126,3 +126,14 @@
   6. **監査体制**: 機能は Codex が rust-anything（`update-core-rs` 1,538、`audit-functional-rs` 1,334、`audit-pointer-rs` 728 全一致）で、UI/UX は Opus 5.5 が PNG 目視で監査し、劣る点が無くなるまで修正を反復。
   7. **第 2 ラウンド（v0.2.0 確定分）**: フォルダ一覧の自然順は C# `CurrentCultureIgnoreCase`（.NET 5+ は Windows の `icu.dll`）と同じ ICU 照合器で比較（`culture_order.rs`、無い環境は小文字比較へフォールバック）。「タブを追加」は C# `PageNameAsync` と同じ名前入力ダイアログ、空きマスは OS のファイル/フォルダ選択、選択枠はキー操作後のみ（WinUI `FocusState.Keyboard`）、ブラウザからのドロップは `UniformResourceLocatorW` / `UniformResourceLocator` / 単一 http(s) URL の `CF_UNICODETEXT` を受理しファイルを優先。「変更履歴」は同梱 CHANGELOG ではなく GitHub のリリースページを開く（意図的な差異）。
   8. **v0.2.1**: タイルの窓は移動だけでは大きさ・位置を変えない（C# と同じ）。大きさの再計算は辺のドラッグ・DPI 変更・タブ/グリッド変更時だけ。ホイールでのタブ切り替えと Ctrl+ホイールでの大きさ変更は C# `Root_PointerWheelChanged` に合わせた。
+
+## DEC-0013: タイルランチャー パリティ第 3 ラウンド（TILES_PARITY 全行確定）
+
+- **日付**: 2026-12-03
+- **背景**: `migration/TILES_PARITY.md` の未着手行（ドラッグ入れ替え、キー、検索、タブ列、メニュー、読み取り専用、見た目）を C# `TileWindow.xaml(.cs)` / `Friday.Core/Tiles` に合わせて閉じる。
+- **決定**:
+  1. **ドラッグ**: OS のドラッグ＆ドロップは使わず Rune の `on_drag` で窓の中だけを扱う（C# も `FridayTile` の印だけで中身を持たせず、外へ落としても何も起きない）。6 DIP で開始、`TileBoard.Swap` で入れ替え、タブ上 500 ms で切り替え。
+  2. **キー**: Rust 独自の F2 / Ctrl+E / Ctrl+T / Ctrl+矢印 / Tab 切り替え / 中クリックを撤去。Esc は検索→窓を隠す。マスのキー（矢印・Enter・Space・Delete）は他の部品にフォーカスがある間は渡さない。
+  3. **読み取り専用**: `tiles.json` が存在して読めないとき `FridayBackend::tiles_read_only` が真になり、C# の文言を開くたびにステータスバーへ出し、全編集操作を無効にする。
+  4. **Web マスのアイコン**: C# `BrowserIcon` と同じく開くブラウザの実行ファイルのアイコン（設定のブラウザが無いときは既定へ切り替えずグリフ）。
+  5. **意図的差分**: フォーカス表示は Rune にシステムのフォーカス矩形が無いため、キーボード操作時のみのアクセントリングで代替（F3）。

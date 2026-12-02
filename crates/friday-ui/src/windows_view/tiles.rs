@@ -1791,7 +1791,8 @@ fn dialog_error(s: &FridayUiState) -> Option<El> {
 }
 
 /// Add / edit one slot (C# `TileWindow.EditAsync`): 表示名, the path / URL field, ファイルを選ぶ… /
-/// フォルダを選ぶ… side by side, フォルダとして開く; 解除 when editing.
+/// フォルダを選ぶ… side by side, キャンセル / 保存. The kind (file / folder) is kept only for a path
+/// the picker or the entry vouched for (`knownPath`); there is no unregister button here.
 fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El {
     let body = col()
         .w_full()
@@ -2440,6 +2441,100 @@ mod tile_parity_tests {
             .find(|e| e.key.as_deref() == Some("tile-ctx-copy-path") && !e.exiting)
             .expect("copy url");
         assert_eq!(copy.label.as_deref(), Some("URL をコピー"));
+    }
+
+    fn center_of(rt: &Runtime<FridayUiState>, key: &str) -> (f32, f32) {
+        let r = rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key}"))
+            .rect;
+        (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0)
+    }
+
+    /// C# `CreateTileButton` drag: past `TileDragThreshold` a press on a registered tile drags it,
+    /// the release over an empty cell moves it there (`TileBoard.Swap`), and the press is not
+    /// also a click (nothing launches, the window stays).
+    #[test]
+    fn dragging_a_tile_onto_an_empty_cell_moves_it_without_launching() {
+        let mut s = FridayUiState::new();
+        s.open_window(FridayWindowKind::TileLauncher);
+        let tab = s.current_tile_tab().expect("tab");
+        let from = tab.slots.iter().position(Option::is_some).expect("filled");
+        let to = tab.slots.iter().position(Option::is_none).expect("empty");
+        let moved = tab.slots[from].clone();
+        let mut rt = render_tiles(s);
+        let (fx, fy) = center_of(&rt, &format!("tile-{from}"));
+        let (tx, ty) = center_of(&rt, &format!("tile-{to}"));
+        rt.pointer_move(fx, fy);
+        rt.pointer_down(fx, fy);
+        rt.frame(0.016);
+        for step in 1..=10 {
+            let k = step as f32 / 10.0;
+            rt.pointer_move(fx + (tx - fx) * k, fy + (ty - fy) * k);
+            rt.frame(0.016 * (step + 1) as f64);
+        }
+        rt.frame(0.25);
+        rt.frame(0.30);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.35);
+        let tab = rt.state.current_tile_tab().expect("tab");
+        assert_eq!(
+            tab.slots[to], moved,
+            "the dragged tile lands in the empty cell"
+        );
+        assert!(tab.slots[from].is_none(), "its old cell is left empty");
+        assert!(
+            !rt.state.hide_requested,
+            "a drag is not a click: nothing launches"
+        );
+        assert!(rt.state.tile_drag.is_none());
+    }
+
+    /// C# `_readOnly`: a tiles.json that cannot be read shows the status line, hides the ✕ / ＋
+    /// and the empty-tab hint, and turns every edit into a no-op.
+    #[test]
+    fn read_only_tiles_ignore_edits() {
+        let backend = friday_core::mock::MockBackend {
+            simulate_tiles_read_only: true,
+            ..friday_core::mock::MockBackend::new()
+        };
+        let mut s = FridayUiState::with_backend(Box::new(backend));
+        s.open_window(FridayWindowKind::TileLauncher);
+        s.add_tile_tab();
+        assert_eq!(
+            s.hud.as_ref().map(|h| h.message.as_str()),
+            Some(crate::state::TILE_READ_ONLY_MESSAGE)
+        );
+        let before = s.backend.tile_tabs().to_vec();
+        let filled = before[0]
+            .slots
+            .iter()
+            .position(Option::is_some)
+            .expect("filled");
+        let empty = before[0]
+            .slots
+            .iter()
+            .position(Option::is_none)
+            .expect("empty");
+        s.request_delete_tile(filled);
+        s.open_tile_editor(empty);
+        s.open_tile_grid_dialog();
+        s.begin_tile_tab_add();
+        s.activate_tile(empty);
+        assert!(!s.swap_tiles((0, filled), (0, empty)));
+        assert!(s.tile_dialog.is_none() && s.tile_editor.is_none());
+        assert!(s.tile_tab_rename.is_none() && s.tile_context.is_none());
+        assert_eq!(s.backend.tile_tabs(), before.as_slice());
+        let rt = render_tiles(s);
+        let has = |key: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with(key)) && !e.exiting)
+        };
+        assert!(!has("tile-tab-close-") && !has("tile-tab-add"));
+        assert!(has("tiles-status"));
     }
 
     #[test]

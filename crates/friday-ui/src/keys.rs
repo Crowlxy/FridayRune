@@ -848,6 +848,15 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
     if total == 0 {
         return false;
     }
+    // C# `OnKeyDown` handles these keys only while a tile has the focus. Rune hands the window
+    // a key first when nothing is focused (the tiles are then driven by `selected_tile_slot`);
+    // with another control focused (⋯, a tab, the pin) the key stays that control's.
+    if tx.focused().is_some_and(|k| {
+        k.strip_prefix("tile-")
+            .is_none_or(|n| n.parse::<usize>().is_err())
+    }) {
+        return false;
+    }
     let cur = s.selected_tile_slot.min(total.saturating_sub(1));
     // Delete asks first (Cancel is the default button); only while a tile has the focus.
     if ev.key == Key::Delete {
