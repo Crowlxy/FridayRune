@@ -71,6 +71,14 @@ pub enum Custom {
     OpenDataFolder,
     /// 「パレット位置をリセット」 (`FridayBackend::reset_palette_positions`).
     ResetPalettePositions,
+    /// 一般 「更新を自動で確認する」: `FridaySettings::update_check_automatically`, disabled
+    /// while updating is unavailable (C# `UpdateToggle.IsEnabled = enabled`).
+    AutoUpdate,
+    /// 情報 「バージョン x.y.z」 row: status line (with the busy loader) and the
+    /// 「更新を確認」 / 「再起動して更新」 button (C# `RefreshUpdateStatus`, ADR-0031).
+    UpdateCheck,
+    /// 情報 「変更履歴」 → 開く (C# `OpenChangelog`, ADR-0165).
+    Changelog,
 }
 
 pub enum Control {
@@ -870,6 +878,14 @@ static GENERAL: [RowSpec; 15] = [
         "",
         Control::Bool(field!(start_with_windows)),
     ),
+    // C# keeps it in the 「一般」 card right under the sign-in toggle; the manual check lives
+    // in 「情報」 (SettingsWindow.xaml).
+    r(
+        "起動",
+        "更新を自動で確認する",
+        "オフにしても、「情報」から手動で確認できます。",
+        Control::Custom(Custom::AutoUpdate),
+    ),
     r(
         "起動",
         "最初の画面に戻す",
@@ -937,32 +953,28 @@ static GENERAL: [RowSpec; 15] = [
         "",
         Control::Mock("general.esc_clear", true),
     ),
-    r(
-        "更新",
-        "更新を自動で確認する",
-        "",
-        Control::Mock("general.update", true),
-    ),
 ];
 
 static ABOUT: [RowSpec; 5] = [
+    // Title shows 「バージョン {current_version}」 and the subtitle the live update status
+    // (C# `VersionText` + `UpdateStatusText`).
     r(
         "Friday",
         "バージョン",
-        "Friday Native (Rust + Rune)",
-        Control::Value("0.1.0"),
+        "",
+        Control::Custom(Custom::UpdateCheck),
+    ),
+    r(
+        "Friday",
+        "変更履歴",
+        "配った版ごとの変更点を、ブラウザーで開きます。",
+        Control::Custom(Custom::Changelog),
     ),
     r(
         "Friday",
         "UI フレームワーク",
         "Rune 5cbe0f9 ・ wgpu ・ Windows 11 ネイティブ アクリル (HostBackdropBrush)",
         Control::Value("Rune"),
-    ),
-    r(
-        "Friday",
-        "更新を確認する",
-        "",
-        Control::Button("最新の版です（モック）"),
     ),
     r(
         "場所",

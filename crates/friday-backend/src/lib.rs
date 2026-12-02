@@ -17,8 +17,21 @@ mod raw_input;
 pub mod storage;
 mod thumbnails;
 #[cfg(windows)]
+mod update;
+#[cfg(windows)]
+mod update_feed;
+#[cfg(windows)]
+mod update_http;
+#[cfg(windows)]
+mod update_install;
+#[cfg(windows)]
+mod update_manifest;
+#[cfg(windows)]
 pub mod watcher;
 pub mod win32;
+
+#[cfg(windows)]
+pub use update_install::{AFTER_UPDATE_ARG, try_handoff_to_newer};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -145,6 +158,8 @@ pub struct RealBackend {
     #[cfg(windows)]
     raw_input_warning: Option<String>,
     ai_runner: AiRunner,
+    #[cfg(windows)]
+    updates: update::UpdateService,
     last_start_with_windows: bool,
     wake: Option<Wake>,
     wake_lookup: Option<Wake>,
@@ -251,6 +266,15 @@ impl RealBackend {
         let preview_paths = paths.clone();
         let clipboard_db = paths.clipboard_db();
         let last_start_with_windows = loaded_settings.settings.start_with_windows;
+        #[cfg(windows)]
+        let updates = update::UpdateService::new(
+            background_index && loaded_settings.settings.update_check_automatically,
+            wake.clone(),
+        );
+        #[cfg(windows)]
+        if background_index && !cfg!(test) {
+            update_install::maintain_installation(last_start_with_windows);
+        }
 
         let content_cache = Arc::new(ContentCache::default());
         let content_index = Arc::clone(&index);
@@ -286,6 +310,8 @@ impl RealBackend {
             #[cfg(windows)]
             raw_input_warning: None,
             ai_runner: AiRunner::new(wake.clone()),
+            #[cfg(windows)]
+            updates,
             last_start_with_windows,
             wake,
             wake_lookup,
@@ -424,6 +450,9 @@ impl RealBackend {
     fn apply_settings(&mut self) -> Result<(), String> {
         self.sync_raw_input();
         let settings = &self.loaded_settings.settings;
+        #[cfg(windows)]
+        self.updates
+            .set_automatic(self.background_index && settings.update_check_automatically);
         self.clipboard
             .prune_expired(settings.clipboard_retention_days);
         self.clipboard
@@ -1150,6 +1179,9 @@ impl SearchService for RealBackend {
             };
         }
         let q = query.trim();
+        // The launcher only reaches here for non-`content:` queries (the UI routes `content:`
+        // to file search), so cancel any in-flight background content scan left from it.
+        self.content_search.clear();
         if let Some(page) = self.search_direct_path(generation, q, FileTypeFilter::All) {
             return page;
         }
@@ -2046,6 +2078,26 @@ impl WorkspaceService for RealBackend {
 }
 
 impl FridayBackend for RealBackend {
+    #[cfg(windows)]
+    fn update_status(&self) -> friday_core::models::UpdateStatus {
+        self.updates.status()
+    }
+
+    #[cfg(windows)]
+    fn check_for_updates(&mut self, user_initiated: bool) {
+        self.updates.check(user_initiated);
+    }
+
+    #[cfg(windows)]
+    fn restart_into_update(&mut self) -> Result<(), String> {
+        self.updates.restart()
+    }
+
+    #[cfg(windows)]
+    fn poll_update(&mut self) -> bool {
+        self.updates.poll()
+    }
+
     fn poll_background(&mut self) -> bool {
         let mut changed = self.background_dirty.swap(false, Ordering::AcqRel);
         if self.clipboard.poll_system_clipboard(

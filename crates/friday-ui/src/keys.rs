@@ -147,7 +147,7 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             }
             return true;
         }
-        Some('y') if matches!(s.mode, PaletteMode::FileSearch | PaletteMode::Clipboard) => {
+        Some('y') if s.has_file_preview() || s.mode == PaletteMode::Clipboard => {
             s.popover_open = false;
             s.quick_look_open = !s.quick_look_open;
             return true;
@@ -392,7 +392,12 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     // Quick AI (Launcher header pill): Tab hands the typed text to AI. Arguments use Tab above.
-    if ev.key == Key::Tab && !ev.mods.shift && !ev.mods.ctrl && s.mode == PaletteMode::Launcher {
+    if ev.key == Key::Tab
+        && !ev.mods.shift
+        && !ev.mods.ctrl
+        && s.mode == PaletteMode::Launcher
+        && !s.is_content_search()
+    {
         s.ask_ai_from_launcher();
         return true;
     }

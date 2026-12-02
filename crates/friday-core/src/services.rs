@@ -5,7 +5,7 @@ use crate::models::{
     ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument,
     PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem,
-    TaskEntry, TileTab,
+    TaskEntry, TileTab, UpdateStatus,
 };
 use crate::settings::FridaySettings;
 
@@ -169,6 +169,25 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Shrinks or drops transient backend caches (icon LRU, preview cache, content search cache)
     /// while all windows are hidden to keep idle RAM / Private Commit minimal.
     fn release_idle_caches(&mut self) {}
+
+    /// Current software-update state (GitHub Releases feed, ADR-0031 port).
+    fn update_status(&self) -> UpdateStatus {
+        UpdateStatus::default()
+    }
+
+    /// Starts an asynchronous update check (and background staging when a newer release exists).
+    /// `user_initiated` surfaces errors verbatim like C# `CheckAsync(userInitiated: true)`.
+    fn check_for_updates(&mut self, _user_initiated: bool) {}
+
+    /// Relaunches into the staged version. `Ok` means the caller must exit the process now.
+    fn restart_into_update(&mut self) -> Result<(), String> {
+        Err("用意できた更新はありません".to_owned())
+    }
+
+    /// Returns `true` once when the update state changed since the last poll (UI repaint hint).
+    fn poll_update(&mut self) -> bool {
+        false
+    }
 
     /// Optional status text when the background search index is still warming up.
     fn index_status_hint(&self) -> Option<String> {

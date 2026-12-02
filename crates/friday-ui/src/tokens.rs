@@ -31,8 +31,25 @@ pub mod dim {
     pub const SETTINGS_TITLEBAR_HEIGHT: f32 = 48.0;
     pub const NOTES_WIDTH: f32 = 560.0;
     pub const NOTES_HEIGHT: f32 = 400.0;
-    pub const TILE_WINDOW_WIDTH: f32 = 720.0;
-    pub const TILE_WINDOW_HEIGHT: f32 = 560.0;
+    /// Default Tile Launcher dimensions for a 5×3 Standard grid at 100% DPI (C# Friday `TileGridSizing`:
+    /// width = 5×80 + 4×4 + 16 = 432, height = 3×72 + 2×4 + 74 = 298).
+    pub const TILE_WINDOW_WIDTH: f32 = 432.0;
+    pub const TILE_WINDOW_HEIGHT: f32 = 298.0;
+    pub const TILE_TITLEBAR_HEIGHT: f32 = 32.0;
+    pub const TILE_TAB_HEIGHT: f32 = 30.0;
+    pub const TILE_TAB_BACK_INSET: f32 = 3.0;
+    pub const TILE_TAB_MAX_WIDTH: f32 = 160.0;
+    pub const TILE_TAB_TEXT_INSET: f32 = 24.0;
+    pub const TILE_TAB_CLOSE_SIZE: f32 = 18.0;
+    pub const TILE_TAB_SEPARATOR_HEIGHT: f32 = 16.0;
+    pub const TILE_BOARD_GAP: f32 = 4.0;
+    pub const TILE_BOARD_PADDING: f32 = 8.0;
+    pub const TILE_ICON_SIZE: f32 = 32.0;
+    pub const TILE_DIALOG_MAX_WIDTH: f32 = 320.0;
+    pub const TILE_DIALOG_PADDING: f32 = 14.0;
+    pub const TILE_DIALOG_GAP: f32 = 10.0;
+    pub const TILE_DIALOG_MARGIN: f32 = 12.0;
+    pub const TILE_SEARCH_RESULTS_MAX_HEIGHT: f32 = 160.0;
 
     pub const RADIUS_WINDOW: f32 = 10.0;
     pub const RADIUS_DIALOG: f32 = 8.0;

@@ -14,7 +14,7 @@ use friday_core::models::{
     ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, FridayWindowKind, IconBitmap, IndexStatus, ItemId,
     ItemKind, NoteDocument, PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry,
-    SwitcherWindowItem, TaskEntry, TileTab,
+    SwitcherWindowItem, TaskEntry, TileSize, TileTab,
 };
 use friday_core::placement::PalettePosition;
 use friday_core::services::{
@@ -77,6 +77,17 @@ impl SharedBackendHub {
 
     pub fn save_palette_positions(&self, positions: &BTreeMap<String, PalettePosition>) {
         let _ = self.backend.borrow().save_palette_positions(positions);
+    }
+
+    pub fn tile_launcher_enabled(&self) -> bool {
+        self.backend.borrow().settings().tile_launcher_enabled
+    }
+
+    pub fn tile_tab_grid(&self, tab_idx: usize) -> (usize, usize, TileSize) {
+        let guard = self.backend.borrow();
+        let tabs = guard.tile_tabs();
+        let tab = tabs.get(tab_idx).or_else(|| tabs.first());
+        tab.map_or((5, 3, TileSize::Standard), |t| (t.columns, t.rows, t.size))
     }
 
     pub fn proxy(self: &Rc<Self>) -> SharedBackendProxy {
@@ -381,6 +392,32 @@ impl FridayBackend for SharedBackendProxy {
 
     fn poll_preview_ready(&mut self) -> bool {
         self.hub.backend.borrow_mut().poll_preview_ready()
+    }
+
+    fn update_status(&self) -> friday_core::models::UpdateStatus {
+        self.hub.backend.borrow().update_status()
+    }
+
+    fn check_for_updates(&mut self, user_initiated: bool) {
+        self.hub
+            .backend
+            .borrow_mut()
+            .check_for_updates(user_initiated);
+        self.hub.wake_all();
+    }
+
+    fn restart_into_update(&mut self) -> Result<(), String> {
+        self.hub.backend.borrow_mut().restart_into_update()
+    }
+
+    /// The backend change flag is consumed once; wake every window so all of them re-read
+    /// `update_status()` (shared across Settings and any other open view).
+    fn poll_update(&mut self) -> bool {
+        let changed = self.hub.backend.borrow_mut().poll_update();
+        if changed {
+            self.hub.wake_all();
+        }
+        changed
     }
 
     fn poll_raw_input_tile_trigger(&mut self) -> bool {

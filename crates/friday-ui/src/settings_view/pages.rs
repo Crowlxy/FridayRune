@@ -544,7 +544,10 @@ fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
                     .gap(4.0)
                     .child(text("Friday").font(typo::brand(22.0)).color(t.text_primary))
                     .child(
-                        text("0.1.0 ・ Native Rust + Rune (wgpu) ・ WindfoilChromium ・ Windows システムフォント")
+                        text(format!(
+                            "{} ・ Native Rust + Rune (wgpu) ・ WindfoilChromium ・ Windows システムフォント",
+                            s.display_version()
+                        ))
                             .font(typo::subtitle())
                             .color(t.text_secondary),
                     )

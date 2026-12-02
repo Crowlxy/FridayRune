@@ -230,7 +230,8 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
 
     match s.mode {
         // Understated Quick AI affordance: hands the typed text to AI (Tab does the same).
-        PaletteMode::Launcher if !has_args => {
+        // A `content:` search is a file search (C# `HasFilePreview`): Tab never hands it to AI.
+        PaletteMode::Launcher if !has_args && !s.is_content_search() => {
             bar = bar.child(
                 row()
                     .key("quick-ai")
@@ -384,6 +385,9 @@ fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayThe
 
 fn body_area(s: &FridayUiState, t: &FridayTheme) -> El {
     let body = match s.mode {
+        // `content:` in the Launcher lists files with the File Search split and preview
+        // (C# `HasFilePreview`), without leaving the Launcher.
+        PaletteMode::Launcher if s.is_content_search() => split::split_body(s, t),
         PaletteMode::Launcher => rows::launcher_list(s, t),
         PaletteMode::FileSearch | PaletteMode::Clipboard | PaletteMode::Snippets => {
             split::split_body(s, t)

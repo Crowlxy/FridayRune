@@ -179,6 +179,9 @@ impl LoadedSettings {
         if let Some(b) = raw.get("startWithWindows").and_then(Value::as_bool) {
             s.start_with_windows = b;
         }
+        if let Some(b) = nested_bool(&raw, "update", "checkAutomatically") {
+            s.update_check_automatically = b;
+        }
         if let Some(b) = raw.get("paletteDraggable").and_then(Value::as_bool) {
             s.palette_draggable = b;
         }
@@ -518,6 +521,12 @@ impl LoadedSettings {
         self.raw.insert(
             "startWithWindows".to_owned(),
             Value::Bool(s.start_with_windows),
+        );
+        set_nested_bool(
+            &mut self.raw,
+            "update",
+            "checkAutomatically",
+            s.update_check_automatically,
         );
         self.raw.insert(
             "paletteDraggable".to_owned(),
@@ -1813,6 +1822,34 @@ mod tests {
         clear_palette_positions(&paths).unwrap();
         clear_palette_positions(&paths).unwrap();
         assert!(!file.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn update_settings_roundtrip_preserves_unknown_fields() {
+        let root = crate::tests::temp_root("update-settings");
+        let paths = FridayPaths::from_root(&root);
+        let file = paths.settings_json();
+        assert!(
+            LoadedSettings::load(&paths)
+                .settings
+                .update_check_automatically
+        );
+        write_atomic(
+            &file,
+            br#"{"update":{"checkAutomatically":false,"feed":"legacy","future":{"keep":1}},"unknown":true}"#,
+        )
+        .unwrap();
+        let mut settings = LoadedSettings::load(&paths);
+        let mut snapshot = settings.settings.clone();
+        assert!(!snapshot.update_check_automatically);
+        snapshot.update_check_automatically = true;
+        settings.save(&paths, &snapshot).unwrap();
+        let json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(json["update"]["checkAutomatically"], true);
+        assert_eq!(json["update"]["feed"], "legacy");
+        assert_eq!(json["update"]["future"]["keep"], 1);
+        assert_eq!(json["unknown"], true);
         fs::remove_dir_all(root).unwrap();
     }
 

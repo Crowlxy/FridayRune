@@ -10,13 +10,20 @@ description = "Native Windows backend services for Friday (real search index, St
 bench = ["friday-core/bench"]
 
 [dependencies]
+chrono = "0.4"
 encoding_rs = "0.8.35"
 friday-core.workspace = true
 friday-search.workspace = true
 jwalk = "0.8"
 rusqlite = { version = "0.34", features = ["bundled"] }
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinHttp"] }
 
 [lints]
 workspace = true

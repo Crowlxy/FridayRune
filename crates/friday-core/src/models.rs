@@ -551,6 +551,25 @@ pub struct IndexStatus {
     pub registered_folders: Vec<RegisteredFolderItem>,
 }
 
+/// Software update state exposed to Settings › 情報 (ADR-0031 port, GitHub Releases feed).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatus {
+    /// Running version (`CARGO_PKG_VERSION`), e.g. `0.2.0`.
+    pub current_version: String,
+    /// One-line Japanese status shown in Settings (C# `UpdateService.Status`).
+    pub status_text: String,
+    /// A check / download is in progress.
+    pub busy: bool,
+    /// Updating is possible in this build (installed/portable exe with a reachable feed).
+    pub enabled: bool,
+    /// Version staged and ready; restarting switches to it.
+    pub ready_version: Option<String>,
+    /// Release page URL of the newest known release (for "変更点を見る").
+    pub release_url: Option<String>,
+    /// Release notes (Markdown body) of the newest known release.
+    pub release_notes: Option<String>,
+}
+
 /// Live AI provider configuration and local availability exposed to Settings › AI.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AiProviderSummary {

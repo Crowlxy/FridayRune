@@ -12,7 +12,7 @@ use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, AiTurn, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
     FridayWindowKind, ItemId, NoteDocument, PaletteMode, PreviewData, SearchPage, SnippetEntry,
-    SwitcherWindowItem, TaskEntry, TileTab,
+    SwitcherWindowItem, TaskEntry, TileTab, UpdateStatus,
 };
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -33,7 +33,15 @@ struct Spy {
     inner: MockBackend,
     log: Log,
     turns: Vec<AiTurn>,
+    /// Settings › 情報 update state the test drives (`update_status` returns a copy).
+    update: Rc<RefCell<UpdateStatus>>,
+    /// Folder previews come back with no children (「空のフォルダ」).
+    empty_folder_preview: bool,
 }
+
+/// Folder paths the spy lists as empty / unreadable when browsed.
+const EMPTY_FOLDER: &str = "\\空のフォルダ";
+const UNREADABLE_FOLDER: &str = "\\開けないフォルダ";
 
 impl Spy {
     fn push(&self, entry: impl Into<String>) {
@@ -57,6 +65,21 @@ impl SearchService for Spy {
             "search_files scope={}",
             folder_scope.unwrap_or("-")
         ));
+        // Sentinel folders: an empty one and one that can't be read (the mock ignores scopes).
+        if let Some(scope) = folder_scope
+            && (scope.ends_with(EMPTY_FOLDER) || scope.ends_with(UNREADABLE_FOLDER))
+        {
+            return SearchPage {
+                generation,
+                status: friday_core::models::SearchStatus::EmptyNoResults,
+                items: Vec::new(),
+                fallbacks: Vec::new(),
+                total_count: 0,
+                status_notice: scope
+                    .ends_with(UNREADABLE_FOLDER)
+                    .then(|| friday_core::file_search::FOLDER_UNREADABLE_MESSAGE.to_owned()),
+            };
+        }
         self.inner
             .search_files(generation, query, filter, folder_scope)
     }
@@ -73,7 +96,18 @@ impl SearchService for Spy {
 
 impl PreviewService for Spy {
     fn preview_file(&self, id: &ItemId, content_query: Option<&str>) -> PreviewData {
-        self.inner.preview_file(id, content_query)
+        let mut data = self.inner.preview_file(id, content_query);
+        // The first mock folder previews as empty when the test asks for it.
+        if self.empty_folder_preview
+            && let friday_core::models::PreviewContent::Folder {
+                items,
+                remaining_count,
+            } = &mut data.content
+        {
+            items.clear();
+            *remaining_count = 0;
+        }
+        data
     }
     fn preview_clipboard(&self, id: &ItemId) -> PreviewData {
         self.inner.preview_clipboard(id)
@@ -154,20 +188,52 @@ impl FridayBackend for Spy {
         self.push("open-notes-folder");
         Ok("ノートフォルダを開きました".to_owned())
     }
+    fn set_simulate_content_loading(&mut self, enabled: bool) {
+        self.inner.set_simulate_content_loading(enabled);
+    }
+    fn update_status(&self) -> UpdateStatus {
+        self.update.borrow().clone()
+    }
+    fn check_for_updates(&mut self, user_initiated: bool) {
+        self.push(format!("check-updates {user_initiated}"));
+        let mut st = self.update.borrow_mut();
+        st.busy = true;
+        st.status_text = "更新を確認しています…".to_owned();
+    }
+    fn restart_into_update(&mut self) -> Result<(), String> {
+        self.push("restart-update");
+        if self.update.borrow().ready_version.is_some() {
+            Ok(())
+        } else {
+            Err("用意できた更新はありません".to_owned())
+        }
+    }
 }
 
 struct Ui {
     rt: Runtime<FridayUiState>,
     t: f64,
     log: Log,
+    update: Rc<RefCell<UpdateStatus>>,
 }
 
 impl Ui {
     fn new() -> Self {
+        Self::build(false)
+    }
+
+    /// `empty_folder_preview`: folder previews list no children.
+    fn build(empty_folder_preview: bool) -> Self {
         let log: Log = Rc::default();
+        let update: Rc<RefCell<UpdateStatus>> = Rc::new(RefCell::new(UpdateStatus {
+            current_version: "0.2.0".to_owned(),
+            ..UpdateStatus::default()
+        }));
         let spy = Spy {
             inner: MockBackend::new(),
             log: log.clone(),
+            update: update.clone(),
+            empty_folder_preview,
             turns: vec![AiTurn {
                 question: "東京の人口は？".to_owned(),
                 answer_markdown: AI_ANSWER.to_owned(),
@@ -178,7 +244,34 @@ impl Ui {
         let state = FridayUiState::with_backend(Box::new(spy));
         let mut rt = Runtime::new(state, root_view, (750.0, 475.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        Self { rt, t: 0.0, log }
+        Self {
+            rt,
+            t: 0.0,
+            log,
+            update,
+        }
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    /// The right preview column and its stage (whichever variant the selection shows).
+    /// Re-renders after the test changed backend state behind the UI (the app's poll does this).
+    fn refresh(&mut self) {
+        self.with(|_| {});
+        self.settle();
+    }
+
+    fn pane_and_stage(&self) -> ([f32; 4], [f32; 4]) {
+        let stage = ["preview-stage", "preview-text", "skel-stage"]
+            .into_iter()
+            .find(|k| self.has(k))
+            .unwrap_or_else(|| panic!("no preview stage"));
+        (self.rect("preview-pane"), self.rect(stage))
     }
 
     fn frame(&mut self) {
@@ -983,4 +1076,416 @@ fn tasks_tab_opens_the_source_note() {
         ui.state().backend.notes()[note_idx].body
     );
     assert_eq!(ui.state().backend.notes()[0].body, note0, "no stale write");
+}
+
+// ---- Right preview pane: one size in every File Search state (C# `FilePane`, ADR-0019) ----
+
+/// Asserts the split's list column is `FILE_LIST_WIDTH` and the preview column / 16:9 stage
+/// match `want` (the first state measured).
+fn assert_same_pane(ui: &Ui, what: &str, want: &mut Option<([f32; 4], [f32; 4])>) {
+    let left = ui.rect("split-left");
+    assert_eq!(
+        left[2],
+        crate::tokens::dim::FILE_LIST_WIDTH,
+        "{what}: list width"
+    );
+    let (pane, stage) = ui.pane_and_stage();
+    assert!(
+        (stage[3] - stage[2] * 9.0 / 16.0).abs() < 1.0,
+        "{what}: stage {stage:?} is not 16:9"
+    );
+    match want {
+        None => *want = Some((pane, stage)),
+        Some((p, st)) => {
+            assert_eq!(
+                (pane[0], pane[2]),
+                (p[0], p[2]),
+                "{what}: preview column moved"
+            );
+            assert_eq!(
+                (stage[0], stage[1], stage[2], stage[3]),
+                (st[0], st[1], st[2], st[3]),
+                "{what}: preview stage changed size"
+            );
+        }
+    }
+}
+
+#[test]
+fn right_pane_keeps_one_size_for_files_folders_drill_in_and_loading() {
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::FileSearch);
+    // Blank query: recent items (files and a folder), as the 「files」 scene.
+    let items = ui.state().search_page.items.clone();
+    let file = items
+        .iter()
+        .find(|i| i.kind != friday_core::models::ItemKind::Folder)
+        .expect("a file result")
+        .clone();
+    let folder = items
+        .iter()
+        .find(|i| i.kind == friday_core::models::ItemKind::Folder)
+        .expect("a folder result")
+        .clone();
+    let mut want = None;
+
+    ui.select_id(&file.id.0);
+    ui.settle();
+    assert_same_pane(&ui, "file selected", &mut want);
+    ui.select_id(&folder.id.0);
+    ui.settle();
+    assert!(ui.has("preview-folder"), "folder contents in the stage");
+    assert_same_pane(&ui, "folder selected", &mut want);
+    assert!(ui.shows_text("Tab で中を見る"));
+
+    // Drill into the folder (Tab): the right column stays where it was.
+    ui.key(Key::Tab);
+    assert_eq!(
+        ui.state().folder_drilldown.as_deref(),
+        Some(folder.target_path.as_str())
+    );
+    ui.settle();
+    ui.with(|s| s.select(0));
+    ui.settle();
+    assert_same_pane(&ui, "drill-in, first row", &mut want);
+    let folder_row = ui
+        .state()
+        .search_page
+        .items
+        .iter()
+        .position(|i| i.kind == friday_core::models::ItemKind::Folder);
+    if let Some(idx) = folder_row {
+        ui.with(|s| s.select(idx));
+        ui.settle();
+        assert_same_pane(&ui, "drill-in, folder row", &mut want);
+    }
+
+    // Content search skeleton (File Search and Launcher) keeps the same column and stage.
+    ui.with(|s| s.backend.set_simulate_content_loading(true));
+    ui.query("content:見積");
+    ui.settle();
+    assert!(ui.has("skel-stage"));
+    assert_same_pane(&ui, "file search skeleton", &mut want);
+    ui.mode(PaletteMode::Launcher);
+    ui.query("content:見積");
+    ui.settle();
+    assert_same_pane(&ui, "launcher content skeleton", &mut want);
+    ui.with(|s| s.backend.set_simulate_content_loading(false));
+    ui.query("content:売上");
+    ui.settle();
+    assert_same_pane(&ui, "launcher content results", &mut want);
+}
+
+#[test]
+fn rowless_file_states_span_the_list_without_a_preview_column() {
+    // C# `ApplyListWidth` / `UpdatePreview`: no selectable row → full-width message, no pane.
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::FileSearch);
+    for q in ["該当しない語zzqx", "content:", "content:該当しない語zzqx"] {
+        ui.query(q);
+        ui.settle();
+        assert!(ui.has("split-empty"), "{q}: full-width message");
+        assert!(!ui.has("preview-pane"), "{q}: no preview column");
+        assert!(!ui.has("split-left"), "{q}: no narrowed list");
+    }
+}
+
+// ---- `content:` in the Launcher (C# `IsContentSearch` / `HasFilePreview`) ----
+
+#[test]
+fn launcher_content_query_searches_file_text_without_leaving_the_launcher() {
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::Launcher);
+    ui.clear_log();
+    ui.query("content:売上");
+    assert_eq!(ui.state().mode, PaletteMode::Launcher, "no mode switch");
+    assert!(ui.state().is_content_search());
+    assert!(
+        ui.log().iter().any(|e| e == "search_files scope=-"),
+        "content search without a folder scope: {:?}",
+        ui.log()
+    );
+    assert!(ui.state().calc_card.is_none() && ui.state().color_card.is_none());
+    assert!(ui.state().search_page.fallbacks.is_empty());
+    ui.settle();
+    assert!(ui.has("split-left") && ui.has("preview-pane"));
+    assert!(!ui.has("launcher-list"));
+    assert!(ui.shows_text("検索結果"), "C# FileSearch.Rows heading");
+    // The preview highlights the needle like File Search's content search.
+    let friday_core::models::PreviewContent::Text { matches, .. } = &ui.state().preview.content
+    else {
+        panic!("text preview, got {:?}", ui.state().preview.content);
+    };
+    assert!(!matches.is_empty(), "content matches highlighted");
+    assert_eq!(
+        ui.state().selected_row_key(),
+        Some(("split-left", "row-0".to_owned())),
+        "keyboard reveal targets the split list"
+    );
+    // No type filter button: the Launcher search is always 「すべての種類」 (C# FilterButton).
+    assert!(!ui.has("filter-button"));
+    // A file search is never handed to AI: no 「AI に聞く」 pill.
+    assert!(!ui.has("quick-ai"));
+
+    // Case-insensitive prefix with leading blanks, as `FileSearch.ContentQuery`.
+    ui.query("  CONTENT:売上");
+    assert!(ui.state().is_content_search());
+
+    // Loading: skeleton list with the C# heading, then results replace it.
+    ui.with(|s| s.backend.set_simulate_content_loading(true));
+    ui.query("content:見積");
+    ui.settle();
+    assert!(ui.shows_text(crate::palette::split::SEARCHING_CONTENT_TITLE));
+    assert!(ui.has("skel-stage"));
+    ui.with(|s| s.backend.set_simulate_content_loading(false));
+
+    // Esc clears the query: back to the normal Launcher list.
+    ui.query("content:売上");
+    ui.key(Key::Escape);
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    assert!(ui.state().query.text.is_empty());
+    assert!(!ui.state().is_content_search());
+    ui.settle();
+    assert!(!ui.has("split-left"));
+    assert!(!ui.has("preview-pane"));
+}
+
+#[test]
+fn launcher_content_prefix_alone_shows_the_content_hint() {
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::Launcher);
+    ui.query("content:");
+    ui.settle();
+    assert!(ui.state().is_content_search());
+    assert!(ui.shows_text(friday_core::file_search::CONTENT_BLANK_MESSAGE));
+    assert!(!ui.has("preview-pane"));
+}
+
+// ---- Settings › 情報 / 一般: updates (C# `RefreshUpdateStatus`, ADR-0031) ----
+
+fn about_row_key(title: &str) -> String {
+    let cat = crate::state::SettingsCategory::About;
+    let idx = crate::settings_view::catalog::rows(cat)
+        .iter()
+        .position(|r| r.title == title)
+        .unwrap_or_else(|| panic!("no row {title}"));
+    format!("setting-{cat:?}-{idx}")
+}
+
+fn open_settings(ui: &mut Ui, cat: crate::state::SettingsCategory) {
+    ui.with(move |s| {
+        s.open_window(FridayWindowKind::Settings);
+        s.navigate_settings(cat);
+    });
+    ui.settle();
+}
+
+#[test]
+fn about_update_row_renders_every_status() {
+    use crate::state::SettingsCategory;
+    let mut ui = Ui::new();
+    let button = format!("{}-control-run", about_row_key("バージョン"));
+
+    // Unavailable (dev build): version and status shown, button disabled.
+    ui.update.borrow_mut().status_text = "開発版では更新を確認できません".to_owned();
+    open_settings(&mut ui, SettingsCategory::About);
+    assert!(ui.shows_text("バージョン 0.2.0"));
+    assert!(ui.shows_text("開発版では更新を確認できません"));
+    assert!(ui.shows_text("更新を確認"));
+    ui.click(&button);
+    assert!(
+        !ui.log().iter().any(|e| e.starts_with("check-updates")),
+        "disabled button does nothing"
+    );
+
+    // Idle and enabled: 「更新を確認」 starts a user-initiated check.
+    {
+        let mut st = ui.update.borrow_mut();
+        st.enabled = true;
+        st.status_text = "最新です".to_owned();
+    }
+    ui.refresh();
+    assert!(ui.shows_text("最新です"));
+    assert!(!ui.has("update-busy"));
+    ui.click(&button);
+    assert!(ui.log().iter().any(|e| e == "check-updates true"));
+
+    // Busy: loader leads the status line; the button is disabled.
+    ui.refresh();
+    assert!(ui.has("update-busy"), "brand loader while busy");
+    assert!(ui.shows_text("更新を確認しています…"));
+    ui.clear_log();
+    ui.click(&button);
+    assert!(ui.log().is_empty(), "no second check while busy");
+
+    // Ready: 「再起動して更新」 relaunches into the staged version.
+    {
+        let mut st = ui.update.borrow_mut();
+        st.busy = false;
+        st.ready_version = Some("0.3.0".to_owned());
+        st.status_text = "0.3.0 を用意しました。再起動すると切り替わります".to_owned();
+    }
+    ui.refresh();
+    assert!(ui.shows_text("再起動して更新"));
+    assert!(!ui.has("update-busy"));
+    ui.click(&button);
+    assert!(ui.log().iter().any(|e| e == "restart-update"));
+
+    // Changelog opens the release page; without one it reports an error.
+    let changelog = format!("{}-control-run", about_row_key("変更履歴"));
+    ui.click(&changelog);
+    let hud = ui.state().hud.clone().expect("HUD");
+    assert!(hud.is_error && hud.message.contains("変更履歴を開けません"));
+}
+
+#[test]
+fn update_button_quits_only_after_a_successful_restart() {
+    let mut ui = Ui::new();
+    ui.update.borrow_mut().enabled = true;
+    let mut quit = true;
+    ui.with(|s| quit = s.press_update_button());
+    assert!(!quit, "no staged version: a check, not a restart");
+    assert_eq!(ui.log(), ["check-updates true"]);
+    {
+        let mut st = ui.update.borrow_mut();
+        st.busy = false;
+        st.ready_version = Some("0.3.0".to_owned());
+    }
+    ui.clear_log();
+    ui.with(|s| quit = s.press_update_button());
+    assert!(quit, "Ok from restart_into_update means quit now");
+    assert_eq!(ui.log(), ["restart-update"]);
+}
+
+#[test]
+fn general_auto_update_toggle_is_the_real_setting() {
+    use crate::state::SettingsCategory;
+    let cat = SettingsCategory::General;
+    let idx = crate::settings_view::catalog::rows(cat)
+        .iter()
+        .position(|r| r.title == "更新を自動で確認する")
+        .expect("auto update row");
+    let start = crate::settings_view::catalog::rows(cat)
+        .iter()
+        .position(|r| r.title == "Windows の起動時に開始する")
+        .expect("start row");
+    assert_eq!(idx, start + 1, "right under the sign-in toggle, as in C#");
+    let key = format!("setting-{cat:?}-{idx}-control");
+
+    let mut ui = Ui::new();
+    open_settings(&mut ui, cat);
+    assert!(ui.shows_text("オフにしても、「情報」から手動で確認できます。"));
+    assert!(ui.state().backend.settings().update_check_automatically);
+    ui.click(&key);
+    assert!(
+        ui.state().backend.settings().update_check_automatically,
+        "disabled while updating is unavailable"
+    );
+    ui.update.borrow_mut().enabled = true;
+    ui.refresh();
+    ui.click(&key);
+    assert!(!ui.state().backend.settings().update_check_automatically);
+
+    // Both rows are found by the settings search (C# indexes the XAML row titles).
+    let hits = crate::settings_view::catalog::search("更新を自動");
+    assert!(hits.iter().any(|h| matches!(
+        h,
+        crate::settings_view::catalog::SearchHit::Row {
+            title: "更新を自動で確認する",
+            ..
+        }
+    )));
+    let hits = crate::settings_view::catalog::search("変更履歴");
+    assert!(hits.iter().any(|h| matches!(
+        h,
+        crate::settings_view::catalog::SearchHit::Row {
+            title: "変更履歴",
+            ..
+        }
+    )));
+}
+
+#[test]
+fn launcher_folder_expansion_keeps_the_same_right_pane() {
+    // Reference: File Search with a file selected.
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::FileSearch);
+    ui.with(|s| s.select(0));
+    ui.settle();
+    let mut want = None;
+    assert_same_pane(&ui, "file search", &mut want);
+
+    // Launcher → folder row → Tab opens it in File Search (C# `TryEnterFolder`).
+    ui.mode(PaletteMode::Launcher);
+    ui.query("見積");
+    let folder = ui
+        .state()
+        .search_page
+        .items
+        .iter()
+        .find(|i| i.kind == friday_core::models::ItemKind::Folder)
+        .expect("a folder in the launcher")
+        .clone();
+    ui.select_id(&folder.id.0);
+    ui.key(Key::Tab);
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch);
+    assert!(ui.state().folder_from_launcher);
+    assert_eq!(
+        ui.state().folder_drilldown.as_deref(),
+        Some(folder.target_path.as_str())
+    );
+    ui.settle();
+    ui.with(|s| s.select(0));
+    ui.settle();
+    assert_same_pane(&ui, "launcher folder expansion", &mut want);
+}
+
+#[test]
+fn empty_and_unreadable_folders_show_a_full_width_message() {
+    // C# `QueryFilesAsync`: 「このフォルダは空です」 / 「このフォルダを開けません」 as the only row;
+    // `ApplyListWidth` keeps it full width and `FilePane` stays collapsed.
+    for (folder, message) in [
+        (
+            format!("W:\\営業部{EMPTY_FOLDER}"),
+            friday_core::file_search::FOLDER_EMPTY_MESSAGE,
+        ),
+        (
+            format!("W:\\営業部{UNREADABLE_FOLDER}"),
+            friday_core::file_search::FOLDER_UNREADABLE_MESSAGE,
+        ),
+    ] {
+        let mut ui = Ui::new();
+        ui.mode(PaletteMode::FileSearch);
+        ui.with(move |s| s.enter_folder(&folder));
+        ui.settle();
+        assert!(ui.has("split-empty"), "{message}: full-width message");
+        assert!(!ui.has("preview-pane"), "{message}: no preview column");
+        assert!(ui.shows_text(message), "{message}");
+    }
+}
+
+#[test]
+fn empty_folder_preview_keeps_the_16_9_stage() {
+    let mut ui = Ui::build(true);
+    ui.mode(PaletteMode::FileSearch);
+    let folder = ui
+        .state()
+        .search_page
+        .items
+        .iter()
+        .find(|i| i.kind == friday_core::models::ItemKind::Folder)
+        .expect("a folder")
+        .clone();
+    let mut want = None;
+    ui.with(|s| s.select(0));
+    ui.settle();
+    assert_same_pane(&ui, "file", &mut want);
+    ui.select_id(&folder.id.0);
+    ui.settle();
+    assert!(ui.shows_text("空のフォルダ"));
+    assert!(
+        !ui.shows_text("Tab で中を見る"),
+        "C# stops after 「空のフォルダ」"
+    );
+    assert_same_pane(&ui, "empty folder preview", &mut want);
 }

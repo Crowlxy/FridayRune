@@ -21,20 +21,35 @@ use crate::state::{FridayUiState, clipboard_icon};
 use crate::tokens::{FridayTheme, dim, fixed, hex, typo};
 use crate::widgets::{badge, color_swatch, glyph, vline};
 
+/// Heading of the content-search skeleton list (C# `PaletteRows.SearchingContentTitle`).
+pub const SEARCHING_CONTENT_TITLE: &str = "本文を検索しています…";
+
+/// Right preview column padding (C# `PreviewColumn Padding="12,12,12,0"`).
+const PREVIEW_PAD: f32 = 12.0;
+
+/// File-preview stage aspect (C# `PreviewAspectRatio`: `PreviewStage.Height = width / 16:9`).
+pub const PREVIEW_ASPECT: f32 = 16.0 / 9.0;
+
 pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
-    let loading =
-        s.mode == PaletteMode::FileSearch && s.search_page.status == SearchStatus::LoadingContent;
+    // File Search and a Launcher `content:` search share one layout (C# `HasFilePreview`).
+    let file = s.has_file_preview();
+    let loading = file && s.search_page.status == SearchStatus::LoadingContent;
     let row_count = s.selectable_count();
-    // With no selectable rows the list spans the full width so the message never truncates (DESIGN §8);
-    // the skeleton keeps the split so the columns don't jump when results land.
+    // With no selectable rows the list spans the full width so the message never truncates and
+    // there is no preview column (C# `ApplyListWidth`: only selectable rows or the skeleton
+    // narrow the list; `UpdatePreview` collapses `FilePane` without a hit). The skeleton keeps
+    // the split so the columns don't jump when results land.
     if row_count == 0 && !loading {
         return rows::list_container("split-empty").child(empty_state(s, t));
     }
 
+    // The list column never gives up width to the preview: exactly `FILE_LIST_WIDTH` in every
+    // state (results, folder drill-in, skeleton), so the right column never moves.
     let mut left = col()
         .key("split-left")
         .role("listbox")
         .w(dim::FILE_LIST_WIDTH)
+        .min_w(dim::FILE_LIST_WIDTH)
         .h_full()
         .min_h(0.0)
         .px(8.0)
@@ -44,15 +59,8 @@ pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
         .scroll_margin(dim::LIST_SCROLL_MARGIN);
 
     match s.mode {
-        PaletteMode::FileSearch if loading => {
-            let title = s
-                .search_page
-                .status_notice
-                .as_deref()
-                .unwrap_or("本文を検索しています…");
-            left = skeleton_list(left, title, t);
-        }
-        PaletteMode::FileSearch => left = file_list(left, s, t),
+        _ if loading => left = skeleton_list(left, SEARCHING_CONTENT_TITLE, t),
+        _ if file => left = file_list(left, s, t),
         PaletteMode::Clipboard => left = clipboard_list(left, s, t),
         PaletteMode::Snippets => left = snippet_list(left, s, t),
         _ => {}
@@ -75,7 +83,7 @@ pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
 
 fn empty_state(s: &FridayUiState, t: &FridayTheme) -> El {
     let q = s.query.text.trim();
-    if s.mode == PaletteMode::FileSearch {
+    if s.has_file_preview() {
         if let Some(content) = friday_core::file_search::content_query(&s.query.text) {
             if content.is_empty() {
                 return rows::hint_row(
@@ -119,9 +127,7 @@ fn empty_state(s: &FridayUiState, t: &FridayTheme) -> El {
 fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
     let header = match (&s.folder_drilldown, s.query.text.trim()) {
         (Some(folder), _) => friday_core::file_search::folder_name(folder).to_owned(),
-        (None, q) if friday_core::file_search::content_query(q).is_some() => {
-            "本文の一致".to_owned()
-        }
+        // C# `FileSearch.Rows`: any typed query (a `content:` one too) heads 「検索結果」.
         (None, q) if !q.is_empty() => "検索結果".to_owned(),
         _ => "最近使った項目".to_owned(),
     };
@@ -483,36 +489,46 @@ fn skeleton_info_rows(t: &FridayTheme) -> El {
     info
 }
 
-fn skeleton_preview(t: &FridayTheme) -> El {
+/// The right column of the split (C# `FilePane` / `PreviewSkeleton`): everything right of the
+/// list and its divider, the same box for results, folder previews and the skeleton.
+fn preview_column(key: &'static str) -> El {
     col()
-        .key("preview-pane")
-        .role("presentation")
-        .label("プレビューを読み込み中")
+        .key(key)
         .grow(1.0)
+        .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .padding(14.0)
+        .pt(PREVIEW_PAD)
+        .px(PREVIEW_PAD)
+        .pb(8.0)
         .gap(12.0)
+}
+
+fn skeleton_preview(t: &FridayTheme) -> El {
+    preview_column("preview-pane")
+        .role("presentation")
+        .label("プレビューを読み込み中")
         .child(skeleton_stage_card(t, false))
         .child(skeleton_info_rows(t))
 }
 
 /// Right preview pane (also reused enlarged by Quick Look with `large = true`).
 pub fn preview_pane(p: &PreviewData, s: &FridayUiState, t: &FridayTheme, large: bool) -> El {
-    let mut pane = col()
-        .key(if large {
-            "quicklook-body"
-        } else {
-            "preview-pane"
-        })
+    let pane = if large {
+        col()
+            .key("quicklook-body")
+            .grow(1.0)
+            .h_full()
+            .min_h(0.0)
+            .w_full()
+            .padding(14.0)
+            .gap(12.0)
+    } else {
+        preview_column("preview-pane")
+    };
+    let mut pane = pane
         .role("region")
         .label("プレビュー")
-        .grow(1.0)
-        .h_full()
-        .min_h(0.0)
-        .w_full()
-        .padding(14.0)
-        .gap(12.0)
         .scroll(ScrollSpec::default());
 
     // Snippets show the live expansion (dates, clipboard, nested snippets, typed arguments)
@@ -678,6 +694,19 @@ pub(crate) fn folder_child_icon(
     s.resolve_icon_pixels(ItemKind::File, &format!("file.{ext}"), 16.0)
 }
 
+/// The fixed 16:9 file-preview stage (C# `PreviewStage`) holding text or a folder's contents at
+/// the top-left, clipped to its corners, so a file and a folder preview share one frame.
+fn file_stage(key: &'static str, t: &FridayTheme) -> El {
+    el().key(key)
+        .w_full()
+        .aspect_ratio(PREVIEW_ASPECT)
+        .radius(dim::RADIUS_CARD)
+        .continuous_corners()
+        .clip_rounded(dim::RADIUS_CARD)
+        .fill(t.card_fill)
+        .border(1.0, t.card_stroke)
+}
+
 fn stage_card(t: &FridayTheme, large: bool) -> El {
     let stage = el()
         .key("preview-stage")
@@ -728,6 +757,15 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             } else {
                 body
             };
+            // File text sits in the fixed 16:9 stage and scrolls inside it (C#
+            // `PreviewTextScroller` in `PreviewStage`); clipboard / snippet text keeps its own
+            // height (C# `ClipPane` gives the content the remaining rows).
+            if !large && s.has_file_preview() {
+                return file_stage("preview-text", t)
+                    .role("document")
+                    .scroll(ScrollSpec::default())
+                    .child(el().w_full().padding(12.0).child(body));
+            }
             let mut card = el()
                 .key("preview-text")
                 .role("document")
@@ -784,15 +822,24 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             items,
             remaining_count,
         } => {
+            // C# `ShowFolderContentsAsync`: up to 8 children inside the same 16:9 stage as a
+            // file preview (`PreviewFolderList Padding="12,10" Spacing="4"`).
             let mut list = col()
                 .key("preview-folder")
                 .w_full()
-                .padding(8.0)
-                .gap(0.0)
-                .radius(dim::RADIUS_CARD)
-                .fill(t.card_fill)
-                .border(1.0, t.card_stroke);
-            for (i, child) in items.iter().take(8).enumerate() {
+                .px(8.0)
+                .py(10.0)
+                .gap(4.0);
+            if items.is_empty() && *remaining_count == 0 {
+                list = list.child(
+                    text("空のフォルダ")
+                        .key("folder-empty")
+                        .px(4.0)
+                        .font(typo::subtitle())
+                        .color(t.text_tertiary),
+                );
+            }
+            for (i, child) in items.iter().take(FOLDER_PREVIEW_ROWS).enumerate() {
                 let name = child.name.clone();
                 let is_dir = child.is_dir;
                 let icon = match folder_child_icon(s, is_dir, &child.ext) {
@@ -826,17 +873,29 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                         ),
                 );
             }
-            if *remaining_count > 0 {
+            if !items.is_empty() || *remaining_count > 0 {
+                // Children past the 8 shown (the backend may list more than the stage shows).
+                let rest = items.len() + remaining_count - items.len().min(FOLDER_PREVIEW_ROWS);
+                let more = if rest > 0 {
+                    format!("ほか {rest} 件 ・ Tab で中を見る")
+                } else {
+                    "Tab で中を見る".to_owned()
+                };
                 list = list.child(
-                    text(format!("ほか {remaining_count} 件 ・ Tab で中を見る"))
+                    text(more)
                         .key("folder-more")
-                        .mt(6.0)
                         .px(4.0)
                         .font(typo::preview_info())
                         .color(t.text_tertiary),
                 );
             }
-            list
+            if large {
+                return list
+                    .radius(dim::RADIUS_CARD)
+                    .fill(t.card_fill)
+                    .border(1.0, t.card_stroke);
+            }
+            file_stage("preview-stage", t).child(list)
         }
         PreviewContent::MissingFile { message } => stage_card(t, large).child(
             col()
@@ -872,6 +931,9 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
         }
     }
 }
+
+/// Folder children listed in the preview stage (C# `FolderPreviewRows`).
+const FOLDER_PREVIEW_ROWS: usize = 8;
 
 /// `trace_name` of a decoded preview image (lets tests find it in the element tree).
 pub const PREVIEW_IMAGE_TRACE: &str = "preview-image-pixels";

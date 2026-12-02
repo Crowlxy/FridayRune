@@ -552,6 +552,10 @@ impl FridayUiState {
             self.refresh_preview();
             dirty = true;
         }
+        // Update check / staging progressed (Settings › 情報 status line): repaint only.
+        if self.backend.poll_update() {
+            dirty = true;
+        }
         // Newly extracted icons only need a repaint: never re-run the search for them.
         if self.backend.poll_icons_ready() {
             self.icon_epoch = self.icon_epoch.wrapping_add(1);
@@ -665,6 +669,19 @@ impl FridayUiState {
         let focused = self.query.focused;
         self.query = TextEdit::new(value);
         self.query.focused = focused;
+    }
+
+    /// `content:` typed in the Launcher (C# `MainWindow.IsContentSearch`): the Launcher stays the
+    /// current screen but lists and previews files like File Search.
+    pub fn is_content_search(&self) -> bool {
+        self.mode == PaletteMode::Launcher
+            && friday_core::file_search::content_query(&self.query.text).is_some()
+    }
+
+    /// The screen shows the file list + right preview split (C# `HasFilePreview`): File Search,
+    /// or a Launcher `content:` search.
+    pub fn has_file_preview(&self) -> bool {
+        self.mode == PaletteMode::FileSearch || self.is_content_search()
     }
 
     pub fn is_compact(&self) -> bool {
@@ -820,6 +837,7 @@ impl FridayUiState {
             return None;
         }
         match self.mode {
+            PaletteMode::Launcher if self.is_content_search() => Some("split-left"),
             PaletteMode::Launcher => Some("launcher-list"),
             PaletteMode::FileSearch | PaletteMode::Clipboard | PaletteMode::Snippets => {
                 Some("split-left")
@@ -838,6 +856,7 @@ impl FridayUiState {
         }
         let i = self.selected;
         let row = match self.mode {
+            PaletteMode::Launcher if self.is_content_search() => format!("row-{i}"),
             PaletteMode::Launcher => {
                 if self.search_page.status == SearchStatus::EmptyGettingStarted {
                     return None;
@@ -1049,6 +1068,32 @@ impl FridayUiState {
             );
         }
         match self.mode {
+            // `content:` with nothing after it reads no file (C# `QueryFilesAsync` returns no rows
+            // and `ContentBlankMessage`, in File Search, a folder, or the Launcher).
+            _ if self.has_file_preview()
+                && friday_core::file_search::content_query(&q).is_some_and(str::is_empty) =>
+            {
+                self.calc_card = None;
+                self.color_card = None;
+                self.search_page = SearchPage {
+                    generation: self.generation,
+                    status: SearchStatus::EmptyNoResults,
+                    items: Vec::new(),
+                    fallbacks: Vec::new(),
+                    total_count: 0,
+                    status_notice: None,
+                };
+            }
+            // `content:` typed in the Launcher reads file text through the File Search path
+            // without leaving the Launcher (C# `IsContentSearch` → `QueryFilesAsync` with
+            // `FileSearchFilter.All` and no folder scope): no cards, no fallbacks.
+            PaletteMode::Launcher if self.is_content_search() => {
+                self.calc_card = None;
+                self.color_card = None;
+                self.search_page =
+                    self.backend
+                        .search_files(self.generation, &q, FileTypeFilter::All, None);
+            }
             PaletteMode::Launcher => {
                 self.calc_card = try_evaluate_calc(
                     &q,
@@ -1101,7 +1146,7 @@ impl FridayUiState {
         }
         self.refresh_preview();
         self.sync_inline_arguments();
-        if self.mode == PaletteMode::Launcher {
+        if self.mode == PaletteMode::Launcher && !self.is_content_search() {
             // Precompute the flat rows once per result set.
             self.launcher_row_descs();
         }
@@ -1121,9 +1166,10 @@ impl FridayUiState {
             self.preview = empty_preview();
             return;
         };
-        let content_q = self.query.text.strip_prefix("content:").map(str::trim);
+        // Same `content:` parse as the search (case-insensitive, leading blanks ignored).
+        let content_q = friday_core::file_search::content_query(&self.query.text);
         self.preview = match self.mode {
-            PaletteMode::FileSearch => self.backend.preview_file(&id, content_q),
+            _ if self.has_file_preview() => self.backend.preview_file(&id, content_q),
             PaletteMode::Clipboard => self.backend.preview_clipboard(&id),
             PaletteMode::Snippets => self.backend.preview_snippet(&id),
             _ => empty_preview(),
@@ -2608,6 +2654,49 @@ impl FridayUiState {
     pub fn open_data_folder(&mut self) {
         let r = self.backend.open_data_folder();
         self.show_result(r);
+    }
+
+    /// Version shown in Settings › 情報 (the backend's running version, else this build's).
+    pub fn display_version(&self) -> String {
+        let v = self.backend.update_status().current_version;
+        if v.trim().is_empty() {
+            env!("CARGO_PKG_VERSION").to_owned()
+        } else {
+            v
+        }
+    }
+
+    /// Settings › 情報 「更新を確認」 / 「再起動して更新」 (C# `UpdateButton_Click`): restarts into a
+    /// staged version when one is ready, else starts a user-initiated check. Does nothing while
+    /// updating is unavailable or busy (the button is disabled then). Returns `true` when the
+    /// staged version is launching and the app must quit now; a refused restart shows its reason.
+    pub fn press_update_button(&mut self) -> bool {
+        let st = self.backend.update_status();
+        if !st.enabled || st.busy {
+            return false;
+        }
+        if st.ready_version.is_none() {
+            self.backend.check_for_updates(true);
+            return false;
+        }
+        match self.backend.restart_into_update() {
+            Ok(()) => true,
+            Err(err) => {
+                self.set_hud(err, true);
+                false
+            }
+        }
+    }
+
+    /// Settings › 一般 「更新を自動で確認する」 (C# `UpdateToggle_Toggled` → `MarkDirty`): flips
+    /// `update_check_automatically` and saves; ignored while updating is unavailable.
+    pub fn toggle_auto_update_check(&mut self) {
+        if !self.backend.update_status().enabled {
+            return;
+        }
+        let st = self.backend.settings_mut();
+        st.update_check_automatically = !st.update_check_automatically;
+        self.notify_settings_changed();
     }
 
     /// The default AI provider: `settings().ai_default_provider`, else the backend's `is_default`.

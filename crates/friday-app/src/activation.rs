@@ -32,6 +32,38 @@ struct MonitorInfoExW {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
+    fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> isize;
+    fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: isize) -> i32;
+}
+
+/// Run before taking the single-instance lock. A true result means this process should exit.
+pub(super) fn handle_update_startup() -> bool {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(pid) = args.windows(2).find_map(|pair| {
+        (pair[0] == friday_backend::AFTER_UPDATE_ARG)
+            .then(|| pair[1].to_str()?.parse::<u32>().ok())
+            .flatten()
+    }) && pid != std::process::id()
+    {
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        // SAFETY: OpenProcess takes scalar arguments. The private handle is closed after waiting.
+        let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+        if process != 0 {
+            // SAFETY: This handle is live and has SYNCHRONIZE access.
+            unsafe {
+                WaitForSingleObject(process, 10_000);
+                CloseHandle(process);
+            }
+        }
+    }
+    match friday_backend::try_handoff_to_newer(&args) {
+        Ok(launched) => launched,
+        Err(error) => {
+            eprintln!("更新の引き継ぎに失敗しました: {error}");
+            false
+        }
+    }
 }
 
 #[link(name = "user32")]

@@ -236,6 +236,10 @@ pub struct FridaySettings {
     #[serde(default = "default_web_search_engine")]
     pub web_search_engine: String,
     pub shared_definitions_enabled: bool,
+    /// Check GitHub Releases for a newer version 30 s after start and every 4 h
+    /// (C# `update.checkAutomatically`, default true).
+    #[serde(default = "default_true")]
+    pub update_check_automatically: bool,
 }
 
 fn default_true() -> bool {
@@ -302,6 +306,7 @@ impl Default for FridaySettings {
             ai_default_provider: String::new(),
             web_search_engine: default_web_search_engine(),
             shared_definitions_enabled: true,
+            update_check_automatically: true,
         }
     }
 }

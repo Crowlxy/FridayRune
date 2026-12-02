@@ -1066,7 +1066,9 @@ impl SearchService for MockBackend {
                 status_notice: Some("本文を検索しています…".to_owned()),
             };
         }
-        let effective_q = q.strip_prefix("content:").map(str::trim).unwrap_or(q);
+        let effective_q = crate::file_search::content_query(q)
+            .map(str::trim)
+            .unwrap_or(q);
         let mut items = Vec::new();
         for src in &self.file_items {
             let kind_ok = match filter {

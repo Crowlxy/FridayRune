@@ -17,4 +17,5 @@ pub mod placement;
 pub mod services;
 pub mod settings;
 pub mod template;
+pub mod tile_sizing;
 pub mod window_layout;

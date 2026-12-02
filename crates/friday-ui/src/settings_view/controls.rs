@@ -9,8 +9,8 @@ use friday_core::settings::{
     WindowMode,
 };
 use rune::{
-    Color, Cursor, Drag, El, KeyEvent, LineCap, Path, Phase, Shape, Span, TextStyle, Tx, canvas,
-    col, el, rich, row, spacer, text, text_input,
+    Color, Cursor, Drag, El, KeyEvent, LineCap, LoopSpec, Path, Phase, Shape, Span, TextStyle, Tx,
+    canvas, col, el, rich, row, spacer, text, text_input,
 };
 
 use super::catalog::{self, Control, Custom, RowSpec};
@@ -123,13 +123,7 @@ fn is_wide(c: &Control) -> bool {
     )
 }
 
-fn title_el(
-    spec: &RowSpec,
-    shown: &'static str,
-    s: &FridayUiState,
-    head: bool,
-    t: &FridayTheme,
-) -> El {
+fn title_el(spec: &RowSpec, shown: &str, s: &FridayUiState, head: bool, t: &FridayTheme) -> El {
     let style = if head {
         TextStyle::new(15.0, 600.0).lh(20.0)
     } else {
@@ -153,21 +147,28 @@ fn setting_row(
 ) -> El {
     // The feature head reads like a Tinycast module card: the feature's own name in bold, its
     // one-line description, and the master switch (the row title stays the accessible label).
+    let update = matches!(spec.control, Control::Custom(Custom::UpdateCheck))
+        .then(|| s.backend.update_status());
     let shown = if head {
-        catalog::info(cat).title
+        catalog::info(cat).title.to_owned()
+    } else if update.is_some() {
+        // C# `VersionText.Text = $"バージョン {DisplayVersion}"`.
+        format!("{} {}", spec.title, s.display_version())
     } else {
-        spec.title
+        spec.title.to_owned()
     };
     let mut labels = col()
         .grow(1.0)
         .min_w(0.0)
         .gap(if head { 3.0 } else { 2.0 })
-        .child(title_el(spec, shown, s, head, t));
+        .child(title_el(spec, &shown, s, head, t));
     let subtitle = match spec.control {
         Control::Custom(Custom::IndexStatus) => index_summary(&s.backend.index_status()),
         _ => spec.subtitle.to_owned(),
     };
-    if !subtitle.is_empty() {
+    if let Some(st) = &update {
+        labels = labels.child(update_status_line(st.busy, &st.status_text, t));
+    } else if !subtitle.is_empty() {
         labels = labels.child(
             text(subtitle)
                 .w_full()
@@ -979,6 +980,61 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             t,
             |s: &mut FridayUiState| s.open_data_folder(),
         ),
+        Custom::AutoUpdate => {
+            let enabled = s.backend.update_status().enabled;
+            let switch = toggle_switch(
+                key.to_owned(),
+                "更新を自動で確認する",
+                st.update_check_automatically,
+                t,
+                |s: &mut FridayUiState| s.toggle_auto_update_check(),
+            );
+            if enabled {
+                switch
+            } else {
+                // C# `UpdateToggle.IsEnabled = enabled`: shown, dimmed, not operable.
+                switch.disabled(true).opacity(0.5)
+            }
+        }
+        Custom::UpdateCheck => {
+            let st = s.backend.update_status();
+            // C# `RefreshUpdateStatus`: the label follows the staged version, and the button
+            // only works while updating is possible and nothing is in progress.
+            let label = if st.ready_version.is_some() {
+                "再起動して更新"
+            } else {
+                "更新を確認"
+            };
+            if st.enabled && !st.busy {
+                text_button(format!("{key}-run"), label, t, |_: &mut FridayUiState| {}).on_press_tx(
+                    |s: &mut FridayUiState, tx: &mut Tx| {
+                        if s.press_update_button() {
+                            // The staged version is launching: quit through the normal path
+                            // (`on_quit` keeps an open note), like the tray 「Friday を終了」.
+                            tx.quit();
+                        }
+                    },
+                )
+            } else {
+                disabled_text_button(format!("{key}-run"), label, t)
+            }
+        }
+        Custom::Changelog => {
+            text_button(format!("{key}-run"), "開く", t, |_: &mut FridayUiState| {}).on_press_tx(
+                |s: &mut FridayUiState, tx: &mut Tx| {
+                    // The release page of the newest known version (the Rust backend has no bundled
+                    // CHANGELOG.md; C# rendered that into a local HTML page).
+                    let opened = s
+                        .backend
+                        .update_status()
+                        .release_url
+                        .is_some_and(|url| tx.open_url(&url).is_ok());
+                    if !opened {
+                        s.set_hud("変更履歴を開けません", true);
+                    }
+                },
+            )
+        }
         // Rendered as whole rows by `setting_row`.
         Custom::Folders
         | Custom::AddFolder
@@ -989,6 +1045,62 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::SnippetList
         | Custom::AddSnippet => el(),
     }
+}
+
+/// `text_button` that can't be pressed right now (C# `Button.IsEnabled = false`): same box,
+/// tertiary text, no hover, no press, out of the focus order.
+fn disabled_text_button(key: String, label: &str, t: &FridayTheme) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .disabled(true)
+        .h(28.0)
+        .px(8.0)
+        .center_y()
+        .radius(dim::RADIUS_ROW)
+        .no_window_drag()
+        .child(
+            text(label)
+                .font(typo::row_subtitle())
+                .color(t.text_tertiary),
+        )
+}
+
+/// Update status under 「バージョン x.y.z」: the brand loader (three blocks stepping, C#
+/// `FridayMotion Motion="loader"`, 8pt high) leads the line while a check or download runs.
+fn update_status_line(busy: bool, status: &str, t: &FridayTheme) -> El {
+    let mut line = row().key("update-status").w_full().gap(6.0).center_y();
+    if busy {
+        let mut loader = row()
+            .key("update-busy")
+            .role("progressbar")
+            .label("更新を確認しています")
+            .h(8.0)
+            .gap(2.0)
+            .center_y();
+        for i in 0..3 {
+            loader = loader.child(
+                el().key(format!("update-busy-{i}"))
+                    .size(5.0, 5.0)
+                    .radius(1.0)
+                    .fill(t.text_secondary)
+                    .looping(LoopSpec::opacity(0.96, f64::from(i) * 0.32, 0.32, 1.0)),
+            );
+        }
+        line = line.child(loader);
+    }
+    if !status.is_empty() {
+        line = line.child(
+            text(status)
+                .shrink()
+                .min_w(0.0)
+                .wrap()
+                .font(typo::subtitle())
+                .color(t.text_secondary),
+        );
+    }
+    line
 }
 
 /// Segment caption: primary + semibold when active, secondary at rest.

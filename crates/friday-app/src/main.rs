@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,14 +31,17 @@ use friday_backend::{RealBackend, paths::FridayPaths, win32};
 use friday_core::bench::{self as trace, Detail};
 #[cfg(feature = "bench")]
 mod bench;
-use friday_core::models::{FridayWindowKind, PaletteMode};
+use friday_core::models::{FridayWindowKind, PaletteMode, TileSize};
 use friday_core::placement::{
     MINIMUM_VISIBLE_DIP, PALETTE_TOP_MARGIN_FRACTION, PalettePosition, SNAP_DISTANCE_DIP,
     ScreenPoint, anchor_in_work_area, center_y, is_restorable, offset_in_work_area, palette_home,
-    place_around_cursor,
 };
 use friday_core::settings::{
     DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
+};
+use friday_core::tile_sizing::{
+    PointerLeaveTracker, TileDirection, TileWindowLayout, compute_tile_window_layout,
+    tile_nav_next, tile_window_dip_size,
 };
 use friday_ui::state::SettingsCategory;
 use friday_ui::tokens::dim;
@@ -47,9 +50,9 @@ use friday_ui::{
 };
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut,
-    ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
-    WindowSpec, WindowsWindowOptions,
+    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, Key, KeyEvent, Mods,
+    Shortcut, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle,
+    WindowOptions, WindowSpec, WindowsWindowOptions,
 };
 
 #[cfg(windows)]
@@ -153,7 +156,14 @@ struct LiveWindowBridge {
     focused_now: AtomicBool,
     activate_on_show: AtomicBool,
     secondary_open_count: AtomicU64,
-    tiles_shown_at: Mutex<Option<Instant>>,
+    tiles_window_seq: AtomicU64,
+    tiles_active_seq: AtomicU64,
+    tiles_focused: AtomicBool,
+    tiles_last_tab: AtomicUsize,
+    tiles_pinned: AtomicBool,
+    tiles_window: Mutex<Option<WindowHandle>>,
+    tiles_last_grid: Mutex<Option<(usize, usize, TileSize)>>,
+    tiles_pointer_leave: Mutex<PointerLeaveTracker>,
     switcher_shown_at: Mutex<Option<Instant>>,
 }
 
@@ -365,41 +375,150 @@ fn capture_dragged_palette_position(s: &FridayUiState) {
     }
 }
 
-/// Positions the Tile Launcher window either centered around `cursor_hint` / the live cursor
-/// (clamped inside the monitor work area) or centered in the active monitor.
-fn place_tiles_window(window: &WindowHandle, cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
+/// Computes exact grid-fitted Tile Launcher dimensions (DIP) and physical placement for the
+/// target monitor work area & DPI (matching C# `TileWindow.Sizing` / `TileGridSizing`).
+fn compute_tiles_open_layout(
+    cols: usize,
+    rows: usize,
+    size: TileSize,
+    cursor_hint: Option<(i32, i32)>,
+    at_cursor: bool,
+) -> (f32, f32, Option<TileWindowLayout>) {
     #[cfg(windows)]
     {
         let mon = cursor_hint
             .and_then(|(x, y)| activation::monitor_at_point(x, y))
             .or_else(activation::monitor_at_cursor);
-        let Some(mon) = mon else {
-            return;
-        };
-        let w_px = f64::from(dim::TILE_WINDOW_WIDTH) * mon.scale;
-        let h_px = f64::from(dim::TILE_WINDOW_HEIGHT) * mon.scale;
-        let pt = if at_cursor {
-            let cursor = cursor_hint
-                .map(|(x, y)| ScreenPoint::new(f64::from(x), f64::from(y)))
-                .or_else(activation::cursor_pos)
-                .unwrap_or_else(|| {
-                    ScreenPoint::new(
-                        mon.work_area.x + mon.work_area.width / 2.0,
-                        mon.work_area.y + mon.work_area.height / 2.0,
-                    )
-                });
-            place_around_cursor(cursor, w_px, h_px, mon.work_area, 12.0 * mon.scale)
-        } else {
-            ScreenPoint::new(
-                mon.work_area.x + ((mon.work_area.width - w_px) / 2.0).floor(),
-                center_y(mon.work_area, h_px),
-            )
-        };
-        activation::set_window_origin(window, pt.x.round() as i32, pt.y.round() as i32);
+        if let Some(mon) = mon {
+            let cursor = if at_cursor {
+                cursor_hint
+                    .map(|(x, y)| ScreenPoint::new(f64::from(x), f64::from(y)))
+                    .or_else(activation::cursor_pos)
+            } else {
+                None
+            };
+            let layout = compute_tile_window_layout(
+                cols,
+                rows,
+                size,
+                mon.work_area,
+                mon.scale,
+                at_cursor,
+                cursor,
+            );
+            return (layout.width_dip, layout.height_dip, Some(layout));
+        }
     }
     #[cfg(not(windows))]
     {
-        let _ = (window, cursor_hint, at_cursor);
+        let _ = (cursor_hint, at_cursor);
+    }
+    let (w, h) = tile_window_dip_size(cols, rows, size);
+    (w, h, None)
+}
+
+/// Applies the exact grid-fitted origin (per-monitor DPI, clamped inside work area) to the
+/// Tile Launcher native window.
+fn apply_tiles_window_origin(
+    window: &WindowHandle,
+    cols: usize,
+    rows: usize,
+    size: TileSize,
+    cursor_hint: Option<(i32, i32)>,
+    at_cursor: bool,
+) {
+    #[cfg(windows)]
+    {
+        let (_, _, layout) = compute_tiles_open_layout(cols, rows, size, cursor_hint, at_cursor);
+        if let Some(layout) = layout {
+            activation::set_window_origin(window, layout.left_px, layout.top_px);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (window, cols, rows, size, cursor_hint, at_cursor);
+    }
+}
+
+/// Resizes the open Tile Launcher window when switching tabs or editing grid dimensions/density,
+/// preserving its center on the current monitor clamped inside the work area.
+fn resize_and_recenter_tiles_window(
+    window: &WindowHandle,
+    cols: usize,
+    rows: usize,
+    size: TileSize,
+) {
+    #[cfg(windows)]
+    {
+        let mon = activation::monitor_for_window(window).or_else(activation::monitor_at_cursor);
+        if let Some(mon) = mon {
+            let prev_center = activation::window_rect(window)
+                .map(|r| ScreenPoint::new(r.x + r.width / 2.0, r.y + r.height / 2.0));
+            let layout = compute_tile_window_layout(
+                cols,
+                rows,
+                size,
+                mon.work_area,
+                mon.scale,
+                prev_center.is_some(),
+                prev_center,
+            );
+            window.resize((layout.width_dip, layout.height_dip));
+            activation::set_window_origin(window, layout.left_px, layout.top_px);
+            return;
+        }
+    }
+    let (w, h) = tile_window_dip_size(cols, rows, size);
+    window.resize((w, h));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TileToggleAction {
+    IgnoreDisabled,
+    Close,
+    BringToFront,
+    Open,
+}
+
+/// Pure toggle decision matching C# `TileWindow.Toggle`:
+/// - disabled -> do nothing
+/// - visible & foreground -> close
+/// - visible & buried behind another window -> bring to front without moving
+/// - closed -> open
+fn decide_tile_toggle(enabled: bool, is_open: bool, is_focused: bool) -> TileToggleAction {
+    if !enabled {
+        return TileToggleAction::IgnoreDisabled;
+    }
+    if !is_open {
+        return TileToggleAction::Open;
+    }
+    if is_focused {
+        TileToggleAction::Close
+    } else {
+        TileToggleAction::BringToFront
+    }
+}
+
+fn reset_tiles_pointer_leave() {
+    if let Some(bridge) = WINDOW_BRIDGE.get()
+        && let Ok(mut tracker) = bridge.tiles_pointer_leave.lock()
+    {
+        tracker.reset();
+    }
+}
+
+fn clear_tiles_bridge_state() {
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        bridge.tiles_focused.store(false, Ordering::Relaxed);
+        if let Ok(mut w) = bridge.tiles_window.lock() {
+            *w = None;
+        }
+        if let Ok(mut g) = bridge.tiles_last_grid.lock() {
+            *g = None;
+        }
+        if let Ok(mut tracker) = bridge.tiles_pointer_leave.lock() {
+            tracker.reset();
+        }
     }
 }
 
@@ -415,6 +534,10 @@ fn sync_secondary_count(reg: &OpenSecondaryWindows) {
 
 /// Lazily spawns or focuses an independent native secondary window on the UI thread.
 fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<SettingsCategory>) {
+    if kind == FridayWindowKind::TileLauncher {
+        open_tiles_window_on_ui(None, false);
+        return;
+    }
     UI_WINDOWS.with(|cell| {
         let mut reg = cell.borrow_mut();
         let Some(hub) = reg.hub.as_ref().map(Rc::clone) else {
@@ -462,29 +585,7 @@ fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<Se
                 reg.notes = Some((app_h, win_h));
                 sync_secondary_count(&reg);
             }
-            FridayWindowKind::TileLauncher => {
-                if let Some(bridge) = WINDOW_BRIDGE.get()
-                    && let Ok(mut t) = bridge.tiles_shown_at.lock()
-                {
-                    *t = Some(Instant::now());
-                }
-                if let Some((app_h, win_h)) = reg.tiles.as_ref()
-                    && app_h.is_visible()
-                {
-                    win_h.focus();
-                    return;
-                }
-                let (spec, app_h) = make_tiles_window(&hub, None, false);
-                let win_h = rune::open_window(spec);
-                let w = app_h.clone();
-                hub.set_waker(FridayWindowKind::TileLauncher, move || {
-                    if w.is_visible() {
-                        w.wake();
-                    }
-                });
-                reg.tiles = Some((app_h, win_h));
-                sync_secondary_count(&reg);
-            }
+            FridayWindowKind::TileLauncher => {}
             FridayWindowKind::WindowSwitcher => {
                 if let Some(bridge) = WINDOW_BRIDGE.get()
                     && let Ok(mut t) = bridge.switcher_shown_at.lock()
@@ -514,6 +615,9 @@ fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<Se
 }
 
 fn close_secondary_on_ui(kind: FridayWindowKind) {
+    if kind == FridayWindowKind::TileLauncher {
+        clear_tiles_bridge_state();
+    }
     UI_WINDOWS.with(|cell| {
         let mut reg = cell.borrow_mut();
         let slot = match kind {
@@ -540,15 +644,20 @@ fn open_tiles_window_on_ui(cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
         let Some(hub) = reg.hub.as_ref().map(Rc::clone) else {
             return;
         };
-        if let Some(bridge) = WINDOW_BRIDGE.get()
-            && let Ok(mut t) = bridge.tiles_shown_at.lock()
-        {
-            *t = Some(Instant::now());
+        if !hub.tile_launcher_enabled() {
+            return;
         }
+        reset_tiles_pointer_leave();
         if let Some((app_h, win_h)) = reg.tiles.as_ref()
             && app_h.is_visible()
         {
-            place_tiles_window(win_h, cursor_hint, at_cursor);
+            if cursor_hint.is_some() {
+                let last_tab = WINDOW_BRIDGE
+                    .get()
+                    .map_or(0, |b| b.tiles_last_tab.load(Ordering::Relaxed));
+                let (cols, rows, size) = hub.tile_tab_grid(last_tab);
+                apply_tiles_window_origin(win_h, cols, rows, size, cursor_hint, at_cursor);
+            }
             #[cfg(windows)]
             activation::bring_to_front(win_h);
             #[cfg(not(windows))]
@@ -557,6 +666,7 @@ fn open_tiles_window_on_ui(cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
         }
         let (spec, app_h) = make_tiles_window(&hub, cursor_hint, at_cursor);
         let win_h = rune::open_window(spec);
+        app_h.update(|_, tx| tx.request_poll());
         let w = app_h.clone();
         hub.set_waker(FridayWindowKind::TileLauncher, move || {
             if w.is_visible() {
@@ -569,16 +679,33 @@ fn open_tiles_window_on_ui(cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
 }
 
 fn toggle_independent_tiles_on_ui(at_cursor: bool) {
-    let is_open = UI_WINDOWS.with(|cell| {
-        cell.borrow()
-            .tiles
+    let (enabled, is_open) = UI_WINDOWS.with(|cell| {
+        let reg = cell.borrow();
+        let enabled = reg
+            .hub
             .as_ref()
-            .is_some_and(|(h, _)| h.is_visible())
+            .is_some_and(|hub| hub.tile_launcher_enabled());
+        let is_open = reg.tiles.as_ref().is_some_and(|(h, _)| h.is_visible());
+        (enabled, is_open)
     });
-    if is_open {
-        close_secondary_on_ui(FridayWindowKind::TileLauncher);
-    } else {
-        open_tiles_window_on_ui(None, at_cursor);
+    let is_focused = WINDOW_BRIDGE
+        .get()
+        .is_some_and(|b| b.tiles_focused.load(Ordering::Relaxed));
+    match decide_tile_toggle(enabled, is_open, is_focused) {
+        TileToggleAction::IgnoreDisabled => {}
+        TileToggleAction::Close => close_secondary_on_ui(FridayWindowKind::TileLauncher),
+        TileToggleAction::BringToFront => {
+            reset_tiles_pointer_leave();
+            UI_WINDOWS.with(|cell| {
+                if let Some((_, win_h)) = cell.borrow().tiles.as_ref() {
+                    #[cfg(windows)]
+                    activation::bring_to_front(win_h);
+                    #[cfg(not(windows))]
+                    win_h.focus();
+                }
+            });
+        }
+        TileToggleAction::Open => open_tiles_window_on_ui(None, at_cursor),
     }
 }
 
@@ -675,12 +802,18 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
 
     // Raw Input global double-Ctrl trigger -> lazily toggle the independent Tile Launcher window.
     if s.backend.poll_raw_input_tile_trigger() {
-        toggle_independent_tiles_on_ui(s.backend.settings().tile_open_at_cursor);
+        let st = s.backend.settings();
+        if st.tile_launcher_enabled && st.tile_double_ctrl {
+            toggle_independent_tiles_on_ui(st.tile_open_at_cursor);
+        }
     }
 
     // Raw Input empty-desktop double-click (ADR-0170) -> open Tile Launcher right around the click.
     if let Some((cx, cy)) = s.backend.poll_desktop_double_click() {
-        open_tiles_window_on_ui(Some((cx, cy)), true);
+        let st = s.backend.settings();
+        if st.tile_launcher_enabled && st.tile_desktop_double_click {
+            open_tiles_window_on_ui(Some((cx, cy)), true);
+        }
     }
 
     // Settings › 一般 「パレット位置をリセット」: clear in-memory cache and snap back to Home.
@@ -1061,44 +1194,218 @@ fn make_notes_window(
     (WindowSpec::from_app("notes", app), app_h)
 }
 
+fn first_tile_search_hit(s: &FridayUiState) -> Option<(usize, usize)> {
+    let q = s.tile_search.text.trim().to_lowercase();
+    for (ti, tab) in s.backend.tile_tabs().iter().enumerate() {
+        for (si, slot) in tab.slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            if q.is_empty()
+                || slot.name.to_lowercase().contains(&q)
+                || slot.path.to_lowercase().contains(&q)
+            {
+                return Some((ti, si));
+            }
+        }
+    }
+    None
+}
+
+fn tiles_on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    let plain = !ctrl && !ev.mods.alt && !ev.mods.shift;
+    let handled = if !s.tile_modal_open() && !s.tile_menu_open && s.tile_context.is_none() {
+        if s.tile_search_open && ev.key == Key::Enter {
+            if let Some((tab, slot)) = first_tile_search_hit(s) {
+                s.select_tile_tab(tab);
+                s.selected_tile_slot = slot;
+                s.tile_search_open = false;
+                s.tile_search.clear();
+                if !ctrl {
+                    s.activate_tile(slot);
+                    if !s.hud.as_ref().is_some_and(|h| h.is_error) {
+                        s.hide_requested = true;
+                    }
+                }
+            }
+            true
+        } else if !s.tile_search_open
+            && plain
+            && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
+        {
+            if let Some((cols, total)) = s
+                .current_tile_tab()
+                .map(|t| (t.columns, t.columns * t.rows))
+                && total > 0
+            {
+                let cur = s.selected_tile_slot.min(total - 1);
+                let dir = match ev.key {
+                    Key::Left => TileDirection::Left,
+                    Key::Right => TileDirection::Right,
+                    Key::Up => TileDirection::Up,
+                    _ => TileDirection::Down,
+                };
+                if let Some(next) = tile_nav_next(cur, dir, cols, total) {
+                    s.selected_tile_slot = next;
+                }
+            }
+            true
+        } else if !s.tile_search_open && ev.key == Key::Enter && !ev.mods.alt && !ev.mods.shift {
+            if let Some(total) = s.current_tile_tab().map(|t| t.columns * t.rows)
+                && total > 0
+            {
+                let cur = s.selected_tile_slot.min(total - 1);
+                let was_moving = s.tile_move_from.is_some();
+                let was_occupied = s
+                    .current_tile_tab()
+                    .and_then(|t| t.slots.get(cur))
+                    .is_some_and(Option::is_some);
+                s.activate_tile(cur);
+                if !was_moving
+                    && was_occupied
+                    && !ctrl
+                    && !s.hud.as_ref().is_some_and(|h| h.is_error)
+                {
+                    s.hide_requested = true;
+                }
+            }
+            true
+        } else {
+            s.handle_key(ev, tx)
+        }
+    } else {
+        s.handle_key(ev, tx)
+    };
+    if s.active_window == FridayWindowKind::Settings {
+        let tab = s.settings_tab;
+        s.active_window = FridayWindowKind::TileLauncher;
+        s.window_visible = false;
+        close_secondary_on_ui(FridayWindowKind::TileLauncher);
+        open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
+    } else if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
+        s.active_window = FridayWindowKind::TileLauncher;
+        s.window_visible = false;
+        close_secondary_on_ui(FridayWindowKind::TileLauncher);
+    }
+    handled
+}
+
+fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
+    let dirty = s.poll_backend();
+    if s.active_window == FridayWindowKind::Settings {
+        let tab = s.settings_tab;
+        s.active_window = FridayWindowKind::TileLauncher;
+        s.window_visible = false;
+        close_secondary_on_ui(FridayWindowKind::TileLauncher);
+        open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
+        return dirty;
+    }
+    if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
+        s.active_window = FridayWindowKind::TileLauncher;
+        s.window_visible = false;
+        close_secondary_on_ui(FridayWindowKind::TileLauncher);
+        return dirty;
+    }
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return dirty;
+    };
+    bridge
+        .tiles_last_tab
+        .store(s.active_tile_tab, Ordering::Relaxed);
+    bridge.tiles_pinned.store(s.tile_pinned, Ordering::Relaxed);
+
+    // Resize & re-center whenever the active tab's grid dimensions or density change.
+    if let Some(tab) = s.current_tile_tab() {
+        let grid = (tab.columns, tab.rows, tab.size);
+        let changed = bridge.tiles_last_grid.lock().ok().is_some_and(|mut prev| {
+            if *prev != Some(grid) {
+                *prev = Some(grid);
+                true
+            } else {
+                false
+            }
+        });
+        if changed && let Some(win_h) = bridge.tiles_window.lock().ok().and_then(|w| w.clone()) {
+            resize_and_recenter_tiles_window(&win_h, grid.0, grid.1, grid.2);
+        }
+    }
+
+    // ADR-0161 / ADR-0171: hide-on-mouse-leave uses pointer-leave grace (150ms after cursor
+    // enters then exits the window), NEVER focus-loss.
+    if s.backend.settings().tile_auto_hide {
+        let blocked = s.tile_pinned
+            || s.tile_modal_open()
+            || s.tile_menu_open
+            || s.tile_context.is_some()
+            || s.tile_move_from.is_some()
+            || s.tile_search_open;
+        let inside = {
+            #[cfg(windows)]
+            {
+                let win_h = bridge.tiles_window.lock().ok().and_then(|w| w.clone());
+                match (
+                    win_h.as_ref().and_then(activation::window_rect),
+                    activation::cursor_pos(),
+                ) {
+                    (Some(r), Some(pt)) => {
+                        pt.x >= r.x && pt.x < r.x + r.width && pt.y >= r.y && pt.y < r.y + r.height
+                    }
+                    _ => true,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                true
+            }
+        };
+        let now_ms = bridge.started_at.elapsed().as_millis() as i64;
+        let should_hide = bridge
+            .tiles_pointer_leave
+            .lock()
+            .ok()
+            .is_some_and(|mut tracker| tracker.update(now_ms, inside, blocked));
+        if should_hide {
+            s.window_visible = false;
+            close_secondary_on_ui(FridayWindowKind::TileLauncher);
+            return dirty;
+        }
+        tx.wake_after(Duration::from_millis(150));
+    } else {
+        reset_tiles_pointer_leave();
+    }
+    dirty
+}
+
 fn make_tiles_window(
     hub: &Rc<SharedBackendHub>,
     cursor_hint: Option<(i32, i32)>,
     at_cursor: bool,
 ) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
+    let seq = WINDOW_BRIDGE.get().map_or(1, |bridge| {
+        let next = bridge.tiles_window_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        bridge.tiles_active_seq.store(next, Ordering::Release);
+        next
+    });
+    let restored_tab = WINDOW_BRIDGE
+        .get()
+        .map_or(0, |b| b.tiles_last_tab.load(Ordering::Relaxed));
+    let (init_cols, init_rows, init_size) = hub.tile_tab_grid(restored_tab);
+    let (init_w, init_h, _) =
+        compute_tiles_open_layout(init_cols, init_rows, init_size, cursor_hint, at_cursor);
+    if let Some(bridge) = WINDOW_BRIDGE.get()
+        && let Ok(mut g) = bridge.tiles_last_grid.lock()
+    {
+        *g = Some((init_cols, init_rows, init_size));
+    }
+
     let hub_init = Rc::clone(hub);
     let spec = AppSpec::<FridayUiState> {
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
-        poll: Some(|s, _now, _tx| {
-            let dirty = s.poll_backend();
-            if s.active_window == FridayWindowKind::Settings {
-                let tab = s.settings_tab;
-                s.active_window = FridayWindowKind::TileLauncher;
-                close_secondary_on_ui(FridayWindowKind::TileLauncher);
-                open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
-            } else if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
-                s.active_window = FridayWindowKind::TileLauncher;
-                close_secondary_on_ui(FridayWindowKind::TileLauncher);
-            }
-            dirty
-        }),
-        on_key: Some(|s, ev, tx| {
-            let handled = s.handle_key(ev, tx);
-            if s.active_window == FridayWindowKind::Settings {
-                let tab = s.settings_tab;
-                s.active_window = FridayWindowKind::TileLauncher;
-                close_secondary_on_ui(FridayWindowKind::TileLauncher);
-                open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
-            } else if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
-                s.active_window = FridayWindowKind::TileLauncher;
-                close_secondary_on_ui(FridayWindowKind::TileLauncher);
-            }
-            handled
-        }),
+        poll: Some(tiles_poll),
+        on_key: Some(tiles_on_key),
         ..AppSpec::new(
             "Friday Tiles",
-            (dim::TILE_WINDOW_WIDTH, dim::TILE_WINDOW_HEIGHT),
+            (init_w, init_h),
             FridayUiState::new,
             tiles_view,
         )
@@ -1116,38 +1423,97 @@ fn make_tiles_window(
             transparent: true,
             resizable: false,
             always_on_top: true,
+            // Override Rune's `DEFAULT_MIN_SIZE` (420×400) so grid-fitted tile windows (e.g.
+            // 5×3 Standard = 432×298, 4×2 Small = 284×198) render at their exact DIP size.
+            min_size: Some((120.0, 120.0)),
             ..Default::default()
         })
+        .on_modifiers(on_modifiers)
         .on_window(move |win_h| {
-            place_tiles_window(win_h, cursor_hint, at_cursor);
+            if let Some(bridge) = WINDOW_BRIDGE.get()
+                && bridge.tiles_active_seq.load(Ordering::Acquire) == seq
+                && let Ok(mut slot) = bridge.tiles_window.lock()
+            {
+                *slot = Some(win_h.clone());
+            }
+            apply_tiles_window_origin(
+                win_h,
+                init_cols,
+                init_rows,
+                init_size,
+                cursor_hint,
+                at_cursor,
+            );
+            #[cfg(windows)]
+            activation::bring_to_front(win_h);
+            #[cfg(not(windows))]
+            win_h.focus();
+        })
+        .on_visibility(|s, visible, tx| {
+            s.window_visible = visible;
+            if !visible {
+                return;
+            }
+            if let Some(bridge) = WINDOW_BRIDGE.get()
+                && let Some(win_h) = bridge.tiles_window.lock().ok().and_then(|w| w.clone())
+            {
+                #[cfg(windows)]
+                activation::bring_to_front(&win_h);
+                #[cfg(not(windows))]
+                win_h.focus();
+            }
+            tx.request_poll();
         })
         .init(move || {
             let mut state = FridayUiState::for_window(
                 Box::new(hub_init.proxy()),
                 FridayWindowKind::TileLauncher,
             );
+            if let Some(bridge) = WINDOW_BRIDGE.get() {
+                let tab_count = state.backend.tile_tabs().len();
+                if tab_count > 0 {
+                    let tab = bridge
+                        .tiles_last_tab
+                        .load(Ordering::Relaxed)
+                        .min(tab_count - 1);
+                    state.select_tile_tab(tab);
+                }
+                state.tile_pinned = bridge.tiles_pinned.load(Ordering::Relaxed);
+                reset_tiles_pointer_leave();
+            }
+            if let Some(first_occupied) = state
+                .current_tile_tab()
+                .and_then(|t| t.slots.iter().position(Option::is_some))
+            {
+                state.selected_tile_slot = first_occupied;
+            }
             state.window_visible = true;
             state
         })
         .on_focus(|s, focused, _| {
-            if focused || s.tile_pinned || !s.backend.settings().tile_auto_hide {
-                return;
-            }
-            if let Some(bridge) = WINDOW_BRIDGE.get()
-                && bridge
-                    .tiles_shown_at
-                    .lock()
-                    .ok()
-                    .and_then(|t| *t)
-                    .is_some_and(|t| t.elapsed() < SHOW_FOCUS_GRACE)
+            if s.window_visible
+                && let Some(bridge) = WINDOW_BRIDGE.get()
             {
-                return;
+                bridge.tiles_focused.store(focused, Ordering::Relaxed);
             }
-            close_secondary_on_ui(FridayWindowKind::TileLauncher);
         })
-        .on_close(|s, _| on_secondary_closed(FridayWindowKind::TileLauncher, s));
+        .on_close(|s, _| {
+            let replaced_by_newer = UI_WINDOWS.with(|cell| {
+                cell.borrow()
+                    .tiles
+                    .as_ref()
+                    .is_some_and(|(h, _)| h.is_visible())
+            });
+            if !replaced_by_newer {
+                clear_tiles_bridge_state();
+                on_secondary_closed(FridayWindowKind::TileLauncher, s);
+            } else {
+                s.window_visible = false;
+                s.release_idle_caches();
+            }
+        });
     let app_h = app.handle();
-    (WindowSpec::from_app("tiles", app), app_h)
+    (WindowSpec::from_app(format!("tiles-{seq}"), app), app_h)
 }
 
 fn make_switcher_window(
@@ -1603,8 +1969,10 @@ fn register_configured_shortcuts(
             continue;
         }
         match chord.parse::<Shortcut>().and_then(|sc| {
-            handle.register_shortcut(sc, move |_s, _tx| match window_kind {
-                FridayWindowKind::TileLauncher => toggle_independent_tiles_on_ui(false),
+            handle.register_shortcut(sc, move |s, _tx| match window_kind {
+                FridayWindowKind::TileLauncher => {
+                    toggle_independent_tiles_on_ui(s.backend.settings().tile_open_at_cursor)
+                }
                 FridayWindowKind::Notes => toggle_independent_notes_on_ui(),
                 other => open_independent_window_on_ui(other, None),
             })
@@ -1673,6 +2041,11 @@ fn main() {
     #[cfg(feature = "bench")]
     bench::start();
     let headless = rune::is_headless();
+    // Wait for the pre-update process / hand off to a newer staged version (ADR-0031)
+    // before taking the single-instance lock.
+    if !headless && activation::handle_update_startup() {
+        return;
+    }
     if !headless && !rune::single_instance(&instance_id()) {
         return;
     }
@@ -1704,7 +2077,14 @@ fn main() {
         focused_now: AtomicBool::new(false),
         activate_on_show: AtomicBool::new(false),
         secondary_open_count: AtomicU64::new(0),
-        tiles_shown_at: Mutex::new(None),
+        tiles_window_seq: AtomicU64::new(0),
+        tiles_active_seq: AtomicU64::new(0),
+        tiles_focused: AtomicBool::new(false),
+        tiles_last_tab: AtomicUsize::new(0),
+        tiles_pinned: AtomicBool::new(false),
+        tiles_window: Mutex::new(None),
+        tiles_last_grid: Mutex::new(None),
+        tiles_pointer_leave: Mutex::new(PointerLeaveTracker::default()),
         switcher_shown_at: Mutex::new(None),
     });
 
@@ -2009,5 +2389,142 @@ mod shortcut_tests {
             "ctrl+alt+shift+f9"
         );
         assert!(palette_hotkey("Alt++Space").parse::<Shortcut>().is_err());
+    }
+
+    #[test]
+    fn tile_toggle_decision_matches_old_friday_foreground_rules() {
+        // Disabled never opens or toggles.
+        assert_eq!(
+            decide_tile_toggle(false, false, false),
+            TileToggleAction::IgnoreDisabled
+        );
+        assert_eq!(
+            decide_tile_toggle(false, true, true),
+            TileToggleAction::IgnoreDisabled
+        );
+        // Closed -> open.
+        assert_eq!(
+            decide_tile_toggle(true, false, false),
+            TileToggleAction::Open
+        );
+        // Open but unfocused (buried or focus-lost) -> bring to front, NEVER close!
+        assert_eq!(
+            decide_tile_toggle(true, true, false),
+            TileToggleAction::BringToFront
+        );
+        // Open and foreground -> close.
+        assert_eq!(
+            decide_tile_toggle(true, true, true),
+            TileToggleAction::Close
+        );
+    }
+
+    #[test]
+    fn tile_window_dip_dimensions_match_csharp_grid_sizing() {
+        assert_eq!(
+            tile_window_dip_size(5, 3, TileSize::Standard),
+            (432.0, 298.0)
+        );
+        assert_eq!(tile_window_dip_size(6, 4, TileSize::Small), (420.0, 326.0));
+        assert_eq!(tile_window_dip_size(2, 1, TileSize::Small), (284.0, 198.0));
+    }
+
+    #[test]
+    fn tile_keyboard_stops_at_edges_and_respects_ctrl_enter() {
+        let mut s = FridayUiState::new();
+        s.open_window(FridayWindowKind::TileLauncher);
+        let tab = s.current_tile_tab().expect("tile tab").clone();
+        assert!(tab.columns >= 2 && tab.rows >= 2);
+        s.selected_tile_slot = 0;
+
+        let mut tx = Tx::default();
+        // Left / Up at (0, 0) stay at 0 (no wrap-around).
+        tiles_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Left,
+                mods: Mods::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(s.selected_tile_slot, 0);
+        tiles_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Up,
+                mods: Mods::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(s.selected_tile_slot, 0);
+
+        // Right moves to 1; Down moves to 1 + cols.
+        tiles_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(s.selected_tile_slot, 1);
+        tiles_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Down,
+                mods: Mods::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(s.selected_tile_slot, 1 + tab.columns);
+
+        // Search Ctrl+Enter jumps without launching or requesting hide.
+        let filled = tab
+            .slots
+            .iter()
+            .position(Option::is_some)
+            .expect("occupied tile");
+        let name = tab.slots[filled].as_ref().unwrap().name.clone();
+        s.tile_search_open = true;
+        s.tile_search.replace_text(name);
+        tiles_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx,
+        );
+        assert!(!s.tile_search_open);
+        assert_eq!(s.selected_tile_slot, filled);
+        assert!(!s.hide_requested);
+
+        // Ctrl+Enter on occupied tile launches but keeps the window open.
+        tiles_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods {
+                    ctrl: true,
+                    ..Mods::default()
+                },
+            },
+            &mut tx,
+        );
+        assert!(!s.hide_requested);
+
+        // Plain Enter on occupied tile launches and closes the tile window.
+        tiles_on_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+            &mut tx,
+        );
+        assert_eq!(s.active_window, FridayWindowKind::TileLauncher);
     }
 }
