@@ -753,9 +753,15 @@ fn switcher_number_keys_and_clicks_focus_the_real_window() {
 #[test]
 fn switcher_ime_number_uses_the_list_before_inserting_the_digit() {
     let mut ui = Ui::new();
-    ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        // A collapsed header (zero height, opacity 0) cannot take Rune focus, so show the field
+        // the way the C# box is when the user is typing, then focus it for the IME commit.
+        s.switcher.searching = true;
+    });
     ui.rt.window_focus(true);
-    ui.rt.update(|_, tx| tx.focus("switcher-query", false));
+    ui.rt
+        .update(|_, tx| tx.focus_when_shown("switcher-query", false));
     ui.frame();
     ui.rt.ime(rune::Ime::Commit("2".into()));
     ui.frame();
@@ -771,9 +777,6 @@ fn switcher_drops_alt_code_text_while_waiting_for_modifier_release() {
         s.switcher.holding = true;
         s.switcher.shortcut = Some("Alt+F19".parse().unwrap());
     });
-    ui.rt.window_focus(true);
-    ui.rt.update(|_, tx| tx.focus("switcher-query", false));
-    ui.frame();
     for text in ["A", " "] {
         ui.rt.key(KeyEvent {
             key: Key::Text(text.into()),
