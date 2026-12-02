@@ -31,7 +31,7 @@ use friday_backend::{RealBackend, paths::FridayPaths, win32};
 use friday_core::bench::{self as trace, Detail};
 #[cfg(feature = "bench")]
 mod bench;
-use friday_core::models::{FridayWindowKind, PaletteMode, TileSize, TileSlot};
+use friday_core::models::{AiTurnStatus, FridayWindowKind, PaletteMode, TileSize, TileSlot};
 use friday_core::placement::{
     MINIMUM_VISIBLE_DIP, PALETTE_TOP_MARGIN_FRACTION, PalettePosition, SNAP_DISTANCE_DIP,
     ScreenPoint, anchor_in_work_area, center_y, is_restorable, offset_in_work_area, palette_home,
@@ -157,6 +157,16 @@ struct LiveWindowBridge {
     last_trim_at: Mutex<Option<Instant>>,
     last_shown_at: Mutex<Option<Instant>>,
     last_hidden_at: Mutex<Option<Instant>>,
+    /// C# `_poppedToRoot`: the palette was reset to the Launcher root and not shown since.
+    popped_to_root: AtomicBool,
+    /// Finished AI turns when the palette was last hidden (C# `_aiUnseen` when more arrive).
+    ai_done_at_hide: AtomicUsize,
+    /// Alt+Enter paste-in-place: ignore focus loss until then (C# `_pastingInPlace`).
+    paste_in_place_until: Mutex<Option<Instant>>,
+    /// Alt+Enter paste-in-place: bring the palette back to the front at this time.
+    paste_in_place_reactivate_at: Mutex<Option<Instant>>,
+    /// Alt+Enter paste-in-place: hide if the palette did not get the foreground back by then.
+    paste_in_place_verify_at: Mutex<Option<Instant>>,
     ever_focused: AtomicBool,
     focused_now: AtomicBool,
     activate_on_show: AtomicBool,
@@ -215,6 +225,114 @@ fn maybe_trim_working_set(force_startup: bool, _reason: &'static str) {
             return_code: Some(_return_code),
         },
     );
+}
+
+/// Finished (not in-flight) AI turns, used for C# `KeepAiScreen` (`_aiUnseen`).
+fn ai_done_count(s: &FridayUiState) -> usize {
+    s.backend
+        .ai_turns()
+        .iter()
+        .filter(|t| !matches!(t.status, AiTurnStatus::Sending | AiTurnStatus::Streaming))
+        .count()
+}
+
+/// C# `MainWindow.HidePalette`: the single hide path for Esc, the hotkey, focus loss and
+/// launches. Closes menus / Quick Look and cancels an open confirmation (so Enter after
+/// reopening never runs a stale confirmation), then starts the pop-to-root grace period.
+fn hide_palette_now(s: &mut FridayUiState) {
+    capture_dragged_palette_position(s);
+    s.close_transients_and_dialog();
+    s.commit_note_if_open();
+    s.release_idle_caches();
+    s.window_visible = false;
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        if let Ok(mut hidden) = bridge.last_hidden_at.lock() {
+            *hidden = Some(Instant::now());
+        }
+        bridge
+            .ai_done_at_hide
+            .store(ai_done_count(s), Ordering::Relaxed);
+    }
+    hide_live_window();
+}
+
+/// Alt+Enter 「開いたまま貼り付け」 hand-off (C# `PasteInPlaceAsync`): the paste moved the
+/// foreground to the target app; keep the palette shown and take the foreground back in 150 ms.
+fn begin_paste_in_place(tx: &mut Tx) {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return;
+    };
+    let now = Instant::now();
+    if let Ok(mut until) = bridge.paste_in_place_until.lock() {
+        *until = Some(now + Duration::from_millis(1_000));
+    }
+    if let Ok(mut at) = bridge.paste_in_place_reactivate_at.lock() {
+        *at = Some(now + Duration::from_millis(150));
+    }
+    tx.wake_after(Duration::from_millis(150));
+}
+
+fn pasting_in_place(s: &FridayUiState) -> bool {
+    s.paste_in_place_requested
+        || WINDOW_BRIDGE.get().is_some_and(|b| {
+            b.paste_in_place_until
+                .lock()
+                .ok()
+                .and_then(|t| *t)
+                .is_some_and(|until| Instant::now() < until)
+        })
+}
+
+/// Takes a due deadline out of `slot` (`true`), or asks for a wake at it.
+fn take_due(slot: &Mutex<Option<Instant>>, now: Instant, tx: &mut Tx) -> bool {
+    let Ok(mut t) = slot.lock() else {
+        return false;
+    };
+    match *t {
+        Some(at) if now >= at => {
+            *t = None;
+            true
+        }
+        Some(at) => {
+            tx.wake_after(at - now);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Steps the paste-in-place hand-off: reactivate, then hide if the palette did not get the
+/// foreground back (a palette that is not in front cannot take keys).
+fn step_paste_in_place(s: &mut FridayUiState, bridge: &LiveWindowBridge, tx: &mut Tx) {
+    let now = Instant::now();
+    if take_due(&bridge.paste_in_place_reactivate_at, now, tx) {
+        if s.window_visible {
+            activate_live_window(bridge);
+        }
+        if let Ok(mut at) = bridge.paste_in_place_verify_at.lock() {
+            *at = Some(now + Duration::from_millis(300));
+        }
+        tx.wake_after(Duration::from_millis(300));
+    }
+    if take_due(&bridge.paste_in_place_verify_at, now, tx) {
+        if let Ok(mut until) = bridge.paste_in_place_until.lock() {
+            *until = None;
+        }
+        if s.window_visible && !bridge.focused_now.load(Ordering::Relaxed) {
+            hide_palette_now(s);
+        }
+    }
+}
+
+/// 「Friday を終了」 in the palette's app menu (C# `ExitRequested`).
+fn quit_if_requested(s: &mut FridayUiState) {
+    if s.take_exit_request()
+        && let Some(handle) = WINDOW_BRIDGE
+            .get()
+            .and_then(|b| b.app_handle.lock().ok().and_then(|h| h.clone()))
+    {
+        handle.quit();
+    }
 }
 
 fn hide_live_window() {
@@ -769,13 +887,15 @@ fn route_palette_window_switch(s: &mut FridayUiState) -> bool {
 
 fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let handled = s.handle_key(ev, tx);
+    quit_if_requested(s);
     if route_palette_window_switch(s) {
         return true;
     }
+    if s.take_paste_in_place_request() {
+        begin_paste_in_place(tx);
+    }
     if s.take_hide_request() {
-        s.commit_note_if_open();
-        s.window_visible = false;
-        hide_live_window();
+        hide_palette_now(s);
     }
     handled
 }
@@ -795,13 +915,15 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if s.poll_backend() {
         dirty = true;
     }
+    quit_if_requested(s);
     if route_palette_window_switch(s) {
         dirty = true;
     }
+    if s.take_paste_in_place_request() {
+        begin_paste_in_place(tx);
+    }
     if s.take_hide_request() {
-        s.commit_note_if_open();
-        s.window_visible = false;
-        hide_live_window();
+        hide_palette_now(s);
     }
     let Some(bridge) = WINDOW_BRIDGE.get() else {
         return dirty;
@@ -809,6 +931,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if bridge.headless {
         return dirty;
     }
+    step_paste_in_place(s, bridge, tx);
 
     // Raw Input global double-Ctrl trigger -> lazily toggle the independent Tile Launcher window.
     if s.backend.poll_raw_input_tile_trigger() {
@@ -973,16 +1096,14 @@ fn on_focus(s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
     {
         return;
     }
+    // C# `Activated` -> Deactivated: hide (and cancel any open confirmation), except while an
+    // Alt+Enter paste briefly hands the foreground to the paste target.
     if bridge.ever_focused.load(Ordering::Relaxed)
-        && s.confirm_dialog.is_none()
         && !s.recording_hotkey
+        && !pasting_in_place(s)
         && s.active_window == FridayWindowKind::Palette
     {
-        capture_dragged_palette_position(s);
-        s.close_transients();
-        s.window_visible = false;
-        s.release_idle_caches();
-        hide_live_window();
+        hide_palette_now(s);
     }
 }
 
@@ -1047,7 +1168,7 @@ fn on_reopen(s: &mut FridayUiState, _has_visible: bool, tx: &mut Tx) -> bool {
         return false;
     };
     maybe_retry_conflicted_shortcuts(&handle, s.backend.settings());
-    open_palette_mode(s, tx, &handle, PaletteMode::Launcher);
+    show_launcher(s, tx, &handle);
     true
 }
 
@@ -1950,7 +2071,7 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
             let h = handle.clone();
             handle.update_urgent(move |s, tx| {
                 maybe_retry_conflicted_shortcuts(&h, s.backend.settings());
-                toggle_palette_from_hotkey(s, tx, &h);
+                show_launcher(s, tx, &h);
             });
         }
         TrayEvent::Menu(id) => match id.as_str() {
@@ -1969,7 +2090,7 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
                 let h = handle.clone();
                 handle.update_urgent(move |s, tx| {
                     maybe_retry_conflicted_shortcuts(&h, s.backend.settings());
-                    open_palette_mode(s, tx, &h, PaletteMode::Launcher);
+                    show_launcher(s, tx, &h);
                 });
             }
             "open-files" => {
@@ -2003,9 +2124,13 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
     .ok()
 }
 
-fn maybe_apply_pop_to_root(s: &mut FridayUiState) {
+/// When the palette was hidden longer than `popToRootSeconds`, resets it to the Launcher root
+/// (C# `SchedulePopToRoot` -> `PopToRoot`, evaluated lazily on the next show). The AI screen is
+/// kept while an answer is generating or one arrived unseen while hidden (C# `KeepAiScreen`).
+/// Returns `true` when the closed state is preserved (C# `ConsumePreservedState`).
+fn apply_pop_to_root_on_show(s: &mut FridayUiState) -> bool {
     let Some(bridge) = WINDOW_BRIDGE.get() else {
-        return;
+        return false;
     };
     let hidden_at = bridge
         .last_hidden_at
@@ -2013,15 +2138,52 @@ fn maybe_apply_pop_to_root(s: &mut FridayUiState) {
         .ok()
         .and_then(|mut slot| slot.take());
     let Some(hidden_at) = hidden_at else {
-        return;
+        return false;
     };
+    let keep_ai = s.mode == PaletteMode::Ai
+        && (s.ai_in_flight()
+            || ai_done_count(s) > bridge.ai_done_at_hide.load(Ordering::Relaxed));
     let timeout = Duration::from_secs(u64::from(s.backend.settings().pop_to_root_seconds));
-    if hidden_at.elapsed() >= timeout {
-        s.manually_expanded = false;
-        s.push_mode(PaletteMode::Launcher);
+    if hidden_at.elapsed() >= timeout && !keep_ai {
+        s.pop_to_root();
+        bridge.popped_to_root.store(true, Ordering::Relaxed);
+        return false;
     }
+    true
 }
 
+/// C# `MainWindow.ShowPalette`: every show path (hotkeys, tray, second instance) comes here.
+/// - Hidden within the grace period: restore the closed state when it was on `mode`, or for
+///   the Launcher hotkey (`restore_any_mode`) whatever screen it was on.
+/// - Just popped to root and `mode` is that root: keep it.
+/// - Otherwise `NavigateTo(mode)`: pushed above the current screen while shown, root when hidden.
+fn show_palette(
+    s: &mut FridayUiState,
+    tx: &mut Tx,
+    handle: &AppHandle<FridayUiState>,
+    mode: PaletteMode,
+    restore_any_mode: bool,
+) {
+    let visible = s.window_visible && s.active_window == FridayWindowKind::Palette;
+    s.open_window(FridayWindowKind::Palette);
+    let preserved = !visible && apply_pop_to_root_on_show(s);
+    let restoring = preserved && (restore_any_mode || s.mode == mode);
+    let popped = WINDOW_BRIDGE
+        .get()
+        .is_some_and(|b| b.popped_to_root.swap(false, Ordering::Relaxed));
+    let already_fresh = popped && s.mode == mode;
+    if !(restoring || already_fresh) {
+        s.navigate_to(mode, visible);
+    } else if s.mode == PaletteMode::Launcher && s.query.text.is_empty() {
+        // C# re-runs the query on every show: recent items may have changed since.
+        s.refresh_results();
+    }
+    show_from_shortcut(s, handle);
+    tx.focus_when_shown("search-input", true);
+}
+
+/// C# `ToggleLauncher`: the Launcher hotkey hides the palette only while it shows the Launcher;
+/// on any other screen it reopens the Launcher from the root.
 fn toggle_palette_from_hotkey(
     s: &mut FridayUiState,
     tx: &mut Tx,
@@ -2030,37 +2192,39 @@ fn toggle_palette_from_hotkey(
     let focused = WINDOW_BRIDGE
         .get()
         .is_some_and(|b| b.focused_now.load(Ordering::Relaxed));
-    if s.window_visible && focused && s.active_window == FridayWindowKind::Palette {
-        s.close_transients();
-        s.commit_note_if_open();
-        s.release_idle_caches();
-        s.window_visible = false;
-        if let Some(bridge) = WINDOW_BRIDGE.get()
-            && let Ok(mut hidden) = bridge.last_hidden_at.lock()
-        {
-            *hidden = Some(Instant::now());
-        }
-        handle.hide();
+    if s.window_visible
+        && focused
+        && s.active_window == FridayWindowKind::Palette
+        && s.mode == PaletteMode::Launcher
+    {
+        hide_palette_now(s);
     } else {
-        if !s.window_visible {
-            maybe_apply_pop_to_root(s);
-        }
-        s.open_window(FridayWindowKind::Palette);
-        show_from_shortcut(s, handle);
-        tx.focus_when_shown("search-input", true);
+        show_palette(s, tx, handle, PaletteMode::Launcher, true);
     }
 }
 
+/// A dedicated screen hotkey (File Search / Clipboard / Snippets / Tasks / AI).
 fn open_palette_mode(
     s: &mut FridayUiState,
     tx: &mut Tx,
     handle: &AppHandle<FridayUiState>,
     mode: PaletteMode,
 ) {
-    s.open_window(FridayWindowKind::Palette);
-    s.push_mode(mode);
-    show_from_shortcut(s, handle);
-    tx.focus_when_shown("search-input", true);
+    show_palette(s, tx, handle, mode, false);
+}
+
+/// C# `ShowLauncher` (tray, second instance): bring an open Launcher to the front, never
+/// close it.
+fn show_launcher(s: &mut FridayUiState, tx: &mut Tx, handle: &AppHandle<FridayUiState>) {
+    if s.window_visible
+        && s.active_window == FridayWindowKind::Palette
+        && s.mode == PaletteMode::Launcher
+    {
+        show_from_shortcut(s, handle);
+        tx.focus_when_shown("search-input", true);
+        return;
+    }
+    show_palette(s, tx, handle, PaletteMode::Launcher, true);
 }
 
 const DEFAULT_PALETTE_HOTKEY: &str = "Alt+Space";
@@ -2337,6 +2501,11 @@ fn main() {
         last_trim_at: Mutex::new(None),
         last_shown_at: Mutex::new(None),
         last_hidden_at: Mutex::new(None),
+        popped_to_root: AtomicBool::new(true),
+        ai_done_at_hide: AtomicUsize::new(0),
+        paste_in_place_until: Mutex::new(None),
+        paste_in_place_reactivate_at: Mutex::new(None),
+        paste_in_place_verify_at: Mutex::new(None),
         ever_focused: AtomicBool::new(false),
         focused_now: AtomicBool::new(false),
         activate_on_show: AtomicBool::new(false),

@@ -242,6 +242,10 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         self.ask_ai(prompt);
     }
 
+    /// Discards the current AI conversation (C# `AiConversation.Start`: a new question from the
+    /// Launcher starts a fresh conversation; follow-ups on the AI screen keep it).
+    fn clear_ai_conversation(&mut self) {}
+
     /// Removes an item's recent-use record so it no longer appears in empty-query recent items
     /// (C# `MainWindow.Palette.ForgetRecent`).
     fn forget_recent(&mut self, _id: &ItemId) -> Result<(), String> {

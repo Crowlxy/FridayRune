@@ -94,6 +94,8 @@ pub const CALC_COPY_EXPRESSION: &str = "calc:copy-expression";
 pub const COLOR_COPY_PREFIX: &str = "color:copy:";
 /// UI-local confirm-dialog action: clear every unpinned clipboard entry (Ctrl+Shift+Delete).
 pub const CLIPBOARD_CLEAR_ALL: &str = "clipboard:clear-all";
+/// Confirmed AI browser hand-off (`@gemini` / `@chatgpt-web` / `@copilot-web`).
+pub const AI_BROWSER_OPEN: &str = "ai:browser-open";
 
 /// Most unique OS icons kept as live `rune::Pixels` handles (each one owns an atlas slot).
 pub const ICON_CACHE_CAPACITY: usize = 512;
@@ -377,8 +379,10 @@ pub struct FridayUiState {
     pub hide_requested: bool,
     /// Set when the user chooses 「Friday を終了」 from the app menu.
     pub exit_requested: bool,
-    /// Target Settings category requested by a Palette action (Fallbacks / AI / Quicklinks / Commands).
-    pub pending_settings_tab: Option<SettingsCategory>,
+    /// Set after a successful Alt+Enter 「開いたまま貼り付け」: the host must not hide the palette when
+    /// focus briefly moves to the paste target, and brings the palette back to the front
+    /// (C# `MainWindow.Clipboard.PasteInPlaceAsync` / `_pastingInPlace`).
+    pub paste_in_place_requested: bool,
 
     // Compact (64px) ↔ Expanded (475px) palette spring, stepped by `step_animations`.
     pub expansion_spring: DampedSpring,
@@ -568,7 +572,7 @@ impl FridayUiState {
             ctrl_held: false,
             hide_requested: false,
             exit_requested: false,
-            pending_settings_tab: None,
+            paste_in_place_requested: false,
             expansion_spring: DampedSpring::palette_expansion(dim::PANEL_HEIGHT),
             last_frame_time: None,
             has_animated_frame: false,
@@ -718,14 +722,13 @@ impl FridayUiState {
         std::mem::take(&mut self.exit_requested)
     }
 
-    /// Returns and clears a Settings tab requested from inside the Palette.
-    pub fn take_pending_settings_tab(&mut self) -> Option<SettingsCategory> {
-        self.pending_settings_tab.take()
+    /// Returns and clears a pending 「開いたまま貼り付け」 (Alt+Enter) handoff for the host.
+    pub fn take_paste_in_place_request(&mut self) -> bool {
+        std::mem::take(&mut self.paste_in_place_requested)
     }
 
     /// Opens the Settings window directly on `tab`.
     pub fn open_settings_tab(&mut self, tab: SettingsCategory) {
-        self.pending_settings_tab = Some(tab);
         self.navigate_settings(tab);
         self.open_window(FridayWindowKind::Settings);
     }
@@ -1438,9 +1441,14 @@ impl FridayUiState {
         self.navigate_mode(mode, should_push);
     }
 
-    /// Opens `mode` as the root of `self.nav` (dedicated mode hotkey invoked while hidden).
-    pub fn prepare_mode_as_root(&mut self, mode: PaletteMode) {
-        self.navigate_mode(mode, false);
+    /// C# `MainWindow.NavigateTo`: moves to `mode` with an empty query and reset type filters.
+    /// While the palette is visible on another screen the current screen is pushed as the back
+    /// target; when hidden (or already on `mode`) `mode` becomes the root (`PaletteNavigation.Navigate`).
+    pub fn navigate_to(&mut self, mode: PaletteMode, palette_visible: bool) {
+        self.file_filter = FileTypeFilter::All;
+        self.clipboard_filter = ClipboardTypeFilter::All;
+        let push = palette_visible && self.mode != mode;
+        self.navigate_mode(mode, push);
     }
 
     /// Pops one screen from `self.nav`, restoring its `mode`, `query`, and `selected` row.
@@ -2271,6 +2279,8 @@ impl FridayUiState {
                 if target_mode == PaletteMode::Ai
                     && (item.id.0 == "fb:ai" || item.id.0.starts_with("fallback:ai:"))
                 {
+                    // C# `AskAi(new AiAsk(null, query))`: a new conversation.
+                    self.backend.clear_ai_conversation();
                     self.backend.ask_ai(&carry);
                 }
                 if target_mode == PaletteMode::FileSearch {
@@ -2324,27 +2334,66 @@ impl FridayUiState {
 
     /// Submits a Launcher AI prefix query (`ai ...`, `@claude ...`, `@gemini ...`, etc.).
     pub fn submit_ai_ask(&mut self, ask: &AiAsk) {
-        if ask.prompt.trim().is_empty() {
-            self.set_hud("質問を入力してください", true);
+        // C# `MainWindow.AskAi`: an empty question does nothing (no HUD).
+        if ask.prompt.is_empty() {
             return;
         }
         if is_browser_ai_provider(ask.provider.as_deref()) {
-            let url = match ask.provider.as_deref() {
-                Some("gemini") => "https://gemini.google.com/app",
-                Some("copilot-web") => "https://m365.cloud.microsoft/chat",
-                _ => "https://chatgpt.com/",
-            };
-            let _ = self
-                .backend
-                .execute("copy-text", &ItemId(ask.prompt.clone()), false);
-            self.run_action("open", &ItemId(url.to_owned()), false);
+            // C# `MainWindow.AiBrowser.OpenAiBrowserAsync`: confirm first, then copy the question
+            // and open the provider's official page; the default button is 「コピーして開く」.
+            let provider = ask.provider.clone().unwrap_or_default();
+            self.close_transients();
+            self.confirm_dialog = Some(ConfirmDialog {
+                title: format!("{} をブラウザで開く", ai_provider_name(Some(&provider))),
+                message: "質問をクリップボードへコピーします。開いた公式の画面で貼り付けて送信してください。回答もブラウザで確認します。".to_owned(),
+                confirm_label: "コピーして開く".to_owned(),
+                cancel_label: "キャンセル".to_owned(),
+                destructive: false,
+                default_confirm: true,
+                pending_action_id: AI_BROWSER_OPEN.to_owned(),
+                pending_target_id: ItemId(format!("{provider}
+{}", ask.prompt)),
+            });
             return;
         }
         let provider = ask.provider.clone();
         let prompt = ask.prompt.clone();
+        // A new question from the Launcher starts a fresh conversation (C# `AskAi`).
+        self.backend.clear_ai_conversation();
         self.push_mode(PaletteMode::Ai);
         self.backend
             .ask_ai_with_provider(provider.as_deref(), &prompt);
+    }
+
+    /// Confirmed browser hand-off: copies the question, opens the provider page, hides on success.
+    fn open_ai_browser(&mut self, target: &ItemId) -> bool {
+        let Some((provider, prompt)) = target.0.split_once('
+') else {
+            return false;
+        };
+        let url = match provider {
+            "gemini" => "https://gemini.google.com/app",
+            "copilot-web" => "https://m365.cloud.microsoft/chat",
+            _ => "https://chatgpt.com/",
+        };
+        self.confirm_dialog = None;
+        if let ActionResult::Error { message } | ActionResult::NeedsConfirmation { message, .. } =
+            self.backend
+                .execute("copy-text", &ItemId(prompt.to_owned()), false)
+        {
+            self.set_hud(message, true);
+            return false;
+        }
+        match self.backend.execute("open", &ItemId(url.to_owned()), false) {
+            ActionResult::Success { .. } => {
+                self.hide_requested = true;
+                true
+            }
+            _ => {
+                self.set_hud("質問はコピーしました。ブラウザを開けませんでした", true);
+                false
+            }
+        }
     }
 
     /// AI Ctrl+Enter: pastes the latest answer into the previously focused application and hides.
@@ -2616,6 +2665,7 @@ impl FridayUiState {
                 self.pending_focus = Some("search-input".to_owned());
                 return true;
             }
+            AI_BROWSER_OPEN => return self.open_ai_browser(target),
             "ai:ask-send" => {
                 self.popover_open = false;
                 if let Some(ask) = self.ai_ask.clone() {

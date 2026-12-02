@@ -1864,6 +1864,10 @@ impl WorkspaceService for MockBackend {
 }
 
 impl FridayBackend for MockBackend {
+    fn clear_ai_conversation(&mut self) {
+        self.ai_turns.clear();
+    }
+
     fn set_simulate_content_loading(&mut self, enabled: bool) {
         self.simulate_content_loading = enabled;
     }

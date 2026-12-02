@@ -497,6 +497,32 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow_mut().stop_ai();
     }
 
+    fn ask_ai_with_provider(&mut self, provider: Option<&str>, prompt: &str) {
+        {
+            let mut guard = self.hub.backend.borrow_mut();
+            guard.ask_ai_with_provider(provider, prompt);
+            self.ai_cache = guard.ai_turns().to_vec();
+        }
+        self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
+    }
+
+    fn clear_ai_conversation(&mut self) {
+        {
+            let mut guard = self.hub.backend.borrow_mut();
+            guard.clear_ai_conversation();
+            self.ai_cache = guard.ai_turns().to_vec();
+        }
+        self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
+    }
+
+    fn forget_recent(&mut self, id: &ItemId) -> Result<(), String> {
+        self.hub.backend.borrow_mut().forget_recent(id)
+    }
+
+    fn open_log_file(&self) -> Result<String, String> {
+        self.hub.backend.borrow().open_log_file()
+    }
+
     fn open_data_folder(&self) -> Result<String, String> {
         self.hub.backend.borrow().open_data_folder()
     }

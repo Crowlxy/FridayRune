@@ -2871,6 +2871,11 @@ impl FridayBackend for RealBackend {
         );
     }
 
+    fn clear_ai_conversation(&mut self) {
+        self.ai_runner.stop(&mut self.ai_turns);
+        self.ai_turns.clear();
+    }
+
     fn forget_recent(&mut self, id: &ItemId) -> Result<(), String> {
         if let Ok(mut idx) = self.index.write() {
             idx.forget_use(&id.0);
