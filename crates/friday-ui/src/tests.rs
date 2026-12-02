@@ -156,7 +156,7 @@ fn every_palette_mode_builds_with_its_surface() {
         (PaletteMode::FileSearch, "split-left"),
         (PaletteMode::Clipboard, "split-left"),
         (PaletteMode::Snippets, "split-left"),
-        (PaletteMode::Tasks, "tasks-hint"),
+        (PaletteMode::Tasks, "task-rows"),
         (PaletteMode::Ai, "ai-pane"),
     ] {
         ui.mode(mode);
@@ -303,6 +303,9 @@ fn ctrl_k_toggles_action_popover_and_typing_filters_it() {
     assert!(all > 0);
     ui.key(Key::Text("zzzz".into()));
     assert!(ui.state().filtered_popover_actions().len() < all);
+    // C# `PopoverMenu`: Esc clears the menu filter first, then closes.
+    ui.key(Key::Escape);
+    assert!(ui.state().popover_open);
     ui.key(Key::Escape);
     assert!(!ui.state().popover_open);
     ui.ctrl('k');
@@ -422,10 +425,15 @@ fn tasks_space_and_ctrl_d() {
     ui.mode(PaletteMode::Tasks);
     let first = ui.state().task_items.first().cloned().expect("mock tasks");
     assert!(ui.has("task-check-0"));
-    assert!(
-        ui.key(Key::Text(" ".into())),
-        "Space on an empty query toggles the task"
-    );
+    // C# `QueryBox_KeyDown` has no Space binding: the palette leaves Space to the search field.
+    assert!(!ui.key(Key::Text(" ".into())));
+    ui.with(|s| {
+        s.set_query("");
+        s.refresh_results();
+        s.selected = 0;
+    });
+    // Enter toggles the task (C# `ExecuteSelected` → `ToggleTaskDoneAsync`).
+    ui.key(Key::Enter);
     let now = ui
         .state()
         .backend
@@ -444,28 +452,16 @@ fn left_menu_click_opens_windows_and_toggles() {
     let mut ui = Ui::new();
     ui.click("footer-menu-btn");
     assert!(ui.state().left_menu_open);
-    assert!(ui.has("left-menu-settings"));
-    ui.click("left-menu-tiles");
-    assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
+    // C# `ToggleAppMenu`: 設定を開く / ログを開く / Friday を終了, nothing else.
+    assert!(ui.has("left-menu-log") && ui.has("left-menu-exit"));
+    assert!(!ui.has("left-menu-tiles") && !ui.has("left-menu-surface"));
+    ui.click("left-menu-settings");
+    assert_eq!(ui.state().active_window, FridayWindowKind::Settings);
 
     ui.with(|s| s.open_window(FridayWindowKind::Palette));
     ui.with(|s| s.toggle_left_menu());
-    assert_eq!(
-        ui.state().backend.settings().surface_material,
-        SurfaceMaterial::Acrylic
-    );
-    ui.click("left-menu-surface");
-    assert_eq!(
-        ui.state().backend.settings().surface_material,
-        SurfaceMaterial::Opaque
-    );
-    assert!(ui.state().hud.is_some(), "toggle confirms with a HUD");
-    ui.with(|s| s.toggle_left_menu());
-    ui.click("left-menu-surface");
-    assert_eq!(
-        ui.state().backend.settings().surface_material,
-        SurfaceMaterial::Acrylic
-    );
+    ui.click("left-menu-exit");
+    assert!(ui.state().exit_requested);
 }
 
 // ── Surfaces: Windows 11 Acrylic vs Opaque, frosted popovers ─────────────────
@@ -603,7 +599,7 @@ fn popovers_and_dialogs_are_thick_liquid_glass() {
     });
     ui.settle();
     assert!(glass_marks_inside(&ui, "left-menu").contains(&MARK_GLASS_THICK));
-    assert!(ui.has("left-menu-surface"));
+    assert!(ui.has("left-menu-settings"));
 
     ui.with(|s| {
         s.left_menu_open = false;
@@ -630,6 +626,7 @@ fn popovers_and_dialogs_are_thick_liquid_glass() {
             confirm_label: "削除".into(),
             cancel_label: "キャンセル".into(),
             destructive: true,
+            default_confirm: false,
             pending_action_id: "delete".into(),
             pending_target_id: friday_core::models::ItemId::from("x"),
         });
@@ -699,14 +696,14 @@ fn quick_ai_pill_and_tab_open_ai() {
     assert!(!ui.has("quick-ai"), "pill is Launcher-only");
 
     let mut ui = Ui::new();
-    let before = ui.state().backend.ai_turns().len();
     ui.with(|s| s.set_query("今日の予定"));
     assert!(ui.key(Key::Tab));
     assert_eq!(ui.state().mode, PaletteMode::Ai);
+    // C# `AiConversation.Start` clears the previous conversation, then asks.
     assert_eq!(
         ui.state().backend.ai_turns().len(),
-        before + 1,
-        "typed text is sent to AI"
+        1,
+        "typed text is sent to AI as a fresh conversation"
     );
 }
 
@@ -941,6 +938,7 @@ fn conditional_palette_surfaces_render() {
             confirm_label: "削除".into(),
             cancel_label: "キャンセル".into(),
             destructive: true,
+            default_confirm: false,
             pending_action_id: "delete".into(),
             pending_target_id: ItemId::from("x"),
         })
@@ -990,13 +988,14 @@ fn conditional_palette_surfaces_render() {
     ui.with(|s| s.focused_arg = Some(choice_arg));
     assert!(ui.has("arg-choices") && ui.has("arg-choice-0"));
 
-    // AI pane send confirmation.
+    // AI pane: C# has no send-confirmation block (MainWindow.Ai*.cs); a typed follow-up is sent
+    // with Enter straight away.
     ui.mode(PaletteMode::Ai);
     ui.with(|s| {
         s.set_query("要約して");
         s.refresh_results();
     });
-    assert!(ui.has("ai-confirm") && ui.has("ai-send"));
+    assert!(!ui.has("ai-confirm") && !ui.has("ai-send"));
 }
 
 #[test]
@@ -1046,7 +1045,7 @@ fn anim_frame(ui: &mut Ui, now: f64) -> f32 {
 }
 
 #[test]
-fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
+fn compact_expansion_springs_open_on_typing_and_collapses_at_once_on_clear() {
     use crate::tokens::dim;
     let mut ui = Ui::new();
     ui.with(|s| s.backend.settings_mut().window_mode = WindowMode::Compact);
@@ -1100,30 +1099,16 @@ fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
     );
     assert!(!ui.has("palette-body-veil"), "veil lifts once open");
 
-    // Clearing the query collapses back with a subtle micro-cushion below 64, then settles.
+    // Clearing the query collapses at once: C# `UpdateShape` animates only the expansion
+    // (`ResizeToPanel(animate: !collapsed && AppWindow.IsVisible)`).
     ui.with(|s| {
         s.query.replace_text(String::new());
         s.refresh_results();
     });
     assert!(ui.state().is_compact());
-    let mut min_raw = f32::MAX;
-    let mut seen_mid = false;
-    now = 20.0;
-    anim_frame(&mut ui, now);
-    while now < 20.8 {
-        now += 1.0 / 60.0;
-        let h = anim_frame(&mut ui, now);
-        min_raw = min_raw.min(ui.state().expansion_spring.value);
-        seen_mid |= h > 100.0 && h < 400.0 && ui.has("palette-footer");
-    }
-    assert!(seen_mid, "body and footer stay mounted while collapsing");
-    assert!(
-        min_raw < dim::PANEL_COMPACT_HEIGHT - 1.0,
-        "undershoot, got {min_raw}"
-    );
-    assert_eq!(palette_root_h(&ui), dim::PANEL_COMPACT_HEIGHT);
-    assert!(!ui.has("palette-footer"));
+    assert_eq!(anim_frame(&mut ui, 20.0), dim::PANEL_COMPACT_HEIGHT);
     assert!(ui.state().expansion_spring.is_settled());
+    assert!(!ui.has("palette-footer"));
     assert_eq!(
         ui.state().desired_window_size(),
         (dim::PANEL_WIDTH, dim::PANEL_COMPACT_HEIGHT),
@@ -1164,14 +1149,61 @@ fn down_and_escape_drive_the_spring_both_ways() {
     }
     assert_eq!(palette_root_h(&ui), dim::PANEL_HEIGHT);
 
+    // C# `PaletteEscape`: Esc on the empty root hides and keeps the state (the forced expansion
+    // included) until Pop to Root clears it.
     ui.key(Key::Escape);
-    assert!(
-        ui.state().is_compact(),
-        "Esc collapses the manual expansion"
+    assert!(ui.state().hide_requested);
+    assert!(!ui.state().is_compact(), "hiding keeps the expansion");
+    ui.with(|s| {
+        s.hide_requested = false;
+        s.pop_to_root();
+    });
+    assert!(ui.state().is_compact(), "Pop to Root collapses it");
+    // C# collapses without the spring.
+    assert_eq!(anim_frame(&mut ui, 4.0), dim::PANEL_COMPACT_HEIGHT);
+}
+
+#[test]
+fn a_shape_change_while_hidden_is_in_place_on_the_next_show() {
+    use crate::tokens::dim;
+    let mut ui = Ui::new();
+    ui.with(|s| s.backend.settings_mut().window_mode = WindowMode::Compact);
+    anim_frame(&mut ui, 1.0);
+    ui.with(|s| s.query.replace_text("a".to_owned()));
+    for i in 0..=60 {
+        anim_frame(&mut ui, 2.0 + f64::from(i) / 60.0);
+    }
+    assert_eq!(palette_root_h(&ui), dim::PANEL_HEIGHT);
+
+    // Hidden with the query, then reset (Pop to Root timeout / Esc that resets): the bar is
+    // 64 px on the first shown frame, no spring from 475 and no 475 px window in flight.
+    ui.with(|s| {
+        s.window_visible = false;
+        s.pop_to_root();
+    });
+    ui.with(|s| {
+        s.land_palette_shape();
+        s.window_visible = true;
+    });
+    assert!(ui.state().expansion_spring.is_settled());
+    assert_eq!(
+        ui.state().desired_window_size(),
+        (dim::PANEL_WIDTH, dim::PANEL_COMPACT_HEIGHT)
     );
-    anim_frame(&mut ui, 4.0);
-    let closing = anim_frame(&mut ui, 4.08);
-    assert!(closing > dim::PANEL_COMPACT_HEIGHT && closing < dim::PANEL_HEIGHT);
+    assert_eq!(anim_frame(&mut ui, 5.0), dim::PANEL_COMPACT_HEIGHT);
+
+    // The other way: a screen opened while hidden (a mode hotkey) is full height at once.
+    ui.with(|s| {
+        s.window_visible = false;
+        s.navigate_to(PaletteMode::Clipboard, false);
+        s.land_palette_shape();
+        s.window_visible = true;
+    });
+    assert_eq!(
+        ui.state().desired_window_size(),
+        (dim::PANEL_WIDTH, dim::PANEL_HEIGHT)
+    );
+    assert_eq!(anim_frame(&mut ui, 6.0), dim::PANEL_HEIGHT);
 }
 
 #[test]
@@ -1227,19 +1259,9 @@ fn surface_label_is_plain_acrylic_everywhere() {
     }
     assert_eq!(SurfaceMaterial::Acrylic.label(), "アクリル");
 
-    // Left menu status and the HUD read the plain label too.
+    // The HUD reads the plain label too. (The left menu is C#'s 3 items only, no status.)
     let mut ui = Ui::new();
-    ui.with(|s| s.toggle_left_menu());
-    ui.settle();
-    assert!(
-        ui.rt
-            .elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some("アクリル") && !e.exiting),
-        "left menu shows the plain アクリル status"
-    );
     ui.with(|s| {
-        s.left_menu_open = false;
         s.toggle_surface_material();
         s.toggle_surface_material();
     });
@@ -1311,4 +1333,29 @@ fn glass_popovers_enter_without_an_isolating_fade() {
     ui.ctrl('y');
     assert!(ui.state().quick_look_open);
     assert_eq!(opacity(&ui, "quick-look"), (1.0, 1.0));
+}
+
+#[test]
+fn every_show_requeries_and_selects_the_top_row() {
+    // C# `ShowPalette` → `RunQueryAsync()` (keepSelection: false), also on a restored state.
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.refresh_results();
+        s.selected = s.selectable_count().saturating_sub(1).min(2);
+    });
+    ui.with(|s| s.requery_on_show());
+    assert_eq!(ui.state().selected, 0, "Launcher: back to the first row");
+
+    ui.mode(PaletteMode::Clipboard);
+    let landing = friday_core::palette::clipboard_landing_index(
+        &ui.state().clipboard_items,
+        &ui.state().query.text,
+    );
+    ui.with(|s| s.selected = s.clipboard_items.len().saturating_sub(1));
+    ui.with(|s| s.requery_on_show());
+    assert_eq!(
+        ui.state().selected,
+        landing,
+        "Clipboard: back to the landing row"
+    );
 }

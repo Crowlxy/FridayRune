@@ -1,14 +1,14 @@
 //! Tasks mode (checkbox rows) and AI / AI Actions mode (full-width Q&A, Markdown 18/16/14, ADR-0080/0081).
 
-use friday_core::models::{AiTurnStatus, HudNotice, PaletteMode};
-use rune::{Color, El, GrowthSpec, ScrollFade, ScrollSpec, Span, col, el, rich, row, spacer, text};
+use friday_core::models::AiTurnStatus;
+use rune::{Color, El, GrowthSpec, ScrollFade, ScrollSpec, Span, col, el, rich, row, text};
 
 use super::rows::{empty_row, list_container, section_header};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, fixed, typo};
-use crate::widgets::{badge, glyph, hairline, tinted_badge};
+use crate::widgets::{badge, glyph};
 
 pub fn tasks_list(s: &FridayUiState, t: &FridayTheme) -> El {
     let open = s.task_items.iter().filter(|x| !x.completed).count();
@@ -29,7 +29,7 @@ pub fn tasks_list(s: &FridayUiState, t: &FridayTheme) -> El {
     // Only mounted rows are built (Rune `virtual_rows`), keyed as `selected_row_key` scrolls.
     let theme = *t;
     let selected_key = s.selected_row_key().map(|(_, k)| k);
-    let list = list.child(
+    list.child(
         col()
             .key("task-rows")
             .w_full()
@@ -43,32 +43,6 @@ pub fn tasks_list(s: &FridayUiState, t: &FridayTheme) -> El {
             .virtual_rows_version(s.task_items.len())
             .virtual_overscan(0.5, 0.25)
             .virtual_selected_row(selected_key.as_deref()),
-    );
-    list.child(
-        row()
-            .key("tasks-hint")
-            .w_full()
-            .h(32.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .child(
-                text("Space で完了を切り替え")
-                    .font(typo::subtitle())
-                    .color(t.text_tertiary),
-            )
-            .child(spacer())
-            .child(
-                text(if s.show_completed_tasks {
-                    "完了を隠す"
-                } else {
-                    "完了を表示"
-                })
-                .font(typo::subtitle())
-                .color(t.text_tertiary),
-            )
-            .child(keycap("Ctrl", KeycapKind::Standard, t))
-            .child(keycap("D", KeycapKind::Standard, t)),
     )
 }
 
@@ -141,6 +115,10 @@ fn task_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
         .hover(t.row_hover)
         .on_press(move |s: &mut FridayUiState| s.select(idx))
         .on_double_press(move |s: &mut FridayUiState| s.toggle_task_at(idx))
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
+            s.select(idx);
+            s.open_popover();
+        })
         .child(check)
         .child(title)
         .child(trailing)
@@ -354,18 +332,13 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
                     .font(typo::ai_question())
                     .color(t.text_primary)
                     .on_press(|s: &mut FridayUiState| {
-                        s.open_window(friday_core::models::FridayWindowKind::Settings);
-                        s.navigate_settings(crate::state::SettingsCategory::Ai);
+                        s.open_settings_tab(crate::state::SettingsCategory::Ai);
                     }),
             );
         }
         pane = pane.child(turn_col);
     }
 
-    let prompt = s.query.text.trim();
-    if !prompt.is_empty() {
-        pane = pane.child(ai_send_confirmation(s, prompt, t));
-    }
     pane
 }
 
@@ -390,138 +363,4 @@ fn ai_answer_skeleton(turn_idx: usize, t: &FridayTheme) -> El {
         );
     }
     block
-}
-
-/// AI Actions send confirmation (送り先・操作名・送る文・文字数) in the same text hierarchy — no card.
-fn ai_send_confirmation(s: &FridayUiState, prompt: &str, t: &FridayTheme) -> El {
-    let provider = s
-        .backend
-        .ai_turns()
-        .last()
-        .map(|x| x.provider.split(' ').next().unwrap_or("Ollama").to_owned())
-        .unwrap_or_else(|| "Ollama".to_owned());
-    let n = prompt.chars().count();
-    let shown = if n > 120 {
-        let head: String = prompt.chars().take(60).collect();
-        let tail: String = prompt.chars().skip(n - 40).collect();
-        format!("{head} … {tail}")
-    } else {
-        prompt.to_owned()
-    };
-    let kv = |k: &str, v: El| {
-        row()
-            .w_full()
-            .gap(12.0)
-            .items_start()
-            .child(
-                text(k)
-                    .w(64.0)
-                    .font(typo::ai_question())
-                    .color(t.text_tertiary),
-            )
-            .child(v)
-    };
-    col()
-        .key("ai-confirm")
-        .role("group")
-        .label("送信前の確認")
-        .w_full()
-        .gap(8.0)
-        .child(hairline(t))
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(glyph(glyphs::AI, 16.0, t.text_secondary))
-                .child(
-                    text("送信前の確認")
-                        .font(typo::row_title_bold())
-                        .color(t.text_primary),
-                )
-                .child(spacer())
-                .child(tinted_badge(&provider, t.text_secondary)),
-        )
-        .child(kv(
-            "送り先",
-            text(provider.clone())
-                .font(typo::ai_question())
-                .color(t.text_primary),
-        ))
-        .child(kv(
-            "操作",
-            text(if s.mode == PaletteMode::Ai {
-                "追加の質問を送る"
-            } else {
-                "質問を送る"
-            })
-            .font(typo::ai_question())
-            .color(t.text_primary),
-        ))
-        .child(kv(
-            "送る文",
-            el().grow(1.0).min_w(0.0).child(
-                text(shown)
-                    .w_full()
-                    .font(typo::ai_question())
-                    .color(t.text_primary),
-            ),
-        ))
-        .child(kv(
-            "文字数",
-            text(format!("{n} 文字"))
-                .font(typo::ai_question())
-                .color(t.text_primary),
-        ))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(spacer())
-                .child(
-                    row()
-                        .key("ai-send")
-                        .role("button")
-                        .label("送信")
-                        .h(28.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(dim::RADIUS_ROW)
-                        .hover(t.row_hover)
-                        .on_press(|s: &mut FridayUiState| s.activate_selected())
-                        .child(
-                            text("送信")
-                                .font(typo::row_subtitle())
-                                .color(t.text_primary),
-                        )
-                        .child(keycap("↵", KeycapKind::Standard, t)),
-                )
-                .child(
-                    row()
-                        .key("ai-cancel")
-                        .role("button")
-                        .label("やめる")
-                        .h(28.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(dim::RADIUS_ROW)
-                        .hover(t.row_hover)
-                        .on_press(|s: &mut FridayUiState| {
-                            s.query.clear();
-                            s.hud = Some(HudNotice {
-                                message: "送信をやめました".into(),
-                                is_error: false,
-                            });
-                        })
-                        .child(
-                            text("やめる")
-                                .font(typo::row_subtitle())
-                                .color(t.text_secondary),
-                        )
-                        .child(keycap("Esc", KeycapKind::Standard, t)),
-                ),
-        )
 }

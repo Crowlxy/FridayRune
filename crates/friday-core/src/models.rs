@@ -29,11 +29,11 @@ impl PaletteMode {
     pub fn placeholder(self) -> &'static str {
         match self {
             Self::Launcher => "Search anything...",
-            Self::FileSearch => "ファイル・フォルダを検索…",
+            Self::FileSearch => "ファイルやフォルダを検索…",
             Self::Clipboard => "クリップボードの履歴を検索…",
             Self::Snippets => "スニペットを検索…",
             Self::Tasks => "タスクを検索…",
-            Self::Ai => "追加の質問を入力…",
+            Self::Ai => "追いの質問を入力…",
         }
     }
 
@@ -94,7 +94,7 @@ pub enum ItemKind {
 impl ItemKind {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Application => "アプリ",
+            Self::Application => "アプリケーション",
             Self::File => "ファイル",
             Self::Folder => "フォルダ",
             Self::Quicklink => "Quicklink",
@@ -551,6 +551,10 @@ pub struct ConfirmDialog {
     pub confirm_label: String,
     pub cancel_label: String,
     pub destructive: bool,
+    /// When `false`, pressing Enter selects Cancel instead of confirming (ADR-0071:
+    /// destructive system power/session actions default to Cancel; Clipboard clear-all defaults to Confirm).
+    #[serde(default)]
+    pub default_confirm: bool,
     pub pending_action_id: String,
     pub pending_target_id: ItemId,
 }

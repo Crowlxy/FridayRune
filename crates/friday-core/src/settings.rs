@@ -147,6 +147,27 @@ impl SurfaceMaterial {
     }
 }
 
+/// Behavior of pressing Esc when the search box is empty (C# `EscapeKeyBehavior`, ADR-0012).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EscapeKeyBehavior {
+    /// Step back one screen along the navigation stack, hiding only at the root.
+    #[default]
+    Ladder,
+    /// Hide the palette immediately and reset state back to the Launcher root.
+    CloseAndPopToRoot,
+}
+
+impl EscapeKeyBehavior {
+    pub const ALL: [Self; 2] = [Self::Ladder, Self::CloseAndPopToRoot];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ladder => "前の画面に戻る",
+            Self::CloseAndPopToRoot => "閉じて最初の画面に戻る",
+        }
+    }
+}
+
 /// Repeated window-snap cycle behavior (matching `Friday.Core.WindowManagement.CycleMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WindowCycleMode {
@@ -211,6 +232,8 @@ pub struct FridaySettings {
     pub start_with_windows: bool,
     pub palette_draggable: bool,
     pub pop_to_root_seconds: u32,
+    #[serde(default)]
+    pub escape_key_behavior: EscapeKeyBehavior,
     pub reduced_motion: bool,
     pub clipboard_enabled: bool,
     #[serde(default = "default_clipboard_retention_days")]
@@ -253,6 +276,10 @@ pub struct FridaySettings {
     pub ai_default_provider: String,
     #[serde(default = "default_web_search_engine")]
     pub web_search_engine: String,
+    #[serde(default)]
+    pub fallbacks_order: Vec<String>,
+    #[serde(default)]
+    pub fallbacks_disabled: Vec<String>,
     pub shared_definitions_enabled: bool,
     /// Check GitHub Releases for a newer version 30 s after start and every 4 h
     /// (C# `update.checkAutomatically`, default true).
@@ -309,7 +336,8 @@ impl Default for FridaySettings {
             ai_hotkey: String::new(),
             start_with_windows: true,
             palette_draggable: false,
-            pop_to_root_seconds: 15,
+            pop_to_root_seconds: 30,
+            escape_key_behavior: EscapeKeyBehavior::Ladder,
             reduced_motion: false,
             clipboard_enabled: true,
             clipboard_retention_days: default_clipboard_retention_days(),
@@ -336,6 +364,8 @@ impl Default for FridaySettings {
             ai_enabled: true,
             ai_default_provider: String::new(),
             web_search_engine: default_web_search_engine(),
+            fallbacks_order: Vec::new(),
+            fallbacks_disabled: Vec::new(),
             shared_definitions_enabled: true,
             update_check_automatically: true,
         }

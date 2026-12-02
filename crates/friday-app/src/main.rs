@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -31,10 +31,11 @@ use friday_backend::{RealBackend, paths::FridayPaths, win32};
 use friday_core::bench::{self as trace, Detail};
 #[cfg(feature = "bench")]
 mod bench;
-use friday_core::models::{FridayWindowKind, PaletteMode, TileSize, TileSlot};
+use friday_core::models::{AiTurnStatus, FridayWindowKind, PaletteMode, TileSize, TileSlot};
 use friday_core::placement::{
-    MINIMUM_VISIBLE_DIP, PALETTE_TOP_MARGIN_FRACTION, PalettePosition, SNAP_DISTANCE_DIP,
-    ScreenPoint, anchor_in_work_area, center_y, is_restorable, offset_in_work_area, palette_home,
+    MINIMUM_VISIBLE_DIP, PALETTE_TOP_MARGIN_FRACTION, PaletteHeightSnap, PalettePosition,
+    PaletteSnap, SNAP_DISTANCE_DIP, ScreenPoint, anchor_in_work_area, center_y, is_restorable,
+    offset_in_work_area, palette_home, snap_palette,
 };
 use friday_core::settings::{
     DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
@@ -144,8 +145,12 @@ struct LiveWindowBridge {
     settings_rev: Mutex<Option<Arc<AtomicU64>>>,
     position_reset_rev: Mutex<Option<Arc<AtomicU64>>>,
     last_position_reset_rev: AtomicU64,
+    /// Palette interface size (`f32` bits), read by placement that has no UI state at hand.
+    palette_zoom: AtomicU32,
+    /// Height (DIP, zoomed, `f32` bits) of the palette shape being shown: 64 or 475 × zoom.
+    palette_shape_height: AtomicU32,
     palette_positions: Mutex<BTreeMap<String, PalettePosition>>,
-    last_placed_origin: Mutex<Option<(i32, i32)>>,
+    palette_drag: Mutex<PaletteDrag>,
     app_handle: Mutex<Option<AppHandle<FridayUiState>>>,
     window: Mutex<Option<WindowHandle>>,
     tray: Mutex<Option<Arc<Tray>>>,
@@ -159,6 +164,16 @@ struct LiveWindowBridge {
     last_trim_at: Mutex<Option<Instant>>,
     last_shown_at: Mutex<Option<Instant>>,
     last_hidden_at: Mutex<Option<Instant>>,
+    /// C# `_poppedToRoot`: the palette was reset to the Launcher root and not shown since.
+    popped_to_root: AtomicBool,
+    /// Finished AI turns when the palette was last hidden (C# `_aiUnseen` when more arrive).
+    ai_done_at_hide: AtomicUsize,
+    /// Alt+Enter paste-in-place: ignore focus loss until then (C# `_pastingInPlace`).
+    paste_in_place_until: Mutex<Option<Instant>>,
+    /// Alt+Enter paste-in-place: bring the palette back to the front at this time.
+    paste_in_place_reactivate_at: Mutex<Option<Instant>>,
+    /// Alt+Enter paste-in-place: hide if the palette did not get the foreground back by then.
+    paste_in_place_verify_at: Mutex<Option<Instant>>,
     ever_focused: AtomicBool,
     focused_now: AtomicBool,
     activate_on_show: AtomicBool,
@@ -219,6 +234,118 @@ fn maybe_trim_working_set(force_startup: bool, _reason: &'static str) {
     );
 }
 
+/// Finished (not in-flight) AI turns, used for C# `KeepAiScreen` (`_aiUnseen`).
+fn ai_done_count(s: &FridayUiState) -> usize {
+    s.backend
+        .ai_turns()
+        .iter()
+        .filter(|t| !matches!(t.status, AiTurnStatus::Sending | AiTurnStatus::Streaming))
+        .count()
+}
+
+/// C# `MainWindow.HidePalette`: the single hide path for Esc, the hotkey, focus loss and
+/// launches. Closes menus / Quick Look and cancels an open confirmation (so Enter after
+/// reopening never runs a stale confirmation), then starts the pop-to-root grace period.
+fn hide_palette_now(s: &mut FridayUiState) {
+    mark_palette_hidden(s);
+    hide_live_window();
+}
+
+/// Palette state and bookkeeping for a hide, without hiding the native window.
+fn mark_palette_hidden(s: &mut FridayUiState) {
+    s.close_transients_and_dialog();
+    s.commit_note_if_open();
+    s.release_idle_caches();
+    s.window_visible = false;
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        if let Ok(mut hidden) = bridge.last_hidden_at.lock() {
+            *hidden = Some(Instant::now());
+        }
+        bridge
+            .ai_done_at_hide
+            .store(ai_done_count(s), Ordering::Relaxed);
+    }
+}
+
+/// Alt+Enter 「開いたまま貼り付け」 hand-off (C# `PasteInPlaceAsync`): the paste moved the
+/// foreground to the target app; keep the palette shown and take the foreground back in 150 ms.
+fn begin_paste_in_place(tx: &mut Tx) {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return;
+    };
+    let now = Instant::now();
+    if let Ok(mut until) = bridge.paste_in_place_until.lock() {
+        *until = Some(now + Duration::from_millis(1_000));
+    }
+    if let Ok(mut at) = bridge.paste_in_place_reactivate_at.lock() {
+        *at = Some(now + Duration::from_millis(150));
+    }
+    tx.wake_after(Duration::from_millis(150));
+}
+
+fn pasting_in_place(s: &FridayUiState) -> bool {
+    s.paste_in_place_requested
+        || WINDOW_BRIDGE.get().is_some_and(|b| {
+            b.paste_in_place_until
+                .lock()
+                .ok()
+                .and_then(|t| *t)
+                .is_some_and(|until| Instant::now() < until)
+        })
+}
+
+/// Takes a due deadline out of `slot` (`true`), or asks for a wake at it.
+fn take_due(slot: &Mutex<Option<Instant>>, now: Instant, tx: &mut Tx) -> bool {
+    let Ok(mut t) = slot.lock() else {
+        return false;
+    };
+    match *t {
+        Some(at) if now >= at => {
+            *t = None;
+            true
+        }
+        Some(at) => {
+            tx.wake_after(at - now);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Steps the paste-in-place hand-off: reactivate, then hide if the palette did not get the
+/// foreground back (a palette that is not in front cannot take keys).
+fn step_paste_in_place(s: &mut FridayUiState, bridge: &LiveWindowBridge, tx: &mut Tx) {
+    let now = Instant::now();
+    if take_due(&bridge.paste_in_place_reactivate_at, now, tx) {
+        if s.window_visible {
+            activate_live_window(bridge);
+        }
+        if let Ok(mut at) = bridge.paste_in_place_verify_at.lock() {
+            *at = Some(now + Duration::from_millis(300));
+        }
+        tx.wake_after(Duration::from_millis(300));
+    }
+    if take_due(&bridge.paste_in_place_verify_at, now, tx) {
+        if let Ok(mut until) = bridge.paste_in_place_until.lock() {
+            *until = None;
+        }
+        if s.window_visible && !bridge.focused_now.load(Ordering::Relaxed) {
+            hide_palette_now(s);
+        }
+    }
+}
+
+/// 「Friday を終了」 in the palette's app menu (C# `ExitRequested`).
+fn quit_if_requested(s: &mut FridayUiState) {
+    if s.take_exit_request()
+        && let Some(handle) = WINDOW_BRIDGE
+            .get()
+            .and_then(|b| b.app_handle.lock().ok().and_then(|h| h.clone()))
+    {
+        handle.quit();
+    }
+}
+
 fn hide_live_window() {
     if let Some(bridge) = WINDOW_BRIDGE.get()
         && !bridge.headless
@@ -233,9 +360,8 @@ fn dismiss_palette_if_requested(s: &mut FridayUiState) -> bool {
     if !s.take_hide_request() {
         return false;
     }
-    s.commit_note_if_open();
-    s.window_visible = false;
     if let Some(hwnd) = s.backend.take_window_activation() {
+        mark_palette_hidden(s);
         let window = WINDOW_BRIDGE
             .get()
             .and_then(|bridge| bridge.window.lock().ok()?.clone());
@@ -244,7 +370,7 @@ fn dismiss_palette_if_requested(s: &mut FridayUiState) -> bool {
         }
         let _ = win32::set_foreground(hwnd);
     } else {
-        hide_live_window();
+        hide_palette_now(s);
     }
     true
 }
@@ -264,9 +390,11 @@ fn place_palette_window(window: &WindowHandle) {
         let Some(mon) = activation::monitor_at_cursor() else {
             return;
         };
-        let width_px = f64::from(dim::PANEL_WIDTH) * mon.scale;
-        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * mon.scale;
-        let header_h_px = f64::from(dim::HEADER_HEIGHT) * mon.scale;
+        // C# `InterfaceSize`: the zoomed width, height and header place the palette.
+        let zoom = palette_zoom(bridge);
+        let width_px = f64::from(dim::PANEL_WIDTH) * zoom * mon.scale;
+        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * zoom * mon.scale;
+        let header_h_px = f64::from(dim::HEADER_HEIGHT) * zoom * mon.scale;
         let home = palette_home(
             mon.work_area,
             width_px,
@@ -282,7 +410,11 @@ fn place_palette_window(window: &WindowHandle) {
         let anchor = stored
             .map(|pos| {
                 if pos.centered {
-                    ScreenPoint::new(home.x, center_y(mon.work_area, expanded_h_px))
+                    // C# `StoredAnchor`: the centre of the work area for the current shape.
+                    let shape_h_px = f64::from(f32::from_bits(
+                        bridge.palette_shape_height.load(Ordering::Relaxed),
+                    )) * mon.scale;
+                    ScreenPoint::new(home.x, center_y(mon.work_area, shape_h_px))
                 } else {
                     anchor_in_work_area(
                         ScreenPoint::new(pos.x * mon.scale, pos.y * mon.scale),
@@ -303,9 +435,6 @@ fn place_palette_window(window: &WindowHandle) {
         let x = anchor.x.round() as i32;
         let y = anchor.y.round() as i32;
         activation::set_window_origin(window, x, y);
-        if let Ok(mut last) = bridge.last_placed_origin.lock() {
-            *last = Some((x, y));
-        }
     }
     #[cfg(not(windows))]
     {
@@ -313,92 +442,125 @@ fn place_palette_window(window: &WindowHandle) {
     }
 }
 
-/// Observes whether the user dragged the Palette window (when `palette_draggable` is enabled)
-/// and persists the relative per-monitor position to `%LOCALAPPDATA%\Friday\palette-positions.json`.
-fn capture_dragged_palette_position(s: &FridayUiState) {
-    #[cfg(windows)]
-    {
-        if !s.backend.settings().palette_draggable {
-            return;
-        }
-        let Some(bridge) = WINDOW_BRIDGE.get() else {
-            return;
-        };
-        if bridge.headless {
-            return;
-        }
-        let Some(window) = bridge.window.lock().ok().and_then(|w| w.clone()) else {
-            return;
-        };
-        let Some(rect) = activation::window_rect(&window) else {
-            return;
-        };
-        let cur = (rect.x.round() as i32, rect.y.round() as i32);
-        let moved = bridge.last_placed_origin.lock().ok().is_some_and(|prev| {
-            prev.is_some_and(|(px, py)| (cur.0 - px).abs() >= 2 || (cur.1 - py).abs() >= 2)
-        });
-        if !moved {
-            return;
-        }
-        let Some(mon) = activation::monitor_for_window(&window) else {
-            return;
-        };
-        let width_px = rect.width.max(f64::from(dim::PANEL_WIDTH) * mon.scale);
-        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * mon.scale;
-        let home = palette_home(
-            mon.work_area,
-            width_px,
-            PALETTE_TOP_MARGIN_FRACTION,
-            expanded_h_px,
+/// Publishes the palette interface size and shape height for [`place_palette_window`].
+fn store_palette_zoom(s: &FridayUiState) {
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        let zoom = s.interface_scale();
+        bridge.palette_zoom.store(zoom.to_bits(), Ordering::Relaxed);
+        bridge.palette_shape_height.store(
+            (s.target_palette_height() * zoom).to_bits(),
+            Ordering::Relaxed,
         );
-        let snap_px = SNAP_DISTANCE_DIP * mon.scale;
-        let key = mon.device_name.to_ascii_uppercase();
-        let near_center_x = (rect.x - home.x).abs() <= snap_px;
-        let near_home = near_center_x && (rect.y - home.y).abs() <= snap_px;
-        let cy = center_y(mon.work_area, expanded_h_px);
-        let near_center_y = near_center_x && (rect.y - cy).abs() <= snap_px;
-        let offset = offset_in_work_area(ScreenPoint::new(rect.x, rect.y), mon.work_area);
+    }
+}
 
-        let snapshot = if let Ok(mut map) = bridge.palette_positions.lock() {
-            if near_home {
-                map.remove(&key);
-            } else if near_center_y {
-                map.insert(
-                    key,
-                    PalettePosition {
-                        x: offset.x / mon.scale,
-                        y: offset.y / mon.scale,
-                        centered: true,
-                    },
-                );
-            } else {
-                map.insert(
-                    key,
-                    PalettePosition {
-                        x: offset.x / mon.scale,
-                        y: offset.y / mon.scale,
-                        centered: false,
-                    },
-                );
-            }
-            Some(map.clone())
-        } else {
+#[cfg(windows)]
+fn palette_zoom(bridge: &LiveWindowBridge) -> f64 {
+    let zoom = f64::from(f32::from_bits(bridge.palette_zoom.load(Ordering::Relaxed)));
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    }
+}
+
+/// One palette drag (C# `DragSession`): the snap of the last `WM_MOVING`, the proposed rect
+/// and time of the last step (for the speed gate), and the display it is on.
+#[derive(Default)]
+struct PaletteDrag {
+    snap: Option<PaletteSnap>,
+    last: Option<(Instant, i32, i32)>,
+    display: Option<String>,
+}
+
+/// C# `OnDragFrame` / `EndDrag` on the OS move loop of the palette (only reachable when
+/// `palette_draggable` is on: otherwise nothing is a `.window_drag()` region). While moving, the
+/// left edge snaps to the vertical centre line, and on it the top to the default height or the
+/// display's vertical centre ([`snap_palette`]). The drop is saved per display at once.
+#[cfg(windows)]
+fn palette_drag_step(ev: activation::WindowMove) -> Option<(i32, i32)> {
+    let bridge = WINDOW_BRIDGE.get()?;
+    let mut drag = bridge.palette_drag.lock().ok()?;
+    match ev {
+        activation::WindowMove::Begin => {
+            *drag = PaletteDrag::default();
             None
-        };
-        if let Ok(mut last) = bridge.last_placed_origin.lock() {
-            *last = Some(cur);
         }
-        if let Some(map) = snapshot {
-            UI_WINDOWS.with(|cell| {
-                if let Some(hub) = cell.borrow().hub.as_ref() {
-                    hub.save_palette_positions(&map);
-                }
+        activation::WindowMove::Moving { left, top, height } => {
+            let cursor = activation::cursor_pos()?;
+            let mon = activation::monitor_at_point(cursor.x as i32, cursor.y as i32)?;
+            if drag.display.as_deref() != Some(mon.device_name.as_str()) {
+                // Crossing displays: the centre line and stops come from the new display.
+                drag.snap = None;
+                drag.display = Some(mon.device_name.clone());
+            }
+            let now = Instant::now();
+            // The first step has no speed yet: C# measures it over ~1 ms, so it never snaps.
+            let speed = drag.last.map_or(f64::INFINITY, |(at, x, y)| {
+                let step = f64::from(left - x).hypot(f64::from(top - y));
+                step / mon.scale / now.duration_since(at).as_secs_f64().max(0.001)
             });
+            drag.last = Some((now, left, top));
+            let zoom = palette_zoom(bridge);
+            let home = palette_home(
+                mon.work_area,
+                f64::from(dim::PANEL_WIDTH) * zoom * mon.scale,
+                PALETTE_TOP_MARGIN_FRACTION,
+                f64::from(dim::PANEL_HEIGHT) * zoom * mon.scale,
+            );
+            let snap = snap_palette(
+                ScreenPoint::new(f64::from(left), f64::from(top)),
+                home,
+                mon.work_area,
+                f64::from(height),
+                SNAP_DISTANCE_DIP * mon.scale,
+                drag.snap,
+                speed,
+            );
+            drag.snap = Some(snap);
+            Some((snap.anchor.x.round() as i32, snap.anchor.y.round() as i32))
+        }
+        activation::WindowMove::End => {
+            let snap = drag.snap.take()?;
+            drop(drag);
+            save_dropped_palette_position(bridge, snap);
+            None
         }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = s;
+}
+
+/// C# `EndDrag`: dropped on the default spot forgets the display's position; dropped on the
+/// vertical centre keeps it centred (re-derived from the work area later); anywhere else is
+/// kept as a DIP offset from the work area.
+#[cfg(windows)]
+fn save_dropped_palette_position(bridge: &LiveWindowBridge, snap: PaletteSnap) {
+    let Some(window) = bridge.window.lock().ok().and_then(|w| w.clone()) else {
+        return;
+    };
+    let Some(mon) = activation::monitor_for_window(&window) else {
+        return;
+    };
+    let key = mon.device_name.to_ascii_uppercase();
+    let offset = offset_in_work_area(snap.anchor, mon.work_area);
+    let position = PalettePosition {
+        x: offset.x / mon.scale,
+        y: offset.y / mon.scale,
+        centered: snap.height == Some(PaletteHeightSnap::Center),
+    };
+    let snapshot = bridge.palette_positions.lock().ok().map(|mut map| {
+        if snap.height == Some(PaletteHeightSnap::Home) {
+            map.remove(&key);
+        } else {
+            map.insert(key, position);
+        }
+        map.clone()
+    });
+    if let Some(map) = snapshot {
+        UI_WINDOWS.with(|cell| {
+            if let Some(hub) = cell.borrow().hub.as_ref() {
+                hub.save_palette_positions(&map);
+            }
+        });
     }
 }
 
@@ -760,8 +922,12 @@ fn route_palette_window_switch(s: &mut FridayUiState) -> bool {
 
 fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let handled = s.handle_key(ev, tx);
+    quit_if_requested(s);
     if route_palette_window_switch(s) {
         return true;
+    }
+    if s.take_paste_in_place_request() {
+        begin_paste_in_place(tx);
     }
     dismiss_palette_if_requested(s);
     handled
@@ -769,7 +935,6 @@ fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// Quit (tray 「終了」, logoff, shutdown): keep what was typed in Notes.
 fn on_quit(s: &mut FridayUiState, _tx: &mut Tx) {
-    capture_dragged_palette_position(s);
     s.commit_note_if_open();
 }
 
@@ -782,8 +947,12 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if s.poll_backend() {
         dirty = true;
     }
+    quit_if_requested(s);
     if route_palette_window_switch(s) {
         dirty = true;
+    }
+    if s.take_paste_in_place_request() {
+        begin_paste_in_place(tx);
     }
     dirty |= dismiss_palette_if_requested(s);
     let Some(bridge) = WINDOW_BRIDGE.get() else {
@@ -792,6 +961,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if bridge.headless {
         return dirty;
     }
+    step_paste_in_place(s, bridge, tx);
 
     // Raw Input global double-Ctrl trigger -> lazily toggle the independent Tile Launcher window.
     if s.backend.poll_raw_input_tile_trigger() {
@@ -823,15 +993,12 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         if let Ok(mut map) = bridge.palette_positions.lock() {
             map.clear();
         }
+        store_palette_zoom(s);
         if let Ok(win) = bridge.window.lock()
             && let Some(handle) = win.as_ref()
         {
             place_palette_window(handle);
         }
-    }
-
-    if s.window_visible {
-        capture_dragged_palette_position(s);
     }
 
     // Zero-allocation hotkey change detection via shared settings revision counter.
@@ -909,7 +1076,6 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
             }
         }
     } else {
-        capture_dragged_palette_position(s);
         s.commit_note_if_open();
         s.release_idle_caches();
         if let Some(bridge) = WINDOW_BRIDGE.get()
@@ -956,16 +1122,14 @@ fn on_focus(s: &mut FridayUiState, focused: bool, _tx: &mut Tx) {
     {
         return;
     }
+    // C# `Activated` -> Deactivated: hide (and cancel any open confirmation), except while an
+    // Alt+Enter paste briefly hands the foreground to the paste target.
     if bridge.ever_focused.load(Ordering::Relaxed)
-        && s.confirm_dialog.is_none()
         && !s.recording_hotkey
+        && !pasting_in_place(s)
         && s.active_window == FridayWindowKind::Palette
     {
-        capture_dragged_palette_position(s);
-        s.close_transients();
-        s.window_visible = false;
-        s.release_idle_caches();
-        hide_live_window();
+        hide_palette_now(s);
     }
 }
 
@@ -995,6 +1159,7 @@ fn native_window_visible(bridge: &LiveWindowBridge) -> bool {
 
 /// Shows the Palette from a hotkey, the tray, or a reopen. Every show path comes through here.
 fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) {
+    store_palette_zoom(s);
     s.backend.remember_foreground_window();
     let was_visible = s.window_visible;
     s.window_visible = true;
@@ -1030,7 +1195,7 @@ fn on_reopen(s: &mut FridayUiState, _has_visible: bool, tx: &mut Tx) -> bool {
         return false;
     };
     maybe_retry_conflicted_shortcuts(&handle, s.backend.settings());
-    open_palette_mode(s, tx, &handle, PaletteMode::Launcher);
+    show_launcher(s, tx, &handle);
     true
 }
 
@@ -1791,7 +1956,7 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
             let h = handle.clone();
             handle.update_urgent(move |s, tx| {
                 maybe_retry_conflicted_shortcuts(&h, s.backend.settings());
-                toggle_palette_from_hotkey(s, tx, &h);
+                show_launcher(s, tx, &h);
             });
         }
         TrayEvent::Menu(id) => match id.as_str() {
@@ -1810,7 +1975,7 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
                 let h = handle.clone();
                 handle.update_urgent(move |s, tx| {
                     maybe_retry_conflicted_shortcuts(&h, s.backend.settings());
-                    open_palette_mode(s, tx, &h, PaletteMode::Launcher);
+                    show_launcher(s, tx, &h);
                 });
             }
             "open-files" => {
@@ -1844,9 +2009,13 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
     .ok()
 }
 
-fn maybe_apply_pop_to_root(s: &mut FridayUiState) {
+/// When the palette was hidden longer than `popToRootSeconds`, resets it to the Launcher root
+/// (C# `SchedulePopToRoot` -> `PopToRoot`, evaluated lazily on the next show). The AI screen is
+/// kept while an answer is generating or one arrived unseen while hidden (C# `KeepAiScreen`).
+/// Returns `true` when the closed state is preserved (C# `ConsumePreservedState`).
+fn apply_pop_to_root_on_show(s: &mut FridayUiState) -> bool {
     let Some(bridge) = WINDOW_BRIDGE.get() else {
-        return;
+        return false;
     };
     let hidden_at = bridge
         .last_hidden_at
@@ -1854,54 +2023,167 @@ fn maybe_apply_pop_to_root(s: &mut FridayUiState) {
         .ok()
         .and_then(|mut slot| slot.take());
     let Some(hidden_at) = hidden_at else {
-        return;
+        return false;
     };
+    let keep_ai = s.mode == PaletteMode::Ai
+        && (s.ai_in_flight() || ai_done_count(s) > bridge.ai_done_at_hide.load(Ordering::Relaxed));
     let timeout = Duration::from_secs(u64::from(s.backend.settings().pop_to_root_seconds));
-    if hidden_at.elapsed() >= timeout {
-        s.manually_expanded = false;
-        s.push_mode(PaletteMode::Launcher);
+    if hidden_at.elapsed() >= timeout && !keep_ai {
+        s.pop_to_root();
+        bridge.popped_to_root.store(true, Ordering::Relaxed);
+        return false;
     }
+    true
 }
 
+/// C# `MainWindow.ShowPalette`: every show path (hotkeys, tray, second instance) comes here.
+/// - Hidden within the grace period: restore the closed state when it was on `mode`, or for
+///   the Launcher hotkey (`restore_any_mode`) whatever screen it was on.
+/// - Just popped to root and `mode` is that root: keep it.
+/// - Otherwise `NavigateTo(mode)`: pushed above the current screen while shown, root when hidden.
+fn show_palette(
+    s: &mut FridayUiState,
+    tx: &mut Tx,
+    handle: &AppHandle<FridayUiState>,
+    mode: PaletteMode,
+    restore_any_mode: bool,
+) {
+    let visible = s.window_visible && s.active_window == FridayWindowKind::Palette;
+    s.open_window(FridayWindowKind::Palette);
+    let preserved = !visible && apply_pop_to_root_on_show(s);
+    let restoring = preserved && (restore_any_mode || s.mode == mode);
+    let popped = WINDOW_BRIDGE
+        .get()
+        .is_some_and(|b| b.popped_to_root.swap(false, Ordering::Relaxed));
+    let already_fresh = popped && s.mode == mode;
+    if !(restoring || already_fresh) {
+        s.navigate_to(mode, visible);
+    } else {
+        s.requery_on_show();
+    }
+    if !visible {
+        // C# `ShowPalette`: `UpdateShape()` before `AppWindow.Show()` — no spring on a hidden window.
+        s.land_palette_shape();
+    }
+    show_from_shortcut(s, handle);
+    tx.focus_when_shown("search-input", true);
+}
+
+/// C# `ToggleLauncher`: the Launcher hotkey hides the palette only while it shows the Launcher;
+/// on any other screen it reopens the Launcher from the root.
 fn toggle_palette_from_hotkey(
     s: &mut FridayUiState,
     tx: &mut Tx,
     handle: &AppHandle<FridayUiState>,
 ) {
-    let focused = WINDOW_BRIDGE
-        .get()
-        .is_some_and(|b| b.focused_now.load(Ordering::Relaxed));
-    if s.window_visible && focused && s.active_window == FridayWindowKind::Palette {
-        s.close_transients();
-        s.commit_note_if_open();
-        s.release_idle_caches();
-        s.window_visible = false;
-        if let Some(bridge) = WINDOW_BRIDGE.get()
-            && let Ok(mut hidden) = bridge.last_hidden_at.lock()
-        {
-            *hidden = Some(Instant::now());
-        }
-        handle.hide();
-    } else {
-        if !s.window_visible {
-            maybe_apply_pop_to_root(s);
-        }
-        s.open_window(FridayWindowKind::Palette);
-        show_from_shortcut(s, handle);
-        tx.focus_when_shown("search-input", true);
+    let visible = s.window_visible && s.active_window == FridayWindowKind::Palette;
+    match decide_screen_hotkey(visible, s.mode, PaletteMode::Launcher, None) {
+        ScreenHotkeyAction::Hide => hide_palette_now(s),
+        _ => show_palette(s, tx, handle, PaletteMode::Launcher, true),
     }
 }
 
+/// What a screen hotkey does (C# `ToggleLauncher` / `ToggleFileSearch` / `ToggleClipboard` /
+/// `ToggleSnippets` / `ToggleTasks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScreenHotkeyAction {
+    /// The palette shows that screen: hide it. Focus does not matter (`AppWindow.IsVisible`).
+    Hide,
+    /// The feature is off and the palette is hidden: open the Launcher, then the error HUD.
+    LauncherWithHud(&'static str),
+    /// The feature is off and the palette is shown: only the error HUD.
+    HudOnly(&'static str),
+    /// `ShowPalette(mode)`.
+    Show,
+}
+
+/// Pure decision for a screen hotkey. `unavailable` is the C# HUD text when the screen cannot
+/// open (feature off / no registered folder).
+fn decide_screen_hotkey(
+    visible: bool,
+    current: PaletteMode,
+    target: PaletteMode,
+    unavailable: Option<&'static str>,
+) -> ScreenHotkeyAction {
+    if visible && current == target {
+        return ScreenHotkeyAction::Hide;
+    }
+    match unavailable {
+        Some(message) if visible => ScreenHotkeyAction::HudOnly(message),
+        Some(message) => ScreenHotkeyAction::LauncherWithHud(message),
+        None => ScreenHotkeyAction::Show,
+    }
+}
+
+/// A dedicated screen (tray menu): always shows `mode`.
 fn open_palette_mode(
     s: &mut FridayUiState,
     tx: &mut Tx,
     handle: &AppHandle<FridayUiState>,
     mode: PaletteMode,
 ) {
-    s.open_window(FridayWindowKind::Palette);
-    s.push_mode(mode);
-    show_from_shortcut(s, handle);
-    tx.focus_when_shown("search-input", true);
+    show_palette(s, tx, handle, mode, false);
+}
+
+/// Why a screen hotkey cannot open its screen (C# `ToggleFileSearch` / `ToggleClipboard` /
+/// `ToggleSnippets` / `ToggleTasks` HUD texts), or `None` when it can.
+fn screen_unavailable_message(s: &FridayUiState, mode: PaletteMode) -> Option<&'static str> {
+    let st = s.backend.settings();
+    match mode {
+        PaletteMode::FileSearch if s.backend.index_status().registered_folders.is_empty() => {
+            Some("登録フォルダがありません。設定の「ファイル検索」で追加してください")
+        }
+        PaletteMode::Clipboard if !st.clipboard_enabled => {
+            Some("クリップボード履歴は無効です。設定の「クリップボード履歴」で有効にしてください")
+        }
+        PaletteMode::Snippets if !st.snippets_enabled => {
+            Some("スニペットは無効です。設定の「スニペット」で有効にしてください")
+        }
+        PaletteMode::Tasks if !st.notes_enabled => {
+            Some("Notes は無効です。設定の「Notes」で有効にしてください")
+        }
+        _ => None,
+    }
+}
+
+/// A dedicated screen hotkey (File Search / Clipboard / Snippets / Tasks / AI), C# `Toggle*`:
+/// hides the palette while it shows that screen; when the feature is off, opens the Launcher
+/// (if hidden) and explains why in a HUD; otherwise `ShowPalette(mode)`.
+fn toggle_palette_mode_from_hotkey(
+    s: &mut FridayUiState,
+    tx: &mut Tx,
+    handle: &AppHandle<FridayUiState>,
+    mode: PaletteMode,
+) {
+    let visible = s.window_visible && s.active_window == FridayWindowKind::Palette;
+    // The AI Actions hotkey is not a toggle in C# (`ShowSelectedAiActionsAsync`).
+    if mode == PaletteMode::Ai {
+        show_palette(s, tx, handle, mode, false);
+        return;
+    }
+    match decide_screen_hotkey(visible, s.mode, mode, screen_unavailable_message(s, mode)) {
+        ScreenHotkeyAction::Hide => hide_palette_now(s),
+        ScreenHotkeyAction::LauncherWithHud(message) => {
+            show_palette(s, tx, handle, PaletteMode::Launcher, true);
+            s.set_hud(message, true);
+        }
+        ScreenHotkeyAction::HudOnly(message) => s.set_hud(message, true),
+        ScreenHotkeyAction::Show => show_palette(s, tx, handle, mode, false),
+    }
+}
+
+/// C# `ShowLauncher` (tray, second instance): bring an open Launcher to the front, never
+/// close it.
+fn show_launcher(s: &mut FridayUiState, tx: &mut Tx, handle: &AppHandle<FridayUiState>) {
+    if s.window_visible
+        && s.active_window == FridayWindowKind::Palette
+        && s.mode == PaletteMode::Launcher
+    {
+        show_from_shortcut(s, handle);
+        tx.focus_when_shown("search-input", true);
+        return;
+    }
+    show_palette(s, tx, handle, PaletteMode::Launcher, true);
 }
 
 const DEFAULT_PALETTE_HOTKEY: &str = "Alt+Space";
@@ -1918,7 +2200,7 @@ fn palette_hotkey(value: &str) -> &str {
 
 fn hotkey_signature(st: &FridaySettings) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
         st.palette_hotkey.trim(),
         st.file_search_hotkey.trim(),
         st.clipboard_hotkey.trim(),
@@ -1934,6 +2216,9 @@ fn hotkey_signature(st: &FridaySettings) -> String {
         st.notes_enabled,
         st.navigation_enabled,
         st.tile_launcher_enabled,
+        st.clipboard_enabled,
+        st.snippets_enabled,
+        st.ai_enabled,
         st.window_management_enabled,
         st.window_management_hotkeys,
     )
@@ -1999,22 +2284,25 @@ fn register_shortcuts(
         st.tile_hotkey,
     )];
 
-    for (chord, mode) in [
-        (palette, PaletteMode::Launcher),
-        (st.file_search_hotkey.trim(), PaletteMode::FileSearch),
-        (st.clipboard_hotkey.trim(), PaletteMode::Clipboard),
-        (st.snippet_hotkey.trim(), PaletteMode::Snippets),
+    // C# `RegisterClipboardHotkey` / `RegisterSnippetHotkey` / `RegisterNotesHotkeys` /
+    // `RegisterAiActionsHotkey`: a feature that is off has its hotkey unregistered.
+    for (chord, mode, enabled) in [
+        (palette, PaletteMode::Launcher, true),
+        (st.file_search_hotkey.trim(), PaletteMode::FileSearch, true),
         (
-            if st.notes_enabled {
-                st.tasks_hotkey.trim()
-            } else {
-                ""
-            },
-            PaletteMode::Tasks,
+            st.clipboard_hotkey.trim(),
+            PaletteMode::Clipboard,
+            st.clipboard_enabled,
         ),
-        (st.ai_hotkey.trim(), PaletteMode::Ai),
+        (
+            st.snippet_hotkey.trim(),
+            PaletteMode::Snippets,
+            st.snippets_enabled,
+        ),
+        (st.tasks_hotkey.trim(), PaletteMode::Tasks, st.notes_enabled),
+        (st.ai_hotkey.trim(), PaletteMode::Ai, st.ai_enabled),
     ] {
-        if switcher_only || chord.is_empty() {
+        if switcher_only || chord.is_empty() || !enabled {
             continue;
         }
         let register = |shortcut: Shortcut| {
@@ -2026,14 +2314,12 @@ fn register_shortcuts(
                 if mode == PaletteMode::Launcher {
                     toggle_palette_from_hotkey(s, tx, &h);
                 } else {
-                    open_palette_mode(s, tx, &h, mode);
+                    toggle_palette_mode_from_hotkey(s, tx, &h, mode);
                 }
             })
         };
         let shortcut = chord.parse::<Shortcut>();
-        let default_palette =
-            mode == PaletteMode::Launcher && shortcut.as_ref().ok() == Some(&default);
-        match shortcut.and_then(register) {
+        match shortcut.clone().and_then(register) {
             Ok(id) => {
                 registered_ids.push((id, None));
                 log_lines.push(format!("{mode:?} {chord} -> OK"));
@@ -2044,36 +2330,27 @@ fn register_shortcuts(
             Err(err) => {
                 eprintln!("Friday shortcut {chord}: {err}");
                 log_lines.push(format!("{mode:?} {chord} -> ERR: {err}"));
-                if default_palette
-                    && matches!(err, rune::ShortcutError::Conflict)
-                    && ![
-                        &st.file_search_hotkey,
-                        &st.clipboard_hotkey,
-                        &st.snippet_hotkey,
-                        &st.tasks_hotkey,
-                        &st.ai_hotkey,
-                        &st.notes_hotkey,
-                        &st.notes_create_hotkey,
-                        &st.notes_search_hotkey,
-                        &st.switcher_hotkey,
-                        &st.switcher_app_hotkey,
-                        &st.tile_hotkey,
-                    ]
-                    .iter()
-                    .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(&fallback))
-                {
-                    match register(fallback.clone()) {
-                        Ok(id) => {
-                            registered_ids.push((id, None));
-                            active_palette = Some(FALLBACK_PALETTE_HOTKEY);
-                            log_lines
-                                .push(format!("{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> OK"));
+                // C# `RegisterHotkey`: any failure (conflict or an unreadable chord) falls back
+                // to Alt+Space, then Ctrl+Alt+Space (the Launcher registers first, as in C#).
+                if mode == PaletteMode::Launcher {
+                    for (name, sc) in [
+                        (DEFAULT_PALETTE_HOTKEY, &default),
+                        (FALLBACK_PALETTE_HOTKEY, &fallback),
+                    ] {
+                        if shortcut.as_ref().ok() == Some(sc) {
+                            continue;
                         }
-                        Err(err) => {
-                            eprintln!("Friday shortcut {FALLBACK_PALETTE_HOTKEY}: {err}");
-                            log_lines.push(format!(
-                                "{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> ERR: {err}"
-                            ));
+                        match register(sc.clone()) {
+                            Ok(id) => {
+                                registered_ids.push((id, None));
+                                active_palette = Some(name);
+                                log_lines.push(format!("{mode:?} fallback {name} -> OK"));
+                                break;
+                            }
+                            Err(err) => {
+                                eprintln!("Friday shortcut {name}: {err}");
+                                log_lines.push(format!("{mode:?} fallback {name} -> ERR: {err}"));
+                            }
                         }
                     }
                 }
@@ -2286,8 +2563,10 @@ fn main() {
         settings_rev: Mutex::new(None),
         position_reset_rev: Mutex::new(None),
         last_position_reset_rev: AtomicU64::new(0),
+        palette_zoom: AtomicU32::new(1.0f32.to_bits()),
+        palette_shape_height: AtomicU32::new(dim::PANEL_HEIGHT.to_bits()),
         palette_positions: Mutex::new(BTreeMap::new()),
-        last_placed_origin: Mutex::new(None),
+        palette_drag: Mutex::new(PaletteDrag::default()),
         app_handle: Mutex::new(None),
         window: Mutex::new(None),
         tray: Mutex::new(None),
@@ -2301,6 +2580,11 @@ fn main() {
         last_trim_at: Mutex::new(None),
         last_shown_at: Mutex::new(None),
         last_hidden_at: Mutex::new(None),
+        popped_to_root: AtomicBool::new(true),
+        ai_done_at_hide: AtomicUsize::new(0),
+        paste_in_place_until: Mutex::new(None),
+        paste_in_place_reactivate_at: Mutex::new(None),
+        paste_in_place_verify_at: Mutex::new(None),
         ever_focused: AtomicBool::new(false),
         focused_now: AtomicBool::new(false),
         activate_on_show: AtomicBool::new(false),
@@ -2587,6 +2871,8 @@ fn main() {
             if let Some(hwnd) = activation::raw_hwnd(handle) {
                 friday_backend::win32::set_palette_window(hwnd);
             }
+            #[cfg(windows)]
+            activation::on_window_move(handle, palette_drag_step);
             place_palette_window(handle);
         })
         .on_visibility(on_visibility)
@@ -2699,6 +2985,29 @@ fn main() {
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;
+
+    #[test]
+    fn screen_hotkeys_toggle_like_csharp() {
+        use ScreenHotkeyAction::*;
+        use friday_core::models::PaletteMode::*;
+        // H1: the Launcher hotkey hides a shown Launcher (focused or not) and reopens otherwise.
+        assert_eq!(decide_screen_hotkey(true, Launcher, Launcher, None), Hide);
+        assert_eq!(decide_screen_hotkey(true, FileSearch, Launcher, None), Show);
+        assert_eq!(decide_screen_hotkey(false, Launcher, Launcher, None), Show);
+        // H2: a screen hotkey hides its own screen, and explains a disabled feature.
+        assert_eq!(decide_screen_hotkey(true, Clipboard, Clipboard, None), Hide);
+        assert_eq!(decide_screen_hotkey(true, Launcher, Clipboard, None), Show);
+        assert_eq!(
+            decide_screen_hotkey(false, Launcher, Snippets, Some("off")),
+            LauncherWithHud("off")
+        );
+        assert_eq!(
+            decide_screen_hotkey(true, Launcher, Snippets, Some("off")),
+            HudOnly("off")
+        );
+        // Shown on that screen still hides even if the feature was turned off meanwhile.
+        assert_eq!(decide_screen_hotkey(true, Tasks, Tasks, Some("off")), Hide);
+    }
 
     #[test]
     fn parses_default_and_legacy_palette_chords() {

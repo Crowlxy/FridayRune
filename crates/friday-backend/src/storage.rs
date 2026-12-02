@@ -17,8 +17,8 @@ use friday_core::models::{
 };
 use friday_core::placement::PalettePosition;
 use friday_core::settings::{
-    DarkPalette, FridaySettings, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode,
-    WindowCycleMode, WindowMode,
+    DarkPalette, EscapeKeyBehavior, FridaySettings, InterfaceSize, LightPalette, SurfaceMaterial,
+    ThemeMode, WindowCycleMode, WindowMode,
 };
 use friday_search::index::UsageRecord;
 use friday_search::learning::LearningRecord;
@@ -124,8 +124,10 @@ impl LoadedSettings {
         }
         if let Some(sz) = raw.get("interfaceSize").and_then(Value::as_str) {
             s.interface_size = match sz.to_ascii_lowercase().as_str() {
-                "medium" => InterfaceSize::Medium,
-                "large" => InterfaceSize::Large,
+                // Old Friday writes "Standard" (1.0x), "Large" (1.1x), "Larger" (1.2x).
+                // Legacy Rust builds wrote "Medium" for 1.1x; accept both cleanly.
+                "large" | "medium" => InterfaceSize::Medium,
+                "larger" => InterfaceSize::Large,
                 _ => InterfaceSize::Standard,
             };
         }
@@ -194,6 +196,13 @@ impl LoadedSettings {
         }
         if let Some(sec) = raw.get("popToRootSeconds").and_then(Value::as_u64) {
             s.pop_to_root_seconds = sec as u32;
+        }
+        if let Some(esc) = raw.get("escapeKeyBehavior").and_then(Value::as_str) {
+            s.escape_key_behavior = if esc.eq_ignore_ascii_case("closeandpoptoroot") {
+                EscapeKeyBehavior::CloseAndPopToRoot
+            } else {
+                EscapeKeyBehavior::Ladder
+            };
         }
         if let Some(b) = raw.get("reducedMotion").and_then(Value::as_bool) {
             s.reduced_motion = b;
@@ -418,6 +427,8 @@ impl LoadedSettings {
             .clamp(0, 32) as i32;
         s.window_gap = window_gap;
         s.web_search_engine = web_search_engine.clone();
+        s.fallbacks_order = nested_str_list(&raw, "fallbacks", "order");
+        s.fallbacks_disabled = nested_str_list(&raw, "fallbacks", "disabled");
 
         let ai = AiConfig::from_raw(&raw);
         s.ai_default_provider = ai.default_provider.clone();
@@ -510,8 +521,8 @@ impl LoadedSettings {
             Value::String(
                 match s.interface_size {
                     InterfaceSize::Standard => "Standard",
-                    InterfaceSize::Medium => "Medium",
-                    InterfaceSize::Large => "Large",
+                    InterfaceSize::Medium => "Large",
+                    InterfaceSize::Large => "Larger",
                 }
                 .to_owned(),
             ),
@@ -559,6 +570,16 @@ impl LoadedSettings {
         self.raw.insert(
             "popToRootSeconds".to_owned(),
             Value::from(s.pop_to_root_seconds),
+        );
+        self.raw.insert(
+            "escapeKeyBehavior".to_owned(),
+            Value::String(
+                match s.escape_key_behavior {
+                    EscapeKeyBehavior::Ladder => "Ladder",
+                    EscapeKeyBehavior::CloseAndPopToRoot => "CloseAndPopToRoot",
+                }
+                .to_owned(),
+            ),
         );
         self.raw
             .insert("reducedMotion".to_owned(), Value::Bool(s.reduced_motion));

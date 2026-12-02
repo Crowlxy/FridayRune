@@ -957,6 +957,8 @@ impl MockBackend {
         if q.is_empty() {
             return Vec::new();
         }
+        let section =
+            crate::palette::fallback_section_title(q, crate::palette::FALLBACK_TITLE_QUERY_LIMIT);
         vec![
             SearchItem {
                 id: "fb:google".into(),
@@ -964,7 +966,7 @@ impl MockBackend {
                 title: "Google で検索".to_owned(),
                 location: None,
                 target_path: format!("https://www.google.com/search?q={q}"),
-                section: format!("「{q}」を次で使う"),
+                section: section.clone(),
                 icon: IconHint::Browser,
                 pinned: false,
                 primary_action_label: "Web で検索".to_owned(),
@@ -979,13 +981,13 @@ impl MockBackend {
                 title: "ファイルを検索".to_owned(),
                 location: None,
                 target_path: format!("friday://files?q={q}"),
-                section: format!("「{q}」を次で使う"),
+                section: section.clone(),
                 icon: IconHint::Glyph {
                     codepoint: '\u{F3AF}',
                     tone: Some(TileTone::Teal),
                 },
                 pinned: false,
-                primary_action_label: "ファイル検索へ".to_owned(),
+                primary_action_label: "ファイルを検索".to_owned(),
                 match_ranges: Vec::new(),
                 arguments: Vec::new(),
                 opens_mode: Some(PaletteMode::FileSearch),
@@ -997,13 +999,13 @@ impl MockBackend {
                 title: "AI に聞く".to_owned(),
                 location: None,
                 target_path: format!("friday://ai?q={q}"),
-                section: format!("「{q}」を次で使う"),
+                section,
                 icon: IconHint::Glyph {
                     codepoint: '\u{EB34}',
                     tone: Some(TileTone::Purple),
                 },
                 pinned: false,
-                primary_action_label: "AI に送信".to_owned(),
+                primary_action_label: "AI に聞く".to_owned(),
                 match_ranges: Vec::new(),
                 arguments: Vec::new(),
                 opens_mode: Some(PaletteMode::Ai),
@@ -1389,6 +1391,38 @@ impl PreviewService for MockBackend {
 
 impl ActionService for MockBackend {
     fn actions_for(&self, mode: PaletteMode, id: &ItemId) -> Vec<ActionEntry> {
+        if id.0.starts_with("fb:") || id.0.starts_with("fallback:") {
+            let open_label = if id.0.starts_with("fb:files") || id.0.starts_with("fallback:files:")
+            {
+                "ファイルを検索"
+            } else if id.0.starts_with("fb:ai") || id.0.starts_with("fallback:ai:") {
+                "AI に聞く"
+            } else if id.0.starts_with("fallback:ql:") {
+                "Quicklink を開く"
+            } else {
+                "Web で検索"
+            };
+            return vec![
+                ActionEntry {
+                    id: "open".into(),
+                    label: open_label.into(),
+                    glyph: '\u{F583}',
+                    shortcut: vec!["↵".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "open-fallback-settings".into(),
+                    label: "検索アクションを設定…".into(),
+                    glyph: '\u{F6AA}',
+                    shortcut: vec![],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: true,
+                },
+            ];
+        }
         match mode {
             PaletteMode::Clipboard => vec![
                 ActionEntry {
@@ -1401,10 +1435,28 @@ impl ActionService for MockBackend {
                     separator_before: false,
                 },
                 ActionEntry {
+                    id: "copy-text".into(),
+                    label: "コピー".into(),
+                    glyph: '\u{F32C}',
+                    shortcut: vec!["Ctrl".into(), "↵".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
                     id: "paste_plain".into(),
                     label: "プレーンテキストで貼り付け".into(),
                     glyph: '\u{E36A}',
                     shortcut: vec!["Ctrl".into(), "Shift".into(), "↵".into()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                ActionEntry {
+                    id: "paste-keep-open".into(),
+                    label: "開いたまま貼り付け".into(),
+                    glyph: '\u{EE5E}',
+                    shortcut: vec!["Alt".into(), "↵".into()],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: false,
@@ -1420,7 +1472,7 @@ impl ActionService for MockBackend {
                 },
                 ActionEntry {
                     id: "delete_clip".into(),
-                    label: "履歴から削除".into(),
+                    label: "項目を削除".into(),
                     glyph: '\u{F34D}',
                     shortcut: vec!["Ctrl".into(), "Del".into()],
                     destructive: true,
@@ -1457,21 +1509,61 @@ impl ActionService for MockBackend {
                     separator_before: true,
                 },
             ],
-            _ => {
-                let is_danger = id.0 == "sys:restart";
+            PaletteMode::Tasks => {
+                let done = self
+                    .tasks
+                    .iter()
+                    .find(|t| &t.id == id)
+                    .is_some_and(|t| t.completed);
                 vec![
                     ActionEntry {
-                        id: "open".into(),
-                        label: if is_danger {
-                            "PC を再起動"
+                        id: "toggle-task".into(),
+                        label: if done {
+                            "未完了に戻す"
                         } else {
-                            "ファイルを開く"
+                            "済みにする"
                         }
                         .into(),
+                        glyph: if done { '\u{F291}' } else { '\u{F28D}' },
+                        shortcut: vec!["↵".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "open-note".into(),
+                        label: "ノートを開く".into(),
+                        glyph: '\u{F56C}',
+                        shortcut: vec!["Tab".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "toggle-completed-tasks".into(),
+                        label: "済みも見る / 済みを隠す".into(),
+                        glyph: '\u{ECDA}',
+                        shortcut: vec!["Ctrl".into(), "D".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                ]
+            }
+            PaletteMode::FileSearch => {
+                let item = self.file_items.iter().find(|i| &i.id == id);
+                let is_folder = item.is_some_and(|i| i.kind == ItemKind::Folder);
+                let open_label = item
+                    .map(|i| crate::palette::kind_open_verb(i.kind))
+                    .unwrap_or("ファイルを開く");
+                let mut actions = vec![
+                    ActionEntry {
+                        id: "open".into(),
+                        label: open_label.into(),
                         glyph: '\u{F583}',
                         shortcut: vec!["↵".into()],
-                        destructive: is_danger,
-                        requires_confirm: is_danger,
+                        destructive: false,
+                        requires_confirm: false,
                         separator_before: false,
                     },
                     ActionEntry {
@@ -1483,6 +1575,112 @@ impl ActionService for MockBackend {
                         requires_confirm: false,
                         separator_before: false,
                     },
+                ];
+                if is_folder {
+                    actions.push(ActionEntry {
+                        id: "enter-folder".into(),
+                        label: "フォルダの中を見る".into(),
+                        glyph: '\u{F182}',
+                        shortcut: vec!["Tab".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    });
+                }
+                actions.extend([
+                    ActionEntry {
+                        id: "quicklook".into(),
+                        label: "大きく表示".into(),
+                        glyph: '\u{E5F3}',
+                        shortcut: vec!["Ctrl".into(), "Y".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "copy-file".into(),
+                        label: "ファイルをコピー".into(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                    ActionEntry {
+                        id: "copy_path".into(),
+                        label: "パスをコピー".into(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec!["Ctrl".into(), "Shift".into(), "C".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "copy_name".into(),
+                        label: "名前をコピー".into(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "trash".into(),
+                        label: "ゴミ箱へ移動".into(),
+                        glyph: '\u{F34D}',
+                        shortcut: vec!["Ctrl".into(), "Del".into()],
+                        destructive: true,
+                        requires_confirm: true,
+                        separator_before: true,
+                    },
+                ]);
+                actions
+            }
+            _ => {
+                let item = self.launcher_items.iter().find(|i| &i.id == id);
+                let is_danger = id.0 == "sys:restart";
+                let pinned = item.is_some_and(|i| i.pinned);
+                let is_folder = item.is_some_and(|i| i.kind == ItemKind::Folder);
+                let can_reveal =
+                    item.is_none_or(|i| crate::palette::can_reveal_kind(i.kind, &i.target_path));
+                let open_label = if is_danger {
+                    "PC を再起動".to_owned()
+                } else {
+                    item.map(|i| i.primary_action_label.clone())
+                        .unwrap_or_else(|| "開く".to_owned())
+                };
+                let mut actions = vec![ActionEntry {
+                    id: "open".into(),
+                    label: open_label,
+                    glyph: '\u{F583}',
+                    shortcut: vec!["↵".into()],
+                    destructive: is_danger,
+                    requires_confirm: is_danger,
+                    separator_before: false,
+                }];
+                if can_reveal {
+                    actions.push(ActionEntry {
+                        id: "reveal".into(),
+                        label: "エクスプローラーで表示".into(),
+                        glyph: '\u{F419}',
+                        shortcut: vec!["Ctrl".into(), "↵".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    });
+                }
+                if is_folder {
+                    actions.push(ActionEntry {
+                        id: "enter-folder".into(),
+                        label: "フォルダの中を見る".into(),
+                        glyph: '\u{F182}',
+                        shortcut: vec!["Tab".into()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    });
+                }
+                actions.extend([
                     ActionEntry {
                         id: "copy_path".into(),
                         label: "パスをコピー".into(),
@@ -1503,32 +1701,20 @@ impl ActionService for MockBackend {
                     },
                     ActionEntry {
                         id: "favorite".into(),
-                        label: "お気に入りに追加".into(),
-                        glyph: '\u{F710}',
+                        label: if pinned {
+                            "お気に入りから外す"
+                        } else {
+                            "お気に入りに追加"
+                        }
+                        .into(),
+                        glyph: if pinned { '\u{F71B}' } else { '\u{F710}' },
                         shortcut: vec!["Ctrl".into(), "Shift".into(), "F".into()],
                         destructive: false,
                         requires_confirm: false,
                         separator_before: true,
                     },
-                    ActionEntry {
-                        id: "quicklook".into(),
-                        label: "大きく表示".into(),
-                        glyph: '\u{E5F3}',
-                        shortcut: vec!["Ctrl".into(), "Y".into()],
-                        destructive: false,
-                        requires_confirm: false,
-                        separator_before: false,
-                    },
-                    ActionEntry {
-                        id: "trash".into(),
-                        label: "ゴミ箱へ移動".into(),
-                        glyph: '\u{F34D}',
-                        shortcut: vec!["Ctrl".into(), "Del".into()],
-                        destructive: true,
-                        requires_confirm: true,
-                        separator_before: true,
-                    },
-                ]
+                ]);
+                actions
             }
         }
     }
@@ -1578,15 +1764,31 @@ impl ActionService for MockBackend {
                     .to_owned(),
                 }
             }
-            "copy_path" => ActionResult::Success {
+            "copy_path" | "copy-path" => ActionResult::Success {
                 notice: "パスをコピーしました（モック）".to_owned(),
             },
-            "copy_name" => ActionResult::Success {
+            "copy_name" | "copy-name" => ActionResult::Success {
                 notice: "名前をコピーしました（モック）".to_owned(),
             },
-            "paste" | "paste_plain" | "paste_snippet" => ActionResult::Success {
-                notice: "元のアプリへ貼り付けました（モック）".to_owned(),
+            "copy-file" => ActionResult::Success {
+                notice: "ファイルをコピーしました（モック）".to_owned(),
             },
+            "paste" | "paste_plain" | "paste_snippet" | "paste-keep-open" => {
+                ActionResult::Success {
+                    notice: "元のアプリへ貼り付けました（モック）".to_owned(),
+                }
+            }
+            "toggle-task" => {
+                let done = self.toggle_task_completed(target);
+                ActionResult::Success {
+                    notice: if done {
+                        "タスクを完了にしました"
+                    } else {
+                        "タスクを未完了に戻しました"
+                    }
+                    .to_owned(),
+                }
+            }
             "delete_clip" => {
                 self.clipboard.retain(|c| &c.id != target);
                 ActionResult::Success {
@@ -1683,6 +1885,10 @@ impl WorkspaceService for MockBackend {
 }
 
 impl FridayBackend for MockBackend {
+    fn clear_ai_conversation(&mut self) {
+        self.ai_turns.clear();
+    }
+
     fn set_simulate_content_loading(&mut self, enabled: bool) {
         self.simulate_content_loading = enabled;
     }

@@ -1,18 +1,17 @@
 //! Launcher list, item rows, icons, section headers, empty states, and calculator / color cards.
 
 use friday_core::calculator::{CalcCard, ColorCard};
-use friday_core::models::{
-    FridayWindowKind, IconHint, ItemKind, MatchRange, SearchItem, SearchStatus, TileTone,
-};
+use friday_core::models::{IconHint, ItemKind, MatchRange, SearchItem, SearchStatus, TileTone};
+use friday_core::palette::{AiAsk, ai_ask_title};
 use rune::tok::motion;
 use rune::{
-    Color, El, GrowthSpec, Pixels, ScrollFade, ScrollSpec, Span, SurfaceFit, TextStyle, col, el,
-    rich, row, spacer, text,
+    Color, El, GrowthSpec, Pixels, ScrollFade, ScrollSpec, Span, SurfaceFit, TextStyle, Tx, col,
+    el, rich, row, spacer, text,
 };
 
 use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
-use crate::keycap::{KeycapKind, keycap, keycap_row};
+use crate::keycap::{KeycapKind, keycap_row};
 use crate::state::{FridayUiState, SettingsCategory};
 use crate::tokens::{FridayTheme, dim, fixed, hex, tile_tone_color, typo};
 use crate::widgets::{badge, color_swatch, glyph};
@@ -51,15 +50,15 @@ pub fn launcher_list(s: &FridayUiState, t: &FridayTheme) -> El {
             .child(hint_row(
                 "hint-search",
                 glyphs::SEARCH,
-                "名前を入力して、アプリ・ファイル・設定を探す",
+                "名前を打って、アプリやファイルを検索",
                 &[],
                 t,
             ))
             .child(hint_row(
                 "hint-calc",
                 glyphs::CALCULATOR,
-                "式を入力してそのまま計算",
-                &["1980*1.1".into()],
+                "式を打って計算",
+                &["例: 1980*1.1".into()],
                 t,
             ))
             .child(hint_row(
@@ -104,6 +103,8 @@ pub enum LauncherRowDesc {
         item: usize,
         first: bool,
     },
+    /// Launcher AI prefix row (`ai ...`, `@claude ...`, etc. — ADR-0080).
+    AiAsk,
     /// 「計算」 header and the calculator card (selection row 0).
     CalcHeader,
     Calc,
@@ -134,6 +135,9 @@ pub enum LauncherRowDesc {
 
 /// Flat rows for the current Launcher results (headers, cards, items, fallbacks).
 pub fn build_launcher_rows(s: &FridayUiState) -> Vec<LauncherRowDesc> {
+    if s.ai_ask.is_some() {
+        return vec![LauncherRowDesc::AiAsk];
+    }
     let items = &s.search_page.items;
     let mut out = Vec::with_capacity(items.len() + s.search_page.fallbacks.len() + 8);
     let mut sel = 0usize;
@@ -183,6 +187,7 @@ pub fn build_launcher_rows(s: &FridayUiState) -> Vec<LauncherRowDesc> {
 fn launcher_row_key(s: &FridayUiState, d: Option<LauncherRowDesc>, flat: usize) -> String {
     let id = |item: Option<&SearchItem>| item.map_or("", |i| i.id.0.as_str()).to_owned();
     match d {
+        Some(LauncherRowDesc::AiAsk) => "ai-ask-row".to_owned(),
         Some(LauncherRowDesc::Calc) => "calc-card".to_owned(),
         Some(LauncherRowDesc::Color { .. }) => "color-card".to_owned(),
         Some(LauncherRowDesc::Empty) => "empty-notice".to_owned(),
@@ -199,6 +204,10 @@ fn launcher_row_key(s: &FridayUiState, d: Option<LauncherRowDesc>, flat: usize) 
 
 fn launcher_row_el(s: &FridayUiState, d: LauncherRowDesc, t: &FridayTheme) -> El {
     match d {
+        LauncherRowDesc::AiAsk => match &s.ai_ask {
+            Some(ask) => ai_ask_row(s, ask, s.selected == 0, t),
+            None => el(),
+        },
         LauncherRowDesc::Section { item, first } => match s.search_page.items.get(item) {
             Some(it) => section_header(&it.section, first, t),
             None => el(),
@@ -263,8 +272,7 @@ fn fallback_header(title: &str, first: bool, t: &FridayTheme) -> El {
             .hover(t.row_hover)
             .center()
             .on_press(|s: &mut FridayUiState| {
-                s.open_window(FridayWindowKind::Settings);
-                s.navigate_settings(SettingsCategory::Fallbacks);
+                s.open_settings_tab(SettingsCategory::Fallbacks);
             })
             .child(glyph(glyphs::SETTINGS, 16.0, t.text_tertiary)),
     )
@@ -363,6 +371,8 @@ pub fn highlighted_title(title: &str, ranges: &[MatchRange], t: &FridayTheme) ->
     rich(title, spans).font(typo::row_title()).truncate()
 }
 
+/// Split-pane list row shell: single click selects (so preview updates), double click executes,
+/// right click selects and opens the Ctrl+K action menu (C# `PressFileRow` / `Row_PointerPressed`).
 fn row_shell(key: String, label: &str, selected: bool, idx: usize, t: &FridayTheme) -> El {
     row()
         .key(key)
@@ -387,6 +397,110 @@ fn row_shell(key: String, label: &str, selected: bool, idx: usize, t: &FridayThe
             s.select(idx);
             s.activate_selected();
         })
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
+            s.select(idx);
+            s.open_popover();
+        })
+}
+
+/// Launcher row shell: single left click IMMEDIATELY executes (Ctrl+click = alternate/reveal),
+/// right click selects and opens the action menu (C# `MainWindow.Palette.cs:600-625`).
+fn launcher_row_shell(key: String, label: &str, selected: bool, idx: usize, t: &FridayTheme) -> El {
+    row()
+        .key(key)
+        .role("option")
+        .label(label)
+        .checked(selected)
+        .w_full()
+        .h(dim::ROW_HEIGHT)
+        .px(8.0)
+        .gap(10.0)
+        .center_y()
+        .radius(dim::RADIUS_ROW)
+        .fill(if selected {
+            t.selection
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.row_hover)
+        .motion(motion::SNAPPY)
+        .on_press_tx(move |s: &mut FridayUiState, tx: &mut Tx| {
+            s.select(idx);
+            if tx.mods().ctrl || tx.mods().cmd {
+                s.activate_alternate_tx(tx);
+            } else {
+                s.activate_selected_tx(tx);
+            }
+        })
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
+            s.select(idx);
+            s.open_popover();
+        })
+}
+
+/// Launcher AI prefix row (`ai ...`, `@claude ...`, etc. — C# `AiAskRowTemplate`, `MainWindow.xaml:442-481`).
+pub fn ai_ask_row(s: &FridayUiState, ask: &AiAsk, selected: bool, t: &FridayTheme) -> El {
+    let title = ai_ask_title(ask, &s.backend.settings().ai_default_provider);
+    let has_prompt = !ask.prompt.trim().is_empty();
+    let prompt_text = if has_prompt {
+        ask.prompt.as_str()
+    } else {
+        "質問を入力してください"
+    };
+    row()
+        .key("ai-ask-row")
+        .role("option")
+        .label(&title)
+        .checked(selected)
+        .w_full()
+        .px(8.0)
+        .py(8.0)
+        .mt(4.0)
+        .gap(10.0)
+        .items_start()
+        .radius(dim::RADIUS_ROW)
+        .fill(if selected {
+            t.selection
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(t.row_hover)
+        .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
+            s.select(0);
+            s.activate_selected_tx(tx);
+        })
+        .on_secondary_press(|s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
+            s.select(0);
+            s.open_popover();
+        })
+        .child(el().size(24.0, 24.0).pt(2.0).center().child(glyph(
+            glyphs::AI,
+            20.0,
+            t.text_secondary,
+        )))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .truncate()
+                        .font(typo::row_title())
+                        .color(t.text_primary),
+                )
+                .child(
+                    text(prompt_text)
+                        .w_full()
+                        .wrap()
+                        .font(typo::row_trailing())
+                        .color(if has_prompt {
+                            t.text_secondary
+                        } else {
+                            t.text_tertiary
+                        }),
+                ),
+        )
 }
 
 /// Launcher row: [24 icon] title [location] … kind.
@@ -413,7 +527,7 @@ pub fn item_row(
                 .color(t.text_secondary),
         );
     }
-    row_shell(
+    launcher_row_shell(
         format!("item-{idx}-{}", item.id.0),
         &item.title,
         selected,
@@ -612,13 +726,14 @@ fn card_glass(key: &str, selected: bool, t: &FridayTheme) -> El {
     )
 }
 
-/// Calculator / unit conversion card (式 → 答え, DESIGN §6 / ADR-0069 / ADR-0118).
+/// Calculator / unit conversion card (式 → 答え, C# `CalculatorRowTemplate`, `MainWindow.xaml:198-230`).
 pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
     let side = |value: &str, b: &str, emphasize: bool| {
         col()
             .grow(1.0)
             .w(0.0)
             .min_w(0.0)
+            .px(8.0)
             .center()
             .gap(8.0)
             .child(
@@ -626,13 +741,9 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
                     .font(if emphasize {
                         typo::calc_value()
                     } else {
-                        TextStyle::new(22.0, 400.0).lh(28.0)
+                        TextStyle::new(22.0, 500.0).lh(28.0)
                     })
-                    .color(if emphasize {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    })
+                    .color(t.text_primary)
                     .truncate(),
             )
             .child(badge(b, t))
@@ -644,54 +755,37 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
         .checked(selected)
         .w_full()
         .mt(2.0)
-        .mb(6.0)
+        .mb(4.0)
         .radius(dim::RADIUS_CARD)
         .hover(t.row_hover)
-        .on_press(|s: &mut FridayUiState| s.select(0))
-        .on_double_press(|s: &mut FridayUiState| s.activate_selected())
+        .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
+            s.select(0);
+            if tx.mods().ctrl || tx.mods().cmd {
+                s.activate_alternate_tx(tx);
+            } else {
+                s.activate_selected_tx(tx);
+            }
+        })
+        .on_secondary_press(|s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
+            s.select(0);
+            s.open_popover();
+        })
         .child(card_glass("calc-card-glass", selected, t))
         .child(
             row()
                 .w_full()
-                .pt(20.0)
-                .pb(10.0)
                 .px(12.0)
+                .py(28.0)
                 .center_y()
                 .child(side(&card.expression, &card.left_badge, false))
                 .child(glyph(glyphs::ARROW_RIGHT, 16.0, t.text_tertiary))
                 .child(side(&card.answer, &card.right_badge, true)),
         )
-        .child(
-            row()
-                .w_full()
-                .px(12.0)
-                .pb(8.0)
-                .gap(6.0)
-                .center_y()
-                .child(spacer())
-                .child(
-                    text("コピー")
-                        .font(typo::preview_info())
-                        .color(t.text_tertiary),
-                )
-                .child(keycap("↵", KeycapKind::Standard, t)),
-        )
 }
 
-/// Color card: 64-wide swatch (checkerboard for alpha) + HEX in 22 + format badge + readouts.
+/// Color card: 64-wide swatch (checkerboard for alpha) + centered value in 22pt SemiBold + format badge
+/// (C# `ColorCardRowTemplate`, `MainWindow.xaml:326-357`).
 pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
-    let readout = |k: &str, v: &str| {
-        row()
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(k)
-                    .w(34.0)
-                    .font(typo::preview_info())
-                    .color(t.text_tertiary),
-            )
-            .child(text(v).font(typo::mono_preview()).color(t.text_secondary))
-    };
     let idx_self = |s: &FridayUiState| usize::from(s.calc_card.is_some());
     row()
         .key("color-card")
@@ -700,49 +794,38 @@ pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
         .checked(selected)
         .w_full()
         .mt(2.0)
-        .mb(6.0)
-        .padding(12.0)
-        .gap(14.0)
+        .mb(4.0)
+        .px(12.0)
+        .py(16.0)
+        .gap(16.0)
+        .center_y()
         .radius(dim::RADIUS_CARD)
         .hover(t.row_hover)
-        .on_press(move |s: &mut FridayUiState| {
+        .on_press_tx(move |s: &mut FridayUiState, tx: &mut Tx| {
             let i = idx_self(s);
             s.select(i);
+            s.activate_selected_tx(tx);
         })
-        .on_double_press(|s: &mut FridayUiState| s.activate_selected())
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
+            let i = idx_self(s);
+            s.select(i);
+            s.open_popover();
+        })
         .child(card_glass("color-card-glass", selected, t))
-        .child(color_swatch(card.rgba, 64.0, 84.0, dim::RADIUS_THUMB, t))
+        .child(color_swatch(card.rgba, 64.0, 56.0, dim::RADIUS_THUMB, t))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(6.0)
+                .center()
+                .gap(8.0)
                 .child(
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(card.hex.as_str())
-                                .font(typo::calc_value())
-                                .color(t.text_primary),
-                        )
-                        .child(badge(&card.format_label, t)),
+                    text(card.hex.as_str())
+                        .font(typo::calc_value())
+                        .color(t.text_primary)
+                        .truncate(),
                 )
-                .child(readout("RGB", &card.rgb))
-                .child(readout("HSL", &card.hsl)),
-        )
-        .child(
-            col().h_full().justify_end().child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        text("HEX をコピー")
-                            .font(typo::preview_info())
-                            .color(t.text_tertiary),
-                    )
-                    .child(keycap("↵", KeycapKind::Standard, t)),
-            ),
+                .child(badge(&card.format_label, t)),
         )
 }
 

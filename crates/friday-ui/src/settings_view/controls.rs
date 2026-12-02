@@ -5,8 +5,8 @@
 
 use friday_core::models::{HudNotice, IndexStatus};
 use friday_core::settings::{
-    DarkPalette, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode, WindowCycleMode,
-    WindowMode,
+    DarkPalette, EscapeKeyBehavior, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode,
+    WindowCycleMode, WindowMode,
 };
 use rune::{
     Color, Cursor, Drag, El, KeyEvent, LineCap, LoopSpec, Path, Phase, Shape, Span, TextStyle, Tx,
@@ -823,6 +823,23 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 );
             }
             options
+        }
+        Custom::EscapeKeyBehavior => {
+            let behavior = st.escape_key_behavior;
+            combo(
+                key.to_owned(),
+                behavior.label(),
+                t,
+                move |s: &mut FridayUiState| {
+                    let all = EscapeKeyBehavior::ALL;
+                    let i = all
+                        .iter()
+                        .position(|b| *b == behavior)
+                        .map_or(0, |i| (i + 1) % all.len());
+                    s.backend.settings_mut().escape_key_behavior = all[i];
+                    s.notify_settings_changed();
+                },
+            )
         }
         Custom::ImportBackup => row()
             .key(key.to_owned())

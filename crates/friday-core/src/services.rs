@@ -327,6 +327,26 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Stops any in-flight AI generation cleanly.
     fn stop_ai(&mut self) {}
 
+    /// Sends a prompt to AI, optionally pinning a provider id (`"claude"`, `"codex"`, `"ollama"`, etc.).
+    fn ask_ai_with_provider(&mut self, _provider: Option<&str>, prompt: &str) {
+        self.ask_ai(prompt);
+    }
+
+    /// Discards the current AI conversation (C# `AiConversation.Start`: a new question from the
+    /// Launcher starts a fresh conversation; follow-ups on the AI screen keep it).
+    fn clear_ai_conversation(&mut self) {}
+
+    /// Removes an item's recent-use record so it no longer appears in empty-query recent items
+    /// (C# `MainWindow.Palette.ForgetRecent`).
+    fn forget_recent(&mut self, _id: &ItemId) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Opens the Friday application log file (C# `MainWindow.Palette.ToggleAppMenu` 「ログを開く」).
+    fn open_log_file(&self) -> Result<String, String> {
+        self.open_data_folder()
+    }
+
     /// Opens the Friday configuration/data directory (`%APPDATA%\Friday`) in Explorer.
     fn open_data_folder(&self) -> Result<String, String> {
         Ok("設定フォルダを開きました".to_owned())

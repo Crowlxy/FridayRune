@@ -98,24 +98,30 @@ fn escape_context(s: &FridayUiState) -> EscapeContext {
         query_non_empty: !s.query.text.is_empty(),
         in_folder_drilldown: s.folder_drilldown.is_some(),
         mode: s.mode,
+        is_root: s.nav.is_root(),
+        escape_behavior: s.backend.settings().escape_key_behavior,
         is_ime_composing: s.query.is_composing(),
     }
 }
 
 fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
-    // Modal dialog swallows everything (Cancel is the default button).
+    // Modal dialog swallows everything (Enter follows `dlg.default_confirm`; Esc cancels).
     if let Some(dlg) = s.confirm_dialog.clone() {
         match ev.key {
             Key::Escape => s.confirm_dialog = None,
             Key::Enter => {
-                s.run_action(&dlg.pending_action_id, &dlg.pending_target_id, true);
+                if dlg.default_confirm {
+                    s.run_action(&dlg.pending_action_id, &dlg.pending_target_id, true);
+                } else {
+                    s.confirm_dialog = None;
+                }
             }
             _ => {}
         }
         return true;
     }
     if ev.key != Key::Escape {
-        s.hud = None;
+        s.clear_hud();
     }
 
     // Shift+Esc: straight back to the Launcher root from any depth (Friday `PaletteEscape`).
@@ -126,6 +132,29 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    // Compact 64px bar (ADR-0105): rows are hidden, so block list/action/item keys and only let
+    // Down expand, Esc hide, and typing edit the search box.
+    if s.is_compact() && !s.left_menu_open {
+        match ev.key {
+            // C# `ExpandFromCompact`: expand and select the first row. Esc / Backspace / ← fall
+            // through to the normal ladder (`HandleCollapsedKey` returns false for them).
+            Key::Down => {
+                s.manually_expanded = true;
+                s.selected = 0;
+                return true;
+            }
+            Key::Up | Key::Enter | Key::Tab | Key::Right => {
+                return true;
+            }
+            _ => {}
+        }
+        // C# `Root_KeyDown` swallows Ctrl+K on the bar; Ctrl+Shift+C / F act on no row there.
+        // Ctrl+E still edits the selected row (`HandleLauncherActionKey` has no shape check).
+        if cmd == Some('k') || (ev.mods.shift && matches!(cmd, Some('c') | Some('f'))) {
+            return true;
+        }
+    }
+
     // C# `Root_PreviewKeyDown` (MainWindow.Palette.cs:848): in Quick Look on a `content:` hit,
     // Enter / Shift+Enter step to the next / previous match instead of opening the file.
     // The key is taken even with no match to step to (C# sets `e.Handled` either way).
@@ -152,17 +181,49 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         }
         return true;
     }
+
+    // Clipboard Alt+Enter: paste keeping the palette open (C# `MainWindow.Palette.cs:891`).
+    if ev.key == Key::Enter
+        && ev.mods.alt
+        && !ctrl
+        && !s.popover_open
+        && s.mode == PaletteMode::Clipboard
+    {
+        if let Some(id) = s.selected_item_id() {
+            s.run_action("paste-keep-open", &id, false);
+        }
+        return true;
+    }
+
     match cmd {
-        // Ctrl+Shift+C: copy the selected item's path.
+        // Ctrl+Shift+C: copy the selected item's path/URI (works even while popover is open).
         Some('c')
             if ev.mods.shift
                 && matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch) =>
         {
+            s.popover_open = false;
             run_shortcut_action(s, &["Ctrl", "Shift", "C"], &["copy-path", "copy_path"]);
             return true;
         }
+        // Ctrl+Shift+F: toggle favorite on the selected Launcher/File item (C# `MainWindow.Palette.cs:952`).
+        Some('f')
+            if ev.mods.shift
+                && matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch) =>
+        {
+            s.popover_open = false;
+            run_shortcut_action(s, &["Ctrl", "Shift", "F"], &["favorite"]);
+            return true;
+        }
+        // Ctrl+E: edit selected Quicklink or Command in Settings (C# `MainWindow.LauncherActions.cs`).
+        Some('e') if !ev.mods.shift && s.mode == PaletteMode::Launcher => {
+            if run_shortcut_action(s, &["Ctrl", "E"], &["edit-launcher-item"]) {
+                s.popover_open = false;
+                return true;
+            }
+        }
         // Ctrl+.: pin / unpin the selected clip.
         Some('.') if s.mode == PaletteMode::Clipboard => {
+            s.popover_open = false;
             run_shortcut_action(s, &["Ctrl", "."], &["pin"]);
             return true;
         }
@@ -187,6 +248,7 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             return true;
         }
         Some('d') if s.mode == PaletteMode::Tasks => {
+            s.popover_open = false;
             s.toggle_show_completed();
             return true;
         }
@@ -203,19 +265,28 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         _ => {}
     }
 
-    // Ctrl+K popover: typing filters, arrows move, Enter runs.
+    // Ctrl+K popover: typing filters, arrows clamp (no wrap), Esc clears filter first, Tab swallowed.
     if s.popover_open {
         let actions = s.filtered_popover_actions();
         let n = actions.len();
         match &ev.key {
-            Key::Escape => s.popover_open = false,
-            Key::Down if n > 0 => s.popover_selected = (s.popover_selected + 1) % n,
-            Key::Up if n > 0 => s.popover_selected = (s.popover_selected + n - 1) % n,
+            Key::Escape => {
+                if !s.popover_filter.text.is_empty() {
+                    s.popover_filter.clear();
+                    s.popover_selected = 0;
+                } else {
+                    s.popover_open = false;
+                }
+            }
+            Key::Down if n > 0 => s.popover_selected = (s.popover_selected + 1).min(n - 1),
+            Key::Up if n > 0 => s.popover_selected = s.popover_selected.saturating_sub(1),
+            Key::Tab => {}
             Key::Enter => {
                 if let Some(act) = actions.get(s.popover_selected)
                     && let Some(id) = s.selected_item_id()
                 {
                     s.run_action(&act.id, &id, false);
+                    s.apply_pending_focus(tx);
                 }
             }
             Key::Backspace => {
@@ -236,52 +307,68 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
-    // Type filter dropdown (Ctrl+P).
+    // Type filter dropdown (Ctrl+P): arrows clamp, Tab swallowed.
     if s.filter_menu_open {
         let n = s.filter_option_count().max(1);
         match ev.key {
             Key::Escape => s.filter_menu_open = false,
-            Key::Down => s.filter_menu_selected = (s.filter_menu_selected + 1) % n,
-            Key::Up => s.filter_menu_selected = (s.filter_menu_selected + n - 1) % n,
+            Key::Down => s.filter_menu_selected = (s.filter_menu_selected + 1).min(n - 1),
+            Key::Up => s.filter_menu_selected = s.filter_menu_selected.saturating_sub(1),
+            Key::Tab => {}
             Key::Enter => s.apply_filter_index(s.filter_menu_selected),
             _ => return false,
         }
         return true;
     }
 
-    // Left 2-line menu.
+    // Left 2-line app menu: arrows clamp, Tab swallowed.
     if s.left_menu_open {
-        let n = LEFT_MENU_ITEMS.len();
+        let n = LEFT_MENU_ITEMS.len().max(1);
         match ev.key {
             Key::Escape => s.left_menu_open = false,
-            Key::Down => s.left_menu_selected = (s.left_menu_selected + 1) % n,
-            Key::Up => s.left_menu_selected = (s.left_menu_selected + n - 1) % n,
+            Key::Down => s.left_menu_selected = (s.left_menu_selected + 1).min(n - 1),
+            Key::Up => s.left_menu_selected = s.left_menu_selected.saturating_sub(1),
+            Key::Tab => {}
             Key::Enter => crate::palette::overlays::run_left_menu_item(s, s.left_menu_selected),
             _ => return false,
         }
         return true;
     }
 
-    // Ctrl+Enter: the alternate action (reveal / copy only / continue calculation). Claimed
-    // here so the field's plain Enter never runs too.
-    if ev.key == Key::Enter && ctrl && !ev.mods.shift && !ev.mods.alt {
+    // Ctrl+Enter: the alternate action (reveal / copy only / continue calculation / paste AI answer).
+    // Ctrl+Shift+Enter is the same outside Clipboard and the calculator card: C# `QueryBox_KeyDown`
+    // only asks `IsCtrlDown()` (Palette.cs:709).
+    if ev.key == Key::Enter
+        && ctrl
+        && !ev.mods.alt
+        && (!ev.mods.shift
+            || (s.mode != PaletteMode::Clipboard && s.selected_calc_card().is_none()))
+    {
         s.activate_alternate_tx(tx);
         return true;
     }
-    // Ctrl+Shift+Enter on the calculator card: copy 「式 = 答え」. An error card copies nothing
-    // and keeps the palette open (its message is never a result).
+    // Clipboard Ctrl+Shift+Enter: paste as plain text (C# `ClipboardActions`).
     if ev.key == Key::Enter
         && ctrl
         && ev.mods.shift
         && !ev.mods.alt
-        && let Some(card) = s.selected_calc_card().cloned()
+        && s.mode == PaletteMode::Clipboard
     {
-        if card.is_error {
-            s.set_hud(card.answer, true);
-        } else {
-            let target = friday_core::models::ItemId::from("calc:current");
-            s.run_action(crate::state::CALC_COPY_EXPRESSION, &target, false);
+        if let Some(id) = s.selected_item_id() {
+            s.run_action("paste_plain", &id, false);
         }
+        return true;
+    }
+    // Ctrl+Shift+Enter on the calculator card: copy 「式 = 答え」 and stay open
+    // (C# `HandleLauncherActionKey`, which does not look at errors).
+    if ev.key == Key::Enter
+        && ctrl
+        && ev.mods.shift
+        && !ev.mods.alt
+        && s.selected_calc_card().is_some()
+    {
+        let target = friday_core::models::ItemId::from("calc:current");
+        s.run_action(crate::state::CALC_COPY_EXPRESSION, &target, false);
         return true;
     }
 
@@ -296,15 +383,12 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
-    // Ctrl+Delete (without Shift): move to the trash / delete the selected clip.
+    // Ctrl+Delete (without Shift): move to the trash (FileSearch) / delete clip (Clipboard).
     if ev.key == Key::Delete
         && ctrl
         && !ev.mods.shift
         && !ev.mods.alt
-        && matches!(
-            s.mode,
-            PaletteMode::Launcher | PaletteMode::FileSearch | PaletteMode::Clipboard
-        )
+        && matches!(s.mode, PaletteMode::FileSearch | PaletteMode::Clipboard)
     {
         run_shortcut_action(
             s,
@@ -379,8 +463,7 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         }
         return true;
     }
-    // Launcher: Tab on a folder row opens it in File Search (Friday `TryEnterFolder`); any
-    // other row keeps Tab's Quick AI below.
+    // Launcher: Tab on a folder row opens it in File Search (Friday `TryEnterFolder`).
     if ev.key == Key::Tab
         && !ev.mods.shift
         && !ev.mods.ctrl
@@ -393,23 +476,32 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
-    // → at the end of the query (no selection) enters the selected folder; ← at its start climbs
-    // out of the folder. Anywhere else both keys move the caret as usual (and IME clause
-    // navigation is never taken).
+    // → at the end of the query (no selection): enters first inline arg, opens task note, or enters folder;
+    // ← at start climbs out of folder. Anywhere else both keys move the caret as usual.
     let plain_arrow = !ev.mods.ctrl && !ev.mods.shift && !ev.mods.alt && !ev.mods.cmd;
     let caret = (s.query.anchor == s.query.focus).then_some(s.query.focus);
-    if plain_arrow
-        && s.focused_arg.is_none()
-        && !s.query.is_composing()
-        && matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch)
-    {
-        if ev.key == Key::Right
-            && caret == Some(s.query.text.len())
-            && s.selected_folder_path().is_some()
-        {
-            return s.enter_selected_folder();
+    if plain_arrow && s.focused_arg.is_none() && !s.query.is_composing() {
+        if ev.key == Key::Right && caret == Some(s.query.text.len()) {
+            if !s.active_args.is_empty() {
+                s.focused_arg = Some(0);
+                tx.focus("arg-input-0", false);
+                return true;
+            }
+            if s.mode == PaletteMode::Tasks {
+                s.open_task_note(s.selected);
+                return true;
+            }
+            if matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch)
+                && s.selected_folder_path().is_some()
+            {
+                return s.enter_selected_folder();
+            }
         }
-        if ev.key == Key::Left && caret == Some(0) && s.folder_drilldown.is_some() {
+        if ev.key == Key::Left
+            && caret == Some(0)
+            && matches!(s.mode, PaletteMode::Launcher | PaletteMode::FileSearch)
+            && s.folder_drilldown.is_some()
+        {
             s.leave_folder();
             return true;
         }
@@ -421,10 +513,11 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
-    // Quick AI (Launcher header pill): Tab hands the typed text to AI. Arguments use Tab above.
+    // Quick AI (Launcher header pill, user-approved DEC-0005): Tab hands the typed text to AI.
+    // Not in C# (there plain Tab with nothing to enter is swallowed). Arguments use Tab above.
     if ev.key == Key::Tab
         && !ev.mods.shift
-        && !ev.mods.ctrl
+        && !ctrl
         && s.mode == PaletteMode::Launcher
         && !s.is_content_search()
     {
@@ -432,37 +525,44 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
-    // Tasks: Space toggles the selected checkbox while the query is empty.
-    if s.mode == PaletteMode::Tasks && s.query.text.is_empty() && plain_text(ev) == Some(" ") {
-        s.toggle_task_at(s.selected);
+    // Swallow remaining plain Tab inside the palette so focus never leaks to footer buttons (C# `MainWindow.Palette.cs:733`).
+    if ev.key == Key::Tab && !ctrl && !ev.mods.alt {
         return true;
     }
 
-    let count = s.selectable_count();
-    // Home / End move the caret while there is text; with Ctrl, or an empty field, they jump
-    // the list like PageUp / PageDown always do (a single-line field has no pages).
-    let list_jump = ev.mods.ctrl || ev.mods.cmd || s.query.text.is_empty();
+    // AI screen: ↑↓ scroll the conversation; Esc stops in-flight generation first (C#
+    // `QueryBox_KeyDown`, which has no PageUp / PageDown case).
+    if s.mode == PaletteMode::Ai {
+        match ev.key {
+            Key::Down => {
+                tx.scroll_page("ai-pane", 1);
+                return true;
+            }
+            Key::Up => {
+                tx.scroll_page("ai-pane", -1);
+                return true;
+            }
+            Key::Escape if s.ai_in_flight() => {
+                s.stop_ai();
+                return true;
+            }
+            _ => {}
+        }
+    }
+
+    // PageUp / PageDown / Home / End are not list keys: C# `QueryBox_KeyDown` has no case for
+    // them, so they stay with the search field (caret) and the selection never moves.
     match ev.key {
         Key::Down if s.is_compact() => {
             s.manually_expanded = true;
+            s.selected = 0;
             true
         }
         // Clamped, not wrapped (Friday `MainWindow.Palette.MoveSelection`).
         Key::Down => move_selection(s, tx, s.selected + 1),
         Key::Up => move_selection(s, tx, s.selected.saturating_sub(1)),
-        Key::PageDown if !s.is_compact() => move_selection(s, tx, s.selected + PAGE_ROWS),
-        Key::PageUp if !s.is_compact() => {
-            move_selection(s, tx, s.selected.saturating_sub(PAGE_ROWS))
-        }
-        Key::Home if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, 0),
-        Key::End if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, count - 1),
         Key::Enter => {
             s.activate_selected_tx(tx);
-            true
-        }
-        // Esc stops an in-flight AI answer first; a typed follow-up is still cleared before that.
-        Key::Escape if s.mode == PaletteMode::Ai && s.query.text.is_empty() && s.ai_in_flight() => {
-            s.stop_ai();
             true
         }
         Key::Escape => {
@@ -475,15 +575,29 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
                     tx.focus("search-input", false);
                 }
                 EscapeOutcome::ClearQuery => {
+                    // C#: clearing the text is a text change, which selects row 0.
                     s.query.clear();
+                    s.selected = 0;
                     s.refresh_results();
                 }
                 EscapeOutcome::LeaveFolder => s.leave_folder(),
-                EscapeOutcome::PopMode => s.push_mode(PaletteMode::Launcher),
+                EscapeOutcome::PopMode => {
+                    s.pop_mode();
+                    reveal_selection(s, tx);
+                }
+                EscapeOutcome::ReturnToRoot => {
+                    s.return_to_root();
+                    tx.focus("search-input", false);
+                }
                 EscapeOutcome::HidePalette => {
-                    s.manually_expanded = false;
+                    // C# PaletteEscape: hide preserves state (including `manually_expanded`) for `popToRootSeconds`.
                     s.hide_requested = true;
-                    s.hud = None;
+                    s.clear_hud();
+                }
+                EscapeOutcome::HidePaletteAndReset => {
+                    s.pop_to_root();
+                    s.hide_requested = true;
+                    s.clear_hud();
                 }
                 EscapeOutcome::NoOp => {}
             }
@@ -496,7 +610,12 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
                     true
                 }
                 EscapeOutcome::PopMode => {
-                    s.push_mode(PaletteMode::Launcher);
+                    s.pop_mode();
+                    reveal_selection(s, tx);
+                    true
+                }
+                EscapeOutcome::ReturnToRoot => {
+                    s.return_to_root();
                     true
                 }
                 _ => false,
@@ -544,10 +663,6 @@ fn run_shortcut_action(s: &mut FridayUiState, keys: &[&str], fallbacks: &[&str])
         None => false,
     }
 }
-
-/// Rows PageUp / PageDown step: one viewport of 38pt rows in the 369pt body, less one row
-/// kept for context (as a Windows list view pages).
-pub const PAGE_ROWS: usize = 8;
 
 /// Moves the palette selection to `target` (clamped to the list) and scrolls its row into view.
 fn move_selection(s: &mut FridayUiState, tx: &mut Tx, target: usize) -> bool {

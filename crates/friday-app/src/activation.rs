@@ -361,6 +361,90 @@ unsafe extern "system" fn grid_resize_proc<S: Copy, F: Fn(Option<S>)>(
     unsafe { DefSubclassProc(hwnd, message, edge, data) }
 }
 
+/// One step of an OS move loop (titlebar / `.window_drag()` drag) seen by [`on_window_move`].
+#[derive(Debug, Clone, Copy)]
+pub(super) enum WindowMove {
+    /// `WM_ENTERSIZEMOVE`: a move or size loop starts.
+    Begin,
+    /// `WM_MOVING`: the window rect the OS proposes (outer bounds, physical pixels).
+    Moving { left: i32, top: i32, height: i32 },
+    /// `WM_EXITSIZEMOVE`: the loop ended.
+    End,
+}
+
+struct WindowMoveHook<F> {
+    callback: F,
+}
+
+/// Watches the window's OS move loop. For [`WindowMove::Moving`] the callback may return a new
+/// top-left to replace the proposed one (the size is kept). The OS derives each proposed rect
+/// from the rect at the start plus the cursor travel, so replacing it never accumulates drift.
+pub(super) fn on_window_move<F: Fn(WindowMove) -> Option<(i32, i32)> + 'static>(
+    window: &WindowHandle,
+    callback: F,
+) {
+    let Some(hwnd) = raw_hwnd(window) else { return };
+    let state = Box::into_raw(Box::new(WindowMoveHook { callback }));
+    // SAFETY: The HWND belongs to this thread. The boxed reference data lives until WM_NCDESTROY.
+    if unsafe { SetWindowSubclass(hwnd, window_move_proc::<F>, 2, state as usize) } == 0 {
+        // SAFETY: Registration failed and did not retain the allocation.
+        drop(unsafe { Box::from_raw(state) });
+    }
+}
+
+unsafe extern "system" fn window_move_proc<F: Fn(WindowMove) -> Option<(i32, i32)>>(
+    hwnd: isize,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    id: usize,
+    state: usize,
+) -> isize {
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_MOVING: u32 = 0x0216;
+    const WM_ENTERSIZEMOVE: u32 = 0x0231;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
+    let state = state as *mut WindowMoveHook<F>;
+    match message {
+        WM_NCDESTROY => {
+            // SAFETY: This removes only our subclass and releases its exclusively owned allocation.
+            unsafe {
+                RemoveWindowSubclass(hwnd, window_move_proc::<F>, id);
+                drop(Box::from_raw(state));
+            }
+        }
+        WM_ENTERSIZEMOVE => {
+            // SAFETY: The reference data belongs to the live subclass on this thread.
+            let _ = (unsafe { &*state }.callback)(WindowMove::Begin);
+        }
+        WM_EXITSIZEMOVE => {
+            // SAFETY: The reference data belongs to the live subclass on this thread.
+            let _ = (unsafe { &*state }.callback)(WindowMove::End);
+        }
+        WM_MOVING if lparam != 0 => {
+            // SAFETY: WM_MOVING supplies a writable RECT for the duration of this callback.
+            let rect = unsafe { &mut *(lparam as *mut Rect) };
+            let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+            // SAFETY: The reference data belongs to the live subclass on this thread.
+            let moved = (unsafe { &*state }.callback)(WindowMove::Moving {
+                left: rect.left,
+                top: rect.top,
+                height,
+            });
+            if let Some((left, top)) = moved {
+                rect.left = left;
+                rect.top = top;
+                rect.right = left + width;
+                rect.bottom = top + height;
+                return 1;
+            }
+        }
+        _ => {}
+    }
+    // SAFETY: Forward the original parameters to the next subclass in the active chain.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
 pub(super) fn window_rect(window: &WindowHandle) -> Option<ScreenRect> {
     let hwnd = raw_hwnd(window)?;
     let mut rect = Rect::default();

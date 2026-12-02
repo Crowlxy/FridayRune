@@ -811,7 +811,8 @@ fn calculator_card_copies_continues_and_offers_actions() {
     assert!(ui.state().calc_card.is_some());
     ui.key(Key::Enter);
     assert!(ui.executed("execute copy-text 14"), "{:?}", ui.log());
-    assert!(ui.state().hide_requested);
+    // C# `CopyToClipboard(c.Answer, "答えをコピーしました")` keeps the palette open.
+    assert!(!ui.state().hide_requested);
 
     ui.with(|s| s.hide_requested = false);
     ui.ctrl('k');
@@ -848,9 +849,11 @@ fn calculator_card_copies_continues_and_offers_actions() {
         "{:?}",
         ui.log()
     );
-    assert!(ui.state().hide_requested);
+    assert!(
+        !ui.state().hide_requested,
+        "C# `CopyToClipboard` stays open"
+    );
 
-    ui.with(|s| s.hide_requested = false);
     ui.ctrl_key(Key::Enter);
     let next = friday_core::calculator::continuation_query("14").expect("continuable");
     assert_eq!(
@@ -889,7 +892,7 @@ fn calculator_unit_conversion_offers_copy_with_unit() {
 }
 
 #[test]
-fn calculator_error_is_not_copied() {
+fn calculator_error_is_copied_like_an_answer() {
     let mut ui = Ui::new();
     let q = ["1/0", "2^99999", "(1+"].into_iter().find(|q| {
         friday_core::calculator::try_evaluate_calc(q, false, true).is_some_and(|c| c.is_error)
@@ -899,7 +902,8 @@ fn calculator_error_is_not_copied() {
     };
     ui.query(q);
     ui.key(Key::Enter);
-    assert!(!ui.executed("execute copy-text"));
+    // C# `CalculatorQuery.BuildCard` puts the error text in `Answer`; Enter copies it as usual.
+    assert!(ui.executed("execute copy-text"));
     assert!(!ui.state().hide_requested);
 }
 
@@ -1158,6 +1162,8 @@ fn launcher_ctrl_enter_reveals_and_ctrl_shift_c_copies_the_path() {
 fn tasks_tab_opens_the_source_note() {
     let mut ui = Ui::new();
     ui.mode(PaletteMode::Tasks);
+    // C# `_showDoneTasks` starts false; note:2's task is done, so show done tasks (Ctrl+D).
+    ui.ctrl('d');
     let idx = ui
         .state()
         .task_items

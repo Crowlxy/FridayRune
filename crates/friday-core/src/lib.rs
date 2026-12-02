@@ -15,6 +15,7 @@ pub mod navigation;
 pub mod note_editing;
 pub mod note_title;
 pub mod notes;
+pub mod palette;
 pub mod placement;
 pub mod services;
 pub mod settings;

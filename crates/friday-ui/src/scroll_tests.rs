@@ -1,4 +1,4 @@
-//! Keyboard scroll-follow: ↑↓ / PageUp / PageDown / Home / End keep the selected row inside its
+//! Keyboard scroll-follow: ↑↓ keep the selected row inside its
 //! list viewport (Launcher, File Search `virtual_rows`, Clipboard, Snippets, Tasks).
 
 use friday_core::models::{ItemId, PaletteMode, SearchStatus};
@@ -147,51 +147,39 @@ fn launcher_down_arrow_scrolls_selected_row_into_view() {
 }
 
 #[test]
-fn launcher_page_keys_home_end_follow_selection() {
+fn page_keys_home_and_end_stay_with_the_search_field() {
+    // C# `QueryBox_KeyDown` has no PageUp / PageDown / Home / End case: the TextBox keeps them
+    // (caret moves), the selection never moves.
     let mut ui = launcher_with(40);
-    assert!(ui.key(Key::PageDown));
-    assert_eq!(ui.state().selected, crate::keys::PAGE_ROWS);
-    ui.assert_selected_visible("PageDown");
-    assert!(ui.key(Key::PageDown));
-    assert_eq!(ui.state().selected, 2 * crate::keys::PAGE_ROWS);
-    ui.assert_selected_visible("PageDown ×2");
-    assert!(ui.key(Key::PageUp));
-    assert_eq!(ui.state().selected, crate::keys::PAGE_ROWS);
-    ui.assert_selected_visible("PageUp");
-
-    // With text in the field, plain Home / End stay with the caret; Ctrl+End jumps the list.
-    assert!(!ui.key(Key::End));
-    assert_eq!(ui.state().selected, crate::keys::PAGE_ROWS);
+    assert!(ui.key(Key::Down));
     let ctrl = Mods {
         ctrl: true,
         ..Default::default()
     };
-    assert!(ui.press(Key::End, ctrl));
-    assert_eq!(ui.state().selected, 39);
-    ui.assert_selected_visible("Ctrl+End");
-    assert!(ui.press(Key::Home, ctrl));
-    assert_eq!(ui.state().selected, 0);
-    ui.assert_selected_visible("Ctrl+Home");
+    for key in [Key::PageDown, Key::PageUp, Key::End, Key::Home] {
+        assert!(!ui.key(key.clone()), "{key:?} goes to the search field");
+        assert!(
+            !ui.press(key.clone(), ctrl),
+            "Ctrl+{key:?} goes to the search field"
+        );
+        assert_eq!(ui.state().selected, 1, "{key:?} keeps the selection");
+    }
 }
 
 #[test]
-fn file_search_virtual_rows_follow_arrows_and_jumps() {
+fn file_search_virtual_rows_follow_arrows() {
     let mut ui = files_with(200);
-    for step in 1..=20 {
+    // Far past the rows the virtual list built at first, and back to the top.
+    for step in 1..=60 {
         assert!(ui.key(Key::Down));
         assert_eq!(ui.state().selected, step);
         ui.assert_selected_visible(&format!("files ↓ #{step}"));
     }
-    // Empty query: End / Home jump the list, reaching rows the virtual list hasn't built.
-    assert!(ui.key(Key::End));
-    assert_eq!(ui.state().selected, 199);
-    ui.assert_selected_visible("files End");
-    assert!(ui.key(Key::PageUp));
-    assert_eq!(ui.state().selected, 199 - crate::keys::PAGE_ROWS);
-    ui.assert_selected_visible("files PageUp");
-    assert!(ui.key(Key::Home));
-    assert_eq!(ui.state().selected, 0);
-    ui.assert_selected_visible("files Home");
+    for step in (0..60).rev() {
+        assert!(ui.key(Key::Up));
+        assert_eq!(ui.state().selected, step);
+        ui.assert_selected_visible(&format!("files ↑ #{step}"));
+    }
 }
 
 #[test]
@@ -245,8 +233,10 @@ fn clipboard_snippets_and_tasks_follow_arrows() {
             assert_eq!(ui.state().selected, step, "{mode:?}");
             ui.assert_selected_visible(&format!("{mode:?} ↓ #{step}"));
         }
-        assert!(ui.key(Key::PageUp));
-        ui.assert_selected_visible(&format!("{mode:?} PageUp"));
+        for step in (0..20).rev() {
+            assert!(ui.key(Key::Up));
+            ui.assert_selected_visible(&format!("{mode:?} ↑ #{step}"));
+        }
     }
 }
 

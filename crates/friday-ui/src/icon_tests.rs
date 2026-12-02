@@ -386,7 +386,8 @@ fn launcher_rows_and_headers_show_real_icons() {
         s.open_popover();
     });
     assert!(rt.state.popover_open);
-    assert!(os_icons(&rt) > before, "popover header keeps its glyph");
+    // C# `PopoverMenu` header is text only (`HeaderText`): opening it adds no icon.
+    assert_eq!(os_icons(&rt), before, "popover header is text only");
 }
 
 #[test]

@@ -86,13 +86,16 @@ fn empty_state(s: &FridayUiState, t: &FridayTheme) -> El {
     if s.has_file_preview() {
         if let Some(content) = friday_core::file_search::content_query(&s.query.text) {
             if content.is_empty() {
-                return rows::hint_row(
-                    "files-hint",
-                    glyphs::FILE_SEARCH,
-                    friday_core::file_search::CONTENT_BLANK_MESSAGE,
-                    &[],
-                    t,
-                );
+                return col()
+                    .w_full()
+                    .child(section_header("本文検索", true, t))
+                    .child(rows::hint_row(
+                        "files-hint",
+                        glyphs::SEARCH,
+                        friday_core::file_search::CONTENT_BLANK_MESSAGE,
+                        &["例: content:見積".into()],
+                        t,
+                    ));
             }
             return empty_row(":?", friday_core::file_search::CONTENT_EMPTY_MESSAGE, t);
         }

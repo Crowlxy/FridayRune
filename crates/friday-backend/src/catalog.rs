@@ -440,7 +440,7 @@ pub fn windows_settings_catalog() -> Vec<(SearchItem, Vec<String>)> {
                     id: ItemId::from(format!("friday:{uri}").as_str()),
                     kind: ItemKind::WindowsSetting,
                     title: (*title).to_owned(),
-                    location: Some("Windows 設定".to_owned()),
+                    location: None,
                     target_path: (*uri).to_owned(),
                     section: "Windows 設定".to_owned(),
                     icon: IconHint::Glyph {
@@ -448,7 +448,7 @@ pub fn windows_settings_catalog() -> Vec<(SearchItem, Vec<String>)> {
                         tone: Some(TileTone::Slate),
                     },
                     pinned: false,
-                    primary_action_label: "設定を開く".to_owned(),
+                    primary_action_label: "Windows 設定を開く".to_owned(),
                     match_ranges: Vec::new(),
                     arguments: Vec::new(),
                     opens_mode: None,
@@ -460,51 +460,72 @@ pub fn windows_settings_catalog() -> Vec<(SearchItem, Vec<String>)> {
         .collect()
 }
 
-/// Real Windows System Actions (Lock, Sleep, Sign Out, Restart, Shutdown, Empty Recycle Bin).
-pub fn system_actions_catalog() -> Vec<(SearchItem, Vec<String>)> {
+/// Friday System Actions (C# `Friday.Core.Launching.SystemActions.Entries`: same set, titles and
+/// aliases). Sleep is listed only when the PC supports S1–S3 and hibernate only with a full
+/// hibernation file (C# `SystemActions.IsAvailable`).
+pub fn system_actions_catalog(
+    can_sleep: bool,
+    can_hibernate: bool,
+) -> Vec<(SearchItem, Vec<String>)> {
     const ACTIONS: &[(&str, &str, char, &[&str])] = &[
-        ("sys:lock", "画面をロック", '\u{F50F}', &["lock", "ロック"]),
+        (
+            "sys:lock",
+            "ロック",
+            '\u{F50F}',
+            &["lock", "lock workstation", "画面をロック"],
+        ),
         (
             "sys:sleep",
             "スリープ",
             '\u{F8A2}',
-            &["sleep", "suspend", "スリープ"],
+            &["sleep", "suspend", "省電力"],
+        ),
+        (
+            "sys:hibernate",
+            "休止状態",
+            '\u{F8A2}',
+            &["hibernate", "hibernation", "休止"],
         ),
         (
             "sys:signout",
             "サインアウト",
             '\u{F6C4}',
-            &["sign out", "logout", "ログアウト"],
+            &["sign out", "log off", "logout", "ログオフ"],
         ),
         (
             "sys:restart",
             "再起動",
             '\u{F182}',
-            &["restart", "reboot", "再起動"],
+            &["restart", "reboot", "リブート"],
         ),
         (
             "sys:shutdown",
             "シャットダウン",
             '\u{F62E}',
-            &["shutdown", "power off", "電源切る"],
+            &["shutdown", "power off", "電源を切る"],
         ),
         (
-            "sys:empty-trash",
-            "ゴミ箱を空にする",
+            "sys:recycle-bin",
+            "ごみ箱を開く",
             '\u{F34D}',
-            &["empty recycle bin", "trash", "ゴミ箱"],
+            &["recycle bin", "trash", "ごみ箱", "ゴミ箱"],
         ),
     ];
 
     ACTIONS
         .iter()
+        .filter(|(id, ..)| match *id {
+            "sys:sleep" => can_sleep,
+            "sys:hibernate" => can_hibernate,
+            _ => true,
+        })
         .map(|(id, title, glyph, aliases)| {
             (
                 SearchItem {
                     id: ItemId::from(*id),
                     kind: ItemKind::SystemAction,
                     title: (*title).to_owned(),
-                    location: Some("システム操作".to_owned()),
+                    location: None,
                     target_path: (*id).to_owned(),
                     section: "システム操作".to_owned(),
                     icon: IconHint::Glyph {
@@ -512,7 +533,7 @@ pub fn system_actions_catalog() -> Vec<(SearchItem, Vec<String>)> {
                         tone: Some(TileTone::Red),
                     },
                     pinned: false,
-                    primary_action_label: "実行".to_owned(),
+                    primary_action_label: (*title).to_owned(),
                     match_ranges: Vec::new(),
                     arguments: Vec::new(),
                     opens_mode: None,

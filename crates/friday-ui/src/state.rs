@@ -17,7 +17,11 @@ use friday_core::models::{
     ItemKind, PaletteMode, PreviewContent, PreviewData, SearchItem, SearchPage, SearchStatus,
     SnippetEntry, TaskEntry, TileSize,
 };
-use friday_core::navigation::is_compact_collapsed;
+use friday_core::navigation::{PaletteNavigation, is_compact_collapsed};
+use friday_core::palette::{
+    AiAsk, ai_ask_title, ai_provider_name, clipboard_landing_index, is_browser_ai_provider,
+    parse_ai_query,
+};
 use friday_core::services::{ActionResult, FridayBackend};
 use friday_core::settings::{SurfaceMaterial, ThemeMode};
 use friday_core::template::{quicklink_arguments, quicklink_try_fill};
@@ -92,6 +96,8 @@ pub const CALC_COPY_EXPRESSION: &str = "calc:copy-expression";
 pub const COLOR_COPY_PREFIX: &str = "color:copy:";
 /// UI-local confirm-dialog action: clear every unpinned clipboard entry (Ctrl+Shift+Delete).
 pub const CLIPBOARD_CLEAR_ALL: &str = "clipboard:clear-all";
+/// Confirmed AI browser hand-off (`@gemini` / `@chatgpt-web` / `@copilot-web`).
+pub const AI_BROWSER_OPEN: &str = "ai:browser-open";
 
 /// Most unique OS icons kept as live `rune::Pixels` handles (each one owns an atlas slot).
 pub const ICON_CACHE_CAPACITY: usize = 512;
@@ -211,6 +217,8 @@ pub struct FridayUiState {
     pub backend: Box<dyn FridayBackend>,
     pub active_window: FridayWindowKind,
     pub mode: PaletteMode,
+    /// True Palette navigation stack matching `Friday.Core.Palette.PaletteNavigation`.
+    pub nav: PaletteNavigation,
     pub query: TextEdit,
     pub generation: u64,
     pub selected: usize,
@@ -259,6 +267,10 @@ pub struct FridayUiState {
     // Modal confirmation dialog & HUD
     pub confirm_dialog: Option<ConfirmDialog>,
     pub hud: Option<HudNotice>,
+    /// Monotonic counter bumped whenever `hud` is updated, used to reset the 2.4s auto-dismiss timer.
+    pub hud_generation: u64,
+    pub hud_seen_generation: u64,
+    pub hud_shown_at: Option<f64>,
 
     // Settings window state
     pub settings_tab: SettingsCategory,
@@ -384,6 +396,7 @@ pub struct FridayUiState {
     pub search_page: SearchPage,
     pub calc_card: Option<CalcCard>,
     pub color_card: Option<ColorCard>,
+    pub ai_ask: Option<AiAsk>,
     pub clipboard_items: Vec<ClipboardEntry>,
     pub snippet_items: Vec<SnippetEntry>,
     pub task_items: Vec<TaskEntry>,
@@ -394,6 +407,12 @@ pub struct FridayUiState {
     pub ctrl_held: bool,
     /// Set when the user requests dismissing the launcher (Esc at root or after launch).
     pub hide_requested: bool,
+    /// Set when the user chooses 「Friday を終了」 from the app menu.
+    pub exit_requested: bool,
+    /// Set after a successful Alt+Enter 「開いたまま貼り付け」: the host must not hide the palette when
+    /// focus briefly moves to the paste target, and brings the palette back to the front
+    /// (C# `MainWindow.Clipboard.PasteInPlaceAsync` / `_pastingInPlace`).
+    pub paste_in_place_requested: bool,
 
     // Compact (64px) ↔ Expanded (475px) palette spring, stepped by `step_animations`.
     pub expansion_spring: DampedSpring,
@@ -430,8 +449,8 @@ pub struct FridayUiState {
 }
 
 /// What the Launcher's flat rows depend on: results generation, item / fallback counts,
-/// calculator / color card presence and the search status.
-pub type LauncherRowsKey = (u64, usize, usize, bool, bool, u8);
+/// calculator / color / AI-ask presence and the search status.
+pub type LauncherRowsKey = (u64, usize, usize, bool, bool, bool, u8);
 
 impl Default for FridayUiState {
     fn default() -> Self {
@@ -484,6 +503,7 @@ impl FridayUiState {
             backend,
             active_window: FridayWindowKind::Palette,
             mode: PaletteMode::Launcher,
+            nav: PaletteNavigation::new(),
             query,
             generation: 1,
             selected: 0,
@@ -498,7 +518,7 @@ impl FridayUiState {
             folder_from_launcher: false,
             launcher_return_state: None,
             quick_look_open: false,
-            show_completed_tasks: true,
+            show_completed_tasks: false,
             active_args: Vec::new(),
             active_arg_choices: Vec::new(),
             focused_arg: None,
@@ -513,6 +533,9 @@ impl FridayUiState {
             left_menu_selected: 0,
             confirm_dialog: None,
             hud: None,
+            hud_generation: 0,
+            hud_seen_generation: 0,
+            hud_shown_at: None,
             settings_tab: SettingsCategory::General,
             settings_search: TextEdit::new(""),
             window_gap_input,
@@ -599,6 +622,7 @@ impl FridayUiState {
             },
             calc_card: None,
             color_card: None,
+            ai_ask: None,
             clipboard_items: Vec::new(),
             snippet_items: Vec::new(),
             task_items: Vec::new(),
@@ -606,6 +630,8 @@ impl FridayUiState {
             window_visible: true,
             ctrl_held: false,
             hide_requested: false,
+            exit_requested: false,
+            paste_in_place_requested: false,
             expansion_spring: DampedSpring::palette_expansion(dim::PANEL_HEIGHT),
             last_frame_time: None,
             has_animated_frame: false,
@@ -756,12 +782,44 @@ impl FridayUiState {
         }
     }
 
-    /// Shows a transient HUD toast (`is_error` tints it as an error).
+    /// Returns and clears any pending exit request (「Friday を終了」 in the left app menu).
+    pub fn take_exit_request(&mut self) -> bool {
+        std::mem::take(&mut self.exit_requested)
+    }
+
+    /// Returns and clears a pending 「開いたまま貼り付け」 (Alt+Enter) handoff for the host.
+    pub fn take_paste_in_place_request(&mut self) -> bool {
+        std::mem::take(&mut self.paste_in_place_requested)
+    }
+
+    /// Opens the Settings window directly on `tab`.
+    pub fn open_settings_tab(&mut self, tab: SettingsCategory) {
+        self.navigate_settings(tab);
+        self.open_window(FridayWindowKind::Settings);
+    }
+
+    /// Shows a transient HUD toast (`is_error` tints it as an error). Auto-dismisses after 2.4s.
     pub fn set_hud(&mut self, message: impl Into<String>, is_error: bool) {
         self.hud = Some(HudNotice {
             message: message.into(),
             is_error,
         });
+        self.hud_generation = self.hud_generation.wrapping_add(1);
+        self.hud_shown_at = None;
+    }
+
+    /// Clears the current HUD toast and resets its auto-dismiss timer.
+    pub fn clear_hud(&mut self) {
+        self.hud = None;
+        self.hud_shown_at = None;
+    }
+
+    /// Whether the AI screen currently has at least one completed/stopped non-empty answer.
+    pub fn has_ai_answer(&self) -> bool {
+        self.backend.ai_turns().iter().any(|t| {
+            matches!(t.status, AiTurnStatus::Done | AiTurnStatus::Stopped)
+                && !t.answer_markdown.trim().is_empty()
+        })
     }
 
     pub fn set_query(&mut self, value: &str) {
@@ -785,10 +843,11 @@ impl FridayUiState {
 
     pub fn is_compact(&self) -> bool {
         self.active_window == FridayWindowKind::Palette
+            && self.nav.is_root()
             && is_compact_collapsed(
                 self.backend.settings().window_mode,
                 self.mode,
-                self.query.text.is_empty(),
+                self.query.text.trim().is_empty(),
                 self.query.is_composing(),
                 self.manually_expanded,
             )
@@ -813,11 +872,24 @@ impl FridayUiState {
         }
     }
 
+    /// Lands the palette height at its target with no animation. C# `ShowPalette` runs
+    /// `UpdateShape()` before `AppWindow.Show()`, and `ResizeToPanel(animate: … && IsVisible)`
+    /// never animates a hidden window, so a shape change made while hidden (Pop to Root, a
+    /// screen hotkey) is already in place on the first shown frame.
+    pub fn land_palette_shape(&mut self) {
+        let target = self.target_palette_height();
+        self.expansion_spring.snap_to(target);
+        self.last_frame_time = None;
+        self.last_drawn_height.set(Some(target));
+        self.has_animated_frame = true;
+    }
+
     /// Advances the expansion spring to frame time `now` (seconds). Returns `true` while it moves.
     ///
     /// The first call seeds the spring from what the view last drew (or the target). A change of
     /// target after a quiet period restarts the frame clock so idle time is never integrated.
-    /// Reduce Motion lands the height at once.
+    /// Reduce Motion lands the height at once, and so does a collapse to the Compact bar: C#
+    /// `UpdateShape` animates only the expansion (`ResizeToPanel(animate: !collapsed && …)`).
     pub fn step_expansion(&mut self, now: f64) -> bool {
         let target = self.target_palette_height();
         if !self.has_animated_frame {
@@ -832,6 +904,8 @@ impl FridayUiState {
         if self.backend.settings().reduced_motion
             || switched
             || self.active_window != FridayWindowKind::Palette
+            || !self.window_visible
+            || target <= dim::PANEL_COMPACT_HEIGHT
         {
             let moved = self.expansion_spring.value != target;
             self.expansion_spring.snap_to(target);
@@ -862,17 +936,43 @@ impl FridayUiState {
     }
 
     /// Per-frame animation hook called from the app's `poll`. Keeps asking for the next frame
-    /// while the palette spring moves, then stops (no idle wakes).
+    /// while the palette spring moves or a HUD toast is counting down (2.4 s, ADR-0192), then stops.
     pub fn step_animations(&mut self, now: f64, tx: &mut Tx) -> bool {
+        const HUD_DURATION_SEC: f64 = 2.4;
+        let mut changed = false;
+
+        if self.hud.is_some() {
+            let started = match self.hud_shown_at {
+                Some(t) if self.hud_seen_generation == self.hud_generation => t,
+                _ => {
+                    self.hud_shown_at = Some(now);
+                    self.hud_seen_generation = self.hud_generation;
+                    now
+                }
+            };
+            let elapsed = (now - started).max(0.0);
+            if elapsed >= HUD_DURATION_SEC {
+                self.hud = None;
+                self.hud_shown_at = None;
+                changed = true;
+            } else {
+                let remaining = (HUD_DURATION_SEC - elapsed).max(0.05);
+                tx.wake_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        } else {
+            self.hud_shown_at = None;
+        }
+
         let at_rest = self.has_animated_frame
             && self.expansion_spring.is_settled()
             && self.expansion_spring.target == self.target_palette_height();
-        if at_rest {
-            return false;
-        }
-        let changed = self.step_expansion(now);
-        if !self.expansion_spring.is_settled() {
-            tx.wake_after(std::time::Duration::ZERO);
+        if !at_rest {
+            if self.step_expansion(now) {
+                changed = true;
+            }
+            if !self.expansion_spring.is_settled() {
+                tx.wake_after(std::time::Duration::ZERO);
+            }
         }
         changed
     }
@@ -882,7 +982,7 @@ impl FridayUiState {
     /// While the palette spring is in flight, the native window temporarily adds
     /// `SPRING_OVERSHOOT_HEADROOM` (24px transparent canvas below the panel) so the spring can
     /// overshoot past 475px at 120fps with zero Win32 per-frame resize jank, then trims back to
-    /// exact 750×475 (or 750×64 in Compact mode) the instant it settles.
+    /// exact 750×475 (or 750×64 in Compact mode) scaled by `interface_scale()` the instant it settles.
     pub fn desired_window_size(&self) -> (f32, f32) {
         match self.active_window {
             FridayWindowKind::Palette => {
@@ -900,7 +1000,8 @@ impl FridayUiState {
                 } else {
                     self.target_palette_height()
                 };
-                (dim::PANEL_WIDTH, h)
+                let scale = self.interface_scale();
+                ((dim::PANEL_WIDTH * scale).round(), (h * scale).round())
             }
             FridayWindowKind::Settings => (dim::SETTINGS_WIDTH, dim::SETTINGS_HEIGHT),
             FridayWindowKind::Notes => (dim::NOTES_WIDTH, dim::NOTES_HEIGHT),
@@ -917,6 +1018,9 @@ impl FridayUiState {
     pub fn selectable_count(&self) -> usize {
         match self.mode {
             PaletteMode::Launcher => {
+                if self.ai_ask.is_some() {
+                    return 1;
+                }
                 let extra =
                     usize::from(self.calc_card.is_some()) + usize::from(self.color_card.is_some());
                 extra + self.search_page.items.len() + self.search_page.fallbacks.len()
@@ -957,10 +1061,11 @@ impl FridayUiState {
         let row = match self.mode {
             PaletteMode::Launcher if self.is_content_search() => format!("row-{i}"),
             PaletteMode::Launcher => {
-                if self.search_page.status == SearchStatus::EmptyGettingStarted {
+                if self.ai_ask.is_some() && i == 0 {
+                    "ai-ask-row".to_owned()
+                } else if self.search_page.status == SearchStatus::EmptyGettingStarted {
                     return None;
-                }
-                if self.calc_card.is_some() && i == 0 {
+                } else if self.calc_card.is_some() && i == 0 {
                     "calc-card".to_owned()
                 } else if self.color_card.is_some() && i == usize::from(self.calc_card.is_some()) {
                     "color-card".to_owned()
@@ -985,6 +1090,7 @@ impl FridayUiState {
             self.search_page.fallbacks.len(),
             self.calc_card.is_some(),
             self.color_card.is_some(),
+            self.ai_ask.is_some(),
             self.search_page.status as u8,
         );
         if let Some((k, rows)) = self.launcher_rows_cache.borrow().as_ref()
@@ -1004,6 +1110,9 @@ impl FridayUiState {
     pub fn selected_item_id(&self) -> Option<ItemId> {
         match self.mode {
             PaletteMode::Launcher => {
+                if self.ai_ask.is_some() && self.selected == 0 {
+                    return Some(ItemId::from("ai:ask"));
+                }
                 if self.calc_card.is_some() && self.selected == 0 {
                     return Some(ItemId::from("calc:current"));
                 }
@@ -1025,7 +1134,7 @@ impl FridayUiState {
                 .map(|c| c.id.clone()),
             PaletteMode::Snippets => self.snippet_items.get(self.selected).map(|s| s.id.clone()),
             PaletteMode::Tasks => self.task_items.get(self.selected).map(|t| t.id.clone()),
-            PaletteMode::Ai => None,
+            PaletteMode::Ai => Some(ItemId::from("ai:pane")),
         }
     }
 
@@ -1053,6 +1162,17 @@ impl FridayUiState {
     pub fn selected_title(&self) -> Option<(String, IconHint)> {
         match self.mode {
             PaletteMode::Launcher => {
+                if let Some(ask) = &self.ai_ask
+                    && self.selected == 0
+                {
+                    return Some((
+                        ai_ask_title(ask, &self.backend.settings().ai_default_provider),
+                        IconHint::Glyph {
+                            codepoint: '\u{EB34}',
+                            tone: Some(friday_core::models::TileTone::Purple),
+                        },
+                    ));
+                }
                 if self.calc_card.is_some() && self.selected == 0 {
                     return Some((
                         "計算".to_owned(),
@@ -1099,13 +1219,41 @@ impl FridayUiState {
                     },
                 )
             }),
-            PaletteMode::Ai => None,
+            PaletteMode::Ai => {
+                let provider = self
+                    .backend
+                    .ai_turns()
+                    .last()
+                    .map(|t| t.provider.clone())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| {
+                        ai_provider_name(Some(self.backend.settings().ai_default_provider.as_str()))
+                            .to_owned()
+                    });
+                Some((
+                    provider,
+                    IconHint::Glyph {
+                        codepoint: '\u{EB34}',
+                        tone: Some(friday_core::models::TileTone::Purple),
+                    },
+                ))
+            }
         }
     }
 
     pub fn primary_action_label(&self) -> Option<String> {
         match self.mode {
             PaletteMode::Launcher => {
+                if let Some(ask) = &self.ai_ask {
+                    return Some(
+                        if is_browser_ai_provider(ask.provider.as_deref()) {
+                            "開く"
+                        } else {
+                            "送る"
+                        }
+                        .to_owned(),
+                    );
+                }
                 if self.search_page.status == SearchStatus::EmptyGettingStarted {
                     return None;
                 }
@@ -1123,23 +1271,35 @@ impl FridayUiState {
             PaletteMode::FileSearch => self
                 .selected_search_item()
                 .map(|i| i.primary_action_label.clone()),
-            PaletteMode::Clipboard => {
-                (!self.clipboard_items.is_empty()).then(|| self.paste_action_label())
-            }
+            PaletteMode::Clipboard => (!self.clipboard_items.is_empty()).then(|| {
+                if self.backend.settings().clipboard_default_copy {
+                    "コピー".to_owned()
+                } else {
+                    self.paste_action_label()
+                }
+            }),
             PaletteMode::Snippets => {
                 (!self.snippet_items.is_empty()).then(|| self.paste_action_label())
             }
-            PaletteMode::Tasks => {
-                (!self.task_items.is_empty()).then(|| "完了を切り替え".to_owned())
-            }
-            PaletteMode::Ai => Some(
-                if self.query.text.trim().is_empty() {
-                    "答えをコピー"
+            PaletteMode::Tasks => self.task_items.get(self.selected).map(|t| {
+                if t.completed {
+                    "未完了に戻す"
                 } else {
-                    "送信"
+                    "済みにする"
                 }
-                .to_owned(),
-            ),
+                .to_owned()
+            }),
+            PaletteMode::Ai => {
+                if self.ai_in_flight() {
+                    None
+                } else if !self.query.text.trim().is_empty() {
+                    Some("追いの質問を送る".to_owned())
+                } else if self.has_ai_answer() {
+                    Some("答えをコピー".to_owned())
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -1187,6 +1347,7 @@ impl FridayUiState {
             // without leaving the Launcher (C# `IsContentSearch` → `QueryFilesAsync` with
             // `FileSearchFilter.All` and no folder scope): no cards, no fallbacks.
             PaletteMode::Launcher if self.is_content_search() => {
+                self.ai_ask = None;
                 self.calc_card = None;
                 self.color_card = None;
                 self.search_page =
@@ -1194,19 +1355,40 @@ impl FridayUiState {
                         .search_files(self.generation, &q, FileTypeFilter::All, None);
             }
             PaletteMode::Launcher => {
-                self.calc_card = try_evaluate_calc(
-                    &q,
-                    self.backend.settings().calculator_grouping,
-                    self.backend.settings().calculator_units,
-                );
-                self.color_card = try_parse_color(&q);
-                self.search_page = self.backend.search_launcher(
-                    self.generation,
-                    &q,
-                    self.simulate_empty_getting_started,
-                );
+                let ask = parse_ai_query(&q, self.backend.settings().ai_enabled);
+                self.ai_ask = ask;
+                if self.ai_ask.is_some() {
+                    self.calc_card = None;
+                    self.color_card = None;
+                    self.search_page = SearchPage {
+                        generation: self.generation,
+                        status: SearchStatus::Ready,
+                        items: Vec::new(),
+                        fallbacks: Vec::new(),
+                        total_count: 0,
+                        status_notice: None,
+                    };
+                } else {
+                    self.calc_card = try_evaluate_calc(
+                        &q,
+                        self.backend.settings().calculator_grouping,
+                        self.backend.settings().calculator_units,
+                    );
+                    // C# `PaletteRows.Build`: the color card only when there is no calculator card.
+                    self.color_card = if self.calc_card.is_some() {
+                        None
+                    } else {
+                        try_parse_color(&q)
+                    };
+                    self.search_page = self.backend.search_launcher(
+                        self.generation,
+                        &q,
+                        self.simulate_empty_getting_started,
+                    );
+                }
             }
             PaletteMode::FileSearch => {
+                self.ai_ask = None;
                 self.calc_card = None;
                 self.color_card = None;
                 self.search_page = self.backend.search_files(
@@ -1217,17 +1399,22 @@ impl FridayUiState {
                 );
             }
             PaletteMode::Clipboard => {
+                self.ai_ask = None;
                 self.clipboard_items = self.backend.search_clipboard(&q, self.clipboard_filter);
                 // Pinned first, then date groups in mock order (`ピン留め` section leads, DESIGN §6).
                 self.clipboard_items.sort_by_key(|c| !c.pinned);
             }
             PaletteMode::Snippets => {
+                self.ai_ask = None;
                 self.snippet_items = self.backend.search_snippets(&q);
             }
             PaletteMode::Tasks => {
+                self.ai_ask = None;
                 self.task_items = self.backend.search_tasks(&q, self.show_completed_tasks);
             }
-            PaletteMode::Ai => {}
+            PaletteMode::Ai => {
+                self.ai_ask = None;
+            }
         }
         #[cfg(feature = "bench")]
         if searches_index {
@@ -1319,22 +1506,103 @@ impl FridayUiState {
         }
     }
 
+    /// Navigates to `mode`: when `push_current` is `true` and `mode != Launcher`, pushes the
+    /// current screen (`mode`, `query`, `selected`) onto `self.nav`; otherwise prepares `mode` as
+    /// the root of a fresh navigation stack (`PaletteNavigation.Navigate`).
+    pub fn navigate_mode(&mut self, mode: PaletteMode, push_current: bool) {
+        self.nav
+            .update_current(self.query.text.clone(), self.selected);
+        if push_current && mode != PaletteMode::Launcher {
+            self.nav.push(mode);
+        } else {
+            self.nav.prepare(mode);
+        }
+        self.apply_mode_entry(mode);
+    }
+
     pub fn push_mode(&mut self, mode: PaletteMode) {
+        let should_push = mode != PaletteMode::Launcher && self.mode != mode;
+        self.navigate_mode(mode, should_push);
+    }
+
+    /// C# `MainWindow.NavigateTo`: moves to `mode` with an empty query and reset type filters.
+    /// While the palette is visible on another screen the current screen is pushed as the back
+    /// target; when hidden (or already on `mode`) `mode` becomes the root (`PaletteNavigation.Navigate`).
+    pub fn navigate_to(&mut self, mode: PaletteMode, palette_visible: bool) {
+        self.file_filter = FileTypeFilter::All;
+        self.clipboard_filter = ClipboardTypeFilter::All;
+        let push = palette_visible && self.mode != mode;
+        self.navigate_mode(mode, push);
+    }
+
+    /// Pops one screen from `self.nav`, restoring its `mode`, `query`, and `selected` row.
+    pub fn pop_mode(&mut self) -> bool {
+        let Some(frame) = self.nav.pop() else {
+            return false;
+        };
+        self.mode = frame.mode;
+        self.close_transients();
+        self.focused_arg = None;
+        self.folder_drilldown = None;
+        self.folder_stack.clear();
+        self.folder_from_launcher = false;
+        self.launcher_return_state = None;
+        self.restore_level(frame.query, frame.selection);
+        true
+    }
+
+    fn apply_mode_entry(&mut self, mode: PaletteMode) {
         self.mode = mode;
         self.query.clear();
         self.selected = 0;
+        self.focused_arg = None;
         self.close_transients();
         self.folder_drilldown = None;
         self.folder_stack.clear();
         self.folder_from_launcher = false;
         self.launcher_return_state = None;
+        if mode == PaletteMode::Tasks {
+            self.show_completed_tasks = false;
+        }
         self.refresh_results();
+        if mode == PaletteMode::Clipboard {
+            let landing = clipboard_landing_index(&self.clipboard_items, &self.query.text);
+            if landing != self.selected {
+                self.select(landing);
+            }
+        }
+    }
+
+    /// C# `ShowPalette` ends with `RunQueryAsync()` (keepSelection: false) on every show, also
+    /// when the closed state is restored: recent items and the index may have changed, and the
+    /// selection goes back to the top (the Clipboard landing row in Clipboard).
+    pub fn requery_on_show(&mut self) {
+        self.refresh_results();
+        let top = if self.mode == PaletteMode::Clipboard {
+            clipboard_landing_index(&self.clipboard_items, &self.query.text)
+        } else {
+            0
+        };
+        if top != self.selected {
+            self.select(top);
+        }
     }
 
     /// Shift+Esc: back to the Launcher root from any depth (mode, folder, arguments, overlays).
     pub fn return_to_root(&mut self) {
         self.focused_arg = None;
-        self.push_mode(PaletteMode::Launcher);
+        self.nav.return_to_root();
+        self.apply_mode_entry(PaletteMode::Launcher);
+    }
+
+    /// Full reset on pop-to-root timeout or `EscapeKeyBehavior::CloseAndPopToRoot`:
+    /// collapses Compact manual expansion and returns to a clean Launcher root.
+    pub fn pop_to_root(&mut self) {
+        self.manually_expanded = false;
+        self.file_filter = FileTypeFilter::All;
+        self.clipboard_filter = ClipboardTypeFilter::All;
+        self.close_transients_and_dialog();
+        self.return_to_root();
     }
 
     /// Closes every palette overlay (popover, menus, Quick Look) without touching the dialog.
@@ -1343,6 +1611,12 @@ impl FridayUiState {
         self.left_menu_open = false;
         self.filter_menu_open = false;
         self.quick_look_open = false;
+    }
+
+    /// Closes every overlay AND cancels any open confirmation dialog (used when hiding the palette).
+    pub fn close_transients_and_dialog(&mut self) {
+        self.close_transients();
+        self.confirm_dialog = None;
     }
 
     pub fn open_window(&mut self, window: FridayWindowKind) {
@@ -1376,14 +1650,35 @@ impl FridayUiState {
         let Some(id) = self.selected_item_id() else {
             return;
         };
-        self.popover_actions = self
+        let mut actions = self
             .card_actions()
             .unwrap_or_else(|| self.backend.actions_for(self.mode, &id));
+        // C# `CanForgetRecent`: only rows of the empty-query recent list (not favourites, not a
+        // folder listing) offer 「最近使った項目から削除」.
+        let can_forget = self.query.text.trim().is_empty()
+            && self.folder_drilldown.is_none()
+            && !self.selected_search_item().is_some_and(|i| i.pinned);
+        if !can_forget {
+            actions.retain(|a| a.id != "forget-recent");
+        }
+        if actions.is_empty() {
+            return;
+        }
+        self.popover_actions = actions;
         self.popover_filter.clear();
         self.popover_selected = 0;
         self.popover_open = true;
         self.left_menu_open = false;
         self.filter_menu_open = false;
+    }
+
+    /// Opens the application log file (C# left app menu 「ログを開く」).
+    pub fn open_log_file(&mut self) {
+        let res = self.backend.open_log_file();
+        if res.is_ok() {
+            self.hide_requested = true;
+        }
+        self.show_result(res);
     }
 
     /// The selected Launcher calculator card (`None` on any other row or mode).
@@ -1414,10 +1709,73 @@ impl FridayUiState {
             requires_confirm: false,
             separator_before: false,
         };
-        if let Some(card) = self.selected_calc_card() {
-            if card.is_error {
-                return Some(Vec::new());
+        if self.mode == PaletteMode::Ai {
+            let mut out = Vec::new();
+            if self.ai_in_flight() {
+                out.push(entry(
+                    "ai:stop".to_owned(),
+                    "止める".to_owned(),
+                    '\u{F36D}',
+                    &["Esc"],
+                ));
             }
+            if self.has_ai_answer() {
+                out.push(entry(
+                    "ai:copy".to_owned(),
+                    "答えをコピー".to_owned(),
+                    '\u{F32C}',
+                    &["↵"],
+                ));
+                let paste_label = match self.backend.paste_target_name() {
+                    Some(name) if !name.trim().is_empty() => format!("{name} に貼り付け"),
+                    _ => "前のアプリに貼り付け".to_owned(),
+                };
+                out.push(entry(
+                    "ai:paste".to_owned(),
+                    paste_label,
+                    '\u{F2D6}',
+                    &["Ctrl", "↵"],
+                ));
+            }
+            if !self.ai_in_flight() && !self.backend.ai_turns().is_empty() {
+                let mut follow = entry(
+                    "ai:followup".to_owned(),
+                    "追いの質問".to_owned(),
+                    '\u{F3DE}',
+                    &[],
+                );
+                follow.separator_before = !out.is_empty();
+                out.push(follow);
+            }
+            let mut cfg = entry(
+                "open-ai-settings".to_owned(),
+                "AI を設定…".to_owned(),
+                '\u{F6AA}',
+                &[],
+            );
+            cfg.separator_before = !out.is_empty();
+            out.push(cfg);
+            return Some(out);
+        }
+        if let Some(ask) = &self.ai_ask
+            && self.mode == PaletteMode::Launcher
+            && self.selected == 0
+        {
+            let title = ai_ask_title(ask, &self.backend.settings().ai_default_provider);
+            let mut cfg = entry(
+                "open-ai-settings".to_owned(),
+                "AI を設定…".to_owned(),
+                '\u{F6AA}',
+                &[],
+            );
+            cfg.separator_before = true;
+            return Some(vec![
+                entry("ai:ask-send".to_owned(), title, '\u{EB34}', &["↵"]),
+                cfg,
+            ]);
+        }
+        // C# `OpenActions` builds the same menu for an error card (its `Answer` is the message).
+        if let Some(card) = self.selected_calc_card() {
             let mut out = vec![entry(
                 CALC_COPY.to_owned(),
                 "答えをコピー".to_owned(),
@@ -1481,50 +1839,48 @@ impl FridayUiState {
 
     /// Writes `text` to the clipboard (`copy-text`); on success shows `notice` and hides the palette.
     fn copy_and_hide(&mut self, text: &str, notice: String) -> bool {
+        let copied = self.copy_and_stay(text, notice);
+        if copied {
+            self.hide_requested = true;
+        }
+        copied
+    }
+
+    /// C# `MainWindow.CopyToClipboard`: writes `text`, shows `notice`, and keeps the palette open.
+    fn copy_and_stay(&mut self, text: &str, notice: String) -> bool {
         match self
             .backend
             .execute("copy-text", &ItemId(text.to_owned()), false)
         {
             ActionResult::Success { .. } => {
                 self.popover_open = false;
-                self.hud = Some(HudNotice {
-                    message: notice,
-                    is_error: false,
-                });
-                self.hide_requested = true;
+                self.set_hud(notice, false);
                 true
             }
             ActionResult::Error { message } => {
-                self.hud = Some(HudNotice {
-                    message,
-                    is_error: true,
-                });
+                self.set_hud(message, true);
                 false
             }
             ActionResult::NeedsConfirmation { message, .. } => {
-                self.hud = Some(HudNotice {
-                    message,
-                    is_error: true,
-                });
+                self.set_hud(message, true);
                 false
             }
         }
     }
 
-    /// Enter on the calculator card: copies the answer (not an error message) and hides.
+    /// Enter on the calculator card: copies the answer and keeps the palette open
+    /// (C# `ExecuteSelected` → `CopyToClipboard(c.Answer, "答えをコピーしました")`). An error card's
+    /// answer is its message, which C# copies the same way.
     pub fn copy_calc_answer(&mut self) -> bool {
         let Some(card) = self.selected_calc_card().cloned() else {
             return false;
         };
-        if card.is_error {
-            self.hud = Some(HudNotice {
-                message: card.answer,
-                is_error: true,
-            });
-            return false;
-        }
-        let answer = Self::calc_answer_value(&card);
-        self.copy_and_hide(&answer, format!("答え {answer} をコピーしました"))
+        let answer = if card.is_error {
+            card.answer.clone()
+        } else {
+            Self::calc_answer_value(&card)
+        };
+        self.copy_and_stay(&answer, "答えをコピーしました".to_owned())
     }
 
     /// Ctrl+Enter on the calculator card: the answer becomes the next query (`2+3` → `5`).
@@ -1550,7 +1906,8 @@ impl FridayUiState {
             return false;
         };
         let text = value.format(value.primary_format());
-        self.copy_and_hide(&text, format!("{text} をコピーしました"))
+        // C# `CopyColor`: hides, then copies with 「色をコピーしました」.
+        self.copy_and_hide(&text, "色をコピーしました".to_owned())
     }
 
     /// Runs a `calc:*` / `color:copy:*` card action. Returns `None` for any other id.
@@ -1561,7 +1918,7 @@ impl FridayUiState {
                     .and_then(|c| c.offered_conversions().into_iter().nth(i))
                     .map(|(_, text)| text)
             })?;
-            return Some(self.copy_and_hide(&text, format!("{text} をコピーしました")));
+            return Some(self.copy_and_hide(&text, "色をコピーしました".to_owned()));
         }
         let card = match action_id {
             CALC_COPY | CALC_CONTINUE | CALC_COPY_UNIT | CALC_COPY_EXPRESSION => {
@@ -1577,14 +1934,12 @@ impl FridayUiState {
                     return Some(false);
                 }
                 let text = card.answer.clone();
-                self.copy_and_hide(&text, "単位付きでコピーしました".to_owned())
+                self.copy_and_stay(&text, "単位付きでコピーしました".to_owned())
             }
             _ => {
-                if card.is_error {
-                    return Some(false);
-                }
+                // C# `HandleLauncherActionKey` / menu 「式と答えをコピー」 (also on an error card).
                 let text = format!("{} = {}", card.expression, card.answer);
-                self.copy_and_hide(&text, "コピーしました".to_owned())
+                self.copy_and_stay(&text, "コピーしました".to_owned())
             }
         })
     }
@@ -1831,30 +2186,28 @@ impl FridayUiState {
             let done = self.backend.toggle_task_completed(&id);
             self.selected = idx;
             self.refresh_results();
-            self.hud = Some(HudNotice {
-                message: if done {
+            self.set_hud(
+                if done {
                     "タスクを完了にしました"
                 } else {
                     "タスクを未完了に戻しました"
-                }
-                .into(),
-                is_error: false,
-            });
+                },
+                false,
+            );
         }
     }
 
     pub fn toggle_show_completed(&mut self) {
         self.show_completed_tasks = !self.show_completed_tasks;
         self.refresh_results();
-        self.hud = Some(HudNotice {
-            message: if self.show_completed_tasks {
+        self.set_hud(
+            if self.show_completed_tasks {
                 "完了したタスクを表示しています"
             } else {
                 "完了したタスクを隠しました"
-            }
-            .into(),
-            is_error: false,
-        });
+            },
+            false,
+        );
     }
 
     pub fn toggle_theme(&mut self) {
@@ -1897,6 +2250,8 @@ impl FridayUiState {
         let carry = self.query.text.trim().to_owned();
         self.push_mode(PaletteMode::Ai);
         if !carry.is_empty() {
+            // A new question from the Launcher starts a fresh conversation (C# `AskAi`).
+            self.backend.clear_ai_conversation();
             self.backend.ask_ai(&carry);
         }
     }
@@ -1983,6 +2338,13 @@ impl FridayUiState {
         // A focus request is only meaningful for the activation that made it.
         self.pending_focus = None;
         if self.mode == PaletteMode::Ai {
+            if alternate {
+                self.paste_last_ai_answer();
+                return;
+            }
+            if self.ai_in_flight() {
+                return;
+            }
             let prompt = self.query.text.trim().to_owned();
             if !prompt.is_empty() {
                 self.backend.ask_ai(&prompt);
@@ -1990,6 +2352,12 @@ impl FridayUiState {
             } else {
                 self.copy_last_ai_answer();
             }
+            return;
+        }
+        if self.mode == PaletteMode::Launcher
+            && let Some(ask) = self.ai_ask.clone()
+        {
+            self.submit_ai_ask(&ask);
             return;
         }
         if self.selected_calc_card().is_some() {
@@ -2013,26 +2381,48 @@ impl FridayUiState {
             return;
         }
         if let Some(item) = self.selected_search_item().cloned() {
+            let is_fallback = item.id.0.starts_with("fallback:") || item.id.0.starts_with("fb:");
+            let query = self.query.text.clone();
+            // C# `ExecuteSelected`: a fallback row ignores Ctrl (same destination as Enter); a
+            // system action does nothing on Ctrl+Enter (`ExecuteSystemActionAsync`).
+            if alternate && item.id.0.starts_with("sys:") {
+                return;
+            }
             if item.id.0 == friday_core::window_switch::COMMAND_ID
                 || item.kind == ItemKind::WindowCommand
             {
                 self.run_action("open", &item.id, false);
                 return;
             }
-            if alternate {
+            if alternate && !is_fallback {
                 if self.run_action("reveal", &item.id, false) {
+                    self.backend.record_launch(&item.id, &query);
                     self.hide_requested = true;
                 }
                 return;
             }
+            // C# `RecordUseOf` for Friday's built-in screens / window commands (never fallbacks).
+            if (item.opens_mode.is_some() || item.opens_window.is_some()) && !is_fallback {
+                self.backend.record_launch(&item.id, &query);
+            }
             if let Some(target_mode) = item.opens_mode {
                 let carry = self.query.text.clone();
-                self.push_mode(target_mode);
                 if target_mode == PaletteMode::Ai
                     && (item.id.0 == "fb:ai" || item.id.0.starts_with("fallback:ai:"))
                 {
-                    self.backend.ask_ai(&carry);
+                    // C# `RunFallbackAsync` → `AskAi(new AiAsk(null, query.Trim()))`: a new
+                    // conversation; an empty question does nothing.
+                    let prompt = carry.trim();
+                    if prompt.is_empty() {
+                        return;
+                    }
+                    let prompt = prompt.to_owned();
+                    self.push_mode(target_mode);
+                    self.backend.clear_ai_conversation();
+                    self.backend.ask_ai(&prompt);
+                    return;
                 }
+                self.push_mode(target_mode);
                 if target_mode == PaletteMode::FileSearch {
                     // File Search fallback: the typed text stays as the File Search query.
                     let keep = item
@@ -2060,8 +2450,14 @@ impl FridayUiState {
                 self.open_window(target_win);
                 return;
             }
-            self.backend.record_launch(&item.id, &self.query.text);
-            self.run_action("open", &item.id, false);
+            // C# `LaunchAsync`: record only after a successful launch, never for fallbacks.
+            // System actions record inside `run_action` once confirmed and run.
+            if self.run_action("open", &item.id, false)
+                && !is_fallback
+                && !item.id.0.starts_with("sys:")
+            {
+                self.backend.record_launch(&item.id, &query);
+            }
             return;
         }
         if let Some(id) = self.selected_item_id() {
@@ -2089,6 +2485,86 @@ impl FridayUiState {
         }
     }
 
+    /// Submits a Launcher AI prefix query (`ai ...`, `@claude ...`, `@gemini ...`, etc.).
+    pub fn submit_ai_ask(&mut self, ask: &AiAsk) {
+        // C# `MainWindow.AskAi`: an empty question does nothing (no HUD).
+        if ask.prompt.is_empty() {
+            return;
+        }
+        if is_browser_ai_provider(ask.provider.as_deref()) {
+            // C# `MainWindow.AiBrowser.OpenAiBrowserAsync`: confirm first, then copy the question
+            // and open the provider's official page; the default button is 「コピーして開く」.
+            let provider = ask.provider.clone().unwrap_or_default();
+            self.close_transients();
+            self.confirm_dialog = Some(ConfirmDialog {
+                title: format!("{} をブラウザで開く", ai_provider_name(Some(&provider))),
+                message: "質問をクリップボードへコピーします。開いた公式の画面で貼り付けて送信してください。回答もブラウザで確認します。".to_owned(),
+                confirm_label: "コピーして開く".to_owned(),
+                cancel_label: "キャンセル".to_owned(),
+                destructive: false,
+                default_confirm: true,
+                pending_action_id: AI_BROWSER_OPEN.to_owned(),
+                pending_target_id: ItemId(format!("{provider}\n{}", ask.prompt)),
+            });
+            return;
+        }
+        let provider = ask.provider.clone();
+        let prompt = ask.prompt.clone();
+        // A new question from the Launcher starts a fresh conversation (C# `AskAi`).
+        self.backend.clear_ai_conversation();
+        self.push_mode(PaletteMode::Ai);
+        self.backend
+            .ask_ai_with_provider(provider.as_deref(), &prompt);
+    }
+
+    /// Confirmed browser hand-off: copies the question, opens the provider page, hides on success.
+    fn open_ai_browser(&mut self, target: &ItemId) -> bool {
+        let Some((provider, prompt)) = target.0.split_once('\n') else {
+            return false;
+        };
+        let url = match provider {
+            "gemini" => "https://gemini.google.com/app",
+            "copilot-web" => "https://m365.cloud.microsoft/chat",
+            _ => "https://chatgpt.com/",
+        };
+        self.confirm_dialog = None;
+        if let ActionResult::Error { message } | ActionResult::NeedsConfirmation { message, .. } =
+            self.backend
+                .execute("copy-text", &ItemId(prompt.to_owned()), false)
+        {
+            self.set_hud(message, true);
+            return false;
+        }
+        match self.backend.execute("open", &ItemId(url.to_owned()), false) {
+            ActionResult::Success { .. } => {
+                self.hide_requested = true;
+                true
+            }
+            _ => {
+                self.set_hud("質問はコピーしました。ブラウザを開けませんでした", true);
+                false
+            }
+        }
+    }
+
+    /// AI Ctrl+Enter: pastes the latest answer into the previously focused application and hides.
+    pub fn paste_last_ai_answer(&mut self) {
+        let answer = self
+            .backend
+            .ai_turns()
+            .iter()
+            .rev()
+            .filter(|t| matches!(t.status, AiTurnStatus::Done | AiTurnStatus::Stopped))
+            .map(|t| t.answer_markdown.trim())
+            .find(|a| !a.is_empty())
+            .map(str::to_owned);
+        let Some(answer) = answer else {
+            self.set_hud("貼り付ける答えはまだありません", true);
+            return;
+        };
+        self.run_action("paste", &ItemId(answer), false);
+    }
+
     /// AI with an empty query: Enter copies the latest answer.
     pub fn copy_last_ai_answer(&mut self) {
         let answer = self
@@ -2101,25 +2577,15 @@ impl FridayUiState {
             .find(|a| !a.is_empty())
             .map(str::to_owned);
         let Some(answer) = answer else {
-            self.hud = Some(HudNotice {
-                message: "コピーする答えはまだありません".into(),
-                is_error: true,
-            });
+            self.set_hud("コピーする答えはまだありません", true);
             return;
         };
-        self.hud = Some(
-            match self.backend.execute("copy-text", &ItemId(answer), false) {
-                ActionResult::Success { .. } => HudNotice {
-                    message: "答えをコピーしました".into(),
-                    is_error: false,
-                },
-                ActionResult::Error { message }
-                | ActionResult::NeedsConfirmation { message, .. } => HudNotice {
-                    message,
-                    is_error: true,
-                },
-            },
-        );
+        match self.backend.execute("copy-text", &ItemId(answer), false) {
+            ActionResult::Success { .. } => self.set_hud("答えをコピーしました", false),
+            ActionResult::Error { message } | ActionResult::NeedsConfirmation { message, .. } => {
+                self.set_hud(message, true);
+            }
+        }
     }
 
     /// Typed argument values keyed by argument name (trimmed).
@@ -2258,9 +2724,11 @@ impl FridayUiState {
                 }
             }
         };
-        self.backend.record_launch(&item.id, &self.query.text);
         let action = if copy_only { "copy-text" } else { "open" };
+        let query = self.query.text.clone();
         if self.run_action(action, &ItemId(resolved), false) {
+            // C# `LaunchAsync` records only after a successful launch.
+            self.backend.record_launch(&item.id, &query);
             self.clear_arguments();
         }
     }
@@ -2303,8 +2771,8 @@ impl FridayUiState {
         }
     }
 
-    /// Runs `action_id` on `target`. Returns `true` on success. Paste actions (and copy-only in
-    /// Clipboard / Snippets) dismiss the palette on success, as Friday does.
+    /// Runs `action_id` on `target`. Returns `true` on success. Launching items, revealing in
+    /// Explorer, pasting, and copying in Clipboard / Snippets dismiss the palette on success, as Friday does.
     pub fn run_action(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> bool {
         let window_command = action_id == "open"
             && (target.0.starts_with("friday:window:") || target.0.starts_with("win:"));
@@ -2321,10 +2789,75 @@ impl FridayUiState {
                 self.backend.record_launch(target, &self.query.text);
             }
         }
-        if action_id == "quicklook" {
-            self.popover_open = false;
-            self.quick_look_open = true;
-            return true;
+        match action_id {
+            "quicklook" => {
+                self.popover_open = false;
+                self.quick_look_open = true;
+                return true;
+            }
+            "open-fallback-settings" => {
+                self.popover_open = false;
+                self.open_settings_tab(SettingsCategory::Fallbacks);
+                return true;
+            }
+            "open-ai-settings" => {
+                self.popover_open = false;
+                self.open_settings_tab(SettingsCategory::Ai);
+                return true;
+            }
+            "edit-launcher-item" => {
+                self.popover_open = false;
+                let tab = if target.0.starts_with("cmd:") {
+                    SettingsCategory::Commands
+                } else {
+                    SettingsCategory::Quicklinks
+                };
+                self.open_settings_tab(tab);
+                return true;
+            }
+            "enter-folder" => {
+                self.popover_open = false;
+                return self.enter_selected_folder();
+            }
+            "open-note" => {
+                self.popover_open = false;
+                return self.open_task_note(self.selected);
+            }
+            "toggle-completed-tasks" => {
+                self.popover_open = false;
+                self.toggle_show_completed();
+                return true;
+            }
+            "ai:stop" => {
+                self.popover_open = false;
+                self.stop_ai();
+                return true;
+            }
+            "ai:copy" => {
+                self.popover_open = false;
+                self.copy_last_ai_answer();
+                return true;
+            }
+            "ai:paste" => {
+                self.popover_open = false;
+                self.paste_last_ai_answer();
+                return true;
+            }
+            "ai:followup" => {
+                self.popover_open = false;
+                self.pending_focus = Some("search-input".to_owned());
+                return true;
+            }
+            AI_BROWSER_OPEN => return self.open_ai_browser(target),
+            "ai:ask-send" => {
+                self.popover_open = false;
+                if let Some(ask) = self.ai_ask.clone() {
+                    self.submit_ai_ask(&ask);
+                    return true;
+                }
+                return false;
+            }
+            _ => {}
         }
         if action_id == CLIPBOARD_CLEAR_ALL {
             if !confirmed {
@@ -2342,16 +2875,23 @@ impl FridayUiState {
             ActionResult::Success { notice } => {
                 self.popover_open = false;
                 self.confirm_dialog = None;
-                // C# `ExecuteWindowCommand(fromPalette: true)` hides the palette after placing
-                // (or minimizing) the window and shows no notice.
-                if !window_command {
-                    self.hud = Some(HudNotice {
-                        message: notice,
-                        is_error: false,
-                    });
+                let launched = matches!(action_id, "open" | "reveal");
+                // C# `ExecuteSystemActionAsync`: the use is recorded once confirmed and run. Other
+                // launches are recorded by their callers (they know the item id, not the filled URL).
+                if target.0.starts_with("sys:") {
+                    self.backend.record_launch(target, &self.query.text);
                 }
-                let hides = matches!(action_id, "paste" | "paste_plain" | "paste_snippet")
-                    || window_command
+                // C# `LaunchAsync`: a successful launch hides with no success HUD.
+                if launched || target.0.starts_with("sys:") {
+                    self.clear_hud();
+                } else if !notice.is_empty() {
+                    self.set_hud(notice, false);
+                }
+                let hides = target.0.starts_with("sys:")
+                    || matches!(
+                        action_id,
+                        "open" | "reveal" | "paste" | "paste_plain" | "paste_snippet"
+                    )
                     || (action_id == "copy-text"
                         && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
                 if hides && self.active_window == FridayWindowKind::Palette {
@@ -2367,23 +2907,24 @@ impl FridayUiState {
                 destructive,
             } => {
                 self.popover_open = false;
+                // ADR-0071: destructive system power/session actions default Enter to Cancel.
+                let default_confirm = !(destructive && target.0.starts_with("sys:"));
                 self.confirm_dialog = Some(ConfirmDialog {
                     title,
                     message,
                     confirm_label,
                     cancel_label: "キャンセル".to_owned(),
                     destructive,
+                    default_confirm,
                     pending_action_id: action_id.to_owned(),
                     pending_target_id: target.clone(),
                 });
                 false
             }
             ActionResult::Error { message } => {
+                // C# `ExecuteWindowCommand(fromPalette: true)` shows no notice.
                 if !window_command {
-                    self.hud = Some(HudNotice {
-                        message,
-                        is_error: true,
-                    });
+                    self.set_hud(message, true);
                 }
                 false
             }
@@ -2506,11 +3047,14 @@ impl FridayUiState {
     pub fn request_clear_clipboard_history(&mut self) {
         self.close_transients();
         self.confirm_dialog = Some(ConfirmDialog {
-            title: "クリップボード履歴をクリアしますか？".to_owned(),
-            message: "ピン留めした項目は残ります。この操作は取り消せません。".to_owned(),
-            confirm_label: "クリア".to_owned(),
+            title: "すべての項目を削除しますか？".to_owned(),
+            message:
+                "クリップボードの履歴をすべて削除します。ピン留めした項目は残ります。この操作は取り消せません。"
+                    .to_owned(),
+            confirm_label: "すべて削除".to_owned(),
             cancel_label: "キャンセル".to_owned(),
             destructive: true,
+            default_confirm: true,
             pending_action_id: CLIPBOARD_CLEAR_ALL.to_owned(),
             pending_target_id: ItemId(String::new()),
         });
