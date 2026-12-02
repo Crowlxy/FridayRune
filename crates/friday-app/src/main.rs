@@ -22,7 +22,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -142,6 +142,8 @@ struct LiveWindowBridge {
     settings_rev: Mutex<Option<Arc<AtomicU64>>>,
     position_reset_rev: Mutex<Option<Arc<AtomicU64>>>,
     last_position_reset_rev: AtomicU64,
+    /// Palette interface size (`f32` bits), read by placement that has no UI state at hand.
+    palette_zoom: AtomicU32,
     palette_positions: Mutex<BTreeMap<String, PalettePosition>>,
     last_placed_origin: Mutex<Option<(i32, i32)>>,
     app_handle: Mutex<Option<AppHandle<FridayUiState>>>,
@@ -360,9 +362,11 @@ fn place_palette_window(window: &WindowHandle) {
         let Some(mon) = activation::monitor_at_cursor() else {
             return;
         };
-        let width_px = f64::from(dim::PANEL_WIDTH) * mon.scale;
-        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * mon.scale;
-        let header_h_px = f64::from(dim::HEADER_HEIGHT) * mon.scale;
+        // C# `InterfaceSize`: the zoomed width, height and header place the palette.
+        let zoom = palette_zoom(bridge);
+        let width_px = f64::from(dim::PANEL_WIDTH) * zoom * mon.scale;
+        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * zoom * mon.scale;
+        let header_h_px = f64::from(dim::HEADER_HEIGHT) * zoom * mon.scale;
         let home = palette_home(
             mon.work_area,
             width_px,
@@ -409,6 +413,25 @@ fn place_palette_window(window: &WindowHandle) {
     }
 }
 
+/// Publishes the palette interface size for [`place_palette_window`].
+fn store_palette_zoom(s: &FridayUiState) {
+    if let Some(bridge) = WINDOW_BRIDGE.get() {
+        bridge
+            .palette_zoom
+            .store(s.interface_scale().to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn palette_zoom(bridge: &LiveWindowBridge) -> f64 {
+    let zoom = f64::from(f32::from_bits(bridge.palette_zoom.load(Ordering::Relaxed)));
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    }
+}
+
 /// Observes whether the user dragged the Palette window (when `palette_draggable` is enabled)
 /// and persists the relative per-monitor position to `%LOCALAPPDATA%\Friday\palette-positions.json`.
 fn capture_dragged_palette_position(s: &FridayUiState) {
@@ -439,8 +462,11 @@ fn capture_dragged_palette_position(s: &FridayUiState) {
         let Some(mon) = activation::monitor_for_window(&window) else {
             return;
         };
-        let width_px = rect.width.max(f64::from(dim::PANEL_WIDTH) * mon.scale);
-        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * mon.scale;
+        let zoom = f64::from(s.interface_scale());
+        let width_px = rect
+            .width
+            .max(f64::from(dim::PANEL_WIDTH) * zoom * mon.scale);
+        let expanded_h_px = f64::from(dim::PANEL_HEIGHT) * zoom * mon.scale;
         let home = palette_home(
             mon.work_area,
             width_px,
@@ -963,6 +989,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         if let Ok(mut map) = bridge.palette_positions.lock() {
             map.clear();
         }
+        store_palette_zoom(s);
         if let Ok(win) = bridge.window.lock()
             && let Some(handle) = win.as_ref()
         {
@@ -1133,6 +1160,7 @@ fn native_window_visible(bridge: &LiveWindowBridge) -> bool {
 
 /// Shows the Palette from a hotkey, the tray, or a reopen. Every show path comes through here.
 fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) {
+    store_palette_zoom(s);
     s.backend.remember_foreground_window();
     let was_visible = s.window_visible;
     s.window_visible = true;
@@ -2188,11 +2216,8 @@ fn toggle_palette_from_hotkey(
     tx: &mut Tx,
     handle: &AppHandle<FridayUiState>,
 ) {
-    let focused = WINDOW_BRIDGE
-        .get()
-        .is_some_and(|b| b.focused_now.load(Ordering::Relaxed));
+    // C# checks `AppWindow.IsVisible && IsLauncher` only: focus does not matter.
     if s.window_visible
-        && focused
         && s.active_window == FridayWindowKind::Palette
         && s.mode == PaletteMode::Launcher
     {
@@ -2202,13 +2227,63 @@ fn toggle_palette_from_hotkey(
     }
 }
 
-/// A dedicated screen hotkey (File Search / Clipboard / Snippets / Tasks / AI).
+/// A dedicated screen (tray menu): always shows `mode`.
 fn open_palette_mode(
     s: &mut FridayUiState,
     tx: &mut Tx,
     handle: &AppHandle<FridayUiState>,
     mode: PaletteMode,
 ) {
+    show_palette(s, tx, handle, mode, false);
+}
+
+/// Why a screen hotkey cannot open its screen (C# `ToggleFileSearch` / `ToggleClipboard` /
+/// `ToggleSnippets` / `ToggleTasks` HUD texts), or `None` when it can.
+fn screen_unavailable_message(s: &FridayUiState, mode: PaletteMode) -> Option<&'static str> {
+    let st = s.backend.settings();
+    match mode {
+        PaletteMode::FileSearch if s.backend.index_status().registered_folders.is_empty() => {
+            Some("登録フォルダがありません。設定の「ファイル検索」で追加してください")
+        }
+        PaletteMode::Clipboard if !st.clipboard_enabled => {
+            Some("クリップボード履歴は無効です。設定の「クリップボード履歴」で有効にしてください")
+        }
+        PaletteMode::Snippets if !st.snippets_enabled => {
+            Some("スニペットは無効です。設定の「スニペット」で有効にしてください")
+        }
+        PaletteMode::Tasks if !st.notes_enabled => {
+            Some("Notes は無効です。設定の「Notes」で有効にしてください")
+        }
+        _ => None,
+    }
+}
+
+/// A dedicated screen hotkey (File Search / Clipboard / Snippets / Tasks / AI), C# `Toggle*`:
+/// hides the palette while it shows that screen; when the feature is off, opens the Launcher
+/// (if hidden) and explains why in a HUD; otherwise `ShowPalette(mode)`.
+fn toggle_palette_mode_from_hotkey(
+    s: &mut FridayUiState,
+    tx: &mut Tx,
+    handle: &AppHandle<FridayUiState>,
+    mode: PaletteMode,
+) {
+    let visible = s.window_visible && s.active_window == FridayWindowKind::Palette;
+    // The AI Actions hotkey is not a toggle in C# (`ShowSelectedAiActionsAsync`).
+    if mode == PaletteMode::Ai {
+        show_palette(s, tx, handle, mode, false);
+        return;
+    }
+    if visible && s.mode == mode {
+        hide_palette_now(s);
+        return;
+    }
+    if let Some(message) = screen_unavailable_message(s, mode) {
+        if !visible {
+            show_palette(s, tx, handle, PaletteMode::Launcher, true);
+        }
+        s.set_hud(message, true);
+        return;
+    }
     show_palette(s, tx, handle, mode, false);
 }
 
@@ -2240,7 +2315,7 @@ fn palette_hotkey(value: &str) -> &str {
 
 fn hotkey_signature(st: &FridaySettings) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         st.palette_hotkey.trim(),
         st.file_search_hotkey.trim(),
         st.clipboard_hotkey.trim(),
@@ -2253,6 +2328,9 @@ fn hotkey_signature(st: &FridaySettings) -> String {
         st.notes_enabled,
         st.navigation_enabled,
         st.tile_launcher_enabled,
+        st.clipboard_enabled,
+        st.snippets_enabled,
+        st.ai_enabled,
     )
 }
 
@@ -2296,15 +2374,25 @@ fn register_configured_shortcuts(
         st.tile_hotkey,
     )];
 
-    for (chord, mode) in [
-        (palette, PaletteMode::Launcher),
-        (st.file_search_hotkey.trim(), PaletteMode::FileSearch),
-        (st.clipboard_hotkey.trim(), PaletteMode::Clipboard),
-        (st.snippet_hotkey.trim(), PaletteMode::Snippets),
-        (st.tasks_hotkey.trim(), PaletteMode::Tasks),
-        (st.ai_hotkey.trim(), PaletteMode::Ai),
+    // C# `RegisterClipboardHotkey` / `RegisterSnippetHotkey` / `RegisterNotesHotkeys` /
+    // `RegisterAiActionsHotkey`: a feature that is off has its hotkey unregistered.
+    for (chord, mode, enabled) in [
+        (palette, PaletteMode::Launcher, true),
+        (st.file_search_hotkey.trim(), PaletteMode::FileSearch, true),
+        (
+            st.clipboard_hotkey.trim(),
+            PaletteMode::Clipboard,
+            st.clipboard_enabled,
+        ),
+        (
+            st.snippet_hotkey.trim(),
+            PaletteMode::Snippets,
+            st.snippets_enabled,
+        ),
+        (st.tasks_hotkey.trim(), PaletteMode::Tasks, st.notes_enabled),
+        (st.ai_hotkey.trim(), PaletteMode::Ai, st.ai_enabled),
     ] {
-        if chord.is_empty() {
+        if chord.is_empty() || !enabled {
             continue;
         }
         let register = |shortcut: Shortcut| {
@@ -2315,14 +2403,12 @@ fn register_configured_shortcuts(
                 if mode == PaletteMode::Launcher {
                     toggle_palette_from_hotkey(s, tx, &h);
                 } else {
-                    open_palette_mode(s, tx, &h, mode);
+                    toggle_palette_mode_from_hotkey(s, tx, &h, mode);
                 }
             })
         };
         let shortcut = chord.parse::<Shortcut>();
-        let default_palette =
-            mode == PaletteMode::Launcher && shortcut.as_ref().ok() == Some(&default);
-        match shortcut.and_then(register) {
+        match shortcut.clone().and_then(register) {
             Ok(id) => {
                 registered_ids.push(id);
                 log_lines.push(format!("{mode:?} {chord} -> OK"));
@@ -2333,33 +2419,42 @@ fn register_configured_shortcuts(
             Err(err) => {
                 eprintln!("Friday shortcut {chord}: {err}");
                 log_lines.push(format!("{mode:?} {chord} -> ERR: {err}"));
-                if default_palette
-                    && matches!(err, rune::ShortcutError::Conflict)
-                    && ![
-                        &st.file_search_hotkey,
-                        &st.clipboard_hotkey,
-                        &st.snippet_hotkey,
-                        &st.tasks_hotkey,
-                        &st.ai_hotkey,
-                        &st.notes_hotkey,
-                        &st.switcher_hotkey,
-                        &st.tile_hotkey,
-                    ]
-                    .iter()
-                    .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(&fallback))
-                {
-                    match register(fallback.clone()) {
-                        Ok(id) => {
-                            registered_ids.push(id);
-                            active_palette = Some(FALLBACK_PALETTE_HOTKEY);
-                            log_lines
-                                .push(format!("{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> OK"));
+                // C# `RegisterHotkey`: any failure (conflict or an unreadable chord) falls back
+                // to Alt+Space, then Ctrl+Alt+Space. A fallback another Friday hotkey already
+                // uses is skipped so it is not stolen from that screen.
+                if mode == PaletteMode::Launcher {
+                    let used_elsewhere = |sc: &Shortcut| {
+                        [
+                            &st.file_search_hotkey,
+                            &st.clipboard_hotkey,
+                            &st.snippet_hotkey,
+                            &st.tasks_hotkey,
+                            &st.ai_hotkey,
+                            &st.notes_hotkey,
+                            &st.switcher_hotkey,
+                            &st.tile_hotkey,
+                        ]
+                        .iter()
+                        .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(sc))
+                    };
+                    for (name, sc) in [
+                        (DEFAULT_PALETTE_HOTKEY, &default),
+                        (FALLBACK_PALETTE_HOTKEY, &fallback),
+                    ] {
+                        if shortcut.as_ref().ok() == Some(sc) || used_elsewhere(sc) {
+                            continue;
                         }
-                        Err(err) => {
-                            eprintln!("Friday shortcut {FALLBACK_PALETTE_HOTKEY}: {err}");
-                            log_lines.push(format!(
-                                "{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> ERR: {err}"
-                            ));
+                        match register(sc.clone()) {
+                            Ok(id) => {
+                                registered_ids.push(id);
+                                active_palette = Some(name);
+                                log_lines.push(format!("{mode:?} fallback {name} -> OK"));
+                                break;
+                            }
+                            Err(err) => {
+                                eprintln!("Friday shortcut {name}: {err}");
+                                log_lines.push(format!("{mode:?} fallback {name} -> ERR: {err}"));
+                            }
                         }
                     }
                 }
@@ -2485,6 +2580,7 @@ fn main() {
         settings_rev: Mutex::new(None),
         position_reset_rev: Mutex::new(None),
         last_position_reset_rev: AtomicU64::new(0),
+        palette_zoom: AtomicU32::new(1.0f32.to_bits()),
         palette_positions: Mutex::new(BTreeMap::new()),
         last_placed_origin: Mutex::new(None),
         app_handle: Mutex::new(None),

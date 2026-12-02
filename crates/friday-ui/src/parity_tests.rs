@@ -1058,6 +1058,8 @@ fn launcher_ctrl_enter_reveals_and_ctrl_shift_c_copies_the_path() {
 fn tasks_tab_opens_the_source_note() {
     let mut ui = Ui::new();
     ui.mode(PaletteMode::Tasks);
+    // C# `_showDoneTasks` starts false; note:2's task is done, so show done tasks (Ctrl+D).
+    ui.ctrl('d');
     let idx = ui
         .state()
         .task_items

@@ -587,7 +587,6 @@ fn clipboard_snippet_and_task_lists_build_only_mounted_rows() {
     ui.settle();
     let rows = ui.count_prefix("task-row-");
     assert!(rows > 0 && rows < 60, "{rows} task rows built of 200");
-    assert!(ui.has("tasks-hint"));
 }
 
 // ── M4: argument focus & choices ───────────────────────────────────────────

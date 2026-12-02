@@ -1294,7 +1294,12 @@ impl FridayUiState {
                         self.backend.settings().calculator_grouping,
                         self.backend.settings().calculator_units,
                     );
-                    self.color_card = try_parse_color(&q);
+                    // C# `PaletteRows.Build`: the color card only when there is no calculator card.
+                    self.color_card = if self.calc_card.is_some() {
+                        None
+                    } else {
+                        try_parse_color(&q)
+                    };
                     self.search_page = self.backend.search_launcher(
                         self.generation,
                         &q,
@@ -1549,9 +1554,17 @@ impl FridayUiState {
         let Some(id) = self.selected_item_id() else {
             return;
         };
-        let actions = self
+        let mut actions = self
             .card_actions()
             .unwrap_or_else(|| self.backend.actions_for(self.mode, &id));
+        // C# `CanForgetRecent`: only rows of the empty-query recent list (not favourites, not a
+        // folder listing) offer 「最近使った項目から削除」.
+        let can_forget = self.query.text.trim().is_empty()
+            && self.folder_stack.is_empty()
+            && !self.selected_search_item().is_some_and(|i| i.pinned);
+        if !can_forget {
+            actions.retain(|a| a.id != "forget-recent");
+        }
         if actions.is_empty() {
             return;
         }

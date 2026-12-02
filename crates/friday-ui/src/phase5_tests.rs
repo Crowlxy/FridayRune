@@ -558,18 +558,19 @@ fn palette_ai_stop_button_and_escape_call_stop_ai() {
     ui.settle();
     assert!(!ui.has("ai-stop") && !ui.state().ai_in_flight());
 
-    // Esc: a typed follow-up clears first, then an in-flight answer stops, then the mode pops.
+    // Esc: an in-flight answer stops first even with a typed follow-up (C# `QueryBox_KeyDown`
+    // `Escape when IsAi && _ai.IsBusy`, Palette.cs:688), then the text clears, then the mode pops.
     let mut ui = Ui::new();
     ui.with(|s| {
         s.push_mode(PaletteMode::Ai);
         s.set_query("続き");
     });
     ui.key(Key::Escape);
-    assert!(ui.state().query.text.is_empty());
-    assert!(ui.take_log().is_empty());
+    assert_eq!(ui.take_log(), ["stop"]);
+    assert_eq!(ui.state().query.text, "続き");
     assert_eq!(ui.state().mode, PaletteMode::Ai);
     ui.key(Key::Escape);
-    assert_eq!(ui.take_log(), ["stop"]);
+    assert!(ui.state().query.text.is_empty());
     assert_eq!(ui.state().mode, PaletteMode::Ai);
     ui.key(Key::Escape);
     assert_eq!(ui.state().mode, PaletteMode::Launcher);

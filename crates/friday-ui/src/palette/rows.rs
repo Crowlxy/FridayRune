@@ -445,7 +445,7 @@ pub fn ai_ask_row(s: &FridayUiState, ask: &AiAsk, selected: bool, t: &FridayThem
     let prompt_text = if has_prompt {
         ask.prompt.as_str()
     } else {
-        "質問を入力…"
+        "質問を入力してください"
     };
     row()
         .key("ai-ask-row")

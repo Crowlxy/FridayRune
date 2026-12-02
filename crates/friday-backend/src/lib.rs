@@ -2433,7 +2433,7 @@ impl ActionService for RealBackend {
                     notice: if fav {
                         "お気に入りに追加しました".to_owned()
                     } else {
-                        "お気に入りを解除しました".to_owned()
+                        "お気に入りから外しました".to_owned()
                     },
                 }
             }

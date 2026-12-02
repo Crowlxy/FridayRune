@@ -156,7 +156,7 @@ fn every_palette_mode_builds_with_its_surface() {
         (PaletteMode::FileSearch, "split-left"),
         (PaletteMode::Clipboard, "split-left"),
         (PaletteMode::Snippets, "split-left"),
-        (PaletteMode::Tasks, "tasks-hint"),
+        (PaletteMode::Tasks, "task-rows"),
         (PaletteMode::Ai, "ai-pane"),
     ] {
         ui.mode(mode);
@@ -298,6 +298,9 @@ fn ctrl_k_toggles_action_popover_and_typing_filters_it() {
     assert!(all > 0);
     ui.key(Key::Text("zzzz".into()));
     assert!(ui.state().filtered_popover_actions().len() < all);
+    // C# `PopoverMenu`: Esc clears the menu filter first, then closes.
+    ui.key(Key::Escape);
+    assert!(ui.state().popover_open);
     ui.key(Key::Escape);
     assert!(!ui.state().popover_open);
     ui.ctrl('k');
@@ -417,10 +420,16 @@ fn tasks_space_and_ctrl_d() {
     ui.mode(PaletteMode::Tasks);
     let first = ui.state().task_items.first().cloned().expect("mock tasks");
     assert!(ui.has("task-check-0"));
-    assert!(
-        ui.key(Key::Text(" ".into())),
-        "Space on an empty query toggles the task"
-    );
+    // C# `QueryBox_KeyDown` has no Space binding: Space types into the search field.
+    ui.key(Key::Text(" ".into()));
+    assert_eq!(ui.state().query.text, " ");
+    ui.with(|s| {
+        s.set_query("");
+        s.refresh_results();
+        s.selected = 0;
+    });
+    // Enter toggles the task (C# `ExecuteSelected` → `ToggleTaskDoneAsync`).
+    ui.key(Key::Enter);
     let now = ui
         .state()
         .backend
@@ -439,28 +448,16 @@ fn left_menu_click_opens_windows_and_toggles() {
     let mut ui = Ui::new();
     ui.click("footer-menu-btn");
     assert!(ui.state().left_menu_open);
-    assert!(ui.has("left-menu-settings"));
-    ui.click("left-menu-tiles");
-    assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
+    // C# `ToggleAppMenu`: 設定を開く / ログを開く / Friday を終了, nothing else.
+    assert!(ui.has("left-menu-log") && ui.has("left-menu-exit"));
+    assert!(!ui.has("left-menu-tiles") && !ui.has("left-menu-surface"));
+    ui.click("left-menu-settings");
+    assert_eq!(ui.state().active_window, FridayWindowKind::Settings);
 
     ui.with(|s| s.open_window(FridayWindowKind::Palette));
     ui.with(|s| s.toggle_left_menu());
-    assert_eq!(
-        ui.state().backend.settings().surface_material,
-        SurfaceMaterial::Acrylic
-    );
-    ui.click("left-menu-surface");
-    assert_eq!(
-        ui.state().backend.settings().surface_material,
-        SurfaceMaterial::Opaque
-    );
-    assert!(ui.state().hud.is_some(), "toggle confirms with a HUD");
-    ui.with(|s| s.toggle_left_menu());
-    ui.click("left-menu-surface");
-    assert_eq!(
-        ui.state().backend.settings().surface_material,
-        SurfaceMaterial::Acrylic
-    );
+    ui.click("left-menu-exit");
+    assert!(ui.state().exit_requested);
 }
 
 // ── Surfaces: Windows 11 Acrylic vs Opaque, frosted popovers ─────────────────
@@ -598,7 +595,7 @@ fn popovers_and_dialogs_are_thick_liquid_glass() {
     });
     ui.settle();
     assert!(glass_marks_inside(&ui, "left-menu").contains(&MARK_GLASS_THICK));
-    assert!(ui.has("left-menu-surface"));
+    assert!(ui.has("left-menu-settings"));
 
     ui.with(|s| {
         s.left_menu_open = false;
@@ -987,13 +984,14 @@ fn conditional_palette_surfaces_render() {
     ui.with(|s| s.focused_arg = Some(choice_arg));
     assert!(ui.has("arg-choices") && ui.has("arg-choice-0"));
 
-    // AI pane send confirmation.
+    // AI pane: C# has no send-confirmation block (MainWindow.Ai*.cs); a typed follow-up is sent
+    // with Enter straight away.
     ui.mode(PaletteMode::Ai);
     ui.with(|s| {
         s.set_query("要約して");
         s.refresh_results();
     });
-    assert!(ui.has("ai-confirm") && ui.has("ai-send"));
+    assert!(!ui.has("ai-confirm") && !ui.has("ai-send"));
 }
 
 #[test]
@@ -1161,11 +1159,17 @@ fn down_and_escape_drive_the_spring_both_ways() {
     }
     assert_eq!(palette_root_h(&ui), dim::PANEL_HEIGHT);
 
+    // C# `PaletteEscape`: Esc on the empty root hides and keeps the state (the forced expansion
+    // included) until Pop to Root clears it.
     ui.key(Key::Escape);
-    assert!(
-        ui.state().is_compact(),
-        "Esc collapses the manual expansion"
-    );
+    assert!(ui.state().hide_requested);
+    assert!(!ui.state().is_compact(), "hiding keeps the expansion");
+    ui.with(|s| {
+        s.hide_requested = false;
+        s.pop_to_root();
+    });
+    assert!(ui.state().is_compact(), "Pop to Root collapses it");
+    // Collapse keeps the spring (user decision DEC-0006; C# collapses instantly).
     anim_frame(&mut ui, 4.0);
     let closing = anim_frame(&mut ui, 4.08);
     assert!(closing > dim::PANEL_COMPACT_HEIGHT && closing < dim::PANEL_HEIGHT);
@@ -1224,19 +1228,9 @@ fn surface_label_is_plain_acrylic_everywhere() {
     }
     assert_eq!(SurfaceMaterial::Acrylic.label(), "アクリル");
 
-    // Left menu status and the HUD read the plain label too.
+    // The HUD reads the plain label too. (The left menu is C#'s 3 items only, no status.)
     let mut ui = Ui::new();
-    ui.with(|s| s.toggle_left_menu());
-    ui.settle();
-    assert!(
-        ui.rt
-            .elements()
-            .iter()
-            .any(|e| e.text.as_deref() == Some("アクリル") && !e.exiting),
-        "left menu shows the plain アクリル status"
-    );
     ui.with(|s| {
-        s.left_menu_open = false;
         s.toggle_surface_material();
         s.toggle_surface_material();
     });

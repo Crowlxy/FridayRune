@@ -212,8 +212,8 @@ pub fn web_search_fallback_title(engine: &str) -> String {
         "bing" => "Bing",
         "duckduckgo" => "DuckDuckGo",
         "yahoo" | "yahoojapan" => "Yahoo! JAPAN",
-        "custom" => "Web",
-        _ => engine.trim(),
+        // C# `WebSearch.EngineName`: Custom and anything else is 「Web」.
+        _ => "Web",
     };
     format!("{name} で検索")
 }
