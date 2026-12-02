@@ -143,11 +143,13 @@ impl HitState {
         &self,
         mut contains: impl FnMut(NodeId, [f32; 4]) -> bool,
         mut resolve: impl FnMut(NodeId) -> Option<usize>,
+        mut supports_drop: impl FnMut(usize) -> bool,
     ) -> Option<usize> {
         let hit = self.hits.iter().enumerate().rev()
             .find_map(|(k, &(id, r))| contains(id, r).then(|| resolve(id)).flatten().map(|i| (k, i)));
         let zone = self.drop_hits.iter().rev()
-            .find_map(|&(id, r, seq)| contains(id, r).then(|| resolve(id)).flatten().map(|i| (seq, i)));
+            .find_map(|&(id, r, seq)| contains(id, r).then(|| resolve(id)).flatten()
+                .filter(|&i| supports_drop(i)).map(|i| (seq, i)));
         match (hit, zone) {
             (Some((k, h)), Some((seq, z))) => Some(if k >= seq { h } else { z }),
             (h, z) => h.or(z).map(|(_, i)| i),

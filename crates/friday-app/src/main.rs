@@ -41,7 +41,8 @@ use friday_core::settings::{
 };
 use friday_core::tile_sizing::{
     PointerLeaveTracker, TileDirection, TileWindowLayout, add_tile_slots,
-    compute_tile_window_layout, default_tile_name, tile_nav_next, tile_window_dip_size,
+    compute_tile_window_layout, default_tile_name, is_web_target, tile_nav_next,
+    tile_window_dip_size,
 };
 #[cfg(windows)]
 use friday_core::tile_sizing::{compact_tile_slots, tile_grid_for_extent};
@@ -123,6 +124,8 @@ struct OpenSecondaryWindows {
     notes: Option<(AppHandle<FridayUiState>, WindowHandle)>,
     tiles: Option<(AppHandle<FridayUiState>, WindowHandle)>,
     switcher: Option<(AppHandle<FridayUiState>, WindowHandle)>,
+    /// Answer channel of the Tile Launcher's OS picker while it is showing.
+    tile_pick_answer: Option<TilePickAnswer>,
 }
 
 thread_local! {
@@ -772,7 +775,7 @@ fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     handled
 }
 
-/// Quit (tray 「Friday を終了」, logoff, shutdown): keep what was typed in Notes.
+/// Quit (tray 「終了」, logoff, shutdown): keep what was typed in Notes.
 fn on_quit(s: &mut FridayUiState, _tx: &mut Tx) {
     capture_dragged_palette_position(s);
     s.commit_note_if_open();
@@ -1197,7 +1200,9 @@ fn make_notes_window(
 }
 
 fn tiles_overlay_open(s: &FridayUiState) -> bool {
-    s.tile_modal_open()
+    // An OS picker owned by the window counts too (C# `_picking`): it keeps the window up.
+    s.tile_pick.is_some()
+        || s.tile_modal_open()
         || s.tile_menu_open
         || s.tile_context.is_some()
         || s.tile_tab_context.is_some()
@@ -1226,6 +1231,8 @@ fn tiles_on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 if let Some(next) = tile_nav_next(cur, dir, cols, total) {
                     s.selected_tile_slot = next;
                 }
+                // C# `OnKeyDown` → `next.Focus(FocusState.Keyboard)`: the ring shows from now on.
+                s.tile_keyboard_focus = true;
             }
             true
         } else if !s.tile_search_open && ev.key == Key::Enter && !ev.mods.alt && !ev.mods.shift {
@@ -1268,8 +1275,71 @@ fn tiles_on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     handled
 }
 
+/// Answer of the Tile Launcher's OS picker (`friday_backend::file_picker::pick_paths`).
+type TilePickAnswer = std::sync::mpsc::Receiver<Result<Vec<String>, String>>;
+
+/// Shows a requested OS file / folder picker on a worker thread (the dialogs block their thread)
+/// owned by the tile window, and hands its answer back to the state (C# `PickPathsAsync`).
+fn drive_tile_pick(s: &mut FridayUiState, tx: &mut Tx) -> bool {
+    if let Some((folder, multiple)) = s.take_tile_pick_request() {
+        let owner = WINDOW_BRIDGE
+            .get()
+            .and_then(|b| b.tiles_window.lock().ok().and_then(|w| w.clone()));
+        #[cfg(windows)]
+        let owner = owner.as_ref().and_then(activation::raw_hwnd).unwrap_or(0);
+        #[cfg(not(windows))]
+        let owner = {
+            let _ = owner;
+            0
+        };
+        let (send, answer) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("friday-tile-picker".to_owned())
+            .spawn(move || {
+                let _ = send.send(friday_backend::file_picker::pick_paths(
+                    owner, folder, multiple,
+                ));
+            });
+        match spawned {
+            Ok(_) => UI_WINDOWS.with(|cell| cell.borrow_mut().tile_pick_answer = Some(answer)),
+            Err(e) => {
+                s.finish_tile_pick(Err(e.to_string()));
+                return true;
+            }
+        }
+    }
+    if s.tile_pick.is_none() {
+        return false;
+    }
+    let answer = UI_WINDOWS.with(|cell| {
+        let slot = &mut cell.borrow_mut().tile_pick_answer;
+        match slot.as_ref().map(std::sync::mpsc::Receiver::try_recv) {
+            Some(Ok(result)) => {
+                *slot = None;
+                Some(result)
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) | None => {
+                *slot = None;
+                Some(Err("選択画面が応答しません".to_owned()))
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => None,
+        }
+    });
+    match answer {
+        Some(result) => {
+            s.finish_tile_pick(result);
+            true
+        }
+        None => {
+            // The dialog is open: check again shortly (no busy loop, no idle cost once closed).
+            tx.wake_after(Duration::from_millis(100));
+            false
+        }
+    }
+}
+
 fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
-    let dirty = s.poll_backend();
+    let dirty = s.poll_backend() | drive_tile_pick(s, tx);
     if s.active_window == FridayWindowKind::Settings {
         let tab = s.settings_tab;
         s.active_window = FridayWindowKind::TileLauncher;
@@ -1355,30 +1425,59 @@ fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
 }
 
 fn live_tiles_view(s: &FridayUiState, cx: &mut rune::Cx<FridayUiState>) -> rune::El {
-    let board = tiles_view(s, cx).on_drop_files(|s: &mut FridayUiState, paths, tx| {
-        if s.tile_modal_open() || s.tile_menu_open || s.tile_context.is_some() || s.tile_search_open
-        {
-            return;
-        }
-        let Some(p) = tx.drop_point() else { return };
-        let paths = paths.to_vec();
-        tx.element_at_in_with(
-            "tile-grid",
-            p.window_x,
-            p.window_y,
-            rune::Pick::default().interactive(true),
-            move |s: &mut FridayUiState, picked, _| {
-                if let Some(slot) =
-                    picked.and_then(|p| p.key()?.strip_prefix("tile-")?.parse().ok())
+    let board = tiles_view(s, cx)
+        .on_drop_files(|s: &mut FridayUiState, paths, tx| {
+            let paths = paths.to_vec();
+            with_tile_drop_slot(s, tx, move |s, slot| {
+                register_dropped_tile_paths(s, slot, &paths);
+            });
+        })
+        .on_drop_url(|s: &mut FridayUiState, url, tx| {
+            let url = url.to_owned();
+            with_tile_drop_slot(s, tx, move |s, slot| {
+                if !is_web_target(&url) || url.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
-                    register_dropped_tile_paths(s, slot, &paths);
+                    return;
                 }
-            },
-        );
-    });
+                let name = default_tile_name(&url, false);
+                let icon = friday_ui::state::tile_icon_hint(&name, &url, false);
+                register_dropped_tiles(
+                    s,
+                    slot,
+                    vec![TileSlot {
+                        name,
+                        path: url,
+                        folder: None,
+                        icon,
+                    }],
+                );
+            });
+        });
     #[cfg(windows)]
     let board = add_tile_resize_grips(board, s);
     board
+}
+
+fn with_tile_drop_slot(
+    s: &FridayUiState,
+    tx: &mut Tx,
+    register: impl FnOnce(&mut FridayUiState, usize) + 'static,
+) {
+    if s.tile_modal_open() || s.tile_menu_open || s.tile_context.is_some() || s.tile_search_open {
+        return;
+    }
+    let Some(p) = tx.drop_point() else { return };
+    tx.element_at_in_with(
+        "tile-grid",
+        p.window_x,
+        p.window_y,
+        rune::Pick::default().interactive(true),
+        move |s: &mut FridayUiState, picked, _| {
+            if let Some(slot) = picked.and_then(|p| p.key()?.strip_prefix("tile-")?.parse().ok()) {
+                register(s, slot);
+            }
+        },
+    );
 }
 
 fn register_dropped_tile_paths(s: &mut FridayUiState, slot: usize, paths: &[std::path::PathBuf]) {
@@ -1407,6 +1506,10 @@ fn register_dropped_tile_paths(s: &mut FridayUiState, slot: usize, paths: &[std:
         );
         return;
     };
+    register_dropped_tiles(s, slot, entries);
+}
+
+fn register_dropped_tiles(s: &mut FridayUiState, slot: usize, entries: Vec<TileSlot>) {
     let Some(tab) = s.backend.tile_tabs_mut().get_mut(s.active_tile_tab) else {
         return;
     };
@@ -1802,7 +1905,7 @@ fn build_tray_menu(palette_label: &str) -> Vec<TrayItem> {
         TrayItem::action("rebind-hotkeys", "ホットキーを再登録"),
         TrayItem::action("open-settings", "設定…"),
         TrayItem::Separator,
-        TrayItem::action("quit", "Friday を終了"),
+        TrayItem::action("quit", "終了"),
     ]
 }
 
@@ -1834,7 +1937,8 @@ fn instance_id() -> String {
 fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
     let spec = TraySpec::new(instance_id(), "Friday", build_friday_tray_icon())
         .tooltip("Friday")
-        .menu(build_tray_menu("Friday パレットを開く"));
+        // C# App.xaml.cs:549 「表示」 (shortcut shown beside it), :558 「終了」.
+        .menu(build_tray_menu("表示"));
 
     Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => {
@@ -2166,14 +2270,11 @@ fn register_configured_shortcuts(
         }
         tray.set_tooltip(tooltip);
         let menu_label = match (active_palette, failed.is_empty()) {
-            (Some(chord), true) => format!("Friday パレットを開く ({chord})"),
+            (Some(chord), true) => format!("表示 ({chord})"),
             (Some(chord), false) => {
-                format!(
-                    "Friday パレットを開く ({chord} / 競合: {})",
-                    failed.join(", ")
-                )
+                format!("表示 ({chord} / 競合: {})", failed.join(", "))
             }
-            (None, _) => format!("Friday パレットを開く（競合: {}）", failed.join(", ")),
+            (None, _) => format!("表示（競合: {}）", failed.join(", ")),
         };
         tray.set_menu(build_tray_menu(&menu_label));
     }
@@ -2183,6 +2284,16 @@ fn write_hotkey_diag_log(lines: &[String]) {
     let paths = FridayPaths::resolve();
     let _ = std::fs::create_dir_all(&paths.local);
     let _ = std::fs::write(paths.local.join("friday-hotkeys.log"), lines.join("\n"));
+}
+
+/// First empty slot of the active tile tab, for headless scenes.
+fn scene_first_empty_tile(s: &FridayUiState) -> usize {
+    s.current_tile_tab().map_or(0, |t| {
+        t.slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(t.slots.len())
+    })
 }
 
 fn main() {
@@ -2375,7 +2486,37 @@ fn main() {
             }),
             ("tiles-search", |s| {
                 s.open_window(FridayWindowKind::TileLauncher);
-                s.tile_search_open = true;
+                // Typed query so the scene shows hits (経理 / 経費精算 / 経費精算システム).
+                s.open_tile_search();
+                s.tile_search.replace_text("経".to_owned());
+            }),
+            ("tiles-tab-add", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.begin_tile_tab_add();
+            }),
+            ("tiles-register", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                let empty = scene_first_empty_tile(s);
+                s.selected_tile_slot = empty;
+                s.open_tile_register_choices(empty, None, true);
+            }),
+            ("tiles-editor", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                let empty = scene_first_empty_tile(s);
+                s.open_tile_editor(empty);
+            }),
+            ("tiles-keyboard", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.selected_tile_slot = 1;
+                s.tile_keyboard_focus = true;
+            }),
+            ("tiles-pinned", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.tile_pinned = true;
+            }),
+            ("settings-hotkey-record", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.toggle_hotkey_recording(friday_ui::state::HotkeyTarget::Palette);
             }),
             ("switcher", |s| {
                 s.open_window(FridayWindowKind::WindowSwitcher);
@@ -2607,6 +2748,50 @@ mod shortcut_tests {
                 .iter()
                 .flatten()
                 .any(|slot| slot.name == "契約書.txt" && slot.path == paths[1].to_str().unwrap())
+        );
+    }
+
+    #[test]
+    fn rune_url_drop_registers_one_web_tile_without_replacing_an_occupied_cell() {
+        let mut s = FridayUiState::for_window(
+            Box::new(friday_core::mock::MockBackend::new()),
+            FridayWindowKind::TileLauncher,
+        );
+        let slots = &mut s.backend.tile_tabs_mut()[s.active_tile_tab].slots;
+        let occupied = slots.iter().flatten().next().unwrap().clone();
+        slots.fill(Some(occupied.clone()));
+        slots[0] = None;
+        let last = slots.len() - 1;
+        let mut rt = rune::Runtime::new(
+            s,
+            live_tiles_view,
+            (500.0, 400.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let at = rt.find(&format!("tile-{last}")).unwrap();
+        let dropped = "https://www.example.org/path?x=1#section";
+        rt.drop_url(dropped.to_owned(), Some(at));
+        rt.frame(0.0);
+        let slots = &rt.state.current_tile_tab().unwrap().slots;
+        let web = slots[0].as_ref().unwrap();
+        assert_eq!(web.path, dropped);
+        assert_eq!(web.name, "example.org");
+        assert_eq!(web.folder, None);
+        assert!(
+            slots[1..]
+                .iter()
+                .all(|slot| slot.as_ref().unwrap().path == occupied.path)
+        );
+
+        rt.drop_url("http://example.net/".to_owned(), Some(at));
+        rt.frame(0.0);
+        let slots = &rt.state.current_tile_tab().unwrap().slots;
+        assert_eq!(slots[0].as_ref().unwrap().path, dropped);
+        assert!(
+            slots[1..]
+                .iter()
+                .all(|slot| slot.as_ref().unwrap().path == occupied.path)
         );
     }
 

@@ -1218,6 +1218,7 @@ impl PreviewService for MockBackend {
                     content: text,
                     matches,
                     active_match: 0,
+                    matches_truncated: false,
                 }
             }
         };
@@ -1292,6 +1293,7 @@ impl PreviewService for MockBackend {
                 content: entry.full_text.clone(),
                 matches: Vec::new(),
                 active_match: 0,
+                matches_truncated: false,
             }
         };
         let mut info = vec![
@@ -1359,6 +1361,7 @@ impl PreviewService for MockBackend {
                 content: s.template.clone(),
                 matches: Vec::new(),
                 active_match: 0,
+                matches_truncated: false,
             },
             info,
         }

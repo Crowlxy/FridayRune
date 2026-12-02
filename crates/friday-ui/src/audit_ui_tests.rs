@@ -1123,7 +1123,15 @@ fn open_tiles(ui: &mut Ui) -> usize {
 fn clicking_an_empty_tile_adds_it_through_the_inline_form() {
     let mut ui = tiles_ui();
     let empty = open_tiles(&mut ui);
+    // A plain click offers the two OS pickers (C# `ShowRegisterChoices(includeText: false)`).
     ui.click(&format!("tile-{empty}"));
+    ui.settle();
+    assert!(ui.has("tile-ctx-pick-file") && ui.has("tile-ctx-pick-folder"));
+    assert!(!ui.has("tile-ctx-add"));
+    ui.key(Key::Escape);
+    // 「URL・パスを入力…」 (right-click / ⋯) opens the 登録 form.
+    ui.run(move |s| s.open_tile_register_choices(empty, None, true));
+    ui.click("tile-ctx-add");
     ui.settle();
     assert!(ui.has("tile-editor"));
     assert!(ui.state().tile_editor.as_ref().is_some_and(|e| e.is_new));
@@ -2019,6 +2027,7 @@ fn tile_tabs_add_switch_rename_and_close_with_confirmation() {
     open_tiles(&mut ui);
     let tabs = ui.state().backend.tile_tabs().len();
     ui.click("tile-tab-add");
+    ui.click("tile-tab-rename-save");
     assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
     let new = ui.state().active_tile_tab;
     assert_eq!(new, tabs);
@@ -2308,9 +2317,11 @@ fn tile_menu_items_and_ctrl_comma_open_settings() {
     // A press outside closes the menu (it is a dismissible modal).
     ui.click("tiles-lockup");
     assert!(!ui.state().tile_menu_open);
-    // 空きマスに登録 opens the add form on the first empty slot.
+    // 空きマスに登録 offers ファイル / フォルダ / URL・パス for the first empty slot (C# submenu).
     ui.click("tiles-menu");
     ui.click("tile-menu-add-empty");
+    assert!(ui.has("tile-ctx-pick-file") && ui.has("tile-ctx-pick-folder"));
+    ui.click("tile-ctx-add");
     let ed = ui.state().tile_editor.as_ref().expect("add form");
     assert!(ed.is_new);
     assert!(ui.has("tile-editor"));
@@ -2488,10 +2499,10 @@ fn tile_menu_labels_match_the_csharp_flyout_and_search_item_opens_search() {
     assert_eq!(
         labels,
         [
-            "空きマスに登録…",
+            "空きマスに登録",
             "登録を探す…",
             "マスの数と大きさ…",
-            "タブを追加",
+            "タブを追加…",
             "タブ名を変更…",
             "タブを削除…",
             "設定",
@@ -2661,4 +2672,243 @@ fn menu_tab_delete_confirms_even_an_empty_tab_but_the_x_does_not() {
     ui.run(move |s| s.request_close_tile_tab(empty));
     assert!(ui.state().tile_dialog.is_none());
     assert_eq!(ui.state().backend.tile_tabs().len(), n - 1);
+}
+
+// ── UI/UX audit 3 ────────────────────────────────────────────────────────────
+
+#[test]
+fn tile_add_tab_opens_the_name_dialog_like_csharp() {
+    // TileWindow.xaml.cs:1288 `PageNameAsync(create: true)`: 「タブを追加」 dialog, 「新しいタブ」
+    // prefilled, キャンセル / 保存, empty name → 「タブ名を入力してください。」 and stays open.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let tabs = ui.state().backend.tile_tabs().len();
+    for open in [
+        |ui: &mut Ui| ui.click("tile-tab-add"),
+        |ui: &mut Ui| {
+            ui.click("tiles-menu");
+            ui.click("tile-menu-new-tab");
+        },
+        |ui: &mut Ui| {
+            ui.press(Key::Command('t'), ctrl());
+        },
+    ] {
+        open(&mut ui);
+        ui.settle();
+        assert!(ui.has("tile-tab-rename-input"));
+        assert!(ui.shows_text("タブを追加") && ui.shows_text("保存"));
+        assert_eq!(
+            ui.state()
+                .tile_tab_rename
+                .as_ref()
+                .map(|r| r.1.text.as_str()),
+            Some("新しいタブ")
+        );
+        assert_eq!(
+            ui.state().backend.tile_tabs().len(),
+            tabs,
+            "nothing added yet"
+        );
+        ui.key(Key::Escape);
+        assert!(ui.state().tile_tab_rename.is_none());
+        assert_eq!(ui.state().backend.tile_tabs().len(), tabs);
+    }
+    assert_eq!(crate::state::TileMenuItem::NewTab.label(), "タブを追加…");
+
+    ui.click("tile-tab-add");
+    ui.run(|s| {
+        s.tile_tab_rename
+            .as_mut()
+            .unwrap()
+            .1
+            .replace_text("   ".to_owned())
+    });
+    ui.click("tile-tab-rename-save");
+    assert!(ui.state().tile_tab_rename.is_some(), "stays open");
+    assert!(ui.shows_text("タブ名を入力してください。"));
+    ui.run(|s| {
+        s.tile_tab_rename
+            .as_mut()
+            .unwrap()
+            .1
+            .replace_text("あ".repeat(40))
+    });
+    ui.click("tile-tab-rename-save");
+    assert!(ui.state().tile_tab_rename.is_none());
+    assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
+    assert_eq!(ui.state().active_tile_tab, tabs, "the new tab is selected");
+    assert_eq!(
+        ui.state().backend.tile_tabs()[tabs].name,
+        "あ".repeat(30),
+        "MaxLength 30"
+    );
+}
+
+#[test]
+fn empty_slot_pickers_register_like_csharp_pick_async() {
+    use crate::state::{TilePick, TilePickTarget};
+    let mut ui = tiles_ui();
+    let empty = open_tiles(&mut ui);
+    // Right-click: three choices (C# `ShowRegisterChoices(includeText: true)`).
+    ui.run(move |s| s.open_tile_context(empty, [60.0, 120.0]));
+    ui.settle();
+    for k in ["tile-ctx-pick-file", "tile-ctx-pick-folder", "tile-ctx-add"] {
+        assert!(ui.has(k), "{k}");
+    }
+    assert!(ui.shows_text("ファイルを選ぶ…") && ui.shows_text("URL・パスを入力…"));
+
+    // ファイルを選ぶ… asks the host for a multi-select file picker once.
+    ui.click("tile-ctx-pick-file");
+    assert!(ui.state().tile_context.is_none());
+    assert_eq!(
+        ui.state().tile_pick,
+        Some(TilePick {
+            folder: false,
+            multiple: true,
+            target: TilePickTarget::Register {
+                tab: ui.state().active_tile_tab,
+                slot: empty
+            },
+            shown: false
+        })
+    );
+    ui.run(|s| assert_eq!(s.take_tile_pick_request(), Some((false, true))));
+    ui.run(|s| assert_eq!(s.take_tile_pick_request(), None, "shown once"));
+    // While it shows, a second pick is ignored (C# `_picking`).
+    ui.run(move |s| s.begin_tile_pick(empty, true));
+    assert!(ui.state().tile_pick.is_some_and(|p| !p.folder));
+
+    // Two files fill the empty slots from `empty` on; a shortcut stays a shortcut.
+    ui.run(|s| {
+        s.finish_tile_pick(Ok(vec![
+            r"C:\Docs\見積.xlsx".to_owned(),
+            r"C:\Tools\Notepad.lnk".to_owned(),
+        ]))
+    });
+    assert!(ui.state().tile_pick.is_none());
+    let slots = ui.state().current_tile_tab().unwrap().slots.clone();
+    let first = slots[empty].clone().expect("registered");
+    assert_eq!(
+        (first.name.as_str(), first.path.as_str(), first.folder),
+        ("見積.xlsx", r"C:\Docs\見積.xlsx", Some(false))
+    );
+    let next = (empty + 1..slots.len())
+        .chain(0..empty)
+        .find(|&i| slots[i].as_ref().is_some_and(|t| t.path.ends_with(".lnk")))
+        .expect("second file in the next empty slot");
+    assert_eq!(slots[next].as_ref().unwrap().name, "Notepad");
+    assert!(ui.logged("tiles-changed"));
+
+    // Folder: single pick, folder kind (into the slot the shortcut just took, freed again).
+    let empty2 = next;
+    ui.run(move |s| {
+        assert!(s.delete_tile(empty2));
+        s.hud = None;
+    });
+    ui.run(move |s| s.begin_tile_pick(empty2, true));
+    ui.run(|s| assert_eq!(s.take_tile_pick_request(), Some((true, false))));
+    ui.run(|s| s.finish_tile_pick(Ok(vec![r"\\server\share\".to_owned()])));
+    let folder = ui.state().current_tile_tab().unwrap().slots[empty2]
+        .clone()
+        .unwrap();
+    assert_eq!((folder.name.as_str(), folder.folder), ("share", Some(true)));
+
+    // Cancel does nothing; failures and unsupported paths explain themselves.
+    ui.run(move |s| s.begin_tile_pick(empty2 + 1, false));
+    ui.run(|s| s.finish_tile_pick(Ok(Vec::new())));
+    assert!(ui.state().tile_pick.is_none() && ui.hud().is_none());
+    ui.run(move |s| s.begin_tile_pick(empty2 + 1, false));
+    ui.run(|s| s.finish_tile_pick(Err("0x3002".to_owned())));
+    assert_eq!(
+        ui.hud(),
+        Some((
+            "選択画面を開けませんでした。パスを入力して登録できます。".to_owned(),
+            true
+        ))
+    );
+    ui.run(move |s| s.begin_tile_pick(empty2 + 1, false));
+    ui.run(|s| s.finish_tile_pick(Ok(vec![r"\\?\C:\x".to_owned()])));
+    assert_eq!(
+        ui.hud().map(|h| h.0),
+        Some("実際のファイル・フォルダ・ショートカットを選んでください。".to_owned())
+    );
+}
+
+#[test]
+fn tile_editor_pickers_fill_path_and_default_name() {
+    let mut ui = tiles_ui();
+    let empty = open_tiles(&mut ui);
+    ui.run(move |s| s.open_tile_editor(empty));
+    ui.settle();
+    // C# `EditAsync`: 表示名 / path captions and the ファイル・フォルダ picker pair.
+    assert!(ui.shows_text("表示名"));
+    assert!(ui.shows_text("ファイル・フォルダ・アプリのパス、または Web の URL"));
+    assert!(ui.has("tile-editor-pick-file") && ui.has("tile-editor-pick-folder"));
+    ui.click("tile-editor-pick-folder");
+    ui.run(|s| assert_eq!(s.take_tile_pick_request(), Some((true, false))));
+    ui.run(|s| s.finish_tile_pick(Ok(vec![r"D:\Projects\Friday".to_owned()])));
+    let ed = ui.state().tile_editor.as_ref().unwrap();
+    assert_eq!(ed.path.text, r"D:\Projects\Friday");
+    assert_eq!(ed.name.text, "Friday");
+    assert!(ed.folder);
+    // A typed name is kept.
+    ui.run(|s| {
+        s.tile_editor
+            .as_mut()
+            .unwrap()
+            .name
+            .replace_text("作業".to_owned())
+    });
+    ui.click("tile-editor-pick-file");
+    ui.run(|s| s.finish_tile_pick(Ok(vec![r"D:\a.txt".to_owned()])));
+    let ed = ui.state().tile_editor.as_ref().unwrap();
+    assert_eq!((ed.name.text.as_str(), ed.folder), ("作業", false));
+}
+
+#[test]
+fn tile_selection_ring_follows_keyboard_navigation_only() {
+    // C# `FocusFirstTile` focuses programmatically (no visual); arrows focus with
+    // `FocusState.Keyboard` (visual); a pointer press hides it again.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    assert!(
+        !ui.state().tile_keyboard_focus,
+        "no ring when the window opens"
+    );
+    ui.key(Key::Right);
+    assert!(ui.state().tile_keyboard_focus);
+    let filled = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    ui.run(|s| s.ctrl_held = true);
+    ui.click(&format!("tile-{filled}"));
+    assert!(
+        !ui.state().tile_keyboard_focus,
+        "pointer press hides the ring"
+    );
+    ui.run(|s| {
+        s.open_tile_search();
+        s.jump_to_tile(0, 1);
+    });
+    assert!(
+        ui.state().tile_keyboard_focus,
+        "Ctrl+Enter jump focuses by keyboard"
+    );
+}
+
+#[test]
+fn tile_pin_plays_its_storyboard_only_after_a_press() {
+    let mut ui = tiles_ui();
+    ui.run(|s| s.backend.settings_mut().tile_auto_hide = true);
+    open_tiles(&mut ui);
+    // Opening shows the resting pose (C# `UpdatePinButton()` without animate).
+    assert!(ui.has("tiles-pin-glyph-0") && ui.has("tiles-pin-upright-0"));
+    ui.click("tiles-pin");
+    assert!(ui.state().tile_pinned);
+    // A press re-keys the layers so the one-shot `Pinned` storyboard plays.
+    assert!(ui.has("tiles-pin-glyph-1") && ui.has("tiles-pin-burst-1"));
+    ui.click("tiles-pin");
+    assert!(!ui.state().tile_pinned && ui.has("tiles-pin-upright-2"));
 }

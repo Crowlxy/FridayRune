@@ -26,7 +26,8 @@ use crate::tokens::{
 };
 use crate::widgets::{
     badge, caption, combo, form_field, glyph, segment, segmented_track, settings_button,
-    settings_button_disabled, text_button, tinted_badge, toggle_switch,
+    settings_button_disabled, settings_button_enabled, settings_button_face, tinted_badge,
+    toggle_switch,
 };
 
 /// Renders every catalog row of `cat`, grouped into section cards. A feature head (first row with
@@ -97,18 +98,6 @@ pub fn inset_divider(t: &FridayTheme) -> El {
         .h(1.0)
         .px(14.0)
         .child(el().grow(1.0).h(1.0).fill(t.separator))
-}
-
-/// Whether `cat` opens with a feature master toggle (first row: no section + a real toggle).
-pub fn has_feature_head(cat: SettingsCategory) -> bool {
-    matches!(
-        catalog::rows(cat).first(),
-        Some(RowSpec {
-            section: "",
-            control: Control::Bool(_),
-            ..
-        })
-    )
 }
 
 fn read_bool(s: &FridayUiState, f: catalog::BoolField) -> bool {
@@ -499,15 +488,23 @@ fn add_form_row(
             .w_full()
             .gap(6.0)
             .child(spacer())
-            .child(text_button(
+            // C# add dialogs (SettingsWindow.Launchers.cs:117/155, Snippets.cs:254): real
+            // buttons, and 追加 stays disabled until every required field has text.
+            .child(settings_button(
                 "settings-form-cancel",
                 "キャンセル",
                 t,
                 |s: &mut FridayUiState| s.settings_form = None,
             ))
-            .child(text_button(
+            .child(settings_button_enabled(
                 "settings-form-submit",
                 "追加",
+                kind.fields()
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (_, _, required))| {
+                        !required || !s.settings_form_fields[i].text.trim().is_empty()
+                    }),
                 t,
                 |s: &mut FridayUiState| {
                     s.submit_settings_form();
@@ -659,9 +656,10 @@ fn add_folder_row(s: &FridayUiState, key: String, title: &'static str, t: &Frida
             .gap(8.0)
             .center_y()
             .child(field)
-            .child(text_button(
+            .child(settings_button_enabled(
                 "fs-folder-submit",
                 "追加",
+                !s.folder_input.text.trim().is_empty(),
                 t,
                 |s: &mut FridayUiState| s.submit_folder_input(),
             )),
@@ -1010,7 +1008,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                     .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
                         if s.press_update_button() {
                             // The staged version is launching: quit through the normal path
-                            // (`on_quit` keeps an open note), like the tray 「Friday を終了」.
+                            // (`on_quit` keeps an open note), like the tray 「終了」.
                             tx.quit();
                         }
                     })
@@ -1403,32 +1401,26 @@ fn recorder_callout(s: &FridayUiState, target: HotkeyTarget, t: &FridayTheme) ->
         .child(
             row()
                 .w_full()
-                .gap(4.0)
+                .gap(6.0)
                 .center_y()
                 .child(spacer())
-                .child(text_button(
+                // Real buttons (surface + border) like every other Settings command; 解除 is
+                // disabled while nothing is bound.
+                .child(settings_button_enabled(
                     "hotkey-unbind",
                     "解除",
+                    !target.get(s.backend.settings()).is_empty(),
                     t,
                     move |s: &mut FridayUiState| s.clear_hotkey(target),
                 ))
                 .child(
-                    row()
-                        .key("hotkey-cancel")
-                        .role("button")
+                    settings_button_face("hotkey-cancel", "キャンセル", t)
                         .label("キャンセル (Esc)")
-                        .h(28.0)
-                        .px(8.0)
                         .gap(6.0)
-                        .center_y()
-                        .radius(dim::RADIUS_ROW)
+                        .focusable(true)
                         .hover(t.row_hover)
+                        .press_scale(0.97)
                         .on_press(|s: &mut FridayUiState| s.cancel_hotkey_recording())
-                        .child(
-                            text("キャンセル")
-                                .font(typo::row_subtitle())
-                                .color(t.text_secondary),
-                        )
                         .child(keycap("Esc", KeycapKind::Standard, t)),
                 ),
         );

@@ -1,4 +1,4 @@
-//! Files dragged in from other apps, through Rune's own OLE drop target. winit's (its
+//! Files and links dragged in from other apps, through Rune's own OLE drop target. winit's (its
 //! `with_drag_and_drop`) initialises OLE and registers its target inside `CreateWindowExW`, which
 //! costs a new window about 8,400 µs and six shell DLLs before its first frame; Rune creates
 //! windows without it and registers this target once the window has shown (`install`), so a
@@ -46,21 +46,22 @@ use std::sync::OnceLock;
 
 use windows::Win32::Foundation::{HGLOBAL, HWND, POINT, POINTL};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CoCreateInstance, DVASPECT_CONTENT, FORMATETC, IDataObject, STGMEDIUM,
-    STGMEDIUM_0, TYMED_HGLOBAL,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, CreateUri, DVASPECT_CONTENT, FORMATETC, IDataObject,
+    STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL, Uri_CREATE_CANONICALIZE, Uri_CREATE_NO_DECODE_EXTRA_INFO,
+    Uri_CREATE_NO_IE_SETTINGS,
 };
 use windows::Win32::System::Ole::{
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
+    CF_HDROP, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE,
     IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
     ReleaseStgMedium, RevokeDragDrop,
 };
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{
-    CFSTR_DROPDESCRIPTION, CLSID_DragDropHelper, DROPDESCRIPTION, DROPIMAGE_COPY,
+    CFSTR_DROPDESCRIPTION, CFSTR_INETURLA, CFSTR_INETURLW, CLSID_DragDropHelper, DROPDESCRIPTION, DROPIMAGE_COPY,
     DROPIMAGE_INVALID, DROPIMAGE_LABEL, DROPIMAGE_LINK, DROPIMAGE_MOVE, DROPIMAGE_NONE,
     DROPIMAGE_WARNING, DROPIMAGETYPE, IDropTargetHelper,
 };
-use windows::core::{Ref, implement};
+use windows::core::{HSTRING, PCWSTR, Ref, implement};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use rune_core::machine::Attempt;
@@ -567,6 +568,108 @@ fn paths(data: Option<&IDataObject>) -> Vec<PathBuf> {
     }
 }
 
+fn utf16_clipboard_text(bytes: &[u8]) -> Option<String> {
+    let units = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    let text: Vec<_> = units.take_while(|&unit| unit != 0).collect();
+    if text.len() == bytes.len() / 2 {
+        return None;
+    }
+    String::from_utf16(&text).ok()
+}
+
+fn ansi_clipboard_text(bytes: &[u8]) -> Option<String> {
+    use windows_sys::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+
+    let len: i32 = bytes.iter().position(|&b| b == 0)?.try_into().ok()?;
+    let mut units = vec![0; len as usize];
+    // SAFETY: the input has at least len bytes and the output can hold len UTF-16 units.
+    let written = unsafe {
+        MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, bytes.as_ptr(), len, units.as_mut_ptr(), len)
+    };
+    if written == 0 {
+        return None;
+    }
+    String::from_utf16(&units[..written as usize]).ok()
+}
+
+fn http_url_text(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let (scheme, rest) = text.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    ((scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        && !authority.is_empty()
+        && !text.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\'))
+        .then_some(text)
+}
+
+fn read_url_format(data: &IDataObject, cf_format: u16, wide: bool) -> Option<String> {
+    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+
+    let format = FORMATETC {
+        cfFormat: cf_format,
+        ptd: std::ptr::null_mut(),
+        dwAspect: DVASPECT_CONTENT.0,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL.0 as u32,
+    };
+    // SAFETY: the requested medium is HGLOBAL. Check its type, lock it before reading its
+    // bounded contents, and balance both the lock and the owned medium.
+    let text = unsafe {
+        let mut medium = data.GetData(&format).ok()?;
+        let text = if medium.tymed == TYMED_HGLOBAL.0 as u32 {
+            let handle = medium.u.hGlobal.0;
+            let size = GlobalSize(handle);
+            let ptr = GlobalLock(handle).cast::<u8>();
+            if ptr.is_null() {
+                None
+            } else {
+                let text = if size <= isize::MAX as usize {
+                    let bytes = std::slice::from_raw_parts(ptr, size);
+                    if wide {
+                        utf16_clipboard_text(bytes)
+                    } else {
+                        ansi_clipboard_text(bytes)
+                    }
+                } else {
+                    None
+                };
+                GlobalUnlock(handle);
+                text
+            }
+        } else {
+            None
+        };
+        ReleaseStgMedium(&mut medium);
+        text?
+    };
+    let input = HSTRING::from(http_url_text(&text)?);
+    let flags = Uri_CREATE_CANONICALIZE | Uri_CREATE_NO_DECODE_EXTRA_INFO | Uri_CREATE_NO_IE_SETTINGS;
+    // SAFETY: the HSTRING is NUL-terminated and the returned IUri is used on this STA.
+    unsafe {
+        let uri = CreateUri(PCWSTR(input.as_ptr()), flags, None).ok()?;
+        if uri.GetHost().ok()?.is_empty() {
+            return None;
+        }
+        Some(uri.GetAbsoluteUri().ok()?.to_string())
+    }
+}
+
+fn dropped_url(data: Option<&IDataObject>) -> Option<String> {
+    let data = data.filter(|_| !MUTED.with(|m| m.get()))?;
+    static FORMATS: OnceLock<[(u16, bool); 3]> = OnceLock::new();
+    // SAFETY: the two Shell format names are static NUL-terminated UTF-16 strings.
+    let formats = FORMATS.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+        [
+            (RegisterClipboardFormatW(CFSTR_INETURLW.as_ptr()) as u16, true),
+            (RegisterClipboardFormatW(CFSTR_INETURLA.as_ptr()) as u16, false),
+            (CF_UNICODETEXT.0, true),
+        ]
+    });
+    formats.iter().filter(|&&(format, _)| format != 0)
+        .find_map(|&(format, wide)| read_url_format(data, format, wide))
+}
+
 fn guard_com(out: *mut DROPEFFECT, f: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
     let (fallback, res) = run_com_drop_guarded(f);
     if let Some(bits) = fallback { write_effect(out, DROPEFFECT(bits)); }
@@ -600,7 +703,12 @@ impl IDropTarget_Impl for Target_Impl {
 
         let files = paths(data.as_ref());
         let has_files = !files.is_empty();
-        let chosen = resolve_effect(has_files, allowed, None);
+        let has_url = !has_files && dropped_url(data.as_ref()).is_some();
+        let chosen = if has_url {
+            DROPEFFECT(session::url_effect_bits(allowed.0))
+        } else {
+            resolve_effect(has_files, allowed, None)
+        };
         let point = POINT { x: pt.x, y: pt.y };
         let helper = ensure_helper(self.hwnd, self.token);
         let at = has_files.then(|| self.at(pt));
@@ -608,7 +716,7 @@ impl IDropTarget_Impl for Target_Impl {
         let committed = DESTS.with(|d| {
             let mut d = d.borrow_mut();
             let Some(dest) = d.get_mut(&self.hwnd).filter(|dest| dest.token == self.token) else { return false };
-            dest.session.commit_enter(EnterInput {
+            let input = EnterInput {
                 attempt,
                 data: data.as_ref().cloned(),
                 files: has_files,
@@ -616,7 +724,12 @@ impl IDropTarget_Impl for Target_Impl {
                 allowed: allowed.0,
                 chosen: chosen.0,
                 pushed: at.map(|p| (p, mods, allowed_ops)),
-            })
+            };
+            if has_url {
+                dest.session.commit_url_enter(input)
+            } else {
+                dest.session.commit_enter(input)
+            }
         });
         if !committed {
             write_effect(out, DROPEFFECT_NONE);
@@ -748,12 +861,25 @@ impl IDropTarget_Impl for Target_Impl {
         };
 
         let files = paths(data.as_ref());
-        let chosen = resolve_effect(!files.is_empty(), allowed, feedback.as_ref());
+        let url = if files.is_empty() { dropped_url(data.as_ref()) } else { None };
+        let chosen = if url.is_some() {
+            DROPEFFECT(session::url_effect_bits(allowed.0))
+        } else {
+            resolve_effect(!files.is_empty(), allowed, feedback.as_ref())
+        };
         write_effect(out, chosen);
 
         if !files.is_empty() && chosen != DROPEFFECT_NONE {
             push(self.hwnd, self.token, FileStep::DropWith {
                 paths: files,
+                at: self.at(pt),
+                mods,
+                allowed: allowed_ops,
+                operation: operation_from_effect(chosen),
+            });
+        } else if let Some(url) = url.filter(|_| chosen != DROPEFFECT_NONE) {
+            push(self.hwnd, self.token, FileStep::DropUrl {
+                url,
                 at: self.at(pt),
                 mods,
                 allowed: allowed_ops,
@@ -779,6 +905,33 @@ impl IDropTarget_Impl for Target_Impl {
 #[cfg(test)]
 #[path = "drop_target_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod url_tests {
+    use super::{ansi_clipboard_text, http_url_text, utf16_clipboard_text};
+
+    #[test]
+    fn unicode_buffer_ends_at_the_first_complete_nul() {
+        let bytes: Vec<_> = "https://example.org/検索\0ignored".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(utf16_clipboard_text(&bytes).as_deref(), Some("https://example.org/検索"));
+        assert_eq!(utf16_clipboard_text(&[b'h', 0, 0]), None);
+        assert_eq!(utf16_clipboard_text(&[0, 0xd8, 0, 0]), None);
+    }
+
+    #[test]
+    fn ansi_buffer_requires_a_nul() {
+        assert_eq!(ansi_clipboard_text(b"http://example.org\0ignored").as_deref(), Some("http://example.org"));
+        assert_eq!(ansi_clipboard_text(b"http://example.org"), None);
+    }
+
+    #[test]
+    fn text_must_contain_one_http_url() {
+        assert_eq!(http_url_text("  HTTPS://example.org/?q=a%20b\r\n"), Some("HTTPS://example.org/?q=a%20b"));
+        for invalid in ["text https://example.org", "https:///path", "file:///C:/file", "https://example.org/a b", "https://one.org\nhttps://two.org"] {
+            assert_eq!(http_url_text(invalid), None, "{invalid:?}");
+        }
+    }
+}
 }
 
 #[cfg(target_os = "windows")]

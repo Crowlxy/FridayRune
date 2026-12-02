@@ -8,7 +8,9 @@
 pub mod ai;
 pub mod catalog;
 pub mod clipboard;
+pub mod culture_order;
 mod direct_path;
+pub mod file_picker;
 pub mod icons;
 pub mod paths;
 pub mod preview;
@@ -3966,6 +3968,32 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(&content[matches[0].start..matches[0].end], "納品 予定日");
         assert_eq!(content, text);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn content_preview_caps_markers_at_4096_and_flags_the_rest() {
+        // C# MainWindow.FileSearch.cs:249/817: `PreviewMatchLimit` 4096 and a 「+」 beyond it.
+        let root = temp_root("preview-match-cap");
+        let paths = FridayPaths::from_root(&root);
+        fs::create_dir_all(&root).unwrap();
+        let many = root.join("many.txt");
+        fs::write(&many, "ab ".repeat(4100)).unwrap();
+        let few = root.join("few.txt");
+        fs::write(&few, "ab ".repeat(4096)).unwrap();
+        for (path, truncated) in [(&many, true), (&few, false)] {
+            let preview = build_file_preview(&paths, path.to_str().unwrap(), Some("ab"));
+            let PreviewContent::Text {
+                matches,
+                matches_truncated,
+                ..
+            } = preview.content
+            else {
+                panic!("expected text preview")
+            };
+            assert_eq!(matches.len(), 4096);
+            assert_eq!(matches_truncated, truncated, "{path:?}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

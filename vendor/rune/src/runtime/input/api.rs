@@ -433,6 +433,8 @@ impl<S: 'static> Runtime<S> {
     pub fn drag_files_leave(&mut self) { self.core_mut().drag_files_leave(); }
     #[inline(always)]
     pub fn drop_files(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>) { self.core_mut().drop_files(paths, at); }
+    /// Queue a link drop at `at` (window points).
+    pub fn drop_url(&mut self, url: String, at: Option<(f32, f32)>) { self.core_mut().drop_url(url, at); }
     #[inline(always)]
     pub fn drop_files_with(&mut self, paths: Vec<PathBuf>, at: Option<(f32, f32)>, mods: crate::Mods, allowed: crate::DragOperations, operation: Option<crate::DragOperation>) {
         self.core_mut().drop_files_with(paths, at, mods, allowed, operation);

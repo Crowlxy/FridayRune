@@ -36,6 +36,7 @@ pub(crate) struct Session<D> {
     pub(crate) data: Option<D>,
     /// The drag over this window carries files, so it may drop them.
     pub(crate) files: bool,
+    url: bool,
     /// Latest screen point seen in `DragEnter` / `DragOver`.
     pub(crate) last_pt: (i32, i32),
     /// Latest allowed `DROPEFFECT` bitmask passed by OLE on entry.
@@ -164,6 +165,15 @@ impl<D> SessionMachine<D> {
     /// Installs the active session for `input.attempt` only if no re-entrant `DragEnter`,
     /// `DragLeave`, or `Drop` superseded it during prior cleanup, `GetData`, or `CoCreateInstance`.
     pub(crate) fn commit_enter(&mut self, input: EnterInput<D>) -> bool {
+        self.commit_payload_enter(input, false)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn commit_url_enter(&mut self, input: EnterInput<D>) -> bool {
+        self.commit_payload_enter(input, true)
+    }
+
+    fn commit_payload_enter(&mut self, input: EnterInput<D>, url: bool) -> bool {
         if self.seq.current() != input.attempt || !matches!(self.state, SessionState::Idle) {
             return false;
         }
@@ -172,6 +182,7 @@ impl<D> SessionMachine<D> {
             helper_active: false,
             data: input.data,
             files: input.files,
+            url,
             last_pt: input.pt,
             last_allowed: input.allowed,
             last_effect: input.chosen,
@@ -205,7 +216,7 @@ impl<D> SessionMachine<D> {
         D: Clone,
     {
         let SessionState::Active(s) = &mut self.state else { return None };
-        let chosen = resolve_effect_bits(s.files, allowed, s.feedback.as_ref());
+        let chosen = if s.url { url_effect_bits(allowed) } else { resolve_effect_bits(s.files, allowed, s.feedback.as_ref()) };
         s.last_pt = pt;
         s.last_allowed = allowed;
         s.last_effect = chosen;
@@ -234,6 +245,7 @@ impl<D> SessionMachine<D> {
         D: Clone,
     {
         let SessionState::Active(s) = &mut self.state else { return None };
+        if s.url { return None; }
         s.feedback = feedback;
         if !s.helper_active {
             return None;
@@ -340,6 +352,7 @@ impl<D> SessionMachine<D> {
                     helper_active: false,
                     data: None,
                     files: true,
+                    url: false,
                     last_pt: (0, 0),
                     last_allowed: EFFECT_NONE,
                     last_effect: EFFECT_NONE,
@@ -375,6 +388,10 @@ pub(crate) fn effect_bits_for_operation(op: Option<DragOperation>, allowed: u32)
         None => EFFECT_NONE,
     };
     want & allowed
+}
+
+pub(super) fn url_effect_bits(allowed: u32) -> u32 {
+    if allowed & EFFECT_COPY != 0 { EFFECT_COPY } else { allowed & EFFECT_LINK }
 }
 
 /// Resolves the OLE `DROPEFFECT` bitmask to return to the source and pass to `IDropTargetHelper`:

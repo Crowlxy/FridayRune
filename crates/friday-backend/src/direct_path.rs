@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use friday_core::file_search::{FOLDER_LIMIT, compare_folder_entries, matches_entry};
+use friday_core::file_search::{FOLDER_LIMIT, matches_entry};
 use friday_core::models::FileTypeFilter;
 use friday_search::index::ItemKind;
 use friday_search::ranking::Hit;
@@ -176,13 +176,10 @@ struct FolderHit(Hit);
 impl Ord for FolderHit {
     fn cmp(&self, other: &Self) -> SortOrder {
         let (a, b) = (&self.0, &other.0);
-        compare_folder_entries(
-            a.kind == ItemKind::Folder,
-            &a.name,
-            &a.path,
-            b.kind == ItemKind::Folder,
-            &b.name,
-            &b.path,
+        // Culture-aware like C# `NaturalComparer` (`CurrentCultureIgnoreCase` per character).
+        crate::culture_order::compare_folder_entries(
+            (a.kind == ItemKind::Folder, &a.name, &a.path),
+            (b.kind == ItemKind::Folder, &b.name, &b.path),
         )
     }
 }

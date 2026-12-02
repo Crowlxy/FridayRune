@@ -251,8 +251,21 @@ pub fn matches_entry(name: &str, is_folder: bool, query: &str, filter: FileTypeF
 }
 
 /// Natural string order comparing ASCII digit runs numerically (`"2"` < `"10"`),
-/// matching `FileSearch.NaturalComparer`.
+/// matching `FileSearch.NaturalComparer`, with a simple lowercase per-character compare. The
+/// backend passes the culture-aware one to [`compare_natural_with`].
 pub fn compare_natural(x: &str, y: &str) -> Ordering {
+    compare_natural_with(x, y, &|a, b| a.to_lowercase().cmp(b.to_lowercase()))
+}
+
+/// C# `FileSearch.NaturalComparer.Compare`: ASCII digit runs compare as numbers (leading zeros
+/// ignored); every other character compares alone through `char_cmp` (C#
+/// `string.Compare(x[i].ToString(), y[j].ToString(), StringComparison.CurrentCultureIgnoreCase)`);
+/// then the shorter remainder sorts first.
+pub fn compare_natural_with(
+    x: &str,
+    y: &str,
+    char_cmp: &dyn Fn(char, char) -> Ordering,
+) -> Ordering {
     let xb: Vec<char> = x.chars().collect();
     let yb: Vec<char> = y.chars().collect();
     let (mut i, mut j) = (0usize, 0usize);
@@ -279,9 +292,11 @@ pub fn compare_natural(x: &str, y: &str) -> Ordering {
             }
             continue;
         }
-        let ca = xb[i].to_lowercase().to_string();
-        let cb = yb[j].to_lowercase().to_string();
-        let c = ca.cmp(&cb);
+        let c = if xb[i] == yb[j] {
+            Ordering::Equal
+        } else {
+            char_cmp(xb[i], yb[j])
+        };
         if c != Ordering::Equal {
             return c;
         }
@@ -306,6 +321,18 @@ pub fn compare_folder_entries(
     a_rank
         .cmp(&b_rank)
         .then_with(|| compare_natural(a_name, b_name))
+        .then_with(|| a_path.cmp(b_path))
+}
+
+/// [`compare_folder_entries`] with the per-character compare of [`compare_natural_with`].
+pub fn compare_folder_entries_with(
+    (a_is_folder, a_name, a_path): (bool, &str, &str),
+    (b_is_folder, b_name, b_path): (bool, &str, &str),
+    char_cmp: &dyn Fn(char, char) -> Ordering,
+) -> Ordering {
+    u8::from(!a_is_folder)
+        .cmp(&u8::from(!b_is_folder))
+        .then_with(|| compare_natural_with(a_name, b_name, char_cmp))
         .then_with(|| a_path.cmp(b_path))
 }
 

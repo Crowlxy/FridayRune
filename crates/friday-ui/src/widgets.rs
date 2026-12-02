@@ -126,6 +126,22 @@ pub fn settings_button(
         .on_press(action)
 }
 
+/// [`settings_button`], or its disabled face when `enabled` is false (C# `IsPrimaryButtonEnabled`
+/// / `Button.IsEnabled`).
+pub fn settings_button_enabled(
+    key: impl Into<String>,
+    label: &str,
+    enabled: bool,
+    t: &FridayTheme,
+    action: impl Fn(&mut FridayUiState) + 'static,
+) -> El {
+    if enabled {
+        settings_button(key, label, t, action)
+    } else {
+        settings_button_disabled(key, label, t)
+    }
+}
+
 /// [`settings_button`] that can't be pressed now (C# `Button.IsEnabled = false`): the same face
 /// dimmed, no hover or press, out of the focus order.
 pub fn settings_button_disabled(key: impl Into<String>, label: &str, t: &FridayTheme) -> El {
@@ -134,7 +150,9 @@ pub fn settings_button_disabled(key: impl Into<String>, label: &str, t: &FridayT
         .opacity(0.45)
 }
 
-fn settings_button_face(key: impl Into<String>, label: &str, t: &FridayTheme) -> El {
+/// The [`settings_button`] face without behaviour, for buttons that add a trailing child
+/// (e.g. an `Esc` keycap).
+pub fn settings_button_face(key: impl Into<String>, label: &str, t: &FridayTheme) -> El {
     row()
         .key(key.into())
         .role("button")

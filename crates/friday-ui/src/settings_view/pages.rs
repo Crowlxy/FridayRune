@@ -2,18 +2,17 @@
 //! `WindowCommandIcon` vector grid (ウィンドウ管理), AI provider list, and the About lockup.
 
 use friday_core::models::{AiProviderSummary, TileTone};
-use friday_core::settings::SurfaceMaterial;
 use rune::{
     Color, El, LineCap, Path, ScrollSpec, Shape, TextStyle, Transition, canvas, col, el, row, text,
 };
 
 use super::catalog::info;
-use super::controls::{has_feature_head, inset_divider, rows_section, settings_card};
+use super::controls::{inset_divider, rows_section, settings_card};
 use super::sidebar_tile;
 use crate::keycap::{KeycapKind, keycap_row};
 use crate::state::{FridayUiState, SettingsCategory};
 use crate::tokens::{FridayTheme, fixed, tile_tone_color, typo};
-use crate::widgets::{badge, caption, text_button, tinted_badge, toggle_switch};
+use crate::widgets::{badge, caption, settings_button, tinted_badge, toggle_switch};
 
 pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
     let cat = s.settings_tab;
@@ -26,14 +25,26 @@ pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
         .transition(Transition::none())
         .instant_changes();
 
+    // C# SettingsWindow.xaml has no per-page title block (the sidebar names the page) and no
+    // About lockup card: pages start with their first section.
     if !i.available {
         body = body.child(preparing_banner(cat, t));
-    } else if cat == SettingsCategory::About {
-        body = body.child(about_header(s, t));
-    } else if !has_feature_head(cat) {
-        body = body.child(page_header(cat, t));
     }
-    body = body.child(rows_section(s, cat, t));
+    let rows = rows_section(s, cat, t);
+    body = body.child(if cat == SettingsCategory::About {
+        // SettingsWindow.xaml:1755 `SettingsHint` right under the 「Friday」 card.
+        col().w_full().gap(6.0).child(rows).child(
+            text("変更はすぐに保存されます。設定ファイルを直接編集した場合も反映されます。")
+                .key("about-hint")
+                .w_full()
+                .wrap()
+                .px(6.0)
+                .font(typo::subtitle())
+                .color(t.text_tertiary),
+        )
+    } else {
+        rows
+    });
     match cat {
         SettingsCategory::WindowManagement => body = body.child(window_commands(t)),
         SettingsCategory::Ai => body = body.child(ai_providers(s, t)),
@@ -57,38 +68,6 @@ pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
 
 fn card(key: &str, t: &FridayTheme) -> El {
     settings_card(key, t)
-}
-
-/// Understated page identity header (Tinycast): 32×32 tone tile, bold title, one-line summary.
-fn page_header(cat: SettingsCategory, t: &FridayTheme) -> El {
-    let i = info(cat);
-    row()
-        .key("settings-page-header")
-        .role("heading")
-        .label(i.title)
-        .w_full()
-        .px(2.0)
-        .gap(12.0)
-        .center_y()
-        .child(sidebar_tile(cat, 32.0))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(i.title)
-                        .font(typo::settings_page_title())
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(i.summary)
-                        .w_full()
-                        .truncate()
-                        .font(typo::subtitle())
-                        .color(t.text_secondary),
-                ),
-        )
 }
 
 fn preparing_banner(cat: SettingsCategory, t: &FridayTheme) -> El {
@@ -396,7 +375,7 @@ fn live_providers(s: &FridayUiState, providers: &[AiProviderSummary], t: &Friday
             tinted_badge("既定", t.text_primary).key(format!("ai-default-{}", p.id))
         } else {
             let id = id.clone();
-            text_button(
+            settings_button(
                 format!("ai-default-{}", p.id),
                 "既定にする",
                 t,
@@ -507,61 +486,4 @@ fn static_providers(s: &FridayUiState, t: &FridayTheme) -> El {
         );
     }
     list
-}
-
-fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
-    let st = s.backend.settings();
-    let surface = match st.surface_material {
-        SurfaceMaterial::Acrylic => format!(
-            "背景: Windows 11 ネイティブ アクリル (HostBackdropBrush) ・ 濃さ {:.0}% ・ 輝度 {:.0}%",
-            st.acrylic_opacity, st.acrylic_luminosity
-        ),
-        SurfaceMaterial::Opaque => "背景: 不透明（ぼかしなし）".to_owned(),
-    };
-    card("about-header", t).child(
-        row()
-            .w_full()
-            .padding(18.0)
-            .gap(16.0)
-            .center_y()
-            .child(
-                el().size(56.0, 56.0)
-                    .radius(14.0)
-                    .continuous_corners()
-                    .clip_rounded(14.0)
-                    .fill(if t.dark { Color::WHITE } else { Color::BLACK })
-                    .center()
-                    .child(
-                        text(":(")
-                            .font(TextStyle::new(24.0, 700.0).lh(28.0))
-                            .color(if t.dark { Color::BLACK } else { Color::WHITE }),
-                    ),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(4.0)
-                    .child(text("Friday").font(typo::brand(22.0)).color(t.text_primary))
-                    .child(
-                        text(format!(
-                            "{} ・ Native Rust + Rune (wgpu) ・ WindfoilChromium ・ Windows システムフォント",
-                            s.display_version()
-                        ))
-                            // Wraps inside the card instead of running past its edge in a
-                            // narrow window.
-                            .w_full()
-                            .wrap()
-                            .font(typo::subtitle())
-                            .color(t.text_secondary),
-                    )
-                    .child(
-                        text(surface)
-                            .w_full()
-                            .wrap()
-                            .font(typo::subtitle())
-                            .color(t.text_tertiary),
-                    ),
-            ),
-    )
 }

@@ -17,7 +17,10 @@ use crate::paths::{FridayPaths, format_bytes, format_relative_time, now_unix};
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_FOLDER_PREVIEW_ITEMS: usize = 8;
-const MAX_CONTENT_MARKERS: usize = 4097;
+/// C# `MainWindow.FileSearch.cs:249` `PreviewMatchLimit`: markers kept per preview. One more is
+/// searched so the UI can tell 「一致 n / 4096+」 (`_previewMatchesTruncated`, :817).
+const PREVIEW_MATCH_LIMIT: usize = 4096;
+const MAX_CONTENT_MARKERS: usize = PREVIEW_MATCH_LIMIT + 1;
 const CONTENT_UNREADABLE: &str = "本文を読み取れません（ファイルが変更された可能性があります）";
 
 /// Builds a real preview for any filesystem path (file or directory).
@@ -181,14 +184,20 @@ pub(super) fn build_file_preview_cancellable(
     if friday_search::content::supports(&title)
         && let Some((text, searchable)) = read_text_preview(path, &meta, content_query.is_some())
     {
-        let matches = content_query
+        let mut matches = content_query
             .filter(|_| searchable)
             .map(|q| find_utf8_matches(&text, q))
             .unwrap_or_default();
+        let matches_truncated = matches.len() > PREVIEW_MATCH_LIMIT;
+        matches.truncate(PREVIEW_MATCH_LIMIT);
         if !matches.is_empty() {
             info.push(InfoRow {
                 label: "一致箇所".to_owned(),
-                value: format!("{} 件", matches.len()),
+                value: format!(
+                    "{} 件{}",
+                    matches.len(),
+                    if matches_truncated { "以上" } else { "" }
+                ),
             });
         }
         return PreviewData {
@@ -197,6 +206,7 @@ pub(super) fn build_file_preview_cancellable(
                 content: text,
                 matches,
                 active_match: 0,
+                matches_truncated,
             },
             info,
         };
@@ -215,6 +225,7 @@ pub(super) fn build_file_preview_cancellable(
             },
             matches: Vec::new(),
             active_match: 0,
+            matches_truncated: false,
         },
         info,
     }
@@ -267,6 +278,7 @@ pub(crate) fn build_clipboard_preview_with_image(
                     content: entry.full_text.clone(),
                     matches: Vec::new(),
                     active_match: 0,
+                    matches_truncated: false,
                 }
             }
         }
@@ -278,6 +290,7 @@ pub(crate) fn build_clipboard_preview_with_image(
             content: entry.full_text.clone(),
             matches: Vec::new(),
             active_match: 0,
+            matches_truncated: false,
         },
     };
 
@@ -311,6 +324,7 @@ pub fn build_snippet_preview(entry: &SnippetEntry) -> PreviewData {
             content: entry.template.clone(),
             matches: Vec::new(),
             active_match: 0,
+            matches_truncated: false,
         },
         info,
     }

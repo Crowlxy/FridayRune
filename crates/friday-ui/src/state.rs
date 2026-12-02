@@ -299,7 +299,16 @@ pub struct FridayUiState {
     // Tile launcher state
     pub active_tile_tab: usize,
     pub selected_tile_slot: usize,
+    /// The selected slot shows its ring: only after keyboard navigation, like WinUI's keyboard
+    /// focus visual (C# `Focus(FocusState.Keyboard)` in `OnKeyDown` / `JumpTo`); a pointer press
+    /// or opening the window (`FocusFirstTile`, Programmatic) hides it.
+    pub tile_keyboard_focus: bool,
     pub tile_pinned: bool,
+    /// Pin presses since the window opened: keys the pin's one-shot `Pinned` / `Unpinned`
+    /// storyboard (C# `UpdatePinButton(animate: true)` only runs from `Pin_Click`).
+    pub tile_pin_anim: u32,
+    /// Pointer over the pin (C# `HoverScale` 1.15).
+    pub tile_pin_hovered: bool,
     pub tile_hovered_slot: Option<usize>,
     pub tile_search_open: bool,
     pub tile_search: TextEdit,
@@ -320,6 +329,12 @@ pub struct FridayUiState {
     pub tile_dialog_error: Option<String>,
     /// Right-click menu on a tile: its slot and anchor in window points.
     pub tile_context: Option<(usize, [f32; 2])>,
+    /// An empty slot's register menu also offers 「URL・パスを入力…」 (right-click and ⋯; a plain
+    /// click offers only the two pickers — C# `ShowRegisterChoices(includeText)`).
+    pub tile_context_text: bool,
+    /// OS picker requested or showing for the Tile Launcher (C# `_picking`): the window stays up
+    /// and ignores further picks until it answers.
+    pub tile_pick: Option<TilePick>,
     /// Right-click menu on a tab (ADR-0198): its index and anchor in window points.
     pub tile_tab_context: Option<(usize, [f32; 2])>,
     /// First tab shown in the strip while tabs overflow (`<` / `>` page through them).
@@ -487,7 +502,10 @@ impl FridayUiState {
             note_dirty: false,
             active_tile_tab: 0,
             selected_tile_slot: 0,
+            tile_keyboard_focus: false,
             tile_pinned: false,
+            tile_pin_anim: 0,
+            tile_pin_hovered: false,
             tile_hovered_slot: None,
             tile_search_open: false,
             tile_search: TextEdit::new(""),
@@ -499,6 +517,8 @@ impl FridayUiState {
             tile_dialog: None,
             tile_dialog_error: None,
             tile_context: None,
+            tile_context_text: true,
+            tile_pick: None,
             tile_tab_offset: 0,
             tile_tab_context: None,
             tile_hovered_tab: None,
@@ -3054,7 +3074,33 @@ impl FridayUiState {
         }
     }
 
+    /// Adds a tab with a generated 「タブ n」 name at once (programmatic; the UI asks for the name
+    /// first through [`Self::begin_tile_tab_add`]).
     pub fn add_tile_tab(&mut self) {
+        self.add_tile_tab_named(None);
+    }
+
+    /// 「タブを追加…」 / ＋ / Ctrl+T: the name dialog prefilled with 「新しいタブ」, all selected
+    /// (C# `TileWindow.PageNameAsync(create: true)`, TileWindow.xaml.cs:1288). The dialog's target
+    /// index is the new tab's (`tabs.len()`), so [`Self::commit_tile_tab_rename`] creates it.
+    pub fn begin_tile_tab_add(&mut self) {
+        let n = self.backend.tile_tabs().len();
+        if n >= TILE_MAX_TABS {
+            self.tile_menu_open = false;
+            self.set_hud(format!("タブは {TILE_MAX_TABS} 個までです"), true);
+            return;
+        }
+        let mut edit = TextEdit::new("新しいタブ");
+        edit.focused = true;
+        edit.set_selection(0, edit.text.len());
+        self.tile_menu_open = false;
+        self.tile_context = None;
+        self.tile_tab_context = None;
+        self.tile_dialog_error = None;
+        self.tile_tab_rename = Some((n, edit));
+    }
+
+    fn add_tile_tab_named(&mut self, name: Option<String>) {
         if self.backend.tile_tabs().len() >= TILE_MAX_TABS {
             self.set_hud(format!("タブは {TILE_MAX_TABS} 個までです"), true);
             return;
@@ -3073,7 +3119,7 @@ impl FridayUiState {
                 .unwrap_or(tabs.len() + 1);
             tabs.push(friday_core::models::TileTab {
                 id: format!("tab:new-{n}"),
-                name: format!("タブ {n}"),
+                name: name.unwrap_or_else(|| format!("タブ {n}")),
                 columns: 5,
                 rows: 3,
                 size,
@@ -3116,7 +3162,7 @@ impl FridayUiState {
             TileMenuItem::AddToEmpty => self.register_in_first_empty(),
             TileMenuItem::Search => self.open_tile_search(),
             TileMenuItem::GridSize => self.open_tile_grid_dialog(),
-            TileMenuItem::NewTab => self.add_tile_tab(),
+            TileMenuItem::NewTab => self.begin_tile_tab_add(),
             TileMenuItem::RenameTab => self.begin_tile_tab_rename(self.active_tile_tab),
             TileMenuItem::CloseTab => self.request_close_tile_tab_confirmed(self.active_tile_tab),
             TileMenuItem::Settings => self.open_tile_settings(),
@@ -3165,6 +3211,7 @@ impl FridayUiState {
     pub fn jump_to_tile(&mut self, tab: usize, slot: usize) {
         self.select_tile_tab(tab);
         self.selected_tile_slot = slot;
+        self.tile_keyboard_focus = true;
         self.close_tile_search();
     }
 
@@ -3191,14 +3238,157 @@ impl FridayUiState {
         let cells = tab.columns * tab.rows;
         let first = (0..cells).find(|i| tab.slots.get(*i).is_none_or(Option::is_none));
         match first {
-            Some(idx) => self.open_tile_editor(idx),
+            // C# `RegisterButton` submenu: ファイル / フォルダ / URL・パス for the first empty slot.
+            Some(idx) => self.open_tile_register_choices(idx, None, true),
             None => self.set_hud("空きマスがありません。マスの数を増やしてください", true),
+        }
+    }
+
+    /// Register choices for empty slot `idx` (C# `ShowRegisterChoices`): ファイルを選ぶ… /
+    /// フォルダを選ぶ… and, with `include_text`, URL・パスを入力…. `at` is the pointer; `None`
+    /// anchors the menu under the slot (keyboard / click, like the C# flyout on the button).
+    pub fn open_tile_register_choices(
+        &mut self,
+        idx: usize,
+        at: Option<[f32; 2]>,
+        include_text: bool,
+    ) {
+        if self.tile_pick.is_some() {
+            return;
+        }
+        self.tile_menu_open = false;
+        self.tile_tab_context = None;
+        self.tile_move_from = None;
+        self.selected_tile_slot = idx;
+        let at = at.unwrap_or_else(|| self.tile_cell_anchor(idx));
+        self.tile_context_text = include_text;
+        self.tile_context = Some((idx, at));
+    }
+
+    /// Bottom-left corner of slot `idx` in window points (board padding, title bar, tab row).
+    fn tile_cell_anchor(&self, idx: usize) -> [f32; 2] {
+        use crate::tokens::dim;
+        let Some(tab) = self.current_tile_tab() else {
+            return [8.0, 8.0];
+        };
+        let (cw, ch) = tab.size.cell_dims();
+        let cols = tab.columns.max(1);
+        let (r, c) = ((idx / cols) as f32, (idx % cols) as f32);
+        let gap = dim::TILE_BOARD_GAP;
+        let top = dim::TILE_TITLEBAR_HEIGHT + dim::TILE_TAB_HEIGHT + gap;
+        [
+            dim::TILE_BOARD_PADDING + c * (cw + gap),
+            top + r * (ch + gap) + ch + 2.0,
+        ]
+    }
+
+    /// ファイルを選ぶ… / フォルダを選ぶ… on empty slot `slot` (C# `PickAsync`): files allow several
+    /// at once (filled into the empty slots from `slot` on), folders one.
+    pub fn begin_tile_pick(&mut self, slot: usize, folder: bool) {
+        self.tile_context = None;
+        self.tile_menu_open = false;
+        if self.tile_pick.is_some() || self.tile_modal_open() {
+            return;
+        }
+        self.tile_pick = Some(TilePick {
+            folder,
+            multiple: !folder,
+            target: TilePickTarget::Register {
+                tab: self.active_tile_tab,
+                slot,
+            },
+            shown: false,
+        });
+    }
+
+    /// ファイルを選ぶ… / フォルダを選ぶ… inside the 登録 form (C# `EditAsync.ChooseAsync`): one path.
+    pub fn begin_tile_editor_pick(&mut self, folder: bool) {
+        if self.tile_pick.is_some() || self.tile_editor.is_none() {
+            return;
+        }
+        self.tile_pick = Some(TilePick {
+            folder,
+            multiple: false,
+            target: TilePickTarget::Editor,
+            shown: false,
+        });
+    }
+
+    /// The host shows the OS picker for a waiting request: `(folder, multiple)`, once.
+    pub fn take_tile_pick_request(&mut self) -> Option<(bool, bool)> {
+        let pick = self.tile_pick.as_mut().filter(|p| !p.shown)?;
+        pick.shown = true;
+        Some((pick.folder, pick.multiple))
+    }
+
+    /// The OS picker answered (C# `PickAsync` / `PickPathsAsync` / `ChangeAsync`): cancel does
+    /// nothing; an error leaves path entry as the way in; picked paths register (or fill the form).
+    pub fn finish_tile_pick(&mut self, result: Result<Vec<String>, String>) {
+        let Some(pick) = self.tile_pick.take() else {
+            return;
+        };
+        let Ok(paths) = result else {
+            self.set_hud(
+                "選択画面を開けませんでした。パスを入力して登録できます。",
+                true,
+            );
+            return;
+        };
+        if paths.is_empty() {
+            return;
+        }
+        match pick.target {
+            TilePickTarget::Editor => {
+                let Some(ed) = self.tile_editor.as_mut() else {
+                    return;
+                };
+                let picked = paths[0].clone();
+                ed.path.replace_text(picked.clone());
+                ed.folder = pick.folder;
+                if ed.name.text.trim().is_empty() {
+                    ed.name
+                        .replace_text(friday_core::tile_sizing::default_tile_name(
+                            &picked,
+                            pick.folder,
+                        ));
+                }
+            }
+            TilePickTarget::Register { tab, slot } => {
+                if !paths.iter().all(|p| is_supported_tile_path(p)) {
+                    self.set_hud(
+                        "実際のファイル・フォルダ・ショートカットを選んでください。",
+                        true,
+                    );
+                    return;
+                }
+                let entries: Vec<_> = paths
+                    .iter()
+                    .map(|path| {
+                        let name = friday_core::tile_sizing::default_tile_name(path, pick.folder);
+                        friday_core::models::TileSlot {
+                            icon: tile_icon_hint(&name, path, pick.folder),
+                            name,
+                            path: path.clone(),
+                            folder: Some(pick.folder),
+                        }
+                    })
+                    .collect();
+                let Some(t) = self.backend.tile_tabs_mut().get_mut(tab) else {
+                    return;
+                };
+                if friday_core::tile_sizing::add_tile_slots(&mut t.slots, slot, entries) {
+                    self.backend.notify_tiles_changed();
+                } else {
+                    self.set_hud("空きマスが足りません。別のタブへ登録してください。", true);
+                }
+            }
         }
     }
 
     /// Pin button: keeps the window from auto-hiding while the pointer is away.
     pub fn toggle_tile_pin(&mut self) {
         self.tile_pinned = !self.tile_pinned;
+        self.tile_pin_anim = self.tile_pin_anim.wrapping_add(1).max(1);
     }
 
     /// Right-click on slot `idx`: selects it and opens its context menu at `at`.
@@ -3206,6 +3396,7 @@ impl FridayUiState {
         self.tile_menu_open = false;
         self.tile_move_from = None;
         self.selected_tile_slot = idx;
+        self.tile_context_text = true;
         self.tile_context = Some((idx, at));
     }
 
@@ -3638,17 +3829,28 @@ impl FridayUiState {
         edit.set_selection(0, edit.text.len());
         self.tile_menu_open = false;
         self.tile_context = None;
+        self.tile_tab_context = None;
+        self.tile_dialog_error = None;
         self.tile_tab_rename = Some((idx, edit));
     }
 
-    /// Commits the in-place tab rename (an empty name keeps the old one).
+    /// Saves the tab-name dialog (C# `PageNameAsync`): an empty name shows
+    /// 「タブ名を入力してください。」 and keeps the dialog open; names are capped at 30 characters
+    /// (`MaxLength = 30`). A target past the last tab creates a new tab and selects it.
     pub fn commit_tile_tab_rename(&mut self) -> bool {
         let Some((idx, edit)) = self.tile_tab_rename.take() else {
             return false;
         };
-        let name = edit.text.trim().to_owned();
+        let name: String = edit.text.trim().chars().take(TILE_TAB_NAME_MAX).collect();
         if name.is_empty() {
+            self.tile_dialog_error = Some("タブ名を入力してください。".to_owned());
+            self.tile_tab_rename = Some((idx, edit));
             return false;
+        }
+        self.tile_dialog_error = None;
+        if idx >= self.backend.tile_tabs().len() {
+            self.add_tile_tab_named(Some(name));
+            return true;
         }
         let Some(tab) = self.backend.tile_tabs_mut().get_mut(idx) else {
             return false;
@@ -3656,6 +3858,12 @@ impl FridayUiState {
         tab.name = name;
         self.backend.notify_tiles_changed();
         true
+    }
+
+    /// Closes the tab-name dialog without saving.
+    pub fn cancel_tile_tab_rename(&mut self) {
+        self.tile_tab_rename = None;
+        self.tile_dialog_error = None;
     }
 
     pub fn activate_tile(&mut self, idx: usize) {
@@ -3682,7 +3890,8 @@ impl FridayUiState {
                     });
                 }
             }
-            None => self.open_tile_editor(idx),
+            // C# `TileButton.Click` on an empty slot: the ファイル / フォルダ choices at the slot.
+            None => self.open_tile_register_choices(idx, None, false),
         }
     }
 
@@ -3753,6 +3962,34 @@ pub struct TileEditor {
     pub is_new: bool,
 }
 
+/// What an OS picker answer fills (C# `PickAsync` vs `EditAsync.ChooseAsync`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TilePickTarget {
+    /// Register into the empty slots of `tab` starting at `slot`.
+    Register { tab: usize, slot: usize },
+    /// The open 登録 form's path (and empty name).
+    Editor,
+}
+
+/// An OS file / folder picker request for the Tile Launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TilePick {
+    pub folder: bool,
+    pub multiple: bool,
+    pub target: TilePickTarget,
+    /// The host has shown the dialog (it is waiting for the answer).
+    pub shown: bool,
+}
+
+/// C# `TileBoard.IsSupportedPath`: a fully qualified path that is not a `\\?\` / `\\.\` device
+/// path.
+fn is_supported_tile_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && std::path::Path::new(path).is_absolute()
+        && !path.starts_with(r"\\?\")
+        && !path.starts_with(r"\\.\")
+}
+
 /// In-window Tile Launcher dialogs (ADR-0175): drawn over a dark scrim inside the tile window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileDialog {
@@ -3795,12 +4032,11 @@ impl TileMenuItem {
 
     pub fn label(self) -> &'static str {
         match self {
-            // C# TileWindow.xaml MenuFlyout. 「空きマスに登録」 opens the add form straight away
-            // (C# shows a submenu), so it carries the dialog ellipsis; 「タブを追加」 adds at once.
-            Self::AddToEmpty => "空きマスに登録…",
+            // C# TileWindow.xaml MenuFlyout (:78 「タブを追加…」 opens the name dialog).
+            Self::AddToEmpty => "空きマスに登録",
             Self::Search => "登録を探す…",
             Self::GridSize => "マスの数と大きさ…",
-            Self::NewTab => "タブを追加",
+            Self::NewTab => "タブを追加…",
             Self::RenameTab => "タブ名を変更…",
             Self::CloseTab => "タブを削除…",
             Self::Settings => "設定",
@@ -3821,6 +4057,8 @@ impl TileMenuItem {
     }
 }
 
+/// Longest tab name (C# `PageNameAsync` `TextField.MaxLength = 30`).
+pub const TILE_TAB_NAME_MAX: usize = 30;
 /// Most tabs a Tile Launcher keeps (DESIGN §10).
 pub const TILE_MAX_TABS: usize = 64;
 /// Columns / rows a tab allows on each side (DESIGN §10: 1〜20).
@@ -3939,7 +4177,7 @@ impl HotkeyTarget {
     /// Feature name used in the recorder label and the conflict HUD.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Palette => "Friday を開く",
+            Self::Palette => "ランチャーを開く",
             Self::FileSearch => "ファイル検索",
             Self::Clipboard => "クリップボード履歴",
             Self::Snippets => "スニペット",

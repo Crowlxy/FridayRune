@@ -181,6 +181,7 @@ impl<'a> DropInfo<'a> {
 }
 
 pub(crate) type DropFilesFn = Rc<dyn Fn(crate::states::States<'_>, &[std::path::PathBuf], &mut Tx)>;
+pub(crate) type DropUrlFn = Rc<dyn Fn(crate::states::States<'_>, &str, &mut Tx)>;
 
 /// [`El::on_drop_files`], [`El::accepts_files`], [`El::accepts_drag`], [`El::drop_feedback`],
 /// [`El::on_drop_hover`], [`El::on_drop_move`], [`El::on_drop_rejected`],
@@ -188,6 +189,7 @@ pub(crate) type DropFilesFn = Rc<dyn Fn(crate::states::States<'_>, &[std::path::
 #[derive(Clone, Default)]
 pub(crate) struct DropSpec {
     pub on_drop: Option<DropFilesFn>,
+    pub on_url: Option<DropUrlFn>,
     pub accepts: Option<AcceptsFn>,
     pub accepts_drag: Option<AcceptsDragFn>,
     pub feedback: Option<DropFeedbackFn>,
@@ -259,6 +261,12 @@ impl El {
     /// drop files with `drop_files` events.
     pub fn on_drop_files<S: 'static>(mut self, f: impl Fn(&mut S, &[std::path::PathBuf], &mut Tx) + 'static) -> Self {
         self.handlers.drop.get_or_insert_default().on_drop = Some(Rc::new(move |s, files, tx| f(downcast::<S>(s), files, tx)));
+        self
+    }
+    /// Take an HTTP(S) link dropped on this element. The innermost handler receives it and
+    /// can read its position with [`Tx::drop_point`]. Native link drops are supported on Windows.
+    pub fn on_drop_url<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
+        self.handlers.drop.get_or_insert_default().on_url = Some(Rc::new(move |s, url, tx| f(downcast::<S>(s), url, tx)));
         self
     }
     /// Only the files `accepts` returns true for reach this element's [`El::on_drop_files`]. A

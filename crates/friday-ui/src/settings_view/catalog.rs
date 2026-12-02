@@ -868,7 +868,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
 static GENERAL: [RowSpec; 15] = [
     r(
         "ショートカット",
-        "Friday を開く",
+        "ランチャーを開く",
         "",
         Control::Custom(Custom::Hotkey(HotkeyTarget::Palette)),
     ),
@@ -955,7 +955,7 @@ static GENERAL: [RowSpec; 15] = [
     ),
 ];
 
-static ABOUT: [RowSpec; 5] = [
+static ABOUT: [RowSpec; 3] = [
     // Title shows 「バージョン {current_version}」 and the subtitle the live update status
     // (C# `VersionText` + `UpdateStatusText`).
     r(
@@ -970,23 +970,14 @@ static ABOUT: [RowSpec; 5] = [
         "配った版ごとの変更点を、ブラウザーで開きます。",
         Control::Custom(Custom::Changelog),
     ),
+    // C# SettingsWindow.xaml:1672-1757: one 「Friday」 card — no framework / font rows, and
+    // 設定ファイル shows its path under the label. (はじめての案内 / ログ / アンインストール have no
+    // Rust backend yet.)
     r(
         "Friday",
-        "UI フレームワーク",
-        "Rune 5cbe0f9 ・ wgpu ・ Windows 11 ネイティブ アクリル (HostBackdropBrush)",
-        Control::Value("Rune"),
-    ),
-    r(
-        "場所",
         "設定ファイル",
         "%APPDATA%\\Friday\\settings.json",
         Control::Custom(Custom::OpenDataFolder),
-    ),
-    r(
-        "ライセンス",
-        "フォント",
-        "UI 文字は Windows システムフォント (Segoe UI Variable Text / Yu Gothic UI ・ WindfoilChromium) ・ 同梱: Friday Mono (OFL) ・ Fluent System Icons (MIT)",
-        Control::Value("OFL / MIT"),
     ),
 ];
 

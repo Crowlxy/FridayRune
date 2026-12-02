@@ -83,6 +83,7 @@ fn file_search_preview_lays_out_only_the_window() {
             content: big.clone(),
             matches: Vec::new(),
             active_match: 0,
+            matches_truncated: false,
         };
     });
     rt.frame(1.0 / 60.0);

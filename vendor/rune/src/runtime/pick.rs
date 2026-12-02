@@ -247,7 +247,7 @@ impl RuntimeCore {
                 (false, true) => self.hit.find_drop_hit(|id, r| {
                     self.hit_contains(id, r, x, y).then(|| resolve(id)).flatten()
                 }),
-                (true, true) => self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), resolve),
+                (true, true) => self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), resolve, |_| true),
                 (false, false) => None,
             }
         } else {

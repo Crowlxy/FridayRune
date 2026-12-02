@@ -241,7 +241,10 @@ fn secondary_windows_render_their_chrome() {
     ui.click("tiles-pin");
     assert!(ui.state().tile_pinned);
     let tabs = ui.state().backend.tile_tabs().len();
+    // ＋ asks for the name first (C# `PageNameAsync`), then 保存 adds the tab.
     ui.click("tile-tab-add");
+    assert_eq!(ui.state().backend.tile_tabs().len(), tabs);
+    ui.click("tile-tab-rename-save");
     assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
     // The 小・標準・大 density lives in the 「マスの数と大きさ…」 dialog (DESIGN §10).
     ui.with(|s| s.open_tile_grid_dialog());

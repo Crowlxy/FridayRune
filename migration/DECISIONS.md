@@ -112,3 +112,15 @@
   6. **設定 UI・タイルランチャー全面改修 (`friday-ui`)**:
      - 設定: ミニウィンドウ付きテーマカード、適用中表示付き配色カード、ドラッグ＋クリック対応アクリル/輝度スライダー、リアルタイム修飾キー表示＋プリセット＋ワンクリック解除/既定復元付きホットキーレコーダー。
      - タイルランチャー（DESIGN §10 準拠）: ホバー名切替ロゴ＋赤頭画鋲＋`⋯` メニュー＋ブラウザ型タブ（最大 64 タブ、`✕` 重ね表示、`<`/`>` 送り）＋枠線なし 32px アイコン格子＋下端固定 `Ctrl+F` 検索＋窓内グラスダイアログ。マスの大きさ（小・標準・大）は「マスの数と大きさ」ダイアログへ統合し即時反映（登録済みが欠ける縮小は拒否）、`Delete` はキャンセル既定の確認ダイアログ、成功メッセージは出さずエラーのみ画面下フローティング表示、新規タブ（`Ctrl+T`）は設定の既定サイズに従い `Ctrl+,` でタイル設定を開く。
+
+## DEC-0012: GitHub Releases 自動更新・OSS 公開・タイルランチャー起動修正と旧 Friday 完全パリティ
+
+- **日付**: 2026-12-02
+- **背景**: ユーザー要望（ファイル検索/フォルダ展開時の右ペインを同じ大きさに、タイルランチャーが起動しない、タイルの窓サイズ・UI・仕様を旧 Friday と同一に、通常パレットで `content:`、GitHub を見に行くアップデート機構、OSS 公開）。
+- **決定**:
+  1. **リポジトリ公開と MIT ライセンス**: ユーザー承認のもと `Crowlxy/FridayRune` を公開し、`LICENSE`（MIT、`Cargo.toml` の `license = "MIT"` と一致）と `README.md` を追加。履歴に秘密情報が無いことを公開前に確認。
+  2. **更新機構（ADR-0031 移植、フィード = GitHub Releases）**: `releases/latest` のタグ `vX.Y.Z` と `CARGO_PKG_VERSION` を semver 比較し、資産 `release.json`（C# `ReleaseManifest` 互換、`cargo run -p friday-backend --example make_release_manifest -- <exe> <ver>` で生成）と `friday.exe` を取得。サイズ・SHA-256 検証後に `%LOCALAPPDATA%\Programs\FridayRune\app-X.Y.Z\` へ確定し（旧 C# 版の `Programs\Friday` と衝突回避）、再起動で `--after-update <pid>` 引き継ぎ。起動 30 秒後と 4 時間おきに確認（`update.checkAutomatically`）。HTTPS は WinHTTP。匿名アクセス失敗時のみ環境変数 / Git Credential Manager のトークンで再試行（リダイレクト先には Authorization を送らない）。
+  3. **右ペイン**: 旧 Friday `PreviewStage` と同じく幅に対し常に 16:9 の枠へ統一（ファイル・フォルダ見本・本文・読み込み中）。選べる行が無い状態は C# どおり右ペインを畳む。
+  4. **通常パレットの `content:`**: C# `IsContentSearch` と同じくランチャーのまま File Search の非同期本文検索（種類すべて・範囲なし）へ振り分け、計算/色カード・AI へ Tab を出さない。
+  5. **タイルランチャー**: 起動しない原因はフォーカス喪失で即閉じる処理（C# はポインター離脱 150 ms で隠す）、前面化の欠如、同一ウィンドウキーの非同期破棄衝突、Rune 既定最小サイズ。全入口を共通経路に統一し、窓サイズは `TileGridSizing` 移植（rust-anything `tiles-rs` 1,718/1,718）でマス数から算出。UI・文言・メニュー・検索・タブ操作を `TileWindow.xaml(.cs)` / `Theme.xaml` に合わせた。
+  6. **監査体制**: 機能は Codex が rust-anything（`update-core-rs` 1,538、`audit-functional-rs` 1,334、`audit-pointer-rs` 728 全一致）で、UI/UX は Opus 5.5 が PNG 目視で監査し、劣る点が無くなるまで修正を反復。

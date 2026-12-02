@@ -16,8 +16,8 @@
 use friday_core::models::{FridayWindowKind, IconHint, ItemId, ItemKind, TileSize, TileSlot};
 use friday_core::tile_sizing::{is_web_target, tile_window_dip_size};
 use rune::{
-    Align, Color, Cx, El, KeyEvent, LineCap, ScrollSpec, Shape, TextStyle, Tx, canvas, col, el,
-    row, spacer, text, text_input,
+    Align, Beat, Color, Curve, Cx, Easing, El, KeyEvent, LineCap, ScrollSpec, Sequence, Shape,
+    TextStyle, Tx, canvas, col, el, row, spacer, text, text_input,
 };
 
 use super::surface_window;
@@ -139,7 +139,7 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
         .child(spacer());
     // The pin only matters while 「マウスが窓から出たら隠す」 is on (ADR-0161).
     if s.backend.settings().tile_auto_hide {
-        bar = bar.child(pin_button(s.tile_pinned, t));
+        bar = bar.child(pin_button(s, t));
     }
     bar.child(glyph_button(
         "tiles-close",
@@ -172,9 +172,119 @@ fn upright_pin(needle: Color) -> El {
     canvas(shape).size(15.0, 15.0)
 }
 
-/// Titlebar pin (`TilePinButton`): angled monochrome pin while unpinned; upright red pin when
-/// pinned. Static between presses (no idle frames).
-fn pin_button(pinned: bool, t: &FridayTheme) -> El {
+// C# Theme.xaml `TilePinButton` storyboards (CubicEase / BackEase as cubic Béziers).
+const EASE_OUT_CUBIC: Easing = Easing::cubic(0.33, 1.0, 0.68, 1.0);
+const EASE_IN_CUBIC: Easing = Easing::cubic(0.32, 0.0, 0.67, 0.0);
+const EASE_IN_OUT_CUBIC: Easing = Easing::cubic(0.65, 0.0, 0.35, 1.0);
+/// `BackEase EaseOut Amplitude=0.6`: a slight overshoot.
+const BACK_OUT: Easing = Easing::cubic(0.34, 1.25, 0.64, 1.0);
+const DEG45: f32 = std::f32::consts::FRAC_PI_4;
+/// Discrete key frames become a near-instant linear step.
+const STEP: f64 = 0.001;
+
+/// `Pinned`: the angled glyph turns upright (-45°) in 0.1 s and vanishes; the upright pin appears
+/// 3 up, is driven in (+1.5 at 0.17 s) and settles (0 at 0.26 s); sparks flash at 0.17 s.
+const PIN_GLYPH_PINNED: &[Beat] = &[
+    Beat::new(0.0),
+    Beat::new(0.1).rotate(-DEG45).easing(EASE_OUT_CUBIC),
+    Beat::new(0.1 + STEP)
+        .rotate(-DEG45)
+        .opacity(0.0)
+        .easing(Easing::LINEAR),
+];
+const PIN_UPRIGHT_PINNED: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.1).opacity(0.0).easing(Easing::LINEAR),
+    Beat::new(0.1 + STEP)
+        .translate(0.0, -3.0)
+        .easing(Easing::LINEAR),
+    Beat::new(0.17).translate(0.0, 1.5).easing(EASE_IN_CUBIC),
+    Beat::new(0.26).easing(BACK_OUT),
+];
+const PIN_BURST_PINNED: &[Beat] = &[
+    Beat::new(0.0).opacity(0.0),
+    Beat::new(0.16).opacity(0.0).easing(Easing::LINEAR),
+    Beat::new(0.17).easing(Easing::LINEAR),
+    Beat::new(0.4).opacity(0.0).easing(Easing::LINEAR),
+];
+/// `Unpinned`: the upright pin pops up 3 and vanishes at 0.07 s; the angled glyph returns from
+/// -45° past +8° (0.17 s) to 0 (0.26 s), visible from 0.07 s.
+const PIN_GLYPH_UNPINNED: &[Beat] = &[
+    Beat::new(0.0).rotate(-DEG45).opacity(0.0),
+    Beat::new(0.07)
+        .rotate(-0.048)
+        .opacity(0.0)
+        .easing(EASE_OUT_CUBIC),
+    Beat::new(0.07 + STEP).rotate(-0.048).easing(Easing::LINEAR),
+    Beat::new(0.17).rotate(0.14).easing(EASE_OUT_CUBIC),
+    Beat::new(0.26).easing(EASE_IN_OUT_CUBIC),
+];
+const PIN_UPRIGHT_UNPINNED: &[Beat] = &[
+    Beat::new(0.0),
+    Beat::new(0.07).translate(0.0, -3.0).easing(EASE_OUT_CUBIC),
+    Beat::new(0.07 + STEP)
+        .translate(0.0, -3.0)
+        .opacity(0.0)
+        .easing(Easing::LINEAR),
+    Beat::new(0.08).opacity(0.0).easing(Easing::LINEAR),
+];
+
+/// Sparks at the pin head's upper corners (`Burst`: `M3.5,3 L2,1.5 M13.5,3 L15,1.5`).
+fn pin_burst() -> El {
+    let shape = Shape::new().view_box(16.0, 16.0).stroke_svg(
+        "M3.5 3 L2 1.5 M13.5 3 L15 1.5",
+        1.0,
+        LineCap::Round,
+        fixed::PIN_RED,
+    );
+    canvas(shape).size(16.0, 16.0)
+}
+
+/// Titlebar pin (`TilePinButton`): angled monochrome pin while unpinned, upright red pin while
+/// pinned. A press plays C#'s `Pinned` / `Unpinned` storyboard once (Reduce Motion lands on the
+/// end pose); opening the window shows the resting pose. Hover grows the pin 1.15× in 0.12 s.
+fn pin_button(s: &FridayUiState, t: &FridayTheme) -> El {
+    let pinned = s.tile_pinned;
+    let anim = s.tile_pin_anim;
+    let layer = |key: &str| {
+        el().key(format!("{key}-{anim}"))
+            .pin(Some(0.0), Some(0.0), None, None)
+            .size(16.0, 16.0)
+            .center()
+    };
+    let mut glyph_layer = layer("tiles-pin-glyph").child(glyph(
+        glyphs::PIN,
+        16.0,
+        if pinned {
+            t.text_primary
+        } else {
+            t.text_secondary
+        },
+    ));
+    let mut upright_layer = layer("tiles-pin-upright").child(upright_pin(t.text_primary));
+    let mut burst_layer = layer("tiles-pin-burst").child(pin_burst());
+    if anim == 0 {
+        // Resting pose without a storyboard.
+        glyph_layer = glyph_layer.opacity(if pinned { 0.0 } else { 1.0 });
+        upright_layer = upright_layer.opacity(if pinned { 1.0 } else { 0.0 });
+        burst_layer = burst_layer.opacity(0.0);
+    } else if pinned {
+        glyph_layer = glyph_layer.sequence(Sequence::new(PIN_GLYPH_PINNED));
+        upright_layer = upright_layer.sequence(Sequence::new(PIN_UPRIGHT_PINNED));
+        burst_layer = burst_layer.sequence(Sequence::new(PIN_BURST_PINNED));
+    } else {
+        glyph_layer = glyph_layer.sequence(Sequence::new(PIN_GLYPH_UNPINNED));
+        upright_layer = upright_layer.sequence(Sequence::new(PIN_UPRIGHT_UNPINNED));
+        burst_layer = burst_layer.opacity(0.0);
+    }
+    let wrap = el()
+        .key("tiles-pin-wrap")
+        .size(16.0, 16.0)
+        .scale(if s.tile_pin_hovered { 1.15 } else { 1.0 })
+        .scale_motion(Curve::tween(0.12, EASE_OUT_CUBIC))
+        .child(burst_layer)
+        .child(glyph_layer)
+        .child(upright_layer);
     el().key("tiles-pin")
         .role("switch")
         // C# `UpdatePinVisual`: 「ピン留め」 / 「ピン留めを解除」 (name and tooltip).
@@ -191,19 +301,17 @@ fn pin_button(pinned: bool, t: &FridayTheme) -> El {
         .checked(pinned)
         .focusable(true)
         .size(28.0, 28.0)
-        // `TilePinButton`: transparent 28×28 chrome, radius 8; only the pin itself changes.
+        // `TilePinButton`: transparent 28×28 chrome, radius 8; hover RowHover, pressed Selection.
         .radius(dim::RADIUS_CONTROL)
         .hover(t.row_hover)
         .press(t.selection)
-        .press_scale(0.92)
         .center()
         .no_window_drag()
-        .on_press(|s: &mut FridayUiState| s.toggle_tile_pin())
-        .child(if pinned {
-            upright_pin(t.text_primary)
-        } else {
-            glyph(glyphs::PIN, 16.0, t.text_secondary)
+        .on_hover_change(|s: &mut FridayUiState, on: bool, _tx: &mut Tx| {
+            s.tile_pin_hovered = on;
         })
+        .on_press(|s: &mut FridayUiState| s.toggle_tile_pin())
+        .child(wrap)
 }
 
 // ── Tabs + Right-edge Overflow Menu (TileWindow.xaml) ──────────────────────
@@ -292,12 +400,13 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
             |s: &mut FridayUiState| s.page_tile_tabs(1, TAB_PAGE),
         ));
     } else {
+        // C# `AddPageTabButton` 「タブを追加」 → the name dialog (`PageNameAsync`).
         strip = strip.child(tab_nav_button(
             "tile-tab-add",
             glyphs::ADD,
-            "新しいタブ (Ctrl+T)",
+            "タブを追加 (Ctrl+T)",
             t,
-            |s: &mut FridayUiState| s.add_tile_tab(),
+            |s: &mut FridayUiState| s.begin_tile_tab_add(),
         ));
     }
     strip.child(spacer())
@@ -551,10 +660,12 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
             let idx = r * tab.columns + c;
             let slot = tab.slots.get(idx).cloned().flatten();
             let selected = idx == s.selected_tile_slot;
+            // The selection ring is a keyboard-focus visual (C# `FocusState.Keyboard`).
+            let ring_visible = selected && s.tile_keyboard_focus;
             let moving = s.tile_move_from == Some(idx);
             let ring = if moving {
                 t.neutral_accent
-            } else if selected {
+            } else if ring_visible {
                 t.neutral_accent.alpha(0.75)
             } else {
                 Color::TRANSPARENT
@@ -570,8 +681,12 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                 .border(if moving { 2.0 } else { 1.5 }, ring)
                 .press_scale(0.96)
                 .hover_group()
-                .on_press(move |s: &mut FridayUiState| activate_tile_and_maybe_hide(s, idx))
+                .on_press(move |s: &mut FridayUiState| {
+                    s.tile_keyboard_focus = false;
+                    activate_tile_and_maybe_hide(s, idx);
+                })
                 .on_secondary_press(move |s: &mut FridayUiState, p, _tx: &mut Tx| {
+                    s.tile_keyboard_focus = false;
                     s.open_tile_context(idx, [p.x, p.y]);
                 })
                 .on_hover_change(move |s: &mut FridayUiState, on: bool, _tx: &mut Tx| {
@@ -656,7 +771,7 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
                 None => cell
                     .label(format!("空きマス {} に登録", idx + 1))
                     .help("ドラッグして登録、またはクリックして選ぶ")
-                    .fill(if selected {
+                    .fill(if ring_visible {
                         face.alpha(face.a * 0.55)
                     } else {
                         empty_fill
@@ -886,7 +1001,7 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
         }
         panel = panel.child(list);
     }
-    let field = row()
+    let mut field = row()
         .key("tile-search-field")
         .w_full()
         .h(dim::TILE_FIELD_HEIGHT)
@@ -895,7 +1010,21 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
         .center_y()
         .radius(dim::RADIUS_CONTROL)
         .continuous_corners()
-        .fill(t.card_fill)
+        // C# `Ui/TextField` (TextField.cs:128-130): focused → SelectionBrush face with a
+        // NeutralAccent border; otherwise CardFill + CardStroke, RowHover on hover.
+        .fill(if s.tile_search.focused {
+            t.selection
+        } else {
+            t.card_fill
+        })
+        .border(
+            1.0,
+            if s.tile_search.focused {
+                t.neutral_accent
+            } else {
+                t.card_stroke
+            },
+        )
         .child(glyph(glyphs::SEARCH, 12.0, t.text_tertiary))
         .child(
             text_input(&s.tile_search, TextStyle::new(13.0, 400.0).lh(18.0))
@@ -914,6 +1043,9 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
                     s.handle_key(ev, tx)
                 }),
         );
+    if !s.tile_search.focused {
+        field = field.hover(t.row_hover);
+    }
     panel = panel.child(field);
     // A press anywhere else closes the bar; nothing dims the board (C# overlays it plainly).
     el().key("tile-search-scrim")
@@ -1097,7 +1229,8 @@ fn tab_context_menu(s: &FridayUiState, tab: usize, at: [f32; 2], t: &FridayTheme
 /// Right-click menu on a tile (`TileWindow.xaml.cs` order):
 /// - Occupied: `場所を開く` (local/UNC only) → `URL をコピー` / `パスをコピー` → sep →
 ///   `名前・登録先を変更…` → `別のマスへ移動…` → `別のタブへ移動…` → sep → `登録を解除`
-/// - Empty: `登録…`
+/// - Empty (C# `ShowRegisterChoices`): `ファイルを選ぶ…` → `フォルダを選ぶ…`, plus
+///   `URL・パスを入力…` on right-click and ⋯ (not on a plain click).
 fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -> El {
     let entry = s
         .current_tile_tab()
@@ -1177,14 +1310,33 @@ fn context_menu(s: &FridayUiState, slot: usize, at: [f32; 2], t: &FridayTheme) -
         count += 1;
         count as f32 * 28.0 + 24.0
     } else {
-        items = items.child(menu_item(
-            "tile-ctx-add".to_owned(),
-            "登録…",
-            false,
-            t,
-            move |s: &mut FridayUiState| s.open_tile_editor(slot),
-        ));
-        40.0
+        items = items
+            .child(menu_item(
+                "tile-ctx-pick-file".to_owned(),
+                "ファイルを選ぶ…",
+                false,
+                t,
+                move |s: &mut FridayUiState| s.begin_tile_pick(slot, false),
+            ))
+            .child(menu_item(
+                "tile-ctx-pick-folder".to_owned(),
+                "フォルダを選ぶ…",
+                false,
+                t,
+                move |s: &mut FridayUiState| s.begin_tile_pick(slot, true),
+            ));
+        let mut count = 2.0;
+        if s.tile_context_text {
+            items = items.child(menu_item(
+                "tile-ctx-add".to_owned(),
+                "URL・パスを入力…",
+                false,
+                t,
+                move |s: &mut FridayUiState| s.open_tile_editor(slot),
+            ));
+            count += 1.0;
+        }
+        count * 28.0 + 12.0
     };
     let (win_w, win_h) = current_window_dip(s);
     let menu_w = 216.0;
@@ -1324,7 +1476,8 @@ fn dialog_error(s: &FridayUiState) -> Option<El> {
     })
 }
 
-/// Add / edit one slot: 名前, パスまたは URL, フォルダとして開く; 解除 when editing.
+/// Add / edit one slot (C# `TileWindow.EditAsync`): 表示名, the path / URL field, ファイルを選ぶ… /
+/// フォルダを選ぶ… side by side, フォルダとして開く; 解除 when editing.
 fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El {
     let body = col()
         .w_full()
@@ -1333,11 +1486,11 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
             col()
                 .w_full()
                 .gap(4.0)
-                .child(field_caption("名前", t))
+                .child(field_caption("表示名", t))
                 .child(form_field(
                     "tile-editor-name",
-                    "タイルの名前",
-                    "省略するとパスの末尾",
+                    "表示名",
+                    "空なら自動",
                     &ed.name,
                     t,
                     |s: &mut FridayUiState| match &mut s.tile_editor {
@@ -1353,11 +1506,14 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
             col()
                 .w_full()
                 .gap(4.0)
-                .child(field_caption("パスまたは URL", t))
+                .child(field_caption(
+                    "ファイル・フォルダ・アプリのパス、または Web の URL",
+                    t,
+                ))
                 .child(form_field(
                     "tile-editor-path",
                     "パスまたは URL",
-                    "C:\\Users\\…  /  https://…",
+                    "C:\\… / \\\\サーバー\\共有\\… / https://…",
                     &ed.path,
                     t,
                     |s: &mut FridayUiState| match &mut s.tile_editor {
@@ -1368,6 +1524,34 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
                         s.save_tile_editor();
                     },
                 )),
+        )
+        // C# `PickerButton` pair: two equal columns, `TileBoardGap` apart, field height.
+        .child(
+            row()
+                .w_full()
+                .gap(GRID_GAP)
+                .child(
+                    dialog_button(
+                        "tile-editor-pick-file",
+                        "ファイルを選ぶ…",
+                        ButtonStyle::Plain,
+                        t,
+                        |s: &mut FridayUiState| s.begin_tile_editor_pick(false),
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    dialog_button(
+                        "tile-editor-pick-folder",
+                        "フォルダを選ぶ…",
+                        ButtonStyle::Plain,
+                        t,
+                        |s: &mut FridayUiState| s.begin_tile_editor_pick(true),
+                    )
+                    .grow(1.0)
+                    .min_w(0.0),
+                ),
         )
         .child(
             row()
@@ -1416,7 +1600,7 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
         ))
         .child(dialog_button(
             "tile-editor-save",
-            if ed.is_new { "登録" } else { "保存" },
+            "保存",
             ButtonStyle::Primary,
             t,
             |s: &mut FridayUiState| {
@@ -1427,9 +1611,9 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
         s,
         "tile-editor",
         if ed.is_new {
-            "タイルを登録"
+            "登録"
         } else {
-            "タイルを変更"
+            "登録を編集"
         },
         body,
         actions,
@@ -1437,8 +1621,11 @@ fn tile_editor_dialog(s: &FridayUiState, ed: &TileEditor, t: &FridayTheme) -> El
     )
 }
 
-fn rename_dialog(s: &FridayUiState, _idx: usize, edit: &rune::TextEdit, t: &FridayTheme) -> El {
-    let body = col()
+/// Tab-name dialog shared by 「タブを追加…」 and 「タブ名を変更…」 (C# `PageNameAsync`): title per
+/// mode, one 「タブ名」 field, キャンセル / 保存, and the validation line under the field.
+fn rename_dialog(s: &FridayUiState, idx: usize, edit: &rune::TextEdit, t: &FridayTheme) -> El {
+    let create = idx >= s.backend.tile_tabs().len();
+    let mut body = col()
         .w_full()
         .gap(4.0)
         .child(field_caption("タブ名", t))
@@ -1456,6 +1643,9 @@ fn rename_dialog(s: &FridayUiState, _idx: usize, edit: &rune::TextEdit, t: &Frid
                 s.commit_tile_tab_rename();
             },
         ));
+    if let Some(err) = dialog_error(s) {
+        body = body.child(err);
+    }
     let actions = row()
         .w_full()
         .gap(6.0)
@@ -1465,18 +1655,29 @@ fn rename_dialog(s: &FridayUiState, _idx: usize, edit: &rune::TextEdit, t: &Frid
             "キャンセル",
             ButtonStyle::Plain,
             t,
-            |s: &mut FridayUiState| s.tile_tab_rename = None,
+            |s: &mut FridayUiState| s.cancel_tile_tab_rename(),
         ))
         .child(dialog_button(
             "tile-tab-rename-save",
-            "変更",
+            "保存",
             ButtonStyle::Primary,
             t,
             |s: &mut FridayUiState| {
                 s.commit_tile_tab_rename();
             },
         ));
-    dialog_layer(s, "tile-tab-rename", "タブ名を変更", body, actions, t)
+    dialog_layer(
+        s,
+        "tile-tab-rename",
+        if create {
+            "タブを追加"
+        } else {
+            "タブ名を変更"
+        },
+        body,
+        actions,
+        t,
+    )
 }
 
 /// `−  n  +` number stepper (`Ui/NumberStepper`) whose buttons run `dec` / `inc`.

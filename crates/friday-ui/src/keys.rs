@@ -728,7 +728,7 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
     }
     if s.tile_tab_rename.is_some() {
         if ev.key == Key::Escape {
-            s.tile_tab_rename = None;
+            s.cancel_tile_tab_rename();
             return true;
         }
         return false;
@@ -852,7 +852,7 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         return true;
     }
     if cmd == Some('t') {
-        s.add_tile_tab();
+        s.begin_tile_tab_add();
         return true;
     }
     // Ctrl+←→↑↓ moves the selected tile one cell (swapping with what is there).
@@ -880,6 +880,7 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         }
         _ => return false,
     };
+    s.tile_keyboard_focus = true;
     if ctrl && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down) {
         s.move_tile(cur, next);
         return true;

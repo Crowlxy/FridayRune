@@ -29,6 +29,7 @@ pub(crate) enum FileEvent {
     /// it (`El::on_drop_move`), a passive observer (`El::on_drop_move_within`), or a hit chain
     /// with `El::accepts_drag` / `El::drop_feedback`; runs as a hover at the latest point.
     Move,
+    DropUrl(String, Option<(f32, f32)>, DragMeta, Option<DragOperation>),
     Drop {
         paths: Rc<[PathBuf]>,
         at: Option<(f32, f32)>,
@@ -89,7 +90,7 @@ enum HoldEffect {
 fn step_hold(hold: &mut FileHold, event: HoldEvent) -> Effects<HoldEffect> {
     match event {
         HoldEvent::Frame { queue, stale } => {
-            let aims = |a: &Action| matches!(a, Action::Files(FileEvent::Hover(..) | FileEvent::Move | FileEvent::Drop { .. }));
+            let aims = |a: &Action| matches!(a, Action::Files(FileEvent::Hover(..) | FileEvent::Move | FileEvent::Drop { .. } | FileEvent::DropUrl(..)));
             // Intermediate timer sub-steps in `frame_split` stash queued input; stay `Released`
             // until the held file steps return to the queue.
             if !queue.iter().any(aims) { return Effects::one(HoldEffect::Run(queue)); }
@@ -365,6 +366,23 @@ impl RuntimeCore {
         }));
     }
 
+    /// Queue a link drop at `at` (window points).
+    pub fn drop_url(&mut self, url: String, at: Option<(f32, f32)>) {
+        self.drop_url_with(url, at, crate::Mods::default(), DragOperations::COPY, Some(DragOperation::Copy));
+    }
+
+    pub(crate) fn drop_url_with(
+        &mut self,
+        url: String,
+        at: Option<(f32, f32)>,
+        mods: crate::Mods,
+        allowed: DragOperations,
+        operation: Option<DragOperation>,
+    ) {
+        self.drag_files_leave();
+        self.frame.queue.push(Action::Files(FileEvent::DropUrl(url, at, DragMeta { mods, allowed }, operation)));
+    }
+
     #[inline]
     pub fn dragging_files(&self) -> bool { self.pointer.dragging_files() }
 
@@ -408,13 +426,23 @@ impl RuntimeCore {
     }
 
     fn drop_hit_chain(&self, at: Option<(f32, f32)>) -> Vec<usize> {
+        self.drop_hit_chain_for(at, false)
+    }
+
+    fn drop_hit_chain_for(&self, at: Option<(f32, f32)>, url: bool) -> Vec<usize> {
         let ok = |id: NodeId| self.tree.node_index.get(&id).copied()
             .filter(|&i| i < self.tree.nodes.len() && !self.subtree_exiting(i) && self.allowed(i));
         let start = match at {
             None => None,
             Some((x, y)) if !self.in_viewport(x, y) => return Vec::new(),
             Some((x, y)) => {
-                let top = self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok);
+                let top = self.hit.top_drop_or_hit(|id, r| self.hit_contains(id, r, x, y), ok, |i| {
+                    self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| {
+                        if url { d.on_url.is_some() } else {
+                            d.on_url.is_none() || d.on_drop.is_some() || d.claims_rejects() || d.observes_within()
+                        }
+                    })
+                });
                 if top.is_none() && self.active_modal().is_some() { return Vec::new(); }
                 top
             }
@@ -705,6 +733,19 @@ impl RuntimeCore {
                 let (mut ran, _, _) = self.set_drop_hover(app, None, None, None, DragMeta::default(), None, tx);
                 ran |= self.set_drop_hover_within(app, Vec::new(), None, None, DragMeta::default(), None, tx);
                 ran
+            }
+            FileEvent::DropUrl(url, at, meta, operation) => {
+                let target = self.drop_hit_chain_for(at, true).into_iter().find_map(|i| {
+                    let f = self.tree.nodes[i].handlers.drop.as_ref()?.on_url.clone()?;
+                    Some((self.tree.nodes[i].path.clone(), f))
+                });
+                let Some((path, f)) = target else { return false };
+                let point = self.drop_point(&path, at);
+                self.trace_event(format_args!("drop-url:{path}"));
+                set_tx_drag(tx, point, None, meta, operation);
+                f(app.states(), &url, tx);
+                clear_tx_drag(tx);
+                true
             }
             FileEvent::Drop { paths, at, meta, operation, prev_override } => {
                 let chain = self.drop_hit_chain(at);

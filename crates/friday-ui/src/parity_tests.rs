@@ -1538,26 +1538,75 @@ fn general_card_copy_matches_csharp() {
 }
 
 #[test]
-fn about_header_lines_stay_inside_their_card_in_a_narrow_window() {
+fn about_page_matches_csharp_rows_without_internal_tech_terms() {
     let mut ui = Ui::new();
     open_settings(&mut ui, crate::state::SettingsCategory::About);
-    let card = ui.rect("about-header");
-    for e in ui.rt.elements().iter().filter(|e| {
-        !e.exiting
-            && e.text
-                .as_deref()
-                .is_some_and(|t| t.contains("Native Rust") || t.starts_with("背景"))
-    }) {
+    // SettingsWindow.xaml:1672-1757: no lockup card, no page title, no framework / font rows.
+    assert!(!ui.has("about-header") && !ui.has("settings-page-header"));
+    for e in ui.rt.elements().iter().filter(|e| !e.exiting) {
+        let text = e.text.as_deref().unwrap_or("");
+        for term in [
+            "Rune",
+            "wgpu",
+            "Windfoil",
+            "HostBackdropBrush",
+            "Native Rust",
+        ] {
+            assert!(!text.contains(term), "internal term {term} in {text:?}");
+        }
+    }
+    let rows = crate::settings_view::catalog::rows(crate::state::SettingsCategory::About);
+    let titles: Vec<_> = rows.iter().map(|r| (r.section, r.title)).collect();
+    assert_eq!(
+        titles,
+        [
+            ("Friday", "バージョン"),
+            ("Friday", "変更履歴"),
+            ("Friday", "設定ファイル")
+        ]
+    );
+    assert!(ui.has("about-hint"));
+}
+
+#[test]
+fn settings_pages_have_no_per_page_heading() {
+    let mut ui = Ui::new();
+    for cat in [
+        crate::state::SettingsCategory::General,
+        crate::state::SettingsCategory::TileLauncher,
+    ] {
+        open_settings(&mut ui, cat);
         assert!(
-            e.rect[0] + e.rect[2] <= card[0] + card[2] + 0.5,
-            "{:?} runs past the card {card:?}: {:?}",
-            e.text,
-            e.rect
+            !ui.has("settings-page-header"),
+            "{cat:?} shows a page heading"
         );
     }
 }
 
 // ---- UI/UX audit 2: `content:` preview match status (C# `PreviewMatchStatus`) ----
+
+#[test]
+fn content_preview_status_marks_truncated_matches_with_plus() {
+    // MainWindow.FileSearch.cs:844: 「一致 i / n+」 when more than `PreviewMatchLimit` matched.
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::Launcher);
+    ui.query("content:売上");
+    ui.settle();
+    let n = match &ui.state().preview.content {
+        friday_core::models::PreviewContent::Text { matches, .. } => matches.len(),
+        other => panic!("text preview, got {other:?}"),
+    };
+    ui.with(|s| {
+        if let friday_core::models::PreviewContent::Text {
+            matches_truncated, ..
+        } = &mut s.preview.content
+        {
+            *matches_truncated = true;
+        }
+    });
+    ui.settle();
+    assert!(ui.shows_text(&format!("一致 1 / {n}+ · 拡大中 Enter で次へ")));
+}
 
 #[test]
 fn content_preview_shows_the_match_status_and_quick_look_enter_steps_matches() {

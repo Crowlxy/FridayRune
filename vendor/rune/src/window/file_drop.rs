@@ -44,6 +44,14 @@ pub(crate) enum FileStep {
         allowed: crate::DragOperations,
         operation: Option<crate::DragOperation>,
     },
+    #[cfg(target_os = "windows")]
+    DropUrl {
+        url: String,
+        at: (f32, f32),
+        mods: crate::Mods,
+        allowed: crate::DragOperations,
+        operation: Option<crate::DragOperation>,
+    },
     Leave,
 }
 
@@ -96,6 +104,11 @@ impl FileDrop {
                 }
                 FileStep::DropWith { paths, at, mods, allowed, operation } => {
                     rt.drop_files_with(paths, Some(view_at(at)), mods, allowed, operation);
+                    true
+                }
+                #[cfg(target_os = "windows")]
+                FileStep::DropUrl { url, at, mods, allowed, operation } => {
+                    rt.drop_url_with(url, Some(view_at(at)), mods, allowed, operation);
                     true
                 }
                 FileStep::Leave => {

@@ -96,10 +96,6 @@ pub mod typo {
     pub fn settings_title() -> TextStyle {
         TextStyle::new(15.0, 700.0).lh(20.0)
     }
-    /// Settings page identity header (Tinycast-style hero title).
-    pub fn settings_page_title() -> TextStyle {
-        TextStyle::new(17.0, 700.0).lh(22.0)
-    }
     /// Settings sidebar row label.
     pub fn sidebar_item() -> TextStyle {
         TextStyle::new(13.0, 500.0).lh(17.0)

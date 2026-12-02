@@ -146,3 +146,15 @@
 - **`friday-backend`**: フォルダ掘り下げ時は C# `FolderReader` + ADR-0019 §9 と同じく常に実ディレクトリ直下のみ取得（隠し・システム除外、フォルダ先頭＋自然順、`FOLDER_LIMIT = 1000`、空フォルダ「このフォルダは空です」・読込不可「このフォルダを開けません」）。
 - **`friday-ui`**: C# `MainWindow.xaml` 準拠へ修正。独自追加していたヘッダーのパンくずバーとフッターの `← / Shift+Tab で戻る`・モード表記を撤去し、検索欄フル幅＋プレースホルダ `「<フォルダ名>」の中を絞り込む…` と一覧見出しのフォルダ名表示へ統一。
 - **検証結果**: `cargo fmt --all -- --check` PASS、`cargo clippy --workspace --tests -- -D warnings` PASS、`cargo clippy --workspace --features bench --tests -- -D warnings` PASS、`cargo test --workspace` **446/446 PASS**（`friday-app` 2 / `friday-backend` 81 / `friday-core` 36 / `friday-search` 181 / `friday-ui` 143 / `friday-ui-glass` 3）。
+
+## 2026-12-02 — v0.2.0: GitHub Releases 自動更新・OSS 公開・タイルランチャー起動修正と旧 Friday パリティ監査
+
+- **担当**: Claude Opus 5.5（Lead・統合・最終 UI/UX 監査）、Codex `gpt-6.2-sol`（High: 更新機構 / High: 機能パリティ監査 / Medium: ブラウザ URL ドロップ）、Gemini 4 Neon（High: タイルランチャー起動修正・窓サイズ移植）、Claude Opus 5.5 子エージェント（High: 右ペイン・`content:`・更新 UI / High: UI/UX 監査 2 回）
+- **実装**:
+  - GitHub Releases 自動更新（`friday-backend/src/update*.rs`、`--after-update` 引き継ぎ、`release.json` 生成 `examples/make_release_manifest.rs`、設定 › 情報 / 一般 UI）。
+  - タイルランチャー: 全入口から開かない不具合を修正（フォーカス喪失即閉じ → ポインター離脱 150 ms、前面化、窓キー衝突、Rune 最小サイズ）。マス数からの窓サイズ（`friday-core/src/tile_sizing.rs`）、UI・文言・メニュー・タブ名ダイアログ・ファイル/フォルダ選択・キー操作時のみ選択枠・画鋲アニメーション・ブラウザ URL ドロップ（Rune Win32 `UniformResourceLocatorW` / `CF_UNICODETEXT`）。
+  - ファイル検索/フォルダ展開: 右ペインを 16:9 枠に統一、フォルダ見本 8 件＋残件数、空/読込不可の区別、ICU による C# `CurrentCultureIgnoreCase` 同等の自然順（`culture_order.rs`）。
+  - 通常パレット `content:`（引用句・`ext:`・200 件・キャンセル・一致ナビ・「一致 n+」）。
+  - OSS 公開（リポジトリ公開、MIT `LICENSE`、`README.md`）。
+- **rust-anything**: `update-core-rs` 1,538/1,538、`tiles-rs` 1,718/1,718、`audit-functional-rs` 1,334/1,334、`audit-pointer-rs` 728/728（全 exact・緩和なし）。
+- **検証**: `cargo fmt --check` / `cargo clippy --workspace --tests -D warnings` PASS、`cargo test --workspace` **508/508 PASS**（app 7 / backend 99 / core 42 / search 181 / ui 176 / ui-glass 3）。

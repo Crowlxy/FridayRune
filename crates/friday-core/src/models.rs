@@ -373,6 +373,9 @@ pub enum PreviewContent {
         content: String,
         matches: Vec<MatchRange>,
         active_match: usize,
+        /// More matches exist than `matches` holds (C# `_previewMatchesTruncated`, shown as
+        /// 「一致 n / m+」).
+        matches_truncated: bool,
     },
     Folder {
         items: Vec<FolderChildPreview>,

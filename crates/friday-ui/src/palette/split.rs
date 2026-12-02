@@ -521,6 +521,7 @@ pub(crate) fn content_match_status(s: &FridayUiState, content: &PreviewContent) 
     let PreviewContent::Text {
         matches,
         active_match,
+        matches_truncated,
         ..
     } = content
     else {
@@ -531,9 +532,10 @@ pub(crate) fn content_match_status(s: &FridayUiState, content: &PreviewContent) 
         "一致箇所なし（本文が変更された可能性があります）".to_owned()
     } else {
         format!(
-            "一致 {} / {} · 拡大中 Enter で次へ",
+            "一致 {} / {}{} · 拡大中 Enter で次へ",
             active_match + 1,
-            matches.len()
+            matches.len(),
+            if *matches_truncated { "+" } else { "" }
         )
     })
 }
@@ -661,6 +663,7 @@ fn snippet_live_preview(s: &FridayUiState, content: &PreviewContent) -> Option<P
         content: expansion.text,
         matches: Vec::new(),
         active_match: 0,
+        matches_truncated: false,
     })
 }
 
@@ -754,6 +757,7 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             content,
             matches,
             active_match,
+            ..
         } => {
             let mono = if large {
                 typo::mono13()
