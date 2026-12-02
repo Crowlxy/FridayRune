@@ -7,6 +7,7 @@ mod switcher;
 pub(crate) mod tiles;
 
 pub use notes::notes_view;
+pub use switcher::SwitcherSession;
 pub use switcher::{WINDOW_THUMB_TRACE, switcher_view};
 pub use tiles::tiles_view;
 

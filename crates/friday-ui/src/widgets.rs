@@ -272,6 +272,84 @@ pub fn segment(
     s
 }
 
+pub(crate) fn window_command_icon(
+    command: &friday_core::window_layout::WindowCommand,
+    color: Color,
+) -> El {
+    let (x, y, w, h) = match command.short_id {
+        "left-half" => (0.0, 0.0, 0.5, 1.0),
+        "right-half" => (0.5, 0.0, 0.5, 1.0),
+        "top-half" => (0.0, 0.0, 1.0, 0.5),
+        "bottom-half" => (0.0, 0.5, 1.0, 0.5),
+        "top-left-quarter" => (0.0, 0.0, 0.5, 0.5),
+        "top-right-quarter" => (0.5, 0.0, 0.5, 0.5),
+        "bottom-left-quarter" => (0.0, 0.5, 0.5, 0.5),
+        "bottom-right-quarter" => (0.5, 0.5, 0.5, 0.5),
+        "first-three-fourths" => (0.0, 0.0, 0.75, 1.0),
+        "last-three-fourths" => (0.25, 0.0, 0.75, 1.0),
+        "first-third" => (0.0, 0.0, 1.0 / 3.0, 1.0),
+        "center-third" => (1.0 / 3.0, 0.0, 1.0 / 3.0, 1.0),
+        "last-third" => (2.0 / 3.0, 0.0, 1.0 / 3.0, 1.0),
+        "first-two-thirds" => (0.0, 0.0, 2.0 / 3.0, 1.0),
+        "last-two-thirds" => (1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0),
+        "center-half" => (0.25, 0.0, 0.5, 1.0),
+        "center-two-thirds" => (1.0 / 6.0, 0.0, 2.0 / 3.0, 1.0),
+        "almost-maximize" => (0.05, 0.05, 0.9, 0.9),
+        "reasonable-size" => (0.2, 0.2, 0.6, 0.6),
+        "center" => (0.35, 0.25, 0.3, 0.5),
+        _ => {
+            return el().size(20.0, 20.0).center().child(glyph(
+                window_command_glyph(command.glyph),
+                20.0,
+                color,
+            ));
+        }
+    };
+    el().size(20.0, 20.0)
+        .child(
+            el().size(16.0, 12.0)
+                .pin(Some(2.0), Some(4.0), None, None)
+                .radius(1.0)
+                .border(1.0, color),
+        )
+        .child(
+            el().size(12.0 * w, 8.0 * h)
+                .pin(Some(4.0 + 12.0 * x), Some(6.0 + 8.0 * y), None, None)
+                .fill(color),
+        )
+}
+
+pub(crate) fn window_command_glyph(name: &str) -> &'static str {
+    match name {
+        "PanelLeft" => "\u{E8B1}",
+        "PanelRight" => "\u{E8BE}",
+        "SplitHorizontal" => "\u{EB5A}",
+        "ArrowDown" => "\u{F149}",
+        "ArrowUpLeft" => "\u{F1A1}",
+        "ArrowUpRight" => "\u{F1A3}",
+        "ArrowDownLeft" => "\u{F14B}",
+        "ArrowDownRight" => "\u{F142}",
+        "PanelLeftExpand" => "\u{E8BA}",
+        "PanelRightContract" => "\u{E8C3}",
+        "SplitVertical" => "\u{EB61}",
+        "CenterHorizontal" => "\u{E2B9}",
+        "FullScreenMaximize" => "\u{E685}",
+        "ArrowMaximize" => "\u{F160}",
+        "RectangleLandscape" => "\u{EA0A}",
+        "AutofitHeight" => "\u{F8CD}",
+        "AutofitWidth" => "\u{F8CE}",
+        "ArrowMinimize" => "\u{F166}",
+        "ArrowUndo" => "\u{F19A}",
+        "FullScreenMinimize" => "\u{E688}",
+        "ArrowLeft" => "\u{F15C}",
+        "ArrowUp" => "\u{F19C}",
+        "ArrowNext" => "\u{F16B}",
+        "ArrowPrevious" => "\u{F16D}",
+        "ArrowRight" => "\u{F182}",
+        _ => "\u{EE5E}",
+    }
+}
+
 /// Settings-style combo pill (`SettingsCombo`, height 28, radius 7) — a value and a crisp chevron.
 pub fn combo(
     key: impl Into<String>,

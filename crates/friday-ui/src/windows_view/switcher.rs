@@ -1,281 +1,547 @@
-//! Window Switcher (750×440, Alt+Tab): 3-column cards with a 40px title band (16px icon, title,
-//! number keycap) over a thumbnail, a 3px neutral-accent ring offset outward on the selected card,
-//! and a footer with the page indicator plus key hints (Tab / ←→ / ↵ / Esc).
+//! Window switcher session and its adaptive thumbnail board.
 
-use friday_core::models::{ItemKind, SwitcherWindowItem};
-use rune::{Color, Cx, El, SurfaceFit, col, el, row, spacer, text};
+use std::time::{Duration, Instant};
+
+use friday_core::models::{ItemId, ItemKind, SwitcherWindowItem};
+use friday_core::window_layout::{
+    WorkArea, window_switch_index_of_number, window_switch_number_key, window_switch_step,
+};
+use friday_core::window_switch::{
+    FOOTER_HEIGHT, FlowLayout, HEADER_HEIGHT, PAD_X, PAD_Y, TITLE_HEIGHT, flow,
+};
+use rune::{Color, Cx, El, Shortcut, SurfaceFit, TextStyle, col, el, row, text, text_input};
 
 use super::surface_window;
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
-use crate::keys::SWITCHER_COLUMNS;
 use crate::palette::rows::os_icon;
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, fixed, tile_tone_color, typo};
-use crate::widgets::{glyph, hairline};
+use crate::widgets::glyph;
 
-const PAGE_ROWS: usize = 2;
-const PER_PAGE: usize = SWITCHER_COLUMNS * PAGE_ROWS;
-const RING: f32 = 3.0;
+const RING_OFFSET: f32 = 9.0;
+pub const WINDOW_THUMB_TRACE: &str = "window-thumbnail";
+
+#[derive(Default)]
+pub struct SwitcherSession {
+    pub query: rune::TextEdit,
+    pub searching: bool,
+    pub holding: bool,
+    pub shortcut: Option<Shortcut>,
+    pub monitor: isize,
+    pub work_area: Option<WorkArea>,
+    pub last_window_size: Option<(f32, f32)>,
+    pub native_previews: Option<Vec<isize>>,
+    last_query: String,
+    monitor_only: bool,
+    app: Option<String>,
+    reload_at: Option<Instant>,
+}
+
+impl FridayUiState {
+    pub fn switcher_matches(&self) -> Vec<&SwitcherWindowItem> {
+        self.switcher_matches_query(&self.switcher.query.text)
+    }
+
+    fn switcher_matches_query(&self, query: &str) -> Vec<&SwitcherWindowItem> {
+        let session = &self.switcher;
+        let query: Vec<_> = query.trim().encode_utf16().collect();
+        self.backend
+            .switcher_windows()
+            .iter()
+            .filter(|w| {
+                !w.title.trim().is_empty()
+                    && (!session.monitor_only || w.monitor == session.monitor)
+                    && session.app.as_ref().is_none_or(|app| {
+                        w.exe_path
+                            .as_ref()
+                            .is_some_and(|path| path.to_uppercase() == app.to_uppercase())
+                    })
+                    && (query.is_empty()
+                        || [&w.title, &w.app_name].iter().any(|value| {
+                            let title: Vec<_> = value.encode_utf16().collect();
+                            !friday_search::text::find_all(&title, &query, 1).is_empty()
+                        }))
+            })
+            .take(200)
+            .collect()
+    }
+
+    pub fn switcher_land(&mut self, same_app: bool, foreground: isize) {
+        if same_app {
+            let id = format!("hwnd:{foreground}");
+            let all = self.backend.switcher_windows();
+            self.switcher.app = all
+                .iter()
+                .find(|w| w.id == id)
+                .or_else(|| all.first())
+                .and_then(|w| w.exe_path.clone());
+        }
+        let wins = self.switcher_matches();
+        self.switcher_selected = usize::from(wins.len() > 1 && !wins[0].minimized);
+    }
+
+    pub fn switcher_move(&mut self, delta: isize) {
+        self.switcher_selected =
+            window_switch_step(self.switcher_selected, delta, self.switcher_matches().len());
+    }
+
+    pub fn switcher_set_query(&mut self, query: String) {
+        self.switcher.last_query.clone_from(&query);
+        self.switcher.query = rune::TextEdit::new(query);
+        self.switcher_selected = 0;
+    }
+
+    fn switcher_input_changed(&mut self) {
+        let query = &self.switcher.query.text;
+        if self.switcher.last_query.is_empty()
+            && query.len() == 1
+            && let Some(index) = window_switch_index_of_number(
+                query.as_bytes()[0] as char,
+                self.switcher_matches_query("").len(),
+            )
+        {
+            self.switcher.query.clear();
+            self.switcher_selected = index;
+            if !self.switcher.holding {
+                self.activate_switcher_window(index);
+            }
+            return;
+        }
+        if self.switcher.holding && query.len() > self.switcher.last_query.len() {
+            self.switcher.query = rune::TextEdit::new(self.switcher.last_query.clone());
+            return;
+        }
+        self.switcher.last_query.clone_from(query);
+        self.switcher_selected = 0;
+    }
+
+    pub fn switcher_release(&mut self) {
+        self.switcher.holding = false;
+        if self.switcher.query.text.is_empty() {
+            self.activate_switcher_window(self.switcher_selected);
+        }
+    }
+
+    pub fn switcher_toggle_filter(&mut self, monitor: bool) {
+        let wins = self.switcher_matches();
+        let id = wins.get(self.switcher_selected).map(|w| w.id.clone());
+        if monitor {
+            self.switcher.monitor_only = !self.switcher.monitor_only;
+        } else {
+            self.switcher.app = if self.switcher.app.is_some() {
+                None
+            } else {
+                wins.get(self.switcher_selected)
+                    .and_then(|w| w.exe_path.clone())
+            };
+        }
+        self.switcher_selected = id
+            .and_then(|id| self.switcher_matches().iter().position(|w| w.id == id))
+            .unwrap_or(0);
+    }
+
+    pub fn switcher_close_selected(&mut self) {
+        let Some(id) = self
+            .switcher_matches()
+            .get(self.switcher_selected)
+            .map(|w| ItemId(w.id.clone()))
+        else {
+            return;
+        };
+        self.backend.execute("close-window", &id, true);
+        self.switcher.reload_at = Some(Instant::now() + Duration::from_millis(300));
+    }
+
+    pub fn switcher_reload_delay(&mut self, now: Instant) -> Option<Duration> {
+        let deadline = self.switcher.reload_at?;
+        if deadline > now {
+            return Some(deadline - now);
+        }
+        self.switcher.reload_at = None;
+        self.backend.refresh_switcher_windows();
+        self.switcher_selected = self
+            .switcher_selected
+            .min(self.switcher_matches().len().saturating_sub(1));
+        Some(Duration::ZERO)
+    }
+
+    fn switcher_header_height(&self) -> f64 {
+        let s = &self.switcher;
+        if !s.query.text.is_empty() || s.searching || s.monitor_only || s.app.is_some() {
+            HEADER_HEIGHT
+        } else {
+            0.0
+        }
+    }
+
+    fn switcher_hold_hint(&self) -> bool {
+        self.switcher.holding && self.switcher.query.text.is_empty()
+    }
+
+    fn switcher_work_size(&self) -> (f64, f64) {
+        self.switcher.work_area.map_or((1280.0, 720.0), |area| {
+            let scale = f64::from(area.dpi) / 96.0;
+            (
+                f64::from(area.bounds.width()) / scale,
+                f64::from(area.bounds.height()) / scale,
+            )
+        })
+    }
+
+    pub fn switcher_layout(&self, wins: &[&SwitcherWindowItem]) -> FlowLayout {
+        let (w, h) = self.switcher_work_size();
+        let aspects: Vec<_> = wins.iter().map(|window| window.aspect()).collect();
+        flow(
+            &aspects,
+            (w * 0.84).round_ties_even() - 2.0 * PAD_X,
+            h * 0.85 - HEADER_HEIGHT - FOOTER_HEIGHT - 2.0 * PAD_Y,
+        )
+    }
+
+    pub fn switcher_size(&self) -> (f32, f32) {
+        let width = (self.switcher_work_size().0 * 0.84).round_ties_even();
+        let wins = self.switcher_matches();
+        let header = self.switcher_header_height();
+        let height = if wins.is_empty() {
+            header + 110.0
+        } else {
+            let layout = self.switcher_layout(&wins);
+            let footer = if layout.page_count > 1 || self.switcher_hold_hint() {
+                FOOTER_HEIGHT
+            } else {
+                0.0
+            };
+            header + footer + (layout.content_height + 2.0 * PAD_Y).max(344.0)
+        };
+        (width as f32, height as f32)
+    }
+
+    pub fn switcher_position(&self, size: (f32, f32)) -> Option<(i32, i32)> {
+        let area = self.switcher.work_area?;
+        let scale = f64::from(area.dpi) / 96.0;
+        let w = (f64::from(size.0) * scale).round_ties_even() as i32;
+        let h = (f64::from(size.1) * scale).round_ties_even() as i32;
+        Some((
+            area.bounds.left + (area.bounds.width() - w) / 2,
+            area.bounds.top + (area.bounds.height() - h) / 2,
+        ))
+    }
+
+    pub fn switcher_thumbnail_slots(&self) -> Vec<(isize, [f64; 4])> {
+        let windows = self.switcher_matches();
+        let layout = self.switcher_layout(&windows);
+        let page = layout
+            .slots
+            .get(self.switcher_selected)
+            .map_or(0, |slot| slot.page);
+        let scale = self
+            .switcher
+            .work_area
+            .map_or(1.0, |area| f64::from(area.dpi) / 96.0);
+        let top = ((344.0 - layout.content_height) / 2.0).max(PAD_Y)
+            + self.switcher_header_height()
+            + TITLE_HEIGHT;
+        windows
+            .iter()
+            .zip(&layout.slots)
+            .filter_map(|(window, slot)| {
+                if slot.page != page {
+                    return None;
+                }
+                let hwnd = window.id.strip_prefix("hwnd:")?.parse::<isize>().ok()?;
+                Some((
+                    hwnd,
+                    [
+                        (PAD_X + slot.x) * scale,
+                        (top + slot.y) * scale,
+                        slot.width * scale,
+                        layout.thumb_height * scale,
+                    ],
+                ))
+            })
+            .collect()
+    }
+}
 
 pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
-    let wins = s.backend.switcher_windows();
-    let n = wins.len();
-    let sel = s.switcher_selected.min(n.saturating_sub(1));
-    let page = sel / PER_PAGE;
-    let pages = n.div_ceil(PER_PAGE).max(1);
+    let wins = s.switcher_matches();
+    let selected = s.switcher_selected.min(wins.len().saturating_sub(1));
+    let layout = s.switcher_layout(&wins);
+    let page = layout.slots.get(selected).map_or(0, |slot| slot.page);
+    let header_height = s.switcher_header_height() as f32;
+    let hidden = header_height == 0.0;
+    // C# `Ui/TextField` (TileFieldHeight 28, TileFieldFontSize 13, inset 10, ControlCornerRadius
+    // 8). The field always holds focus here: SelectionBrush face and a NeutralAccent border.
+    // While the header is collapsed it stays focused but takes no space (C# header Opacity 0).
+    let field = row()
+        .key("switcher-query-field")
+        .grow(1.0)
+        .min_w(0.0)
+        .h(if hidden { 0.0 } else { dim::TILE_FIELD_HEIGHT })
+        .px(dim::TILE_FIELD_INSET)
+        .center_y()
+        .radius(dim::RADIUS_CONTROL)
+        .continuous_corners()
+        .fill(if hidden {
+            Color::TRANSPARENT
+        } else {
+            t.selection
+        })
+        .border(
+            1.0,
+            if hidden {
+                Color::TRANSPARENT
+            } else {
+                t.neutral_accent
+            },
+        )
+        .opacity(if hidden { 0.0 } else { 1.0 })
+        .child(
+            text_input(&s.switcher.query, TextStyle::new(13.0, 400.0).lh(18.0))
+                .key("switcher-query")
+                .label("ウィンドウを絞り込む")
+                .placeholder("入力して絞り込み（題名・アプリ名）", t.text_tertiary)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(if hidden { 0.0 } else { 18.0 })
+                .color(t.text_primary)
+                .autofocus()
+                .single_line()
+                .on_edit(|s: &mut FridayUiState| &mut s.switcher.query)
+                .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx))
+                .on_input_change(|s: &mut FridayUiState, tx| {
+                    s.switcher_input_changed();
+                    tx.wake_after(Duration::ZERO);
+                }),
+        );
+    let mut header = row()
+        .key("switcher-header")
+        .w_full()
+        .h(header_height)
+        .px(PAD_X as f32)
+        .gap(8.0)
+        .center_y()
+        .child(field);
+    if s.switcher.monitor_only {
+        header = header.child(chip("このモニターだけ ✕", true, t));
+    }
+    if s.switcher.app.is_some() {
+        header = header.child(chip("このアプリだけ ✕", false, t));
+    }
 
-    let mut grid = col()
+    let mut grid = el()
         .key("switcher-grid")
         .role("listbox")
         .label("ウィンドウ")
         .w_full()
         .grow(1.0)
-        .min_h(0.0)
-        .px(20.0)
-        .pt(18.0)
-        .gap(16.0);
-    if n == 0 {
-        grid = grid.center().child(
-            text("開いているウィンドウはありません")
+        .min_h(0.0);
+    if wins.is_empty() {
+        let message = if s.backend.switcher_windows().is_empty() {
+            "開いているウィンドウはありません"
+        } else {
+            "一致するウィンドウはありません"
+        };
+        grid = grid.child(
+            text(message)
                 .key("switcher-empty")
-                .font(typo::subtitle())
+                .pin(Some(PAD_X as f32), Some(48.0), None, None)
+                // A plain C# TextBlock: 14 px, regular weight.
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
                 .color(t.text_secondary),
         );
     }
-    let start = page * PER_PAGE;
-    for r in 0..PAGE_ROWS {
-        let mut line = row().w_full().gap(16.0);
-        let mut any = false;
-        for c in 0..SWITCHER_COLUMNS {
-            let idx = start + r * SWITCHER_COLUMNS + c;
-            match wins.get(idx) {
-                Some(w) => {
-                    any = true;
-                    line = line.child(card(s, idx, w, idx == sel, t));
-                }
-                None => line = line.child(el().grow(1.0).w(0.0)),
-            }
+    let y = ((344.0 - layout.content_height) / 2.0).max(PAD_Y) as f32;
+    for (idx, (slot, window)) in layout.slots.iter().zip(wins.iter()).enumerate() {
+        if slot.page != page {
+            continue;
         }
-        if any {
-            grid = grid.child(line);
-        }
+        grid = grid.child(
+            card(
+                s,
+                idx,
+                window,
+                idx == selected,
+                layout.thumb_height as f32,
+                t,
+            )
+            .w(slot.width as f32)
+            .pin(
+                Some(PAD_X as f32 + slot.x as f32),
+                Some(y + slot.y as f32),
+                None,
+                None,
+            ),
+        );
+    }
+    if let Some(slot) = layout.slots.get(selected) {
+        grid = grid.child(
+            el().key("switcher-selection-ring")
+                .size(
+                    slot.width as f32 + 2.0 * RING_OFFSET,
+                    (TITLE_HEIGHT + layout.thumb_height) as f32 + 2.0 * RING_OFFSET,
+                )
+                .pin(
+                    Some(PAD_X as f32 + slot.x as f32 - RING_OFFSET),
+                    Some(y + slot.y as f32 - RING_OFFSET),
+                    None,
+                    None,
+                )
+                .radius(dim::RADIUS_CONTROL + RING_OFFSET - 3.0)
+                .border(3.0, t.neutral_accent),
+        );
     }
 
-    let footer = row()
-        .key("switcher-footer")
-        .w_full()
-        .h(40.0)
-        .px(16.0)
-        .gap(14.0)
-        .center_y()
-        .child(
-            text(format!("{} / {}", page + 1, pages))
-                .key("switcher-page")
-                .font(typo::row_trailing())
-                .color(t.text_secondary),
-        )
-        .child(spacer())
-        .child(hint(&["Tab"], "次へ", t))
-        .child(hint(&["←", "→"], "移動", t))
-        .child(hint(&["↵"], "切り替え", t))
-        .child(hint(&["Esc"], "閉じる", t));
-
-    let header = row()
-        .key("switcher-header")
-        .w_full()
-        .h(36.0)
-        .px(20.0)
-        .center_y()
-        .window_drag()
-        .child(
-            text("ウィンドウを切り替え")
-                .font(typo::row_title_bold())
-                .color(t.text_primary),
-        )
-        .child(spacer())
-        .child(
-            text(format!("{n} 個のウィンドウ"))
-                .font(typo::subtitle())
-                .color(t.text_tertiary),
-        );
-
-    let content = col()
+    let mut content = col()
         .key("switcher-content")
         .w_full()
         .h_full()
         .child(header)
-        .child(grid)
-        .child(hairline(t))
-        .child(footer);
-    let mut root = surface_window("switcher-root", "ウィンドウスイッチャー", s, t, content);
-    if let Some(h) = &s.hud {
-        root = root.child(crate::palette::overlays::hud_toast(h, false, t));
+        .child(grid);
+    if !wins.is_empty() && (layout.page_count > 1 || s.switcher_hold_hint()) {
+        let mut hint = if layout.page_count > 1 {
+            format!("{} / {}", selected + 1, wins.len())
+        } else {
+            String::new()
+        };
+        if s.switcher_hold_hint() {
+            if !hint.is_empty() {
+                hint.push('　');
+            }
+            hint.push_str("離すと切り替え　文字か Space で絞り込み");
+        }
+        content = content.child(
+            el().key("switcher-footer")
+                .w_full()
+                .h(FOOTER_HEIGHT as f32)
+                .center()
+                .child(
+                    text(hint)
+                        .key("switcher-page")
+                        // C# `BarFontSize` (13).
+                        .font(typo::row_subtitle())
+                        .color(t.text_secondary),
+                ),
+        );
     }
-    root
+    surface_window("switcher-root", "ウィンドウ切り替え", s, t, content)
 }
 
-fn hint(keys: &[&str], label: &str, t: &FridayTheme) -> El {
-    let mut r = row().gap(4.0).center_y();
-    for k in keys {
-        r = r.child(keycap(k, KeycapKind::Hint, t));
-    }
-    r.child(
-        text(label.to_owned())
-            .ml(2.0)
-            .font(typo::subtitle())
-            .color(t.text_secondary),
-    )
+fn chip(label: &str, monitor: bool, t: &FridayTheme) -> El {
+    // C# `ConfigureChip`: TileFieldHeight 28, PaletteRowRadius 6, BarFontSize 13.
+    el().role("button")
+        .label(label)
+        .h(dim::TILE_FIELD_HEIGHT)
+        .px(10.0)
+        .radius(dim::RADIUS_ROW)
+        .fill(t.neutral_accent)
+        .center()
+        .on_press(move |s: &mut FridayUiState| s.switcher_toggle_filter(monitor))
+        .child(
+            text(label)
+                .font(typo::row_subtitle())
+                .color(t.on_neutral_accent),
+        )
 }
 
 fn card(
     s: &FridayUiState,
     idx: usize,
-    w: &SwitcherWindowItem,
+    window: &SwitcherWindowItem,
     selected: bool,
+    thumb_height: f32,
     t: &FridayTheme,
 ) -> El {
-    let tone = tile_tone_color(w.tone);
-    let app_icon_sized = |size: f32| match w
+    let pixels = window
         .exe_path
         .as_deref()
-        .and_then(|path| s.resolve_icon_pixels(ItemKind::Application, path, size))
-    {
-        Some(pixels) => os_icon(&pixels, size),
+        .and_then(|path| s.resolve_icon_pixels(ItemKind::Application, path, 32.0));
+    let app_icon = |size: f32| match &pixels {
+        Some(pixels) => os_icon(pixels, size),
         None => el()
             .size(size, size)
             .radius(size / 4.0)
-            .fill(tone)
+            .fill(tile_tone_color(window.tone))
             .center()
             .child(glyph(glyphs::APPLICATION, size * 0.75, fixed::TILE_GLYPH)),
     };
-    let app_icon = app_icon_sized(16.0);
-    let band = row()
+    let mut band = row()
         .w_full()
-        .h(40.0)
-        .px(10.0)
+        .h(TITLE_HEIGHT as f32)
+        .pl(12.0)
+        .pr(10.0)
         .gap(8.0)
         .center_y()
-        .child(app_icon)
+        .child(app_icon(16.0))
         .child(
-            col()
+            text(window.title.as_str())
                 .grow(1.0)
                 .min_w(0.0)
-                .child(
-                    text(w.title.as_str())
-                        .w_full()
-                        .truncate()
-                        .font(typo::row_title())
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(w.app_name.as_str())
-                        .w_full()
-                        .truncate()
-                        .font(typo::preview_info())
-                        .color(t.text_tertiary),
-                ),
-        )
-        .child(keycap(&w.badge_key, KeycapKind::Standard, t));
-
-    // Thumbnail frame keeps the window's aspect (at least 16:9) whether or not a capture exists,
-    // so cards never jump when the live thumbnail lands.
-    let ratio = (f32::from(w.aspect_ratio) / 100.0).clamp(1.0, 2.4);
-    if let Some((pixels, _, _)) = s.window_thumbnail_pixels(&w.id) {
-        let live = el()
-            .key(format!("switch-thumb-{idx}"))
-            .w_full()
-            .aspect_ratio(ratio.max(16.0 / 9.0))
-            .radius(dim::RADIUS_THUMB)
-            .clip_rounded(dim::RADIUS_THUMB)
-            .fill(Color::BLACK.alpha(if t.dark { 0.28 } else { 0.08 }))
-            .child(
-                el().trace_name(WINDOW_THUMB_TRACE)
-                    .w_full()
-                    .h_full()
-                    .pixels_fit(&pixels, SurfaceFit::Fit),
-            )
-            .child(
-                el().key(format!("switch-thumb-icon-{idx}"))
-                    .pin(None, None, Some(6.0), Some(6.0))
-                    .padding(3.0)
-                    .radius(7.0)
-                    .fill(t.menu_surface.alpha(0.85))
-                    .child(app_icon_sized(20.0)),
-            );
-        return card_shell(idx, w, selected, t, band, live);
-    }
-    // No capture yet (or none available): tone-tinted mock window body.
-    let mut mock = col()
-        .w_full()
-        .aspect_ratio(ratio.max(16.0 / 9.0))
-        .radius(dim::RADIUS_THUMB)
-        .clip_rounded(dim::RADIUS_THUMB)
-        .linear_gradient(
-            std::f32::consts::FRAC_PI_4,
-            [(0.0, tone.alpha(0.55)), (1.0, tone.alpha(0.18))],
-        )
-        .padding(8.0)
-        .gap(5.0)
-        .child(
-            el().w_full()
-                .h(6.0)
-                .radius(3.0)
-                .fill(Color::WHITE.alpha(0.35)),
+                .truncate()
+                .font(typo::row_title())
+                .color(if window.minimized {
+                    t.text_secondary
+                } else {
+                    t.text_primary
+                }),
         );
-    for frac in [0.8, 0.6, 0.7] {
-        mock = mock.child(
-            el().w_frac(frac)
-                .h(4.0)
-                .radius(2.0)
-                .fill(Color::WHITE.alpha(0.22)),
-        );
+    if s.switcher.query.text.is_empty()
+        && let Some(badge) = window_switch_number_key(idx)
+    {
+        band = band.child(keycap(&badge.to_string(), KeycapKind::Standard, t));
     }
 
-    card_shell(idx, w, selected, t, band, mock)
-}
-
-/// `trace_name` of a live window thumbnail (lets tests find it in the element tree).
-pub const WINDOW_THUMB_TRACE: &str = "window-thumbnail";
-
-/// Card frame: title band over `thumb`, with the outward selection ring.
-fn card_shell(
-    idx: usize,
-    w: &SwitcherWindowItem,
-    selected: bool,
-    t: &FridayTheme,
-    band: El,
-    thumb: El,
-) -> El {
-    let inner = col()
+    let mut thumb = el()
+        .key(format!("switch-thumb-{idx}"))
         .w_full()
-        .radius(dim::RADIUS_CARD)
-        .clip_rounded(dim::RADIUS_CARD)
-        .fill(t.card_fill)
-        .border(1.0, t.card_stroke)
-        .child(band)
-        .child(el().w_full().px(10.0).pb(10.0).child(thumb));
+        .h(thumb_height)
+        .center();
+    let native_preview = window
+        .id
+        .strip_prefix("hwnd:")
+        .and_then(|id| id.parse::<isize>().ok())
+        .is_some_and(|hwnd| {
+            s.switcher
+                .native_previews
+                .as_ref()
+                .is_some_and(|active| active.contains(&hwnd))
+        });
+    if native_preview {
+        // DWM paints into the reserved rectangle in the native window.
+    } else if s.switcher.native_previews.is_none()
+        && let Some((pixels, _, _)) = s.window_thumbnail_pixels(&window.id)
+    {
+        thumb = thumb.child(
+            el().trace_name(WINDOW_THUMB_TRACE)
+                .w_full()
+                .h_full()
+                .pixels_fit(&pixels, SurfaceFit::Fit),
+        );
+    } else {
+        thumb = thumb.child(app_icon(32.0));
+    }
 
-    // The ring sits RING px outside the card: the wrapper reserves the space so layout never shifts.
-    el().key(format!("switch-card-{idx}"))
+    // C# card: ControlCornerRadius 8 on ControlSurfaceBrush.
+    col()
+        .key(format!("switch-card-{idx}"))
         .role("option")
-        .label(format!("{}（{}）", w.title, w.app_name))
-        .checked(selected)
-        .focusable(true)
-        .grow(1.0)
-        .w(0.0)
-        .padding(RING)
-        .radius(dim::RADIUS_CARD + RING)
-        .border(
-            RING,
-            if selected {
-                t.neutral_accent
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .on_press(move |s: &mut FridayUiState| {
-            s.activate_switcher_window(idx);
+        .label(window.title.as_str())
+        .help(if window.minimized {
+            format!("{}\n{}・最小化", window.title, window.app_name)
+        } else {
+            format!("{}\n{}", window.title, window.app_name)
         })
-        .child(inner)
+        .checked(selected)
+        .w_full()
+        .radius(dim::RADIUS_CONTROL)
+        .clip_rounded(dim::RADIUS_CONTROL)
+        .fill(t.control_surface)
+        .child(band)
+        .child(thumb)
+        .on_hover(move |s: &mut FridayUiState| s.switcher_selected = idx)
+        .on_press_tx(move |s: &mut FridayUiState, tx| {
+            s.activate_switcher_window(idx);
+            tx.wake_after(Duration::ZERO);
+        })
 }

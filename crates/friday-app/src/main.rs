@@ -9,11 +9,11 @@
 //!   - Settings & Notes: independent non-topmost normal windows (visible in Taskbar & Alt+Tab,
 //!     `CpuFirst::Only` + `release_gpu_when_closed` = 0 GPU VRAM; Notes stays open beside
 //!     Palette and accepts direct paste from Palette!)
-//!   - Tile Launcher & Window Switcher: independent floating translucent windows
-//!     (`release_gpu_when_closed` = 0 GPU VRAM once closed)
+//!   - Tile Launcher: independent floating translucent window, releasing GPU state on close
+//!   - Window Switcher: retained floating translucent window for fast hotkey reopen
 //! - Windows native system fonts (`Segoe UI Variable Text`, `Yu Gothic UI`) with Rune's
 //!   `WindfoilChromium` TrueType-hinted rasterizer
-//! - Global hotkeys (all 9 configurable features), Raw Input double-Ctrl tile trigger & global
+//! - Configurable global hotkeys, Raw Input double-Ctrl tile trigger & global
 //!   snippet expansion, 4 MiB D3D12 suballocation blocks, idle cache release + `K32EmptyWorkingSet`
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -46,21 +46,21 @@ use friday_core::tile_sizing::{
 };
 #[cfg(windows)]
 use friday_core::tile_sizing::{compact_tile_slots, tile_grid_for_extent};
-use friday_ui::state::SettingsCategory;
+use friday_ui::state::{SettingsCategory, window_shortcut};
 use friday_ui::tokens::dim;
-use friday_ui::{
-    FridayUiState, notes_view, palette_view, root_view, settings_view, switcher_view, tiles_view,
-};
+use friday_ui::{FridayUiState, notes_view, palette_view, root_view, settings_view, tiles_view};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
     App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, Key, KeyEvent, Mods,
     Shortcut, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle,
     WindowOptions, WindowSpec, WindowsWindowOptions,
 };
+use window_switcher::{hide_switcher_on_ui, open_switcher};
 
 #[cfg(windows)]
 mod activation;
 mod shared_backend;
+mod window_switcher;
 
 use shared_backend::SharedBackendHub;
 
@@ -124,6 +124,7 @@ struct OpenSecondaryWindows {
     notes: Option<(AppHandle<FridayUiState>, WindowHandle)>,
     tiles: Option<(AppHandle<FridayUiState>, WindowHandle)>,
     switcher: Option<(AppHandle<FridayUiState>, WindowHandle)>,
+    switcher_visible: bool,
     /// Answer channel of the Tile Launcher's OS picker while it is showing.
     tile_pick_answer: Option<TilePickAnswer>,
 }
@@ -147,7 +148,7 @@ struct LiveWindowBridge {
     app_handle: Mutex<Option<AppHandle<FridayUiState>>>,
     window: Mutex<Option<WindowHandle>>,
     tray: Mutex<Option<Arc<Tray>>>,
-    registered_shortcuts: Mutex<Vec<ShortcutId>>,
+    registered_shortcuts: Mutex<Vec<(ShortcutId, Option<bool>)>>,
     last_hotkey_revision: AtomicU64,
     last_hotkey_signature: Mutex<String>,
     had_shortcut_conflict: AtomicBool,
@@ -225,6 +226,26 @@ fn hide_live_window() {
     {
         handle.hide();
     }
+}
+
+fn dismiss_palette_if_requested(s: &mut FridayUiState) -> bool {
+    if !s.take_hide_request() {
+        return false;
+    }
+    s.commit_note_if_open();
+    s.window_visible = false;
+    if let Some(hwnd) = s.backend.take_window_activation() {
+        let window = WINDOW_BRIDGE
+            .get()
+            .and_then(|bridge| bridge.window.lock().ok()?.clone());
+        if let Some(window) = window {
+            window.hide_now();
+        }
+        let _ = win32::set_foreground(hwnd);
+    } else {
+        hide_live_window();
+    }
+    true
 }
 
 /// Places the primary Palette window on the active cursor monitor: restores a valid saved
@@ -536,7 +557,7 @@ fn sync_secondary_count(reg: &OpenSecondaryWindows) {
     let count = u64::from(reg.settings.is_some())
         + u64::from(reg.notes.is_some())
         + u64::from(reg.tiles.is_some())
-        + u64::from(reg.switcher.is_some());
+        + u64::from(reg.switcher_visible);
     if let Some(b) = WINDOW_BRIDGE.get() {
         b.secondary_open_count.store(count, Ordering::Relaxed);
     }
@@ -596,35 +617,17 @@ fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<Se
                 sync_secondary_count(&reg);
             }
             FridayWindowKind::TileLauncher => {}
-            FridayWindowKind::WindowSwitcher => {
-                if let Some(bridge) = WINDOW_BRIDGE.get()
-                    && let Ok(mut t) = bridge.switcher_shown_at.lock()
-                {
-                    *t = Some(Instant::now());
-                }
-                if let Some((app_h, win_h)) = reg.switcher.as_ref()
-                    && app_h.is_visible()
-                {
-                    win_h.focus();
-                    return;
-                }
-                let (spec, app_h) = make_switcher_window(&hub);
-                let win_h = rune::open_window(spec);
-                let w = app_h.clone();
-                hub.set_waker(FridayWindowKind::WindowSwitcher, move || {
-                    if w.is_visible() {
-                        w.wake();
-                    }
-                });
-                reg.switcher = Some((app_h, win_h));
-                sync_secondary_count(&reg);
-            }
+            FridayWindowKind::WindowSwitcher => open_switcher(&mut reg, &hub, None, false),
             FridayWindowKind::Palette => {}
         }
     });
 }
 
 fn close_secondary_on_ui(kind: FridayWindowKind) {
+    if kind == FridayWindowKind::WindowSwitcher {
+        hide_switcher_on_ui();
+        return;
+    }
     if kind == FridayWindowKind::TileLauncher {
         clear_tiles_bridge_state();
     }
@@ -634,7 +637,7 @@ fn close_secondary_on_ui(kind: FridayWindowKind) {
             FridayWindowKind::Settings => reg.settings.take(),
             FridayWindowKind::Notes => reg.notes.take(),
             FridayWindowKind::TileLauncher => reg.tiles.take(),
-            FridayWindowKind::WindowSwitcher => reg.switcher.take(),
+            FridayWindowKind::WindowSwitcher => None,
             FridayWindowKind::Palette => None,
         };
         if let Some(hub) = reg.hub.as_ref() {
@@ -763,7 +766,19 @@ fn route_palette_window_switch(s: &mut FridayUiState) -> bool {
     s.window_visible = false;
     s.release_idle_caches();
     hide_live_window();
-    open_independent_window_on_ui(target, tab);
+    if target == FridayWindowKind::WindowSwitcher
+        && let Some(handle) = WINDOW_BRIDGE
+            .get()
+            .and_then(|bridge| bridge.app_handle.lock().ok()?.clone())
+    {
+        // Let Windows restore the previous foreground window before measuring the switcher monitor.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+            open_independent_window_from_any_thread(&handle, target);
+        });
+    } else {
+        open_independent_window_on_ui(target, tab);
+    }
     true
 }
 
@@ -772,11 +787,7 @@ fn on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if route_palette_window_switch(s) {
         return true;
     }
-    if s.take_hide_request() {
-        s.commit_note_if_open();
-        s.window_visible = false;
-        hide_live_window();
-    }
+    dismiss_palette_if_requested(s);
     handled
 }
 
@@ -798,11 +809,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if route_palette_window_switch(s) {
         dirty = true;
     }
-    if s.take_hide_request() {
-        s.commit_note_if_open();
-        s.window_visible = false;
-        hide_live_window();
-    }
+    dirty |= dismiss_palette_if_requested(s);
     let Some(bridge) = WINDOW_BRIDGE.get() else {
         return dirty;
     };
@@ -1064,7 +1071,10 @@ fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) {
             FridayWindowKind::Settings => reg.settings = None,
             FridayWindowKind::Notes => reg.notes = None,
             FridayWindowKind::TileLauncher => reg.tiles = None,
-            FridayWindowKind::WindowSwitcher => reg.switcher = None,
+            FridayWindowKind::WindowSwitcher => {
+                reg.switcher = None;
+                reg.switcher_visible = false;
+            }
             FridayWindowKind::Palette => {}
         }
         if let Some(hub) = reg.hub.as_ref() {
@@ -1772,80 +1782,6 @@ fn make_tiles_window(
     (WindowSpec::from_app(format!("tiles-{seq}"), app), app_h)
 }
 
-fn make_switcher_window(
-    hub: &Rc<SharedBackendHub>,
-) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
-    let hub_init = Rc::clone(hub);
-    let spec = AppSpec::<FridayUiState> {
-        fonts: FRIDAY_FONTS,
-        families: FRIDAY_FAMILIES,
-        poll: Some(|s, _now, _tx| {
-            let dirty = s.poll_backend();
-            if s.active_window != FridayWindowKind::WindowSwitcher || s.take_hide_request() {
-                s.active_window = FridayWindowKind::WindowSwitcher;
-                close_secondary_on_ui(FridayWindowKind::WindowSwitcher);
-            }
-            dirty
-        }),
-        on_key: Some(|s, ev, tx| {
-            let handled = s.handle_key(ev, tx);
-            if s.active_window != FridayWindowKind::WindowSwitcher || s.take_hide_request() {
-                s.active_window = FridayWindowKind::WindowSwitcher;
-                close_secondary_on_ui(FridayWindowKind::WindowSwitcher);
-            }
-            handled
-        }),
-        ..AppSpec::new(
-            "Friday Switcher",
-            (860.0, 260.0),
-            FridayUiState::new,
-            switcher_view,
-        )
-    };
-    let app = App::new(spec)
-        .release_gpu_when_closed()
-        .gpu_memory_policy(GpuMemoryPolicy::Manual {
-            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
-        })
-        .font_smoothing(FontSmoothing::WindfoilChromium)
-        .compositor(UiGlassCompositor::new())
-        .windows_window(WindowsWindowOptions::default().tool_window(true))
-        .window_options(WindowOptions {
-            borderless: true,
-            transparent: true,
-            resizable: false,
-            always_on_top: true,
-            ..Default::default()
-        })
-        .init(move || {
-            let mut state = FridayUiState::for_window(
-                Box::new(hub_init.proxy()),
-                FridayWindowKind::WindowSwitcher,
-            );
-            state.window_visible = true;
-            state
-        })
-        .on_focus(|_s, focused, _| {
-            if focused {
-                return;
-            }
-            if let Some(bridge) = WINDOW_BRIDGE.get()
-                && bridge
-                    .switcher_shown_at
-                    .lock()
-                    .ok()
-                    .and_then(|t| *t)
-                    .is_some_and(|t| t.elapsed() < SHOW_FOCUS_GRACE)
-            {
-                return;
-            }
-            close_secondary_on_ui(FridayWindowKind::WindowSwitcher);
-        })
-        .on_close(|s, _| on_secondary_closed(FridayWindowKind::WindowSwitcher, s));
-    let app_h = app.handle();
-    (WindowSpec::from_app("switcher", app), app_h)
-}
-
 /// Generates a crisp 32×32 RGBA Friday `:(` squircle icon for the Windows notification tray.
 fn build_friday_tray_icon() -> TrayIcon {
     const W: usize = 32;
@@ -2077,7 +2013,7 @@ fn palette_hotkey(value: &str) -> &str {
 
 fn hotkey_signature(st: &FridaySettings) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
         st.palette_hotkey.trim(),
         st.file_search_hotkey.trim(),
         st.clipboard_hotkey.trim(),
@@ -2086,10 +2022,13 @@ fn hotkey_signature(st: &FridaySettings) -> String {
         st.ai_hotkey.trim(),
         st.notes_hotkey.trim(),
         st.switcher_hotkey.trim(),
+        st.switcher_app_hotkey.trim(),
         st.tile_hotkey.trim(),
         st.notes_enabled,
         st.navigation_enabled,
         st.tile_launcher_enabled,
+        st.window_management_enabled,
+        st.window_management_hotkeys,
     )
 }
 
@@ -2098,11 +2037,31 @@ fn register_configured_shortcuts(
     tray: Option<&Tray>,
     st: &FridaySettings,
 ) {
+    register_shortcuts(handle, tray, st, false);
+}
+
+fn register_shortcuts(
+    handle: &AppHandle<FridayUiState>,
+    tray: Option<&Tray>,
+    st: &FridaySettings,
+    preserve_switcher: bool,
+) {
+    let switcher_only = WINDOW_BRIDGE
+        .get()
+        .and_then(|bridge| bridge.switcher_shown_at.lock().ok())
+        .is_some_and(|shown| shown.is_some());
+    let mut retained_switchers = [false; 2];
     if let Some(bridge) = WINDOW_BRIDGE.get() {
         if let Ok(mut prev) = bridge.registered_shortcuts.lock() {
-            for id in prev.drain(..) {
-                let _ = handle.unregister_shortcut(id);
-            }
+            prev.retain(|&(id, switcher_scope)| {
+                if preserve_switcher && let Some(same_app) = switcher_scope {
+                    retained_switchers[usize::from(same_app)] = true;
+                    true
+                } else {
+                    let _ = handle.unregister_shortcut(id);
+                    false
+                }
+            });
         }
         if let Ok(mut sig) = bridge.last_hotkey_signature.lock() {
             *sig = hotkey_signature(st);
@@ -2141,10 +2100,11 @@ fn register_configured_shortcuts(
         (st.tasks_hotkey.trim(), PaletteMode::Tasks),
         (st.ai_hotkey.trim(), PaletteMode::Ai),
     ] {
-        if chord.is_empty() {
+        if switcher_only || chord.is_empty() {
             continue;
         }
         let register = |shortcut: Shortcut| {
+            shortcut.require_modifier()?;
             let h = handle.clone();
             handle.register_shortcut(shortcut, move |s, tx| {
                 #[cfg(feature = "bench")]
@@ -2161,7 +2121,7 @@ fn register_configured_shortcuts(
             mode == PaletteMode::Launcher && shortcut.as_ref().ok() == Some(&default);
         match shortcut.and_then(register) {
             Ok(id) => {
-                registered_ids.push(id);
+                registered_ids.push((id, None));
                 log_lines.push(format!("{mode:?} {chord} -> OK"));
                 if mode == PaletteMode::Launcher {
                     active_palette = Some(palette);
@@ -2180,6 +2140,7 @@ fn register_configured_shortcuts(
                         &st.ai_hotkey,
                         &st.notes_hotkey,
                         &st.switcher_hotkey,
+                        &st.switcher_app_hotkey,
                         &st.tile_hotkey,
                     ]
                     .iter()
@@ -2187,7 +2148,7 @@ fn register_configured_shortcuts(
                 {
                     match register(fallback.clone()) {
                         Ok(id) => {
-                            registered_ids.push(id);
+                            registered_ids.push((id, None));
                             active_palette = Some(FALLBACK_PALETTE_HOTKEY);
                             log_lines
                                 .push(format!("{mode:?} fallback {FALLBACK_PALETTE_HOTKEY} -> OK"));
@@ -2212,20 +2173,16 @@ fn register_configured_shortcuts(
             st.notes_enabled,
         ),
         (
-            st.switcher_hotkey.trim(),
-            FridayWindowKind::WindowSwitcher,
-            st.navigation_enabled,
-        ),
-        (
             st.tile_hotkey.trim(),
             FridayWindowKind::TileLauncher,
             st.tile_launcher_enabled,
         ),
     ] {
-        if !enabled || chord.is_empty() {
+        if switcher_only || !enabled || chord.is_empty() {
             continue;
         }
         match chord.parse::<Shortcut>().and_then(|sc| {
+            sc.require_modifier()?;
             handle.register_shortcut(sc, move |s, _tx| match window_kind {
                 FridayWindowKind::TileLauncher => {
                     toggle_independent_tiles_on_ui(s.backend.settings().tile_open_at_cursor)
@@ -2235,7 +2192,7 @@ fn register_configured_shortcuts(
             })
         }) {
             Ok(id) => {
-                registered_ids.push(id);
+                registered_ids.push((id, None));
                 log_lines.push(format!("{window_kind:?} {chord} -> OK"));
             }
             Err(err) => {
@@ -2246,12 +2203,75 @@ fn register_configured_shortcuts(
         }
     }
 
+    for (chord, same_app) in [
+        (&st.switcher_hotkey, false),
+        (&st.switcher_app_hotkey, true),
+    ] {
+        if !st.navigation_enabled || chord.trim().is_empty() {
+            continue;
+        }
+        if retained_switchers[usize::from(same_app)] {
+            log_lines.push(format!("WindowSwitcher {chord} -> OK"));
+            continue;
+        }
+        match window_shortcut(chord).and_then(|key| {
+            handle.register_shortcut(key.clone(), move |_, _| {
+                UI_WINDOWS.with(|cell| {
+                    let mut reg = cell.borrow_mut();
+                    if let Some(hub) = reg.hub.clone() {
+                        open_switcher(&mut reg, &hub, Some(key.clone()), same_app);
+                    }
+                });
+            })
+        }) {
+            Ok(id) => {
+                registered_ids.push((id, Some(same_app)));
+                log_lines.push(format!("WindowSwitcher {chord} -> OK"));
+            }
+            Err(err) => {
+                log_lines.push(format!("WindowSwitcher {chord} -> ERR: {err}"));
+                failed.push(chord);
+            }
+        }
+    }
+    if !switcher_only && st.window_management_enabled {
+        use friday_core::window_layout::ALL_WINDOW_COMMANDS;
+        for cmd in ALL_WINDOW_COMMANDS {
+            let Some(chord) = st
+                .window_management_hotkeys
+                .get(cmd.id)
+                .or_else(|| st.window_management_hotkeys.get(cmd.short_id))
+                .filter(|chord| !chord.trim().is_empty())
+            else {
+                continue;
+            };
+            match window_shortcut(chord).and_then(|key| {
+                handle.register_shortcut(key, move |s, _| {
+                    let _ = s.backend.execute(
+                        "window-hotkey",
+                        &friday_core::models::ItemId::from(cmd.id),
+                        true,
+                    );
+                })
+            }) {
+                Ok(id) => {
+                    registered_ids.push((id, None));
+                    log_lines.push(format!("{} {chord} -> OK", cmd.short_id));
+                }
+                Err(err) => {
+                    log_lines.push(format!("{} {chord} -> ERR: {err}", cmd.short_id));
+                    failed.push(chord);
+                }
+            }
+        }
+    }
+
     if let Some(bridge) = WINDOW_BRIDGE.get() {
         bridge
             .had_shortcut_conflict
             .store(!failed.is_empty(), Ordering::Relaxed);
         if let Ok(mut slots) = bridge.registered_shortcuts.lock() {
-            *slots = registered_ids;
+            slots.extend(registered_ids);
         }
     }
 
@@ -2467,6 +2487,15 @@ fn main() {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::WindowManagement;
             }),
+            ("settings-winmgmt-enabled", |s| {
+                s.backend.settings_mut().window_management_enabled = true;
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::WindowManagement;
+            }),
+            ("settings-navigation", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::Navigation;
+            }),
             ("settings-ai", |s| {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::Ai;
@@ -2534,6 +2563,20 @@ fn main() {
             ("switcher", |s| {
                 s.open_window(FridayWindowKind::WindowSwitcher);
             }),
+            ("switcher-holding", |s| {
+                s.open_window(FridayWindowKind::WindowSwitcher);
+                s.switcher.holding = true;
+            }),
+            ("switcher-chips", |s| {
+                s.open_window(FridayWindowKind::WindowSwitcher);
+                s.switcher.monitor = s.switcher_matches().first().map_or(0, |w| w.monitor);
+                s.switcher_toggle_filter(false);
+                s.switcher_toggle_filter(true);
+            }),
+            ("switcher-filter", |s| {
+                s.open_window(FridayWindowKind::WindowSwitcher);
+                s.switcher_set_query("社内".into());
+            }),
         ],
         ..AppSpec::new(
             "Friday",
@@ -2553,6 +2596,8 @@ fn main() {
     };
 
     let mut app = App::new(spec)
+        // Window management and switcher shortcuts accept Shift as the sole modifier.
+        .allow_unmodified_shortcuts()
         .windows_window(WindowsWindowOptions::default().tool_window(!headless))
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
             block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
@@ -2563,6 +2608,10 @@ fn main() {
                 && let Ok(mut win) = bridge.window.lock()
             {
                 *win = Some(handle.clone());
+            }
+            #[cfg(windows)]
+            if let Some(hwnd) = activation::raw_hwnd(handle) {
+                friday_backend::win32::set_palette_window(hwnd);
             }
             place_palette_window(handle);
         })

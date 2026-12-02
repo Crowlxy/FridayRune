@@ -261,6 +261,8 @@ pub struct FridayUiState {
     // Settings window state
     pub settings_tab: SettingsCategory,
     pub settings_search: TextEdit,
+    pub window_gap_input: TextEdit,
+    pub window_cycle_menu_open: bool,
     pub settings_history: Vec<SettingsCategory>,
     pub settings_history_pos: usize,
     pub recording_hotkey: bool,
@@ -349,6 +351,7 @@ pub struct FridayUiState {
 
     // Window switcher state
     pub switcher_selected: usize,
+    pub switcher: crate::windows_view::SwitcherSession,
 
     // Cached current query results
     pub search_page: SearchPage,
@@ -441,6 +444,7 @@ impl FridayUiState {
     }
 
     fn with_backend_inner(backend: Box<dyn FridayBackend>) -> Self {
+        let window_gap_input = TextEdit::new(backend.settings().window_gap.to_string());
         let mut query = TextEdit::new("");
         query.focused = true;
         let initial_note_body = backend
@@ -483,6 +487,8 @@ impl FridayUiState {
             hud: None,
             settings_tab: SettingsCategory::General,
             settings_search: TextEdit::new(""),
+            window_gap_input,
+            window_cycle_menu_open: false,
             settings_history: vec![SettingsCategory::General],
             settings_history_pos: 0,
             recording_hotkey: false,
@@ -530,6 +536,7 @@ impl FridayUiState {
             tile_grid_overflow: false,
             tile_wheel_accum: 0.0,
             switcher_selected: 0,
+            switcher: Default::default(),
             search_page: SearchPage {
                 generation: 0,
                 status: SearchStatus::Ready,
@@ -631,6 +638,9 @@ impl FridayUiState {
 
     /// Device pixels per point used to size OS icon requests (clamped to 1–3×).
     pub fn icon_scale(&self) -> f32 {
+        if let Some(area) = self.switcher.work_area {
+            return area.dpi as f32 / 96.0;
+        }
         if let Some(scale) = self.icon_scale.get() {
             return scale;
         }
@@ -840,7 +850,7 @@ impl FridayUiState {
             FridayWindowKind::Settings => (dim::SETTINGS_WIDTH, dim::SETTINGS_HEIGHT),
             FridayWindowKind::Notes => (dim::NOTES_WIDTH, dim::NOTES_HEIGHT),
             FridayWindowKind::TileLauncher => (dim::TILE_WINDOW_WIDTH, dim::TILE_WINDOW_HEIGHT),
-            FridayWindowKind::WindowSwitcher => (750.0, 440.0),
+            FridayWindowKind::WindowSwitcher => self.switcher_size(),
         }
     }
 
@@ -1296,7 +1306,8 @@ impl FridayUiState {
         }
         if window == FridayWindowKind::WindowSwitcher {
             self.backend.refresh_switcher_windows();
-            self.switcher_selected = 0;
+            self.switcher = Default::default();
+            self.switcher_land(false, 0);
         } else {
             // Leaving (or not showing) the Switcher: its thumbnails are stale next time.
             self.thumbnail_cache.borrow_mut().clear();
@@ -1947,6 +1958,12 @@ impl FridayUiState {
             return;
         }
         if let Some(item) = self.selected_search_item().cloned() {
+            if item.id.0 == friday_core::window_switch::COMMAND_ID
+                || item.kind == ItemKind::WindowCommand
+            {
+                self.run_action("open", &item.id, false);
+                return;
+            }
             if alternate {
                 if self.run_action("reveal", &item.id, false) {
                     self.hide_requested = true;
@@ -2212,6 +2229,21 @@ impl FridayUiState {
     /// Runs `action_id` on `target`. Returns `true` on success. Paste actions (and copy-only in
     /// Clipboard / Snippets) dismiss the palette on success, as Friday does.
     pub fn run_action(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> bool {
+        let window_command = action_id == "open"
+            && (target.0.starts_with("friday:window:") || target.0.starts_with("win:"));
+        if action_id == "open" {
+            if target.0 == friday_core::window_switch::COMMAND_ID {
+                if !self.backend.settings().navigation_enabled {
+                    return false;
+                }
+                self.backend.record_launch(target, &self.query.text);
+                self.open_window(FridayWindowKind::WindowSwitcher);
+                return true;
+            }
+            if window_command {
+                self.backend.record_launch(target, &self.query.text);
+            }
+        }
         if action_id == "quicklook" {
             self.popover_open = false;
             self.quick_look_open = true;
@@ -2233,11 +2265,16 @@ impl FridayUiState {
             ActionResult::Success { notice } => {
                 self.popover_open = false;
                 self.confirm_dialog = None;
-                self.hud = Some(HudNotice {
-                    message: notice,
-                    is_error: false,
-                });
+                // C# `ExecuteWindowCommand(fromPalette: true)` hides the palette after placing
+                // (or minimizing) the window and shows no notice.
+                if !window_command {
+                    self.hud = Some(HudNotice {
+                        message: notice,
+                        is_error: false,
+                    });
+                }
                 let hides = matches!(action_id, "paste" | "paste_plain" | "paste_snippet")
+                    || window_command
                     || (action_id == "copy-text"
                         && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
                 if hides && self.active_window == FridayWindowKind::Palette {
@@ -2265,10 +2302,12 @@ impl FridayUiState {
                 false
             }
             ActionResult::Error { message } => {
-                self.hud = Some(HudNotice {
-                    message,
-                    is_error: true,
-                });
+                if !window_command {
+                    self.hud = Some(HudNotice {
+                        message,
+                        is_error: true,
+                    });
+                }
                 false
             }
         }
@@ -2277,6 +2316,10 @@ impl FridayUiState {
     // ── Settings ───────────────────────────────────────────────────────────────
 
     pub fn navigate_settings(&mut self, tab: SettingsCategory) {
+        self.window_cycle_menu_open = false;
+        if tab == SettingsCategory::WindowManagement {
+            self.window_gap_input = TextEdit::new(self.backend.settings().window_gap.to_string());
+        }
         self.recording_hotkey = false;
         if self.settings_tab == tab {
             return;
@@ -2363,16 +2406,6 @@ impl FridayUiState {
     pub fn remove_registered_folder(&mut self, path: &str) {
         let r = self.backend.remove_registered_folder(path);
         self.show_result(r);
-    }
-
-    /// Settings › ウィンドウ管理 command card: runs the `win:*` snap through `ActionService`.
-    pub fn run_window_layout(&mut self, id: &str) {
-        let message = match self.backend.execute("open", &ItemId::from(id), true) {
-            ActionResult::Success { notice } => Ok(notice),
-            ActionResult::NeedsConfirmation { message, .. } => Ok(message),
-            ActionResult::Error { message } => Err(message),
-        };
-        self.show_result(message);
     }
 
     /// Settings › クリップボード 「履歴をクリア」 / Clipboard Ctrl+Shift+Delete (after the
@@ -2472,7 +2505,17 @@ impl FridayUiState {
         let st = self.backend.settings();
         HotkeyTarget::ALL
             .into_iter()
+            .chain(
+                friday_core::window_layout::ALL_WINDOW_COMMANDS
+                    .iter()
+                    .map(|cmd| HotkeyTarget::WindowCommand(cmd.id)),
+            )
             .filter(|t| *t != target)
+            .filter(|t| match t {
+                HotkeyTarget::WindowCommand(_) => st.window_management_enabled,
+                HotkeyTarget::Switcher | HotkeyTarget::SwitcherApp => st.navigation_enabled,
+                _ => true,
+            })
             .find(|t| normalize_hotkey(t.get(st)) == want)
     }
 
@@ -3958,24 +4001,34 @@ impl FridayUiState {
 
     /// Brings switcher card `idx`'s window to the front (`focus`), then dismisses Friday.
     pub fn activate_switcher_window(&mut self, idx: usize) -> bool {
-        let Some(win) = self.backend.switcher_windows().get(idx).cloned() else {
+        let windows = self.switcher_matches();
+        let Some(win) = windows.get(idx) else {
+            self.dismiss_switcher();
             return false;
         };
+        let id = ItemId(win.id.clone());
         self.switcher_selected = idx;
-        match self.backend.execute("focus", &ItemId(win.id), true) {
+        match self.backend.execute("focus", &id, true) {
             ActionResult::Success { .. } => {
-                self.open_window(FridayWindowKind::Palette);
-                self.hide_requested = true;
+                self.dismiss_switcher();
                 true
             }
-            ActionResult::Error { message } | ActionResult::NeedsConfirmation { message, .. } => {
-                self.hud = Some(HudNotice {
-                    message,
-                    is_error: true,
-                });
+            // C# `Commit`: the window closed between selecting and committing. Re-read the list
+            // and stay open, without a notice.
+            ActionResult::Error { .. } | ActionResult::NeedsConfirmation { .. } => {
+                self.backend.refresh_switcher_windows();
+                self.switcher.holding = false;
+                self.switcher_selected = self
+                    .switcher_selected
+                    .min(self.switcher_matches().len().saturating_sub(1));
                 false
             }
         }
+    }
+
+    pub fn dismiss_switcher(&mut self) {
+        self.open_window(FridayWindowKind::Palette);
+        self.hide_requested = true;
     }
 
     /// Delegates to the keyboard router (kept here so `friday-app` keeps calling the same method).
@@ -4215,19 +4268,22 @@ pub enum HotkeyTarget {
     Snippets,
     Notes,
     Switcher,
+    SwitcherApp,
+    WindowCommand(&'static str),
     Tiles,
     Tasks,
     Ai,
 }
 
 impl HotkeyTarget {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Palette,
         Self::FileSearch,
         Self::Clipboard,
         Self::Snippets,
         Self::Notes,
         Self::Switcher,
+        Self::SwitcherApp,
         Self::Tiles,
         Self::Tasks,
         Self::Ai,
@@ -4242,6 +4298,10 @@ impl HotkeyTarget {
             Self::Snippets => "スニペット",
             Self::Notes => "Notes",
             Self::Switcher => "ウィンドウ切り替え",
+            Self::SwitcherApp => "同じアプリのウィンドウを切り替える",
+            Self::WindowCommand(id) => {
+                friday_core::window_layout::find_window_command(id).map_or(id, |cmd| cmd.title)
+            }
             Self::Tiles => "タイルランチャー",
             Self::Tasks => "タスク",
             Self::Ai => "AI に聞く",
@@ -4263,6 +4323,7 @@ impl HotkeyTarget {
             Self::Snippets => &["Alt+S"],
             Self::Notes => &["Alt+N"],
             Self::Switcher => &["Alt+W"],
+            Self::SwitcherApp | Self::WindowCommand(_) => &[],
             Self::Tiles => &["Alt+T"],
             Self::Tasks => &["Alt+D"],
             Self::Ai => &["Alt+A"],
@@ -4277,6 +4338,11 @@ impl HotkeyTarget {
             Self::Snippets => &st.snippet_hotkey,
             Self::Notes => &st.notes_hotkey,
             Self::Switcher => &st.switcher_hotkey,
+            Self::SwitcherApp => &st.switcher_app_hotkey,
+            Self::WindowCommand(id) => st
+                .window_management_hotkeys
+                .get(id.strip_prefix("friday:window:").unwrap_or(id))
+                .map_or("", String::as_str),
             Self::Tiles => &st.tile_hotkey,
             Self::Tasks => &st.tasks_hotkey,
             Self::Ai => &st.ai_hotkey,
@@ -4291,6 +4357,11 @@ impl HotkeyTarget {
             Self::Snippets => &mut st.snippet_hotkey,
             Self::Notes => &mut st.notes_hotkey,
             Self::Switcher => &mut st.switcher_hotkey,
+            Self::SwitcherApp => &mut st.switcher_app_hotkey,
+            Self::WindowCommand(id) => st
+                .window_management_hotkeys
+                .entry(id.strip_prefix("friday:window:").unwrap_or(id).to_owned())
+                .or_default(),
             Self::Tiles => &mut st.tile_hotkey,
             Self::Tasks => &mut st.tasks_hotkey,
             Self::Ai => &mut st.ai_hotkey,
@@ -4309,6 +4380,8 @@ pub fn normalize_hotkey(chord: &str) -> String {
             "" => continue,
             "control" => "ctrl".to_owned(),
             "windows" | "super" | "meta" | "logo" => "win".to_owned(),
+            "esc" => "escape".to_owned(),
+            key if key.starts_with("f0") && key.len() == 3 => format!("f{}", &key[2..]),
             _ => part,
         };
         match MODS.iter().position(|m| *m == part) {
@@ -4324,6 +4397,18 @@ pub fn normalize_hotkey(chord: &str) -> String {
         .collect();
     out.extend(keys);
     out.join("+")
+}
+
+/// Accepts Friday's existing Rune shortcuts and older C# modifier order and spelling.
+pub fn window_shortcut(chord: &str) -> Result<rune::Shortcut, rune::ShortcutError> {
+    let key = chord
+        .parse::<rune::Shortcut>()
+        .or_else(|_| normalize_hotkey(chord).parse())?;
+    // C# also accepts Shift by itself as the modifier.
+    if !key.modifiers().shift {
+        key.require_modifier()?;
+    }
+    Ok(key)
 }
 
 /// One File Search level left behind by a folder drill-in (`FridayUiState::folder_stack`).

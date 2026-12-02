@@ -126,3 +126,16 @@
   6. **監査体制**: 機能は Codex が rust-anything（`update-core-rs` 1,538、`audit-functional-rs` 1,334、`audit-pointer-rs` 728 全一致）で、UI/UX は Opus 5.5 が PNG 目視で監査し、劣る点が無くなるまで修正を反復。
   7. **第 2 ラウンド（v0.2.0 確定分）**: フォルダ一覧の自然順は C# `CurrentCultureIgnoreCase`（.NET 5+ は Windows の `icu.dll`）と同じ ICU 照合器で比較（`culture_order.rs`、無い環境は小文字比較へフォールバック）。「タブを追加」は C# `PageNameAsync` と同じ名前入力ダイアログ、空きマスは OS のファイル/フォルダ選択、選択枠はキー操作後のみ（WinUI `FocusState.Keyboard`）、ブラウザからのドロップは `UniformResourceLocatorW` / `UniformResourceLocator` / 単一 http(s) URL の `CF_UNICODETEXT` を受理しファイルを優先。「変更履歴」は同梱 CHANGELOG ではなく GitHub のリリースページを開く（意図的な差異）。
   8. **v0.2.1**: タイルの窓は移動だけでは大きさ・位置を変えない（C# と同じ）。大きさの再計算は辺のドラッグ・DPI 変更・タブ/グリッド変更時だけ。ホイールでのタブ切り替えと Ctrl+ホイールでの大きさ変更は C# `Root_PointerWheelChanged` に合わせた。
+
+## DEC-0013 — ウィンドウ切り替えの再表示と前面化
+
+- **日付** 2026-12-03
+- Rune の `release_gpu_when_closed` は非表示時に HWND も破棄する。繰り返し開くたびに再作成するのを避けるため、C# 版と同じく切り替え窓の HWND を保持する。Rune のレンダラーも保持し、DWM サムネイル・一覧・画像キャッシュは非表示時に解放する
+- 切り替え中は通常のホットキーを一時解除し、切り替え用の 2 つを登録したままにする。確定時は DWM サムネイルを解除し、非表示の後に対象窓の前面化を再試行する
+- パレットの切り替えには C# のコマンド ID `friday:switch-windows` を用い、以前の Rust ID のお気に入りと使用実績を読み込み時に統合する
+
+## DEC-0014 — ウィンドウ管理テストを C# の値へ更新
+
+- **日付** 2026-12-03
+- 旧 Rust の文言・既定値・カード数を前提にしていたテストを C# の値へ更新した（検査内容は弱めていない）: 設定行「順次切り替え」、`gap` 既定 0、配置コマンドは `ALL_WINDOW_COMMANDS` 全 33 件のホットキー行、切り替え画面は最初の選択が 1 つ前の窓
+- IME の数字テストは絞り込み欄を表示した状態（`searching`）で欄へフォーカスしてから `Ime::Commit` を送る。畳んだヘッダー（高さ 0・不透明度 0）の欄は Rune がフォーカスを与えないため。畳んだ間の数字キー・文字は `handle_key` 経路が処理する

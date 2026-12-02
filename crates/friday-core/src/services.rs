@@ -120,6 +120,13 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Refresh live desktop windows before displaying the Window Switcher.
     fn refresh_switcher_windows(&mut self) {}
 
+    fn clear_switcher_windows(&mut self) {}
+
+    /// Target of a window command or switcher commit that just requested dismissal.
+    fn take_window_activation(&mut self) -> Option<isize> {
+        None
+    }
+
     /// Non-blocking lookup for a captured live desktop window thumbnail (straight-alpha sRGB RGBA8)
     /// for Window Switcher cards.
     fn resolve_window_thumbnail(

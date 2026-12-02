@@ -50,9 +50,16 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
         while i < rows.len() && rows[i].section == section {
             i += 1;
         }
+        // C# Navigation page: each shortcut sits in its own card, 8 px apart
+        // (SettingsWindow.xaml:1297-1316), followed by the `SettingsHint` paragraph.
+        let split = cat == SettingsCategory::Navigation && !section.is_empty();
+        let mut cards = col().w_full().gap(8.0);
         let mut card = settings_card(format!("settings-card-{cat:?}-{start}"), t);
         for (n, spec) in rows[start..i].iter().enumerate() {
-            if n > 0 {
+            if n > 0 && split {
+                cards = cards.child(card);
+                card = settings_card(format!("settings-card-{cat:?}-{}", start + n), t);
+            } else if n > 0 {
                 card = card.child(inset_divider(t));
             }
             let head = section.is_empty() && n == 0 && matches!(spec.control, Control::Bool(_));
@@ -64,11 +71,24 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
                 card = card.child(recorder_callout(s, target, t));
             }
         }
+        cards = cards.child(card);
         let mut block = col().w_full().gap(7.0);
         if !section.is_empty() {
             block = block.child(caption(section, t).px(6.0));
         }
-        block = block.child(card);
+        block = block.child(cards);
+        if split {
+            // `SettingsHint`: 12 px, TextSecondary, wrapping, margin 2,4,0,0 under the cards.
+            block = block.child(
+                text(NAVIGATION_HINT)
+                    .key("navigation-hint")
+                    .w_full()
+                    .wrap()
+                    .pl(2.0)
+                    .font(typo::subtitle())
+                    .color(t.text_secondary),
+            );
+        }
         if head_off && !section.is_empty() {
             block = block.opacity(0.5);
         }
@@ -90,6 +110,9 @@ pub fn settings_card(key: impl Into<String>, t: &FridayTheme) -> El {
 }
 
 pub const SETTINGS_CARD_RADIUS: f32 = 12.0;
+
+/// SettingsWindow.xaml:1317, under the Navigation shortcuts.
+pub const NAVIGATION_HINT: &str = "修飾キー（Alt など）を押したままキーを繰り返し押すと次のウィンドウへ進み、離すと切り替わります。開いたらそのまま文字を打つと、題名・アプリ名で絞り込めます（押したままでも打てます）。絞り込み欄が空のときは、数字キーでカードの番号の窓へ飛べます。Tab・矢印で選び、Enter で切り替え、Esc で閉じます。";
 
 /// Row divider inset 14px on both sides so it never collides with the card's rounded corners.
 pub fn inset_divider(t: &FridayTheme) -> El {
@@ -138,7 +161,11 @@ fn setting_row(
     // one-line description, and the master switch (the row title stays the accessible label).
     let update = matches!(spec.control, Control::Custom(Custom::UpdateCheck))
         .then(|| s.backend.update_status());
-    let shown = if head {
+    let shown = if head
+        && !matches!(
+            cat,
+            SettingsCategory::WindowManagement | SettingsCategory::Navigation
+        ) {
         catalog::info(cat).title.to_owned()
     } else if update.is_some() {
         // C# `VersionText.Text = $"バージョン {DisplayVersion}"`.
@@ -153,6 +180,14 @@ fn setting_row(
         .child(title_el(spec, &shown, s, head, t));
     let subtitle = match spec.control {
         Control::Custom(Custom::IndexStatus) => index_summary(&s.backend.index_status()),
+        Control::Custom(Custom::CycleMode) => match s.backend.settings().window_cycle_mode {
+            WindowCycleMode::Sizes => "同じ半分の操作を繰り返すと、½・⅓・⅔ の順に幅を変えます。",
+            WindowCycleMode::Displays => {
+                "同じ半分の操作を繰り返すと、隣のディスプレイへ移動します。"
+            }
+            WindowCycleMode::Off => "同じ半分の操作を繰り返しても、同じ位置のままです。",
+        }
+        .to_owned(),
         _ => spec.subtitle.to_owned(),
     };
     if let Some(st) = &update {
@@ -198,7 +233,14 @@ fn setting_row(
         _ => {}
     }
 
-    let control = control_el(s, &key, spec, t);
+    let st = s.backend.settings();
+    let enabled = head
+        || match cat {
+            SettingsCategory::WindowManagement => st.window_management_enabled,
+            SettingsCategory::Navigation => st.navigation_enabled,
+            _ => true,
+        };
+    let control = control_el(s, &key, spec, t).disabled(!enabled);
     if is_wide(&spec.control) {
         return col()
             .key(key.clone())
@@ -222,6 +264,11 @@ fn setting_row(
         .center_y();
     if head {
         r = r.pl(16.0).child(sidebar_tile(cat, 34.0));
+    }
+    // C# `WindowManagementLauncherRow.Opacity = 0.5` while the feature is off (rows in the
+    // other sections dim with their whole block).
+    if !enabled && spec.section.is_empty() {
+        r = r.opacity(0.5);
     }
     r.child(labels).child(control)
 }
@@ -741,20 +788,29 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         Custom::Hotkey(target) => hotkey_recorder(s, key, target, t),
         Custom::CycleMode => {
             let mode = st.window_cycle_mode;
-            combo(
-                key.to_owned(),
-                mode.label(),
-                t,
-                move |s: &mut FridayUiState| {
-                    let all = WindowCycleMode::ALL;
-                    let i = all
-                        .iter()
-                        .position(|m| *m == mode)
-                        .map_or(0, |i| (i + 1) % all.len());
-                    s.backend.settings_mut().window_cycle_mode = all[i];
-                    s.notify_settings_changed();
-                },
-            )
+            let control = combo(key, mode.label(), t, |s| {
+                s.window_cycle_menu_open = !s.window_cycle_menu_open;
+            });
+            if !s.window_cycle_menu_open || !st.window_management_enabled {
+                return control;
+            }
+            let mut options = col().gap(3.0).child(control);
+            for (i, option) in WindowCycleMode::ALL.into_iter().enumerate() {
+                options = options.child(
+                    settings_button(
+                        format!("{key}-{i}"),
+                        option.label(),
+                        t,
+                        move |s: &mut FridayUiState| {
+                            s.window_cycle_menu_open = false;
+                            s.backend.settings_mut().window_cycle_mode = option;
+                            s.notify_settings_changed();
+                        },
+                    )
+                    .checked(mode == option),
+                );
+            }
+            options
         }
         Custom::ImportBackup => row()
             .key(key.to_owned())
@@ -902,20 +958,64 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             |s: &mut FridayUiState| s.rescan_index(),
         ),
         Custom::WindowGap => {
-            let label = catalog::WINDOW_GAPS
-                .iter()
-                .find(|(_, v)| *v == st.window_gap)
-                .map_or_else(|| format!("{} px", st.window_gap), |(l, _)| (*l).to_owned());
-            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
-                let opts = &catalog::WINDOW_GAPS;
-                let cur = s.backend.settings().window_gap;
-                let i = opts
-                    .iter()
-                    .position(|(_, v)| *v == cur)
-                    .map_or(0, |i| (i + 1) % opts.len());
-                s.backend.settings_mut().window_gap = opts[i].1;
-                s.notify_settings_changed();
-            })
+            let disable = !st.window_management_enabled;
+            let mut stepper = row()
+                .key(key.to_owned())
+                .h(31.0)
+                .px(8.0)
+                .gap(9.0)
+                .center_y()
+                .radius(7.0)
+                .fill(recessed_fill(t))
+                .border(1.0, t.card_stroke)
+                .child(
+                    text_input(&s.window_gap_input, typo::row_title())
+                        .key(format!("{key}-value"))
+                        .label("ウィンドウの間隔")
+                        .w(30.0)
+                        .single_line()
+                        .color(t.text_primary)
+                        .disabled(disable)
+                        .on_edit(|s: &mut FridayUiState| &mut s.window_gap_input)
+                        .on_input_change(|s: &mut FridayUiState, _| {
+                            if let Ok(value) = s.window_gap_input.text.parse::<i32>()
+                                && (0..=32).contains(&value)
+                                && value != s.backend.settings().window_gap
+                            {
+                                s.backend.settings_mut().window_gap = value;
+                                s.notify_settings_changed();
+                            }
+                        })
+                        .on_submit(|s: &mut FridayUiState, _| {
+                            let st = s.backend.settings_mut();
+                            let gap = s
+                                .window_gap_input
+                                .text
+                                .parse::<i32>()
+                                .unwrap_or(st.window_gap)
+                                .clamp(0, 32);
+                            st.window_gap = gap;
+                            s.window_gap_input = rune::TextEdit::new(gap.to_string());
+                            s.notify_settings_changed();
+                        }),
+                );
+            for (label, suffix, delta, limit) in [("−", "down", -1, 0), ("+", "up", 1, 32)] {
+                stepper = stepper.child(
+                    settings_button(
+                        format!("{key}-{suffix}"),
+                        label,
+                        t,
+                        move |s: &mut FridayUiState| {
+                            let st = s.backend.settings_mut();
+                            st.window_gap = (st.window_gap + delta).clamp(0, 32);
+                            s.window_gap_input = rune::TextEdit::new(st.window_gap.to_string());
+                            s.notify_settings_changed();
+                        },
+                    )
+                    .disabled(disable || st.window_gap == limit),
+                );
+            }
+            stepper
         }
         Custom::ClipRetention => {
             let label = catalog::CLIP_RETENTION
@@ -1165,7 +1265,12 @@ fn recorder_icon_button(
 /// (or 「未設定 — クリックして設定」) with an inline ✕ 解除 and 「既定に戻す」 when the chord
 /// differs from Friday's default. While recording: a high-contrast active field that previews
 /// the modifiers held so far; the callout below offers presets, 解除 and キャンセル.
-fn hotkey_recorder(s: &FridayUiState, key: &str, target: HotkeyTarget, t: &FridayTheme) -> El {
+pub(super) fn hotkey_recorder(
+    s: &FridayUiState,
+    key: &str,
+    target: HotkeyTarget,
+    t: &FridayTheme,
+) -> El {
     let hk = target.get(s.backend.settings()).to_owned();
     let recording = s.recording_hotkey && s.hotkey_target == target;
     let default = target.default_chord();
@@ -1285,7 +1390,7 @@ fn hotkey_recorder(s: &FridayUiState, key: &str, target: HotkeyTarget, t: &Frida
 /// Recording callout under the row: a live preview of what is held, one-click preset chips for
 /// `target` (a chip another feature already uses is marked and refused on press), plus explicit
 /// 解除 and キャンセル (Esc).
-fn recorder_callout(s: &FridayUiState, target: HotkeyTarget, t: &FridayTheme) -> El {
+pub(super) fn recorder_callout(s: &FridayUiState, target: HotkeyTarget, t: &FridayTheme) -> El {
     let st = s.backend.settings();
     let held = held_modifier_names(s.hotkey_held_mods);
     let mut preview = row().key("hotkey-live-preview").h(30.0).gap(4.0).center_y();

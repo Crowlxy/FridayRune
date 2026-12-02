@@ -576,38 +576,33 @@ fn palette_ai_stop_button_and_escape_call_stop_ai() {
 }
 
 #[test]
-fn window_management_cards_execute_and_gap_persists() {
+fn window_management_recorders_and_gap_persist() {
     let mut ui = Ui::new();
     let cat = SettingsCategory::WindowManagement;
     ui.settings(cat);
-    let expected = [
-        "win:left",
-        "win:right",
-        "win:maximize",
-        "win:center",
-        "win:top-left",
-        "win:top-right",
-        "win:bottom-left",
-        "win:bottom-right",
-        "win:thirds",
-    ];
-    for (i, id) in expected.iter().enumerate() {
-        ui.click(&format!("wm-cmd-{i}"));
-        assert_eq!(ui.take_log(), [format!("execute open {id}")]);
-        assert_eq!(ui.hud(), ("ウィンドウを配置しました".to_owned(), false));
-    }
-
+    assert!(!ui.state().backend.settings().window_management_enabled);
+    ui.click("setting-WindowManagement-0-control");
+    ui.take_log();
     let gap = format!("{}-control", row_key(cat, "ウィンドウの間隔"));
-    assert!(ui.shows_text("8 px"));
-    ui.click(&gap);
-    assert_eq!(ui.state().backend.settings().window_gap, 16);
-    ui.click(&gap);
+    ui.click(&format!("{gap}-up"));
+    assert_eq!(ui.state().backend.settings().window_gap, 1);
+    ui.click(&format!("{gap}-down"));
     assert_eq!(ui.state().backend.settings().window_gap, 0);
     let log = ui.take_log();
     assert_eq!(log.len(), 2);
-    assert!(log[0].starts_with("settings gap=16") && log[1].starts_with("settings gap=0"));
-    ui.settle();
-    assert!(ui.shows_text("なし"));
+    assert!(log[0].starts_with("settings gap=1") && log[1].starts_with("settings gap=0"));
+    ui.click("wm-hotkey-left-half");
+    assert_eq!(
+        ui.state().hotkey_target,
+        crate::state::HotkeyTarget::WindowCommand("friday:window:left-half")
+    );
+    ui.with(|s| {
+        assert!(s.assign_hotkey(s.hotkey_target, "Ctrl+Alt+Left"));
+        assert_eq!(
+            s.backend.settings().window_management_hotkeys["left-half"],
+            "Ctrl+Alt+Left"
+        );
+    });
 }
 
 #[test]
@@ -619,7 +614,7 @@ fn clipboard_search_backup_and_about_hooks() {
     assert!(ui.shows_text("7 日"), "default retention from settings");
     ui.click(&format!("{}-control", row_key(cat, "保存期間")));
     assert_eq!(ui.state().backend.settings().clipboard_retention_days, 30);
-    assert_eq!(ui.take_log(), ["settings gap=8 keep=30 engine=Google"]);
+    assert_eq!(ui.take_log(), ["settings gap=0 keep=30 engine=Google"]);
     ui.click(&format!("{}-control-run", row_key(cat, "履歴をクリア")));
     assert_eq!(ui.take_log(), ["clear-clipboard"]);
     assert_eq!(

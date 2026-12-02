@@ -650,6 +650,54 @@ fn quicklink_arguments_fill_the_template_and_open_it() {
 // ── C4 Window switcher ──────────────────────────────────────────────────────
 
 #[test]
+fn switcher_retains_search_after_release_and_hops_to_the_prior_window() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        assert_eq!(s.switcher_selected, 1);
+        s.switcher.holding = true;
+    });
+    ui.key(Key::Text("3".into()));
+    assert_eq!(ui.state().switcher_selected, 2);
+    assert!(!ui.executed("execute focus"));
+    ui.with(|s| s.switcher_release());
+    assert!(ui.executed("execute focus w3"));
+
+    ui.clear_log();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        s.switcher.holding = true;
+        s.switcher.monitor = 2;
+        s.switcher_toggle_filter(true);
+        assert_eq!(s.switcher_matches().len(), 2);
+        s.switcher_set_query("ＦＲＩＤＡＹ".into());
+        assert_eq!(s.switcher_matches()[0].id, "w4");
+        s.switcher_release();
+    });
+    assert_eq!(ui.state().active_window, FridayWindowKind::WindowSwitcher);
+    assert!(!ui.executed("execute focus"));
+    ui.key(Key::Enter);
+    assert!(ui.executed("execute focus w4"));
+}
+
+#[test]
+fn switcher_geometry_centers_in_a_negative_origin_scaled_work_area() {
+    use friday_core::window_layout::{PixelRect, WorkArea};
+
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        s.switcher.work_area = Some(WorkArea {
+            bounds: PixelRect::new(-1920, -140, 0, 940),
+            dpi: 144,
+        });
+        let size = s.switcher_size();
+        assert_eq!(size, (1075.0, 514.0));
+        assert_eq!(s.switcher_position(size), Some((-1766, 14)));
+    });
+}
+
+#[test]
 fn switcher_number_keys_and_clicks_focus_the_real_window() {
     let mut ui = Ui::new();
     ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));
@@ -700,6 +748,58 @@ fn switcher_number_keys_and_clicks_focus_the_real_window() {
         ui.key(Key::Text("0".into()));
         assert!(!ui.executed("execute focus"));
     }
+}
+
+#[test]
+fn switcher_ime_number_uses_the_list_before_inserting_the_digit() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        // A collapsed header (zero height, opacity 0) cannot take Rune focus, so show the field
+        // the way the C# box is when the user is typing, then focus it for the IME commit.
+        s.switcher.searching = true;
+    });
+    ui.rt.window_focus(true);
+    ui.rt
+        .update(|_, tx| tx.focus_when_shown("switcher-query", false));
+    ui.frame();
+    ui.rt.ime(rune::Ime::Commit("2".into()));
+    ui.frame();
+    assert!(ui.executed("execute focus w2"), "{:?}", ui.log());
+    assert!(ui.state().switcher.query.text.is_empty());
+}
+
+#[test]
+fn switcher_drops_alt_code_text_while_waiting_for_modifier_release() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        s.switcher.holding = true;
+        s.switcher.shortcut = Some("Alt+F19".parse().unwrap());
+    });
+    for text in ["A", " "] {
+        ui.rt.key(KeyEvent {
+            key: Key::Text(text.into()),
+            mods: Mods::default(),
+        });
+        ui.frame();
+    }
+    assert!(ui.state().switcher.holding);
+    assert!(ui.state().switcher.query.text.is_empty());
+    ui.with(|s| s.switcher_release());
+    assert!(ui.executed("execute focus w2"));
+}
+
+#[test]
+fn switcher_palette_menu_action_opens_the_switcher() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.popover_open = true;
+        let id = ItemId::from(friday_core::window_switch::COMMAND_ID);
+        assert!(s.run_action("open", &id, false));
+        assert!(!s.popover_open);
+        assert_eq!(s.active_window, FridayWindowKind::WindowSwitcher);
+    });
 }
 
 // ── High: cards, fallbacks, folders, AI ─────────────────────────────────────
@@ -1702,4 +1802,48 @@ fn folder_preview_rows_explain_what_a_click_does() {
             .all(|h| h == "Friday で中を見る" || h == "既定のアプリで開く"),
         "{helps:?}"
     );
+}
+
+/// Every chord the C# `HotkeyParser` accepts (and the C# recorder writes into
+/// `windowManagement.hotkeys` / `navigation.*Hotkey`) must register here too.
+#[test]
+fn csharp_hotkey_strings_parse_as_shortcuts() {
+    for chord in [
+        "Ctrl+Alt+Space",
+        "Alt+Enter",
+        "Ctrl+Tab",
+        "Ctrl+Esc",
+        "Ctrl+Escape",
+        "Ctrl+Backspace",
+        "Ctrl+Insert",
+        "Ctrl+Delete",
+        "Ctrl+Home",
+        "Ctrl+End",
+        "Ctrl+PageUp",
+        "Ctrl+PageDown",
+        "Win+Shift+A",
+        "Control+Alt+0",
+        "Alt+F24",
+        "Ctrl+Shift+F1",
+        "Shift+Space",
+        "F03 + Control + + Ctrl",
+    ] {
+        assert!(crate::state::window_shortcut(chord).is_ok(), "{chord}");
+    }
+    assert!(crate::state::window_shortcut("Space").is_err());
+    assert_eq!(
+        crate::state::normalize_hotkey("F03 + Control + + Ctrl"),
+        "ctrl+f3"
+    );
+}
+
+/// C# `ExecuteWindowCommand(fromPalette: true)`: the palette closes after placing (or
+/// minimizing) the target window, and no notice is shown.
+#[test]
+fn palette_window_command_hides_the_palette_without_a_notice() {
+    let mut s = FridayUiState::with_backend(Box::new(MockBackend::new()));
+    s.hud = None;
+    assert!(s.run_action("open", &ItemId::from("friday:window:minimize"), false));
+    assert!(s.hide_requested);
+    assert!(s.hud.is_none());
 }

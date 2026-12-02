@@ -200,7 +200,9 @@ fn every_settings_category_renders_its_page() {
         );
     }
     ui.with(|s| s.navigate_settings(SettingsCategory::WindowManagement));
-    assert_eq!(ui.has_prefix("wm-cmd-"), 9);
+    for command in friday_core::window_layout::ALL_WINDOW_COMMANDS {
+        assert!(ui.has(&format!("wm-hotkey-{}", command.short_id)));
+    }
     ui.with(|s| s.navigate_settings(SettingsCategory::Ai));
     assert_eq!(
         ui.has_prefix("ai-provider-") / 2,
@@ -255,10 +257,13 @@ fn secondary_windows_render_their_chrome() {
         Some(friday_core::models::TileSize::Large)
     );
 
+    ui.rt.pointer_move(0.0, 0.0);
     ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));
-    assert!(ui.has("switch-card-0") && ui.has("switcher-page") && ui.has("switcher-footer"));
-    ui.key(Key::Right);
+    assert!(ui.has("switch-card-0"));
+    assert!(!ui.has("switcher-footer"));
     assert_eq!(ui.state().switcher_selected, 1);
+    ui.key(Key::Right);
+    assert_eq!(ui.state().switcher_selected, 2);
     ui.key(Key::Enter);
     assert_eq!(ui.state().active_window, FridayWindowKind::Palette);
 }

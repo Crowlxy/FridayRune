@@ -102,7 +102,7 @@ impl ItemKind {
             Self::WindowsSetting => "Windows 設定",
             Self::SystemAction => "システム操作",
             Self::BuiltinFeature => "機能",
-            Self::WindowCommand => "ウィンドウ管理",
+            Self::WindowCommand => "Command",
             Self::WebFallback => "Web 検索",
             Self::FileSearchFallback => "ファイル検索",
             Self::AiFallback => "AI",
@@ -500,6 +500,22 @@ pub struct SwitcherWindowItem {
     pub tone: TileTone,
     pub aspect_ratio: u16, // ratio * 100
     pub badge_key: String,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub monitor: isize,
+    #[serde(default)]
+    pub native_size: Option<(i32, i32)>,
+}
+
+impl SwitcherWindowItem {
+    pub fn aspect(&self) -> f64 {
+        self.native_size
+            .filter(|&(_, height)| height > 0)
+            .map_or(f64::from(self.aspect_ratio) / 100.0, |(width, height)| {
+                f64::from(width) / f64::from(height)
+            })
+    }
 }
 
 /// Status of a search response (for loading/skeleton/error/empty UI verification).

@@ -18,6 +18,7 @@ mod preview_text;
 #[cfg(any(windows, test))]
 mod raw_input;
 pub mod storage;
+pub mod switcher_thumbnails;
 mod thumbnails;
 #[cfg(windows)]
 mod update;
@@ -187,6 +188,8 @@ pub struct RealBackend {
     ai_turns: Vec<AiTurn>,
     favorites: HashMap<String, bool>,
     last_foreground: Option<(isize, String)>,
+    window_management_target: isize,
+    pending_window_activation: Option<isize>,
     window_actions: win32::WindowManagement,
 }
 
@@ -355,6 +358,8 @@ impl RealBackend {
             ai_turns: Vec::new(),
             favorites,
             last_foreground: None,
+            window_management_target: 0,
+            pending_window_activation: None,
             window_actions: Default::default(),
         };
         backend.sync_raw_input();
@@ -1066,6 +1071,11 @@ fn build_manual_catalog(
     };
 
     for (item, aliases) in builtin_features() {
+        if item.opens_window == Some(friday_core::models::FridayWindowKind::WindowSwitcher)
+            && !loaded.settings.navigation_enabled
+        {
+            continue;
+        }
         insert(item, CoreItemKind::Command, aliases);
     }
 
@@ -1167,7 +1177,9 @@ fn build_manual_catalog(
             insert(item, CoreItemKind::Command, aliases);
         }
     }
-    if loaded.settings.window_management_enabled {
+    if loaded.settings.window_management_enabled
+        && loaded.settings.window_management_show_in_launcher
+    {
         for (item, aliases) in window_commands_catalog() {
             insert(item, CoreItemKind::Command, aliases);
         }
@@ -1616,12 +1628,20 @@ impl ActionService for RealBackend {
                 },
             ],
             _ => {
-                let is_file = self
-                    .resolve_target_path(id)
-                    .is_some_and(|p| Path::new(&p).exists());
+                let window_command = id.0.starts_with("friday:window:")
+                    || id.0 == friday_core::window_switch::COMMAND_ID;
+                let is_file = !window_command
+                    && self
+                        .resolve_target_path(id)
+                        .is_some_and(|p| Path::new(&p).exists());
                 let mut actions = vec![ActionEntry {
                     id: "open".to_owned(),
-                    label: "開く".to_owned(),
+                    label: if window_command {
+                        "Command を実行"
+                    } else {
+                        "開く"
+                    }
+                    .to_owned(),
                     glyph: '\u{F5AC}',
                     shortcut: vec!["Enter".to_owned()],
                     destructive: false,
@@ -1648,15 +1668,18 @@ impl ActionService for RealBackend {
                         separator_before: false,
                     });
                 }
-                actions.push(ActionEntry {
-                    id: "copy-path".to_owned(),
-                    label: "パスをコピー".to_owned(),
-                    glyph: '\u{F2CA}',
-                    shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "C".to_owned()],
-                    destructive: false,
-                    requires_confirm: false,
-                    separator_before: true,
-                });
+                // C# offers no path copy for window commands (MainWindow.Palette.cs:1141).
+                if !window_command {
+                    actions.push(ActionEntry {
+                        id: "copy-path".to_owned(),
+                        label: "パスをコピー".to_owned(),
+                        glyph: '\u{F2CA}',
+                        shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "C".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    });
+                }
                 actions.push(ActionEntry {
                     id: "favorite".to_owned(),
                     label: "お気に入りを切り替え".to_owned(),
@@ -1687,7 +1710,17 @@ impl ActionService for RealBackend {
         if let Some(hwnd_str) = target.0.strip_prefix("hwnd:")
             && let Ok(hwnd) = hwnd_str.parse::<isize>()
         {
-            return match win32::activate_window(hwnd) {
+            let result = if action_id == "close-window" {
+                win32::close_switcher_window(hwnd)
+            } else {
+                // C# `Commit` releases the DWM thumbnails first: a minimized window restored
+                // while still registered can stay black.
+                switcher_thumbnails::clear();
+                win32::begin_switcher_activation(hwnd).inspect(|()| {
+                    self.pending_window_activation = Some(hwnd);
+                })
+            };
+            return match result {
                 Ok(()) => ActionResult::Success {
                     notice: "ウィンドウを切り替えました".to_owned(),
                 },
@@ -1696,23 +1729,43 @@ impl ActionService for RealBackend {
         }
 
         // Window Management snap commands (`win:*` or `friday:window:*` — all 33 commands).
-        if let Some(layout) = target
-            .0
-            .strip_prefix("win:")
-            .or_else(|| target.0.strip_prefix("friday:window:"))
+        if matches!(action_id, "open" | "window-hotkey")
+            && let Some(layout) = target
+                .0
+                .strip_prefix("win:")
+                .or_else(|| target.0.strip_prefix("friday:window:"))
         {
-            let target_hwnd = self.last_foreground.as_ref().map(|(h, _)| *h);
-            return match win32::snap_window_with_memory(
+            if !self.loaded_settings.settings.window_management_enabled {
+                return ActionResult::Error {
+                    message: "ウィンドウ管理が無効です".to_owned(),
+                };
+            }
+            let from_palette = action_id != "window-hotkey";
+            let target_hwnd = from_palette.then_some(self.window_management_target);
+            if target_hwnd.is_some_and(|hwnd| !win32::can_manage_window(hwnd)) {
+                return ActionResult::Error {
+                    message: "配置できるウィンドウが見つかりません".into(),
+                };
+            }
+            let result = win32::snap_window_with_memory(
                 target_hwnd,
                 layout,
                 self.loaded_settings.settings.window_gap,
                 self.loaded_settings.settings.window_cycle_mode.into(),
                 &mut self.window_actions,
-            ) {
-                Ok(()) => ActionResult::Success {
-                    notice: "ウィンドウを配置しました".to_owned(),
-                },
-                Err(message) => ActionResult::Error { message },
+            );
+            if let Err(message) = result {
+                eprintln!("ウィンドウ管理に失敗: {layout}: {message}");
+                if !from_palette {
+                    return ActionResult::Error { message };
+                }
+            }
+            if let Some(hwnd) = target_hwnd.filter(|_| layout != "minimize") {
+                let _ = win32::set_foreground(hwnd);
+                self.pending_window_activation = Some(hwnd);
+            }
+            return ActionResult::Success {
+                notice: "ウィンドウを配置しました".to_owned(),
             };
         }
 
@@ -2170,6 +2223,14 @@ impl FridayBackend for RealBackend {
         self.switcher_windows = win32::to_switcher_items(&win32::enumerate_windows());
     }
 
+    fn clear_switcher_windows(&mut self) {
+        self.switcher_windows = Vec::new();
+    }
+
+    fn take_window_activation(&mut self) -> Option<isize> {
+        self.pending_window_activation.take()
+    }
+
     fn resolve_window_thumbnail(
         &self,
         window_id: &str,
@@ -2523,6 +2584,7 @@ impl FridayBackend for RealBackend {
     }
 
     fn remember_foreground_window(&mut self) {
+        self.window_management_target = win32::window_management_target();
         if let Some(fg) = win32::foreground_window() {
             self.last_foreground = Some(fg);
         }
@@ -2811,6 +2873,27 @@ mod tests {
         fs::remove_file(paths.settings_json()).unwrap();
         fs::create_dir(paths.settings_json()).unwrap();
         assert!(backend.notify_settings_changed().is_err());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn favoriting_window_commands_does_not_execute_placement() {
+        let root = temp_root("window-command-favorite");
+        let mut backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
+        let target = ItemId::from("friday:window:left-half");
+        assert!(!backend.settings().window_management_enabled);
+        assert!(matches!(
+            backend.execute("favorite", &target, false),
+            ActionResult::Success { .. }
+        ));
+        assert_eq!(backend.favorites.get(&target.0), Some(&true));
+        assert!(
+            backend
+                .actions_for(PaletteMode::Launcher, &target)
+                .iter()
+                .all(|action| action.id != "copy-path")
+        );
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }

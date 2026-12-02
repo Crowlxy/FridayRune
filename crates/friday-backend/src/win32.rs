@@ -273,7 +273,7 @@ pub(crate) struct WindowManagement {
     #[cfg(windows)]
     memory: friday_core::window_layout::WindowActionMemory<isize>,
     #[cfg(windows)]
-    partitions: std::collections::VecDeque<(isize, &'static str)>,
+    partitions: std::collections::HashMap<isize, &'static str>,
 }
 
 /// Native Win32 window info for Window Switcher & Window Management.
@@ -285,6 +285,8 @@ pub struct NativeWindow {
     pub exe_path: Option<String>,
     pub width: i32,
     pub height: i32,
+    pub minimized: bool,
+    pub monitor: isize,
 }
 
 #[cfg(target_os = "windows")]
@@ -318,12 +320,14 @@ mod imp {
     const HWND_MESSAGE: Hwnd = -3;
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
     const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
     const DWMWA_CLOAKED: u32 = 14;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOOWNERZORDER: u32 = 0x0200;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
@@ -348,6 +352,24 @@ mod imp {
         top: i32,
         right: i32,
         bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct WindowPlacement {
+        length: u32,
+        flags: u32,
+        show_cmd: u32,
+        min_position: [i32; 2],
+        max_position: [i32; 2],
+        normal_position: Rect,
     }
 
     #[repr(C)]
@@ -486,11 +508,22 @@ mod imp {
             lp_enum_func: unsafe extern "system" fn(Hwnd, isize) -> Bool,
             l_param: isize,
         ) -> Bool;
+        fn EnumChildWindows(
+            parent: Hwnd,
+            callback: unsafe extern "system" fn(Hwnd, isize) -> Bool,
+            data: isize,
+        ) -> Bool;
         fn IsWindowVisible(hwnd: Hwnd) -> Bool;
         fn IsWindow(hwnd: Hwnd) -> Bool;
         fn IsZoomed(hwnd: Hwnd) -> Bool;
         fn SetThreadDpiAwarenessContext(context: isize) -> isize;
         fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn GetWindow(hwnd: Hwnd, cmd: u32) -> Hwnd;
+        fn GetAncestor(hwnd: Hwnd, flags: u32) -> Hwnd;
+        fn GetWindowPlacement(hwnd: Hwnd, placement: *mut WindowPlacement) -> Bool;
+        fn PostMessageW(hwnd: Hwnd, message: u32, wparam: usize, lparam: isize) -> Bool;
+        fn MonitorFromPoint(point: Point, flags: u32) -> Hmonitor;
+        fn GetCursorPos(point: *mut Point) -> Bool;
         fn GetWindowTextLengthW(hwnd: Hwnd) -> i32;
         fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetWindowLongPtrW(hwnd: Hwnd, n_index: i32) -> isize;
@@ -498,6 +531,10 @@ mod imp {
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut u32) -> u32;
         fn GetForegroundWindow() -> Hwnd;
         fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+        fn BringWindowToTop(hwnd: Hwnd) -> Bool;
+        fn AttachThreadInput(from: u32, to: u32, attach: Bool) -> Bool;
+        fn SwitchToThisWindow(hwnd: Hwnd, alt_tab: Bool);
+        fn RedrawWindow(hwnd: Hwnd, update: *const Rect, region: Handle, flags: u32) -> Bool;
         fn ShowWindow(hwnd: Hwnd, n_cmd_show: i32) -> Bool;
         fn MonitorFromWindow(hwnd: Hwnd, dw_flags: u32) -> Hmonitor;
         fn GetMonitorInfoW(h_monitor: Hmonitor, lpmi: *mut MonitorInfo) -> Bool;
@@ -521,6 +558,7 @@ mod imp {
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
         fn CompareStringOrdinal(
             a: *const u16,
             a_len: i32,
@@ -548,6 +586,23 @@ mod imp {
             lpdw_size: *mut u32,
         ) -> Bool;
         fn CloseHandle(h_object: Handle) -> Bool;
+    }
+
+    #[link(name = "version")]
+    unsafe extern "system" {
+        fn GetFileVersionInfoSizeW(name: *const u16, handle: *mut u32) -> u32;
+        fn GetFileVersionInfoW(
+            name: *const u16,
+            handle: u32,
+            len: u32,
+            data: *mut std::ffi::c_void,
+        ) -> Bool;
+        fn VerQueryValueW(
+            data: *const std::ffi::c_void,
+            key: *const u16,
+            value: *mut *mut std::ffi::c_void,
+            len: *mut u32,
+        ) -> Bool;
     }
 
     #[link(name = "dwmapi")]
@@ -1203,9 +1258,14 @@ mod imp {
 
     fn process_info_for_hwnd(hwnd: Hwnd) -> (String, Option<String>) {
         let mut pid: u32 = 0;
-        // SAFETY: Valid HWND and output pointer; handles are closed before returning.
+        // SAFETY: pid points to a writable process ID. Win32 validates the window.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        process_info(pid)
+    }
+
+    fn process_info(pid: u32) -> (String, Option<String>) {
+        // SAFETY: The process handle is closed before returning and the path buffer is writable.
         unsafe {
-            let _ = GetWindowThreadProcessId(hwnd, &mut pid);
             if pid == 0 {
                 return ("App".to_owned(), None);
             }
@@ -1213,7 +1273,7 @@ mod imp {
             if proc == 0 {
                 return ("App".to_owned(), None);
             }
-            let mut buf = [0u16; 512];
+            let mut buf = [0u16; 32768];
             let mut size = buf.len() as u32;
             let ok = QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut size);
             let _ = CloseHandle(proc);
@@ -1229,10 +1289,161 @@ mod imp {
         }
     }
 
+    fn switcher_process_info(hwnd: Hwnd, pid: u32) -> (String, Option<String>) {
+        let outer = process_info(pid);
+        if !outer.0.eq_ignore_ascii_case("ApplicationFrameHost") {
+            return outer;
+        }
+        unsafe extern "system" fn visit(child: Hwnd, data: isize) -> Bool {
+            // SAFETY: EnumChildWindows borrows the two process IDs until enumeration returns.
+            let ids = unsafe { &mut *(data as *mut [u32; 2]) };
+            let mut pid = 0;
+            // SAFETY: pid is writable and Windows validates the passed child HWND.
+            unsafe { GetWindowThreadProcessId(child, &mut pid) };
+            if pid != 0 && pid != ids[0] && window_class_name(child).contains("CoreWindow") {
+                ids[1] = pid;
+                return 0;
+            }
+            1
+        }
+        let mut ids = [pid, 0];
+        // SAFETY: Enumeration is synchronous and ids lives until all callbacks return.
+        unsafe { EnumChildWindows(hwnd, visit, (&mut ids as *mut [u32; 2]) as isize) };
+        if ids[1] == 0 {
+            outer
+        } else {
+            process_info(ids[1])
+        }
+    }
+
+    fn switcher_app_name(path: &str, fallback: String) -> String {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        let mut names = CACHE
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        names
+            .entry(path.to_uppercase())
+            .or_insert_with(|| file_description(path).unwrap_or(fallback))
+            .clone()
+    }
+
+    fn file_description(path: &str) -> Option<String> {
+        let path = to_wide_null(path);
+        let mut unused = 0;
+        // SAFETY: path is NUL terminated and unused is a writable DWORD.
+        let bytes = unsafe { GetFileVersionInfoSizeW(path.as_ptr(), &mut unused) };
+        if bytes == 0 {
+            return None;
+        }
+        let mut info = vec![0u32; (bytes as usize).div_ceil(4)];
+        let data = info.as_mut_ptr().cast();
+        // SAFETY: The aligned buffer contains at least bytes writable bytes.
+        if unsafe { GetFileVersionInfoW(path.as_ptr(), 0, bytes, data) } == 0 {
+            return None;
+        }
+        let query = |key: &str| {
+            let key = to_wide_null(key);
+            let mut value = ptr::null_mut();
+            let mut length = 0;
+            // SAFETY: data contains Windows version info, and the outputs are writable.
+            (unsafe { VerQueryValueW(data, key.as_ptr(), &mut value, &mut length) } != 0
+                && !value.is_null()
+                && length != 0)
+                .then_some((value.cast::<u16>(), length as usize))
+        };
+        let translation = query("\\VarFileInfo\\Translation")
+            .filter(|(_, bytes)| *bytes >= 4)
+            .map(|(value, _)| {
+                // SAFETY: Windows returned a buffer with at least two 16-bit translation codes.
+                unsafe { (value.read_unaligned(), value.add(1).read_unaligned()) }
+            });
+        [translation, Some((0x0409, 0x04b0)), Some((0x0409, 0x04e4))]
+            .into_iter()
+            .flatten()
+            .find_map(|(language, code_page)| {
+                let (value, len) = query(&format!(
+                    "\\StringFileInfo\\{language:04x}{code_page:04x}\\FileDescription"
+                ))?;
+                // SAFETY: Windows returns len UTF-16 code units from the live version buffer.
+                let wide = unsafe { std::slice::from_raw_parts(value, len.saturating_sub(1)) };
+                let name = String::from_utf16_lossy(wide).trim().to_owned();
+                (!name.is_empty()).then_some(name)
+            })
+    }
+
+    #[repr(C)]
+    struct VirtualDesktopVtable {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut *const VirtualDesktopVtable) -> u32,
+        is_current:
+            unsafe extern "system" fn(*mut *const VirtualDesktopVtable, Hwnd, *mut Bool) -> i32,
+    }
+
+    struct VirtualDesktops {
+        interface: *mut *const VirtualDesktopVtable,
+        uninitialize: bool,
+    }
+
+    impl VirtualDesktops {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Com::{
+                CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            };
+            use windows_sys::core::GUID;
+            const CLASS: GUID = GUID::from_u128(0xaa509086_5ca9_4c25_8f95_589d3c07b48a);
+            const INTERFACE: GUID = GUID::from_u128(0xa5cd92ff_29be_454c_8d04_d82879fb3f1b);
+            let mut object = ptr::null_mut();
+            // SAFETY: Initializes COM for this thread, or reports the existing apartment model.
+            let uninitialize =
+                unsafe { CoInitializeEx(ptr::null(), COINIT_APARTMENTTHREADED as u32) } >= 0;
+            // SAFETY: The GUIDs specify IVirtualDesktopManager and the out pointer is writable.
+            let result = unsafe {
+                CoCreateInstance(&CLASS, ptr::null_mut(), CLSCTX_ALL, &INTERFACE, &mut object)
+            };
+            Self {
+                interface: if result >= 0 {
+                    object.cast()
+                } else {
+                    ptr::null_mut()
+                },
+                uninitialize,
+            }
+        }
+
+        fn is_other_desktop(&self, hwnd: Hwnd) -> bool {
+            if self.interface.is_null() {
+                return false;
+            }
+            let mut current = 1;
+            // SAFETY: The live interface returned by CoCreateInstance owns this vtable.
+            let result =
+                unsafe { ((**self.interface).is_current)(self.interface, hwnd, &mut current) };
+            result >= 0 && current == 0
+        }
+    }
+
+    impl Drop for VirtualDesktops {
+        fn drop(&mut self) {
+            if !self.interface.is_null() {
+                // SAFETY: We are releasing the one reference received from CoCreateInstance.
+                unsafe { ((**self.interface).release)(self.interface) };
+            }
+            if self.uninitialize {
+                // SAFETY: This pairs with our successful CoInitializeEx on the same thread.
+                unsafe { windows_sys::Win32::System::Com::CoUninitialize() };
+            }
+        }
+    }
+
     pub fn enumerate_windows() -> Vec<NativeWindow> {
         struct EnumCtx {
             self_pid: u32,
             out: Vec<NativeWindow>,
+            desktops: VirtualDesktops,
         }
 
         unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: isize) -> Bool {
@@ -1244,7 +1455,9 @@ mod imp {
                     return 1;
                 }
                 let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-                if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0 {
+                if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0
+                    || (GetWindow(hwnd, 4) != 0 && (ex_style & WS_EX_APPWINDOW) == 0)
+                {
                     return 1;
                 }
                 let mut cloaked: u32 = 0;
@@ -1254,12 +1467,12 @@ mod imp {
                     (&mut cloaked as *mut u32).cast(),
                     std::mem::size_of::<u32>() as u32,
                 );
-                if hr == 0 && cloaked != 0 {
+                if hr >= 0 && cloaked != 0 && !ctx.desktops.is_other_desktop(hwnd) {
                     return 1;
                 }
                 let mut pid: u32 = 0;
                 let _ = GetWindowThreadProcessId(hwnd, &mut pid);
-                if pid == ctx.self_pid {
+                if pid == 0 || pid == ctx.self_pid {
                     return 1;
                 }
                 let title_len = GetWindowTextLengthW(hwnd);
@@ -1272,24 +1485,35 @@ mod imp {
                     return 1;
                 }
                 let title = String::from_utf16_lossy(&buf[..got as usize]);
-                if title == "Program Manager" || title == "Windows Input Experience" {
+                if title.trim().is_empty() {
                     return 1;
                 }
+                let minimized = IsIconic(hwnd) != 0;
                 let mut rect = Rect::default();
-                let _ = GetWindowRect(hwnd, &mut rect);
-                let width = (rect.right - rect.left).max(1);
-                let height = (rect.bottom - rect.top).max(1);
-                if width < 80 || height < 60 {
-                    return 1;
+                if minimized {
+                    let mut placement = WindowPlacement {
+                        length: std::mem::size_of::<WindowPlacement>() as u32,
+                        ..Default::default()
+                    };
+                    if GetWindowPlacement(hwnd, &mut placement) != 0 {
+                        rect = placement.normal_position;
+                    }
+                } else {
+                    let _ = GetWindowRect(hwnd, &mut rect);
                 }
-                let (app_name, exe_path) = process_info_for_hwnd(hwnd);
+                let (exe_name, exe_path) = switcher_process_info(hwnd, pid);
+                let app_name = exe_path
+                    .as_ref()
+                    .map_or_else(|| title.clone(), |path| switcher_app_name(path, exe_name));
                 ctx.out.push(NativeWindow {
                     hwnd,
                     title,
                     app_name,
                     exe_path,
-                    width,
-                    height,
+                    width: rect.right - rect.left,
+                    height: rect.bottom - rect.top,
+                    minimized,
+                    monitor: current_monitor(hwnd),
                 });
             }
             1
@@ -1298,11 +1522,14 @@ mod imp {
         let mut ctx = EnumCtx {
             self_pid: std::process::id(),
             out: Vec::new(),
+            desktops: VirtualDesktops::new(),
         };
+        let _dpi = PerMonitorDpi::enter();
         // SAFETY: `EnumWindows` invokes `enum_proc` synchronously on this thread while `ctx` lives.
         unsafe {
             let _ = EnumWindows(enum_proc, (&mut ctx as *mut EnumCtx) as isize);
         }
+        ctx.out.sort_by_key(|window| window.minimized);
         ctx.out
     }
 
@@ -1590,6 +1817,47 @@ mod imp {
         unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
     }
 
+    pub fn raw_foreground_window() -> isize {
+        // SAFETY: This only queries the OS foreground handle.
+        unsafe { GetForegroundWindow() }
+    }
+
+    pub fn switcher_monitor(foreground: isize) -> (isize, Option<WorkArea>) {
+        let _dpi = PerMonitorDpi::enter();
+        let monitor = if foreground == 0 {
+            let mut point = Point::default();
+            // SAFETY: point is writable; MonitorFromPoint accepts coordinates by value.
+            unsafe {
+                GetCursorPos(&mut point);
+                MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST)
+            }
+        } else {
+            current_monitor(foreground)
+        };
+        (monitor, monitor_work_area(monitor))
+    }
+
+    pub fn switcher_key_down(vk: i32) -> bool {
+        // SAFETY: This only queries the key state for the given virtual key.
+        unsafe { GetAsyncKeyState(vk) < 0 }
+    }
+
+    pub fn close_switcher_window(hwnd: isize) -> Result<(), String> {
+        // SAFETY: These queries validate the foreign HWND before posting the ordinary close request.
+        let success = unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            hwnd != 0
+                && pid != 0
+                && pid != std::process::id()
+                && IsWindow(hwnd) != 0
+                && PostMessageW(hwnd, 0x0010, 0, 0) != 0
+        };
+        success
+            .then_some(())
+            .ok_or_else(|| "ウィンドウを閉じられませんでした".into())
+    }
+
     fn place_visible_bounds(
         hwnd: Hwnd,
         target: PixelRect,
@@ -1618,14 +1886,13 @@ mod imp {
             }
             Ok(())
         };
-        let monitor = current_monitor(hwnd);
         let (outer, visible) = frames()?;
-        set(super::outer_for_visible(target, outer, visible), 0)?;
-        let moved_to = current_monitor(hwnd);
-        if moved_to != monitor && monitor_dpi(monitor) != monitor_dpi(moved_to) {
-            let (outer, visible) = frames()?;
-            set(super::outer_for_visible(target, outer, visible), 0)?;
-        }
+        let first = super::outer_for_visible(target, outer, visible);
+        set(first, SWP_NOMOVE)?;
+        set(first, SWP_NOSIZE)?;
+        let (outer, visible) = frames()?;
+        let placed = super::outer_for_visible(target, outer, visible);
+        set(placed, 0)?;
         // Minimum window sizes can leave the opposite edge past its intended anchor.
         if let Some((outer, visible)) = window_frames(hwnd) {
             let dx = if anchor == WindowEdge::Right {
@@ -1638,7 +1905,11 @@ mod imp {
             } else {
                 target.top - visible.top
             };
-            if dx.abs() > 2 || dy.abs() > 2 {
+            if (target.left - visible.left).abs() > 2
+                || (target.top - visible.top).abs() > 2
+                || (target.right - visible.right).abs() > 2
+                || (target.bottom - visible.bottom).abs() > 2
+            {
                 set(
                     PixelRect::new(
                         outer.left + dx,
@@ -1682,30 +1953,70 @@ mod imp {
         out
     }
 
-    pub fn activate_window(hwnd: isize) -> Result<(), String> {
-        if hwnd == 0 {
+    /// Start the switcher commit. The host hides the switcher before retrying foreground.
+    pub fn begin_switcher_activation(hwnd: isize) -> Result<(), String> {
+        restore_for_activation(hwnd)?;
+        let _ = set_foreground(hwnd);
+        Ok(())
+    }
+
+    fn restore_for_activation(hwnd: isize) -> Result<(), String> {
+        // SAFETY: IsWindow validates the handle without operating on the window.
+        if hwnd == 0 || unsafe { IsWindow(hwnd) } == 0 {
             return Err("対象ウィンドウが見つかりません".to_owned());
         }
-        // SAFETY: Valid Win32 calls operating on an enumerated top-level HWND.
+        // SAFETY: HWND was validated; restore the window the user selected.
         unsafe {
             if IsIconic(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
+                if IsIconic(hwnd) != 0 {
+                    SwitchToThisWindow(hwnd, 1);
+                }
             }
         }
-        set_foreground(hwnd)
+        Ok(())
     }
 
-    fn set_foreground(hwnd: Hwnd) -> Result<(), String> {
-        // SAFETY: The HWND is passed as an integer handle and the APIs validate it.
-        if unsafe { GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd) != 0 } {
-            Ok(())
-        } else {
-            Err("ウィンドウを前面に切り替えられませんでした".to_owned())
+    pub fn activate_window(hwnd: isize) -> Result<(), String> {
+        restore_for_activation(hwnd)?;
+        let result = set_foreground(hwnd).or_else(|_| set_foreground(hwnd));
+        redraw_activated_window(hwnd);
+        result
+    }
+
+    pub fn redraw_activated_window(hwnd: isize) {
+        // SAFETY: This queues a redraw for the validated window without waiting on its thread.
+        unsafe { RedrawWindow(hwnd, ptr::null(), 0, 0x0001 | 0x0004 | 0x0080) };
+    }
+
+    pub fn set_foreground(hwnd: Hwnd) -> Result<(), String> {
+        // SAFETY: All HWNDs are validated by the OS. The two input queues are always detached
+        // after a successful attachment, even when Windows rejects the foreground change.
+        unsafe {
+            if GetForegroundWindow() == hwnd
+                || (SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd)
+            {
+                return Ok(());
+            }
+            let foreground = GetForegroundWindow();
+            let foreground_thread = GetWindowThreadProcessId(foreground, ptr::null_mut());
+            let own = GetCurrentThreadId();
+            if foreground_thread != 0
+                && foreground_thread != own
+                && AttachThreadInput(own, foreground_thread, 1) != 0
+            {
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+                AttachThreadInput(own, foreground_thread, 0);
+                if GetForegroundWindow() == hwnd {
+                    return Ok(());
+                }
+            }
         }
+        Err("ウィンドウを前面に切り替えられませんでした".to_owned())
     }
 
-    /// Snaps the best target non-Friday window (`target_hwnd` or current foreground/topmost)
-    /// using `friday_core::window_layout::calculate_window_layout` across all 33 Friday commands
+    /// Snaps the explicit palette target or the window currently in the foreground.
     /// (plus legacy `win:*` aliases).
     pub fn snap_window(target_hwnd: Option<isize>, layout: &str, gap: i32) -> Result<(), String> {
         snap_window_with_memory(
@@ -1717,6 +2028,25 @@ mod imp {
         )
     }
 
+    pub(crate) fn can_manage_window(hwnd: Hwnd) -> bool {
+        // SAFETY: Win32 validates the handle. GA_ROOT is 2; child windows cannot be managed.
+        // The palette itself is never a target (C# `CanManageWindow`: `window != Hwnd`); Friday's
+        // Settings and Notes windows stay manageable.
+        let eligible = unsafe {
+            hwnd != 0
+                && hwnd != super::palette_window()
+                && IsWindow(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && GetAncestor(hwnd, 2) == hwnd
+                && (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0
+        };
+        eligible
+            && !matches!(
+                window_class_name(hwnd).as_str(),
+                "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            )
+    }
+
     pub(crate) fn snap_window_with_memory(
         target_hwnd: Option<isize>,
         layout: &str,
@@ -1725,25 +2055,10 @@ mod imp {
         state: &mut WindowManagement,
     ) -> Result<(), String> {
         let _dpi = PerMonitorDpi::enter();
-        let self_pid = std::process::id();
-        let hwnd = target_hwnd
-            .filter(|&h| h != 0 && is_manageable_window(h))
-            .or_else(|| {
-                // SAFETY: Read-only foreground window query.
-                let fg = unsafe { GetForegroundWindow() };
-                if fg != 0 && is_manageable_window(fg) {
-                    let mut pid = 0u32;
-                    // SAFETY: Valid pointer `pid`.
-                    unsafe {
-                        let _ = GetWindowThreadProcessId(fg, &mut pid);
-                    }
-                    if pid != self_pid {
-                        return Some(fg);
-                    }
-                }
-                enumerate_windows().first().map(|w| w.hwnd)
-            })
-            .ok_or_else(|| "配置できるウィンドウが見つかりません".to_owned())?;
+        let hwnd = target_hwnd.unwrap_or_else(raw_foreground_window);
+        if !can_manage_window(hwnd) {
+            return Err("配置できるウィンドウが見つかりません".into());
+        }
 
         // Map legacy short names from `win:*` (`left`, `right`, `top`, `bottom`, `max`, `thirds`)
         // to canonical Friday command IDs.
@@ -1758,7 +2073,9 @@ mod imp {
             "bottom-right" => "friday:window:bottom-right-quarter",
             "thirds" => "friday:window:center-third",
             "max" => "friday:window:maximize",
-            other => other,
+            other => find_window_command(other)
+                .map(|command| command.id)
+                .ok_or_else(|| "未知のコマンドです。".to_owned())?,
         };
 
         let is_window = |hwnd| {
@@ -1766,13 +2083,7 @@ mod imp {
             unsafe { IsWindow(hwnd) != 0 }
         };
         state.memory.prune(|&hwnd| is_window(hwnd));
-        state.partitions.retain(|&(hwnd, _)| is_window(hwnd));
-        // SAFETY: The APIs query and restore only the identified top-level window.
-        unsafe {
-            if IsIconic(hwnd) != 0 && command_id != "friday:window:minimize" {
-                ShowWindow(hwnd, SW_RESTORE);
-            }
-        }
+        state.partitions.retain(|&hwnd, _| is_window(hwnd));
         let monitor = current_monitor(hwnd);
         let mut monitors = enumerate_monitors();
         if monitors.is_empty() {
@@ -1780,6 +2091,9 @@ mod imp {
                 .ok_or_else(|| "ディスプレイ情報を取得できませんでした".to_owned())?;
             monitors.push((monitor, area));
         }
+        // C# `ReadDisplays`: displays are ordered left to right, then top to bottom, so
+        // next/previous display and the display cycle follow the physical arrangement.
+        monitors.sort_by_key(|(_, area)| (area.bounds.left, area.bounds.top));
         let current_idx = monitors
             .iter()
             .position(|(h, _)| *h == monitor)
@@ -1796,16 +2110,7 @@ mod imp {
             command_id,
             "friday:window:next-display" | "friday:window:previous-display"
         );
-        let prior_partition = state
-            .memory
-            .last_partition_command(&hwnd, visible)
-            .or_else(|| {
-                state
-                    .partitions
-                    .iter()
-                    .find(|(window, _)| *window == hwnd && decision.can_restore)
-                    .map(|(_, command)| *command)
-            });
+        let prior_partition = state.partitions.get(&hwnd).copied();
         let mut request = WindowLayoutRequest {
             displays: &displays,
             visible_bounds: visible,
@@ -1833,16 +2138,17 @@ mod imp {
                 return Ok(());
             }
             WindowAction::Restore => {
-                // SAFETY: ShowWindow restores the validated HWND before any placement.
-                unsafe {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
                 if decision.can_restore {
+                    // SAFETY: These calls query and, if necessary, unmaximize the validated HWND.
+                    unsafe {
+                        if IsZoomed(hwnd) != 0 {
+                            ShowWindow(hwnd, SW_RESTORE);
+                        }
+                    }
                     place_visible_bounds(hwnd, decision.restore_bounds, WindowEdge::None)?;
+                    state.memory.remove(&hwnd);
+                    state.partitions.remove(&hwnd);
                 }
-                state.memory.remove(&hwnd);
-                state.partitions.retain(|&(window, _)| window != hwnd);
-                let _ = set_foreground(hwnd);
                 return Ok(());
             }
             WindowAction::Place => {
@@ -1852,38 +2158,32 @@ mod imp {
                     unsafe {
                         ShowWindow(hwnd, SW_RESTORE);
                     }
-                    if let Some((_, restored)) = window_frames(hwnd) {
-                        request.visible_bounds = restored;
-                        plan = calculate_window_layout(&request).map_err(str::to_owned)?;
-                    }
+                    let (_, restored) = window_frames(hwnd)
+                        .ok_or_else(|| "ウィンドウの位置を取得できません".to_owned())?;
+                    request.visible_bounds = restored;
+                    plan = calculate_window_layout(&request).map_err(str::to_owned)?;
                 }
                 place_visible_bounds(hwnd, plan.bounds, plan.anchor)?;
             }
             WindowAction::None => return Ok(()),
         }
         if let Some((_, observed)) = window_frames(hwnd) {
-            let actual_monitor = current_monitor(hwnd);
-            let display = monitors
-                .iter()
-                .position(|&(monitor, _)| monitor == actual_monitor)
-                .unwrap_or(plan.display_index);
-            state
-                .memory
-                .commit(hwnd, observed, command_id, display, decision, now);
-            let partition = find_window_command(command_id)
-                .filter(|command| command.is_partition)
-                .map(|command| command.id);
-            if !display_move || !decision.can_restore {
-                state.partitions.retain(|&(window, _)| window != hwnd);
-            }
-            if let Some(partition) = partition {
-                if state.partitions.len() == 64 {
-                    state.partitions.pop_front();
-                }
-                state.partitions.push_back((hwnd, partition));
+            state.memory.commit(
+                hwnd,
+                observed,
+                command_id,
+                plan.display_index,
+                decision,
+                now,
+            );
+        }
+        if plan.action == WindowAction::Place {
+            if find_window_command(command_id).is_some_and(|command| command.is_partition) {
+                state.partitions.insert(hwnd, command_id);
+            } else if !display_move {
+                state.partitions.remove(&hwnd);
             }
         }
-        let _ = set_foreground(hwnd);
         Ok(())
     }
 
@@ -2130,6 +2430,20 @@ mod imp {
     pub fn enumerate_windows() -> Vec<NativeWindow> {
         Vec::new()
     }
+    pub fn raw_foreground_window() -> isize {
+        0
+    }
+    pub fn switcher_monitor(
+        _foreground: isize,
+    ) -> (isize, Option<friday_core::window_layout::WorkArea>) {
+        (0, None)
+    }
+    pub fn switcher_key_down(_vk: i32) -> bool {
+        false
+    }
+    pub fn close_switcher_window(_hwnd: isize) -> Result<(), String> {
+        Ok(())
+    }
     pub fn local_date_time() -> friday_core::template::LocalDateTime {
         friday_core::template::LocalDateTime::from_unix_with_offset(crate::paths::now_unix(), 0)
     }
@@ -2161,6 +2475,16 @@ mod imp {
     pub fn activate_window(_hwnd: isize) -> Result<(), String> {
         Ok(())
     }
+    pub fn begin_switcher_activation(_hwnd: isize) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn set_foreground(_hwnd: isize) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn redraw_activated_window(_hwnd: isize) {}
+    pub(crate) fn can_manage_window(hwnd: isize) -> bool {
+        hwnd != 0
+    }
     pub fn snap_window(
         _target_hwnd: Option<isize>,
         _layout: &str,
@@ -2174,6 +2498,29 @@ mod imp {
 }
 
 pub use imp::*;
+
+static PALETTE_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Records the palette's HWND. Window management never targets it (C# `CanManageWindow`).
+pub fn set_palette_window(hwnd: isize) {
+    PALETTE_WINDOW.store(hwnd, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The palette's HWND, or 0 before it exists.
+pub fn palette_window() -> isize {
+    PALETTE_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The window the palette's window commands act on (C# `CaptureWindowManagementTarget`):
+/// the foreground window, or 0 when the palette itself is in front.
+pub fn window_management_target() -> isize {
+    let foreground = raw_foreground_window();
+    if foreground == palette_window() {
+        0
+    } else {
+        foreground
+    }
+}
 
 /// Converts enumerated native windows into `friday_core::models::SwitcherWindowItem` cards.
 pub fn to_switcher_items(windows: &[NativeWindow]) -> Vec<SwitcherWindowItem> {
@@ -2190,9 +2537,7 @@ pub fn to_switcher_items(windows: &[NativeWindow]) -> Vec<SwitcherWindowItem> {
         .iter()
         .enumerate()
         .map(|(idx, w)| {
-            let ratio = ((w.width as f32 / w.height.max(1) as f32) * 100.0)
-                .clamp(90.0, 210.0)
-                .round() as u16;
+            let ratio = (f64::from(w.width) / f64::from(w.height) * 100.0).round() as u16;
             let badge_key = friday_core::window_layout::window_switch_number_key(idx)
                 .map(|c| c.to_string())
                 .unwrap_or_default();
@@ -2205,6 +2550,9 @@ pub fn to_switcher_items(windows: &[NativeWindow]) -> Vec<SwitcherWindowItem> {
                 tone,
                 aspect_ratio: ratio,
                 badge_key,
+                minimized: w.minimized,
+                monitor: w.monitor,
+                native_size: Some((w.width, w.height)),
             }
         })
         .collect()

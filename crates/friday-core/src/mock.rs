@@ -831,6 +831,9 @@ impl MockBackend {
                 tone: TileTone::Blue,
                 aspect_ratio: 160,
                 badge_key: "1".into(),
+                minimized: false,
+                monitor: 1,
+                native_size: None,
             },
             SwitcherWindowItem {
                 id: "w2".into(),
@@ -840,6 +843,9 @@ impl MockBackend {
                 tone: TileTone::Ink,
                 aspect_ratio: 150,
                 badge_key: "2".into(),
+                minimized: false,
+                monitor: 1,
+                native_size: None,
             },
             SwitcherWindowItem {
                 id: "w3".into(),
@@ -849,6 +855,9 @@ impl MockBackend {
                 tone: TileTone::Teal,
                 aspect_ratio: 165,
                 badge_key: "3".into(),
+                minimized: false,
+                monitor: 1,
+                native_size: None,
             },
             SwitcherWindowItem {
                 id: "w4".into(),
@@ -858,6 +867,9 @@ impl MockBackend {
                 tone: TileTone::Amber,
                 aspect_ratio: 140,
                 badge_key: "4".into(),
+                minimized: false,
+                monitor: 2,
+                native_size: None,
             },
             SwitcherWindowItem {
                 id: "w5".into(),
@@ -867,6 +879,9 @@ impl MockBackend {
                 tone: TileTone::Orange,
                 aspect_ratio: 155,
                 badge_key: "5".into(),
+                minimized: true,
+                monitor: 2,
+                native_size: None,
             },
         ];
 
