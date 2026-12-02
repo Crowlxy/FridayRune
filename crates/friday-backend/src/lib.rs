@@ -2195,8 +2195,12 @@ impl FridayBackend for RealBackend {
 
     fn notify_settings_changed(&mut self) -> Result<(), String> {
         let snapshot = self.loaded_settings.settings.clone();
-        let notes_were_enabled = self.loaded_settings.raw["notes"]["enabled"]
-            .as_bool()
+        let notes_were_enabled = self
+            .loaded_settings
+            .raw
+            .get("notes")
+            .and_then(|notes| notes.get("enabled"))
+            .and_then(serde_json::Value::as_bool)
             .unwrap_or_default();
         self.loaded_settings
             .save(&self.paths, &snapshot)
