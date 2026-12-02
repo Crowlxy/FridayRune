@@ -1902,6 +1902,25 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// C# `TileWindow._readOnly`: an existing tiles.json that does not parse is reported and
+    /// never overwritten; a missing one is just empty, not read-only.
+    #[test]
+    fn unreadable_tiles_json_is_read_only_and_kept() {
+        let root = crate::tests::temp_root("tiles-read-only");
+        let paths = FridayPaths::from_root(&root);
+        assert!(
+            !tiles_file_unreadable(&paths),
+            "a missing file is not read-only"
+        );
+        let broken = b"{ \"Pages\": [ broken";
+        write_atomic(&paths.tiles_json(), broken).unwrap();
+        assert!(tiles_file_unreadable(&paths));
+        let tabs = load_tiles(&paths);
+        assert!(save_tiles(&paths, &tabs).is_err());
+        assert_eq!(fs::read(paths.tiles_json()).unwrap(), broken);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn locked_second_backup_file_rolls_back_the_first_replacement() {

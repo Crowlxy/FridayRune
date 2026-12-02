@@ -380,6 +380,8 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
     }
     let scroller = row()
         .key("tiles-tab-scroll")
+        // C# `Pages.MaxWidth`: the list gives way to the `<` / `>` / `＋` buttons.
+        .shrink()
         .min_w(0.0)
         .h(TAB_HEIGHT)
         .scroll_x()

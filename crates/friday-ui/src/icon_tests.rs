@@ -223,7 +223,13 @@ impl FridayBackend for IconBackend {
             .load(Ordering::Acquire)
             .then(|| bitmap(id, target_px))
     }
+    fn tile_browser_executable(&self) -> Option<String> {
+        Some(TEST_BROWSER.to_owned())
+    }
 }
+
+/// The browser a web tile opens with in these tests (its icon stands for the web tiles).
+const TEST_BROWSER: &str = r"C:\Browsers\browser.exe";
 
 fn state_with(probe: &Probe) -> FridayUiState {
     let s = FridayUiState::with_backend(Box::new(IconBackend::new(probe.clone())));
@@ -457,13 +463,10 @@ fn tile_launcher_grid_and_search_show_real_icons() {
         .count();
     assert!(eligible > 0);
     assert!(os_icons(&rt) >= eligible, "tile grid keeps glyphs");
-    // Web tiles keep their glyph (the backend gives URLs no OS icon).
-    assert!(
-        probe
-            .requested_paths()
-            .iter()
-            .any(|p| p.starts_with("https://"))
-    );
+    // Web tiles show the browser's icon (C# `BrowserIcon`), never one for the URL itself.
+    let requested = probe.requested_paths();
+    assert!(requested.iter().any(|p| p == TEST_BROWSER));
+    assert!(!requested.iter().any(|p| p.starts_with("https://")));
 
     step(&mut rt, |s| s.tile_search_open = true);
     assert!(os_icons(&rt) > 0, "Ctrl+F results keep glyphs");

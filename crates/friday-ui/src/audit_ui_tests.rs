@@ -2268,8 +2268,11 @@ fn tile_search_is_bottom_anchored_and_esc_exits_search_first() {
     ui.key(Key::Escape);
     assert!(!ui.state().tile_search_open);
     assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
+    assert!(!ui.state().hide_requested);
+    // The next Esc only hides the window (C# `Hide()`), it does not bring up the palette.
     ui.key(Key::Escape);
-    assert_eq!(ui.state().active_window, FridayWindowKind::Palette);
+    assert!(ui.state().hide_requested);
+    assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
 }
 
 #[test]
