@@ -57,7 +57,7 @@ pub enum Custom {
     Folders,
     /// 「フォルダを追加…」 inline path row (`add_registered_folder`).
     AddFolder,
-    /// `FridaySettings::window_gap` ([`WINDOW_GAPS`]).
+    /// `FridaySettings::window_gap` (0 to 32 DIP).
     WindowGap,
     /// `FridaySettings::clipboard_retention_days` ([`CLIP_RETENTION`]).
     ClipRetention,
@@ -684,21 +684,26 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     r(
                         "",
                         "ウィンドウ管理を有効にする",
-                        "ウィンドウを画面の半分や中央などに配置します。",
+                        "アクティブなウィンドウを、画面の半分や中央などに配置します。",
                         Bool(field!(window_management_enabled)),
                     ),
-                    r("", "ランチャーに表示", "", Mock("wm.launcher", true)),
                     r(
-                        "配置",
-                        "ウィンドウの間隔",
                         "",
-                        Control::Custom(self::Custom::WindowGap),
+                        "ランチャーに表示",
+                        "",
+                        Bool(field!(window_management_show_in_launcher)),
                     ),
                     r(
-                        "配置",
-                        "同じ操作を繰り返したとき",
-                        "幅を切り替える: 1/2 → 1/3 → 2/3 ・ ディスプレイを巡る: 隣の画面へ移します。",
+                        "オプション",
+                        "順次切り替え",
+                        "",
                         Control::Custom(self::Custom::CycleMode),
+                    ),
+                    r(
+                        "オプション",
+                        "ウィンドウの間隔",
+                        "ウィンドウ同士と、画面の端との間隔です（0〜32）。",
+                        Control::Custom(self::Custom::WindowGap),
                     ),
                 ]
             }
@@ -714,15 +719,15 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r(
                         "ショートカット",
-                        "ウィンドウ切り替え",
+                        "ウィンドウを切り替える",
                         "",
                         Control::Custom(self::Custom::Hotkey(HotkeyTarget::Switcher)),
                     ),
                     r(
-                        "表示",
-                        "最小化したウィンドウを含める",
+                        "ショートカット",
+                        "同じアプリのウィンドウを切り替える",
                         "",
-                        Mock("nav.minimized", true),
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::SwitcherApp)),
                     ),
                 ]
             }
@@ -990,9 +995,6 @@ pub const POP_TO_ROOT: [(&str, u32); 6] = [
     ("60 秒後", 60),
     ("90 秒後", 90),
 ];
-
-/// 「ウィンドウの間隔」 options and their `window_gap` pixels.
-pub const WINDOW_GAPS: [(&str, i32); 4] = [("なし", 0), ("4 px", 4), ("8 px", 8), ("16 px", 16)];
 
 /// 「保存期間」 options and their `clipboard_retention_days` (0 = 無期限).
 pub const CLIP_RETENTION: [(&str, u32); 5] = [

@@ -18,6 +18,7 @@ mod preview_text;
 #[cfg(any(windows, test))]
 mod raw_input;
 pub mod storage;
+pub mod switcher_thumbnails;
 mod thumbnails;
 #[cfg(windows)]
 mod update;
@@ -187,6 +188,7 @@ pub struct RealBackend {
     ai_turns: Vec<AiTurn>,
     favorites: HashMap<String, bool>,
     last_foreground: Option<(isize, String)>,
+    window_management_target: isize,
     window_actions: win32::WindowManagement,
 }
 
@@ -355,6 +357,7 @@ impl RealBackend {
             ai_turns: Vec::new(),
             favorites,
             last_foreground: None,
+            window_management_target: 0,
             window_actions: Default::default(),
         };
         backend.sync_raw_input();
@@ -1066,6 +1069,11 @@ fn build_manual_catalog(
     };
 
     for (item, aliases) in builtin_features() {
+        if item.opens_window == Some(friday_core::models::FridayWindowKind::WindowSwitcher)
+            && !loaded.settings.navigation_enabled
+        {
+            continue;
+        }
         insert(item, CoreItemKind::Command, aliases);
     }
 
@@ -1167,7 +1175,9 @@ fn build_manual_catalog(
             insert(item, CoreItemKind::Command, aliases);
         }
     }
-    if loaded.settings.window_management_enabled {
+    if loaded.settings.window_management_enabled
+        && loaded.settings.window_management_show_in_launcher
+    {
         for (item, aliases) in window_commands_catalog() {
             insert(item, CoreItemKind::Command, aliases);
         }
@@ -1687,7 +1697,13 @@ impl ActionService for RealBackend {
         if let Some(hwnd_str) = target.0.strip_prefix("hwnd:")
             && let Ok(hwnd) = hwnd_str.parse::<isize>()
         {
-            return match win32::activate_window(hwnd) {
+            let result = if action_id == "close-window" {
+                win32::close_switcher_window(hwnd)
+            } else {
+                switcher_thumbnails::clear();
+                win32::activate_window(hwnd)
+            };
+            return match result {
                 Ok(()) => ActionResult::Success {
                     notice: "ウィンドウを切り替えました".to_owned(),
                 },
@@ -1701,7 +1717,13 @@ impl ActionService for RealBackend {
             .strip_prefix("win:")
             .or_else(|| target.0.strip_prefix("friday:window:"))
         {
-            let target_hwnd = self.last_foreground.as_ref().map(|(h, _)| *h);
+            if !self.loaded_settings.settings.window_management_enabled {
+                return ActionResult::Error {
+                    message: "ウィンドウ管理が無効です".to_owned(),
+                };
+            }
+            let from_palette = action_id != "window-hotkey";
+            let target_hwnd = from_palette.then_some(self.window_management_target);
             return match win32::snap_window_with_memory(
                 target_hwnd,
                 layout,
@@ -1709,9 +1731,14 @@ impl ActionService for RealBackend {
                 self.loaded_settings.settings.window_cycle_mode.into(),
                 &mut self.window_actions,
             ) {
-                Ok(()) => ActionResult::Success {
-                    notice: "ウィンドウを配置しました".to_owned(),
-                },
+                Ok(()) => {
+                    if from_palette && layout != "minimize" {
+                        let _ = win32::activate_window(self.window_management_target);
+                    }
+                    ActionResult::Success {
+                        notice: "ウィンドウを配置しました".to_owned(),
+                    }
+                }
                 Err(message) => ActionResult::Error { message },
             };
         }
@@ -2170,6 +2197,10 @@ impl FridayBackend for RealBackend {
         self.switcher_windows = win32::to_switcher_items(&win32::enumerate_windows());
     }
 
+    fn clear_switcher_windows(&mut self) {
+        self.switcher_windows = Vec::new();
+    }
+
     fn resolve_window_thumbnail(
         &self,
         window_id: &str,
@@ -2523,6 +2554,7 @@ impl FridayBackend for RealBackend {
     }
 
     fn remember_foreground_window(&mut self) {
+        self.window_management_target = win32::raw_foreground_window();
         if let Some(fg) = win32::foreground_window() {
             self.last_foreground = Some(fg);
         }

@@ -650,6 +650,54 @@ fn quicklink_arguments_fill_the_template_and_open_it() {
 // ── C4 Window switcher ──────────────────────────────────────────────────────
 
 #[test]
+fn switcher_retains_search_after_release_and_hops_to_the_prior_window() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        assert_eq!(s.switcher_selected, 1);
+        s.switcher.holding = true;
+    });
+    ui.key(Key::Text("3".into()));
+    assert_eq!(ui.state().switcher_selected, 2);
+    assert!(!ui.executed("execute focus"));
+    ui.with(|s| s.switcher_release());
+    assert!(ui.executed("execute focus w3"));
+
+    ui.clear_log();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        s.switcher.holding = true;
+        s.switcher.monitor = 2;
+        s.switcher_toggle_filter(true);
+        assert_eq!(s.switcher_matches().len(), 2);
+        s.switcher_set_query("ＦＲＩＤＡＹ".into());
+        assert_eq!(s.switcher_matches()[0].id, "w4");
+        s.switcher_release();
+    });
+    assert_eq!(ui.state().active_window, FridayWindowKind::WindowSwitcher);
+    assert!(!ui.executed("execute focus"));
+    ui.key(Key::Enter);
+    assert!(ui.executed("execute focus w4"));
+}
+
+#[test]
+fn switcher_geometry_centers_in_a_negative_origin_scaled_work_area() {
+    use friday_core::window_layout::{PixelRect, WorkArea};
+
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        s.switcher.work_area = Some(WorkArea {
+            bounds: PixelRect::new(-1920, -140, 0, 940),
+            dpi: 144,
+        });
+        let size = s.switcher_size();
+        assert_eq!(size, (1075.0, 514.0));
+        assert_eq!(s.switcher_position(size), Some((-1766, 14)));
+    });
+}
+
+#[test]
 fn switcher_number_keys_and_clicks_focus_the_real_window() {
     let mut ui = Ui::new();
     ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));

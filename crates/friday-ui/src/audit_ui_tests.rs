@@ -1018,7 +1018,7 @@ fn switcher_cards_show_live_thumbnails_and_drop_them_on_leave() {
     assert!(n > 0);
     let shown = n.min(6);
     assert_eq!(ui.count_trace(WINDOW_THUMB_TRACE), shown);
-    assert!(ui.has("switch-thumb-0") && ui.has("switch-thumb-icon-0"));
+    assert!(ui.has("switch-thumb-0"));
     assert!(ui.logged("thumb "), "requested at 320×200");
     assert!(ui.log.borrow().iter().any(|e| e.ends_with("320x200")));
     assert_eq!(ui.state().thumbnail_cache.borrow().len(), shown);
@@ -1375,25 +1375,30 @@ fn snippet_global_expand_and_window_cycle_mode_are_real_settings() {
     );
     assert!(ui.logged("settings-saved"));
 
-    ui.run(|s| s.navigate_settings(SettingsCategory::WindowManagement));
+    ui.run(|s| {
+        s.backend.settings_mut().window_management_enabled = true;
+        s.navigate_settings(SettingsCategory::WindowManagement);
+    });
     ui.settle();
     let idx = catalog::rows(SettingsCategory::WindowManagement)
         .iter()
-        .position(|r| r.title == "同じ操作を繰り返したとき")
+        .position(|r| r.title == "順次切り替え")
         .unwrap();
+    assert_eq!(
+        ui.state().backend.settings().window_cycle_mode,
+        WindowCycleMode::Off
+    );
+    ui.click(&format!("setting-WindowManagement-{idx}-control"));
+    ui.click(&format!("setting-WindowManagement-{idx}-control-1"));
     assert_eq!(
         ui.state().backend.settings().window_cycle_mode,
         WindowCycleMode::Sizes
     );
     ui.click(&format!("setting-WindowManagement-{idx}-control"));
+    ui.click(&format!("setting-WindowManagement-{idx}-control-2"));
     assert_eq!(
         ui.state().backend.settings().window_cycle_mode,
         WindowCycleMode::Displays
-    );
-    ui.click(&format!("setting-WindowManagement-{idx}-control"));
-    assert_eq!(
-        ui.state().backend.settings().window_cycle_mode,
-        WindowCycleMode::Off
     );
 }
 

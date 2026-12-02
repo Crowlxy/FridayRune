@@ -10,6 +10,7 @@ bench = ["friday-core/bench"]
 
 [dependencies]
 friday-core = { workspace = true }
+friday-search = { workspace = true }
 friday-ui-glass = { workspace = true }
 rune = { workspace = true }
 rune-motion = { workspace = true }

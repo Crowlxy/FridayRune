@@ -150,8 +150,8 @@ impl SurfaceMaterial {
 /// Repeated window-snap cycle behavior (matching `Friday.Core.WindowManagement.CycleMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WindowCycleMode {
-    Off,
     #[default]
+    Off,
     Sizes,
     Displays,
 }
@@ -161,9 +161,9 @@ impl WindowCycleMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => "繰り返さない",
-            Self::Sizes => "幅を切り替える",
-            Self::Displays => "ディスプレイを巡る",
+            Self::Off => "なし",
+            Self::Sizes => "½・⅓・⅔ を切り替える",
+            Self::Displays => "ディスプレイを切り替える",
         }
     }
 }
@@ -188,6 +188,8 @@ pub struct FridaySettings {
     pub notes_hotkey: String,
     #[serde(default)]
     pub switcher_hotkey: String,
+    #[serde(default)]
+    pub switcher_app_hotkey: String,
     #[serde(default)]
     pub tile_hotkey: String,
     #[serde(default)]
@@ -225,6 +227,10 @@ pub struct FridaySettings {
     pub system_actions_enabled: bool,
     pub system_actions_confirm: bool,
     pub window_management_enabled: bool,
+    #[serde(default = "default_true")]
+    pub window_management_show_in_launcher: bool,
+    #[serde(default)]
+    pub window_management_hotkeys: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_window_gap")]
     pub window_gap: i32,
     #[serde(default)]
@@ -251,7 +257,7 @@ fn default_clipboard_retention_days() -> u32 {
 }
 
 fn default_window_gap() -> i32 {
-    8
+    0
 }
 
 fn default_web_search_engine() -> String {
@@ -275,6 +281,7 @@ impl Default for FridaySettings {
             snippet_hotkey: String::new(),
             notes_hotkey: String::new(),
             switcher_hotkey: String::new(),
+            switcher_app_hotkey: String::new(),
             tile_hotkey: String::new(),
             tasks_hotkey: String::new(),
             ai_hotkey: String::new(),
@@ -298,9 +305,11 @@ impl Default for FridaySettings {
             windows_settings_enabled: true,
             system_actions_enabled: true,
             system_actions_confirm: true,
-            window_management_enabled: true,
+            window_management_enabled: false,
+            window_management_show_in_launcher: true,
+            window_management_hotkeys: Default::default(),
             window_gap: default_window_gap(),
-            window_cycle_mode: WindowCycleMode::Sizes,
+            window_cycle_mode: WindowCycleMode::Off,
             navigation_enabled: true,
             ai_enabled: true,
             ai_default_provider: String::new(),

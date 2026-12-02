@@ -534,11 +534,12 @@ pub fn render_icon_sized(hint: &IconHint, size: f32, t: &FridayTheme) -> El {
             color_swatch(packed.to_be_bytes(), size, size, dim::RADIUS_THUMB, t)
         }
         IconHint::ImageThumb => image_thumb(size),
-        IconHint::WindowLayout(_) => tile(tile_tone_color(TileTone::Blue)).child(glyph(
-            glyphs::WINDOW_MGMT,
-            16.0,
-            Color::WHITE,
-        )),
+        IconHint::WindowLayout(id) => el().size(size, size).center().child(
+            friday_core::window_layout::find_window_command(id).map_or_else(
+                || glyph(glyphs::WINDOW_MGMT, 20.0, t.text_secondary),
+                |command| crate::widgets::window_command_icon(command, t.text_secondary),
+            ),
+        ),
     }
 }
 

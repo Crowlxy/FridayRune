@@ -19,3 +19,4 @@ pub mod settings;
 pub mod template;
 pub mod tile_sizing;
 pub mod window_layout;
+pub mod window_switch;

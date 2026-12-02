@@ -7,7 +7,7 @@ use friday_core::models::{FridayWindowKind, HudNotice, PaletteMode};
 use friday_core::navigation::{
     EscapeContext, EscapeOutcome, evaluate_empty_backspace, evaluate_escape,
 };
-use friday_core::window_layout::{window_switch_index_of_number, window_switch_step};
+use friday_core::window_layout::window_switch_index_of_number;
 use rune::{Key, KeyEvent, Tx};
 
 use crate::palette::overlays::LEFT_MENU_ITEMS;
@@ -37,6 +37,10 @@ fn plain_text(ev: &KeyEvent) -> Option<&str> {
 
 pub fn handle_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let cmd = command_char(ev);
+
+    if s.active_window == FridayWindowKind::WindowSwitcher {
+        return switcher_key(s, ev, cmd, tx);
+    }
 
     // The shortcut recorder owns every chord, Ctrl+, and Alt+1..5 included.
     if s.active_window == FridayWindowKind::Settings && s.recording_hotkey {
@@ -81,7 +85,7 @@ pub fn handle_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         FridayWindowKind::Settings => settings_key(s, ev, cmd, tx),
         FridayWindowKind::Notes => notes_key(s, ev, cmd, tx),
         FridayWindowKind::TileLauncher => tiles_key(s, ev, cmd, tx),
-        FridayWindowKind::WindowSwitcher => switcher_key(s, ev),
+        FridayWindowKind::WindowSwitcher => unreachable!("handled before palette shortcuts"),
     }
 }
 
@@ -575,6 +579,10 @@ pub fn reveal_selection(s: &FridayUiState, tx: &mut Tx) {
 }
 
 fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
+    if s.window_cycle_menu_open && ev.key == Key::Escape {
+        s.window_cycle_menu_open = false;
+        return true;
+    }
     if s.recording_hotkey {
         match ev.key {
             // Esc cancels; the saved chord stays.
@@ -602,11 +610,23 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
             Key::Text(t) if t == " " => Some("Space".to_owned()),
             Key::Text(t) => Some(t.to_uppercase()),
             Key::Function(n) => Some(format!("F{n}")),
+            Key::Left => Some("Left".into()),
+            Key::Right => Some("Right".into()),
+            Key::Up => Some("Up".into()),
+            Key::Down => Some("Down".into()),
+            Key::Home => Some("Home".into()),
+            Key::End => Some("End".into()),
+            Key::PageUp => Some("PageUp".into()),
+            Key::PageDown => Some("PageDown".into()),
+            Key::Enter => Some("Enter".into()),
+            Key::Tab => Some("Tab".into()),
+            Key::Backspace => Some("Backspace".into()),
+            Key::Delete => Some("Delete".into()),
             _ => None,
         };
         let has_mod = ev.mods.ctrl || ev.mods.alt || ev.mods.logo || ev.mods.cmd;
         if let Some(k) = key_name
-            && has_mod
+            && (has_mod || matches!(ev.key, Key::Function(_)))
         {
             let mut parts = Vec::new();
             if ev.mods.ctrl || ev.mods.cmd {
@@ -889,39 +909,120 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
     true
 }
 
-/// Alt+Tab-style grid: 3 cards per row in the 750px window.
-pub const SWITCHER_COLUMNS: usize = 3;
-
-fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent) -> bool {
-    let n = s.backend.switcher_windows().len();
-    if n == 0 {
+fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
+    if s.switcher.query.is_composing() {
         return false;
     }
-    let cur = s.switcher_selected.min(n - 1);
-    // 1…9, 0 activate the numbered card directly (Friday `WindowSwitch`).
-    if let Some(digit) = plain_text(ev).and_then(|t| {
-        let mut chars = t.chars();
-        chars.next().filter(|_| chars.next().is_none())
-    }) && let Some(idx) = window_switch_index_of_number(digit, n)
+    let logical_key = match &ev.key {
+        Key::Command(c) => Some(c.to_ascii_lowercase().to_string()),
+        Key::Text(text) => Some(text.to_ascii_lowercase()),
+        Key::Function(n) => Some(format!("f{n}")),
+        _ => None,
+    };
+    let physical = tx.physical_key();
+    if ev.mods.shift
+        && let Some(shortcut) = &s.switcher.shortcut
+        && (physical == Some(shortcut.physical_key())
+            || (physical.is_none()
+                && shortcut.to_string().rsplit('+').next() == logical_key.as_deref()))
     {
-        s.activate_switcher_window(idx);
+        s.switcher_move(-1);
         return true;
     }
-    s.switcher_selected = match ev.key {
-        Key::Tab if ev.mods.shift => window_switch_step(cur, -1, n),
-        Key::Tab | Key::Right => window_switch_step(cur, 1, n),
-        Key::Left => window_switch_step(cur, -1, n),
-        Key::Down => (cur + SWITCHER_COLUMNS).min(n - 1),
-        Key::Up => cur.saturating_sub(SWITCHER_COLUMNS),
-        Key::Enter => {
-            s.activate_switcher_window(cur);
+    let empty = s.switcher.query.text.is_empty();
+    let holding = s.switcher.holding;
+    let key_name = if holding {
+        tx.key_base()
+            .map(|c| c.to_ascii_lowercase().to_string())
+            .or_else(|| {
+                physical
+                    .and_then(|key| {
+                        rune::Shortcut::from_physical_key(key, rune::Mods::default()).ok()
+                    })
+                    .map(|key| key.to_string())
+                    .map(|key| if key == "space" { " ".to_owned() } else { key })
+            })
+            .or(logical_key)
+    } else {
+        logical_key
+    };
+    let plain = !ev.mods.ctrl
+        || (holding
+            && s.switcher
+                .shortcut
+                .as_ref()
+                .is_some_and(|key| key.modifiers().ctrl));
+    if plain
+        && let Some(key) = &key_name
+        && key.len() == 1
+    {
+        let ch = key.as_bytes()[0] as char;
+        if empty && ch.is_ascii_digit() {
+            if let Some(idx) = window_switch_index_of_number(ch, s.switcher_matches().len()) {
+                s.switcher_selected = idx;
+                if !holding {
+                    s.activate_switcher_window(idx);
+                }
+                return true;
+            }
+            if holding {
+                return true;
+            }
+        }
+        if holding && ch == ' ' {
+            s.switcher.holding = false;
+            s.switcher.searching = true;
+            tx.wake_after(std::time::Duration::ZERO);
             return true;
+        }
+        if holding && ch.is_ascii_alphanumeric() {
+            let ch = if ev.mods.shift {
+                ch.to_ascii_uppercase()
+            } else {
+                ch
+            };
+            let value = format!("{}{ch}", s.switcher.query.text);
+            s.switcher_set_query(value);
+            return true;
+        }
+    }
+    match ev.key {
+        Key::Tab if ev.mods.shift => s.switcher_move(-1),
+        Key::Tab | Key::Right => s.switcher_move(1),
+        Key::Left => s.switcher_move(-1),
+        Key::Down | Key::Up => {
+            let wins = s.switcher_matches();
+            let delta = if ev.key == Key::Up { -1 } else { 1 };
+            if let Some(idx) = s
+                .switcher_layout(&wins)
+                .nearest_in_row(s.switcher_selected, delta)
+            {
+                s.switcher_selected = idx;
+            }
+        }
+        Key::Enter => {
+            s.activate_switcher_window(s.switcher_selected);
         }
         Key::Escape => {
-            s.open_window(FridayWindowKind::Palette);
-            return true;
+            if empty {
+                s.dismiss_switcher();
+            } else {
+                s.switcher_set_query(String::new());
+            }
         }
-        _ => return false,
-    };
+        Key::Delete if empty => {
+            s.switcher_close_selected();
+            tx.wake_after(std::time::Duration::from_millis(300));
+        }
+        _ => match cmd {
+            Some('m') => s.switcher_toggle_filter(true),
+            Some('a') => s.switcher_toggle_filter(false),
+            Some('w') => {
+                s.switcher_close_selected();
+                tx.wake_after(std::time::Duration::from_millis(300));
+            }
+            _ => return holding && matches!(ev.key, Key::Text(_) | Key::Command(_)),
+        },
+    }
     true
 }

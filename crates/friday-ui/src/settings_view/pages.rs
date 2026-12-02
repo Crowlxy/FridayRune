@@ -2,17 +2,16 @@
 //! `WindowCommandIcon` vector grid (ウィンドウ管理), AI provider list, and the About lockup.
 
 use friday_core::models::{AiProviderSummary, TileTone};
-use rune::{
-    Color, El, LineCap, Path, ScrollSpec, Shape, TextStyle, Transition, canvas, col, el, row, text,
-};
+use rune::{Color, El, ScrollSpec, TextStyle, Transition, col, el, row, text};
 
 use super::catalog::info;
 use super::controls::{inset_divider, rows_section, settings_card};
 use super::sidebar_tile;
-use crate::keycap::{KeycapKind, keycap_row};
-use crate::state::{FridayUiState, SettingsCategory};
+use crate::state::{FridayUiState, HotkeyTarget, SettingsCategory};
 use crate::tokens::{FridayTheme, fixed, tile_tone_color, typo};
-use crate::widgets::{badge, caption, settings_button, tinted_badge, toggle_switch};
+use crate::widgets::{
+    badge, caption, settings_button, tinted_badge, toggle_switch, window_command_icon,
+};
 
 pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
     let cat = s.settings_tab;
@@ -46,7 +45,7 @@ pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
         rows
     });
     match cat {
-        SettingsCategory::WindowManagement => body = body.child(window_commands(t)),
+        SettingsCategory::WindowManagement => body = body.child(window_commands(s, t)),
         SettingsCategory::Ai => body = body.child(ai_providers(s, t)),
         _ => {}
     }
@@ -116,146 +115,54 @@ fn preparing_banner(cat: SettingsCategory, t: &FridayTheme) -> El {
     )
 }
 
-/// Window command layouts: filled region inside a 28×20 frame (`WindowCommandIcon`, DESIGN §7)
-/// and the `win:*` target the card runs through `ActionService::execute("open", …)`.
-pub const LAYOUTS: [(&str, [f32; 4], &[&str], &str); 9] = [
-    (
-        "左半分",
-        [0.0, 0.0, 0.5, 1.0],
-        &["Ctrl", "Alt", "←"],
-        "win:left",
-    ),
-    (
-        "右半分",
-        [0.5, 0.0, 0.5, 1.0],
-        &["Ctrl", "Alt", "→"],
-        "win:right",
-    ),
-    (
-        "最大化",
-        [0.0, 0.0, 1.0, 1.0],
-        &["Ctrl", "Alt", "↵"],
-        "win:maximize",
-    ),
-    (
-        "中央",
-        [0.2, 0.15, 0.6, 0.7],
-        &["Ctrl", "Alt", "C"],
-        "win:center",
-    ),
-    (
-        "左上",
-        [0.0, 0.0, 0.5, 0.5],
-        &["Ctrl", "Alt", "U"],
-        "win:top-left",
-    ),
-    (
-        "右上",
-        [0.5, 0.0, 0.5, 0.5],
-        &["Ctrl", "Alt", "I"],
-        "win:top-right",
-    ),
-    (
-        "左下",
-        [0.0, 0.5, 0.5, 0.5],
-        &["Ctrl", "Alt", "J"],
-        "win:bottom-left",
-    ),
-    (
-        "右下",
-        [0.5, 0.5, 0.5, 0.5],
-        &["Ctrl", "Alt", "K"],
-        "win:bottom-right",
-    ),
-    (
-        "3分割",
-        [0.0, 0.0, 1.0 / 3.0, 1.0],
-        &["Ctrl", "Alt", "D"],
-        "win:thirds",
-    ),
-];
+fn window_commands(s: &FridayUiState, t: &FridayTheme) -> El {
+    use friday_core::window_layout::ALL_WINDOW_COMMANDS;
 
-pub fn window_command_icon(region: [f32; 4], thirds: bool, color: Color) -> El {
-    let (w, h) = (28.0, 20.0);
-    let (x0, y0, fw, fh) = (1.0, 1.0, w - 2.0, h - 2.0);
-    let frame = Path::new()
-        .polygon(vec![
-            [x0, y0],
-            [x0 + fw, y0],
-            [x0 + fw, y0 + fh],
-            [x0, y0 + fh],
-        ])
-        .close();
-    let inset = 2.0;
-    let [rx, ry, rw, rh] = region;
-    let fill = [
-        x0 + inset + rx * (fw - 2.0 * inset),
-        y0 + inset + ry * (fh - 2.0 * inset),
-        rw * (fw - 2.0 * inset),
-        rh * (fh - 2.0 * inset),
-    ];
-    let mut shape = Shape::new()
-        .view_box(w, h)
-        .stroke_path(&frame, 1.2, LineCap::Round, color)
-        .rounded_rect(fill, 1.0, color);
-    if thirds {
-        for k in 1..3 {
-            let x = x0 + fw * k as f32 / 3.0;
-            shape = shape.line(
-                [x, y0 + 3.0],
-                [x, y0 + fh - 3.0],
-                1.0,
-                LineCap::Round,
-                color.alpha(0.6),
-            );
-        }
-    }
-    canvas(shape).size(w, h)
-}
-
-fn window_commands(t: &FridayTheme) -> El {
-    let mut grid = col().w_full().padding(6.0).gap(4.0);
-    for (chunk_i, chunk) in LAYOUTS.chunks(3).enumerate() {
-        let mut r = row().w_full().gap(4.0);
-        for (j, (label, region, keys, id)) in chunk.iter().enumerate() {
-            let keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
-            let id: &'static str = id;
-            r = r.child(
-                col()
-                    .key(format!("wm-cmd-{}", chunk_i * 3 + j))
-                    .role("button")
-                    .label(*label)
-                    .grow(1.0)
-                    .w(0.0)
-                    .h(72.0)
-                    .gap(8.0)
-                    .center()
-                    .radius(8.0)
-                    .continuous_corners()
-                    .hover(t.row_hover)
-                    .press(t.row_hover)
-                    .on_press(move |s: &mut FridayUiState| s.run_window_layout(id))
-                    .child(window_command_icon(
-                        *region,
-                        *label == "3分割",
-                        t.text_secondary,
-                    ))
-                    .child(
-                        row()
-                            .gap(7.0)
-                            .center_y()
-                            .child(text(*label).font(typo::subtitle()).color(t.text_primary))
-                            .child(keycap_row(&keys, KeycapKind::Hint, t)),
-                    ),
-            );
-        }
-        grid = grid.child(r);
-    }
-    col()
+    let enabled = s.backend.settings().window_management_enabled;
+    let mut groups = col()
         .w_full()
-        .gap(7.0)
-        .child(caption("コマンド", t).px(6.0))
-        .child(card("wm-commands", t).child(grid))
+        .gap(20.0)
+        .opacity(if enabled { 1.0 } else { 0.5 });
+    for (group, commands) in ALL_WINDOW_COMMANDS
+        .chunk_by(|a, b| a.group == b.group)
+        .map(|commands| (commands[0].group, commands))
+    {
+        let mut rows = card(&format!("wm-commands-{group}"), t);
+        for (index, command) in commands.iter().enumerate() {
+            if index > 0 {
+                rows = rows.child(inset_divider(t));
+            }
+            let target = HotkeyTarget::WindowCommand(command.id);
+            let key = format!("wm-hotkey-{}", command.short_id);
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .min_h(44.0)
+                    .px(14.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(window_command_icon(command, t.text_secondary))
+                    .child(
+                        text(command.title)
+                            .grow(1.0)
+                            .font(typo::settings_row_title())
+                            .color(t.text_primary),
+                    )
+                    .child(super::controls::hotkey_recorder(s, &key, target, t).disabled(!enabled)),
+            );
+            if enabled && s.recording_hotkey && s.hotkey_target == target {
+                rows = rows.child(super::controls::recorder_callout(s, target, t));
+            }
+        }
+        groups = groups.child(
+            col()
+                .w_full()
+                .gap(7.0)
+                .child(caption(group, t).px(6.0))
+                .child(rows),
+        );
+    }
+    groups
 }
 
 struct Provider {

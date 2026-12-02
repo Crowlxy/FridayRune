@@ -262,7 +262,7 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
             SearchItem {
                 id: ItemId::from("friday:switcher"),
                 kind: ItemKind::BuiltinFeature,
-                title: "ウィンドウ切り替え".to_owned(),
+                title: "ウィンドウを切り替える".to_owned(),
                 location: None,
                 target_path: "friday://switcher".to_owned(),
                 section: "よく使う項目".to_owned(),
@@ -277,7 +277,11 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
                 opens_mode: None,
                 opens_window: Some(FridayWindowKind::WindowSwitcher),
             },
-            vec!["switch".to_owned(), "window switcher".to_owned()],
+            vec![
+                "switch".to_owned(),
+                "window switcher".to_owned(),
+                "ウィンドウ切り替え".to_owned(),
+            ],
         ),
         (
             SearchItem {
@@ -530,6 +534,7 @@ pub fn window_commands_catalog() -> Vec<(SearchItem, Vec<String>)> {
                 cmd.short_id.to_owned(),
                 cmd.title.to_owned(),
                 cmd.group.to_owned(),
+                format!("ウィンドウ: {}", cmd.title),
             ];
             match cmd.short_id {
                 "left-half" => aliases.extend(["snap left".to_owned(), "左".to_owned()]),
@@ -545,8 +550,8 @@ pub fn window_commands_catalog() -> Vec<(SearchItem, Vec<String>)> {
                 SearchItem {
                     id: ItemId::from(cmd.id),
                     kind: ItemKind::WindowCommand,
-                    title: format!("ウィンドウ: {}", cmd.title),
-                    location: Some(format!("ウィンドウ管理 · {}", cmd.group)),
+                    title: cmd.title.to_owned(),
+                    location: None,
                     target_path: cmd.short_id.to_owned(),
                     section: "ウィンドウ管理".to_owned(),
                     icon: IconHint::WindowLayout(cmd.short_id.to_owned()),

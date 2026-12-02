@@ -233,9 +233,27 @@ impl LoadedSettings {
         if let Some(b) = nested_bool(&raw, "windowManagement", "enabled") {
             s.window_management_enabled = b;
         }
+        if let Some(show) = nested_bool(&raw, "windowManagement", "showInLauncher") {
+            s.window_management_show_in_launcher = show;
+        }
+        if let Some(hotkeys) = raw
+            .get("windowManagement")
+            .and_then(|wm| wm.get("hotkeys"))
+            .and_then(Value::as_object)
+        {
+            s.window_management_hotkeys = hotkeys
+                .iter()
+                .filter_map(|(id, chord)| {
+                    let id = id.strip_prefix("friday:window:").unwrap_or(id);
+                    Some((id.to_owned(), chord.as_str()?.trim().to_owned()))
+                })
+                .collect();
+        }
         if let Some(b) = nested_bool(&raw, "navigation", "enabled") {
             s.navigation_enabled = b;
         }
+        s.switcher_app_hotkey =
+            nested_str(&raw, "navigation", "switchAppWindowsHotkey").unwrap_or_default();
         if let Some(b) = nested_bool(&raw, "ai", "enabled") {
             s.ai_enabled = b;
         }
@@ -263,8 +281,8 @@ impl LoadedSettings {
         s.snippets_global_expand = nested_bool(&raw, "snippets", "keywordExpansion")
             .or_else(|| nested_bool(&raw, "snippets", "globalExpand"))
             .unwrap_or(false);
-        if let Some(cycle) = nested_str(&raw, "windowManagement", "cycleMode")
-            .or_else(|| nested_str(&raw, "windowManagement", "cycle"))
+        if let Some(cycle) = nested_str(&raw, "windowManagement", "cycle")
+            .or_else(|| nested_str(&raw, "windowManagement", "cycleMode"))
         {
             s.window_cycle_mode = match cycle.to_ascii_lowercase().as_str() {
                 "sizes" => WindowCycleMode::Sizes,
@@ -389,8 +407,8 @@ impl LoadedSettings {
             .get("windowManagement")
             .and_then(|v| v.get("gap"))
             .and_then(Value::as_i64)
-            .unwrap_or(8)
-            .clamp(0, 64) as i32;
+            .unwrap_or(i64::from(s.window_gap))
+            .clamp(0, 32) as i32;
         s.window_gap = window_gap;
         s.web_search_engine = web_search_engine.clone();
 
@@ -639,6 +657,28 @@ impl LoadedSettings {
             "enabled",
             s.window_management_enabled,
         );
+        set_nested_bool(
+            &mut self.raw,
+            "windowManagement",
+            "showInLauncher",
+            s.window_management_show_in_launcher,
+        );
+        if let Some(wm) = self
+            .raw
+            .get_mut("windowManagement")
+            .and_then(Value::as_object_mut)
+        {
+            wm.insert(
+                "hotkeys".into(),
+                Value::Object(
+                    s.window_management_hotkeys
+                        .iter()
+                        .filter(|(_, chord)| !chord.trim().is_empty())
+                        .map(|(id, chord)| (id.clone(), Value::String(chord.clone())))
+                        .collect(),
+                ),
+            );
+        }
         set_nested_bool(&mut self.raw, "navigation", "enabled", s.navigation_enabled);
         set_nested_bool(&mut self.raw, "ai", "enabled", s.ai_enabled);
         set_nested_str(&mut self.raw, "notes", "hotkey", &s.notes_hotkey);
@@ -647,6 +687,12 @@ impl LoadedSettings {
             "navigation",
             "switchWindowsHotkey",
             &s.switcher_hotkey,
+        );
+        set_nested_str(
+            &mut self.raw,
+            "navigation",
+            "switchAppWindowsHotkey",
+            &s.switcher_app_hotkey,
         );
         set_nested_str(&mut self.raw, "tileLauncher", "hotkey", &s.tile_hotkey);
         set_nested_i64(
@@ -659,10 +705,10 @@ impl LoadedSettings {
             &mut self.raw,
             "windowManagement",
             "gap",
-            i64::from(s.window_gap.clamp(0, 64)),
+            i64::from(s.window_gap.clamp(0, 32)),
         );
         set_nested_str(&mut self.raw, "webSearch", "engine", &s.web_search_engine);
-        self.window_gap = s.window_gap.clamp(0, 64);
+        self.window_gap = s.window_gap.clamp(0, 32);
         self.web_search_engine = s.web_search_engine.clone();
         self.ai.default_provider = s.ai_default_provider.clone();
         self.ai.write_to_raw(&mut self.raw);
@@ -1761,6 +1807,41 @@ pub fn save_learning(paths: &FridayPaths, records: &[LearningRecord]) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_settings_round_trip_the_csharp_profile() {
+        let paths = FridayPaths::from_root(&crate::tests::temp_root("window-profile"));
+        write_atomic(
+            &paths.settings_json(),
+            br#"{
+                "navigation":{"enabled":true,"switchWindowsHotkey":"Alt+F18","switchAppWindowsHotkey":"Alt+F19"},
+                "windowManagement":{"enabled":true,"showInLauncher":false,"gap":40,"cycle":"displays",
+                    "hotkeys":{"left-half":"Ctrl+Alt+Left","restore":"Ctrl+Alt+F20"},"extra":"preserved"}
+            }"#,
+        )
+        .unwrap();
+        let mut loaded = LoadedSettings::load(&paths);
+        assert_eq!(loaded.settings.switcher_app_hotkey, "Alt+F19");
+        assert_eq!(loaded.settings.window_cycle_mode, WindowCycleMode::Displays);
+        assert_eq!(loaded.settings.window_gap, 32);
+        assert!(!loaded.settings.window_management_show_in_launcher);
+        assert_eq!(
+            loaded.settings.window_management_hotkeys["left-half"],
+            "Ctrl+Alt+Left"
+        );
+        loaded.settings.window_management_hotkeys.remove("restore");
+        loaded.settings.window_gap = 7;
+        let settings = loaded.settings.clone();
+        loaded.save(&paths, &settings).unwrap();
+        let saved = LoadedSettings::load(&paths);
+        assert_eq!(saved.settings, loaded.settings);
+        assert_eq!(saved.raw["windowManagement"]["extra"], "preserved");
+        assert!(
+            saved.raw["windowManagement"]["hotkeys"]
+                .get("restore")
+                .is_none()
+        );
+    }
 
     #[test]
     fn palette_positions_roundtrip_normalizes_monitor_names_and_reads_old_json() {

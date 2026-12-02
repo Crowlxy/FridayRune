@@ -256,7 +256,8 @@ fn secondary_windows_render_their_chrome() {
     );
 
     ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));
-    assert!(ui.has("switch-card-0") && ui.has("switcher-page") && ui.has("switcher-footer"));
+    assert!(ui.has("switch-card-0"));
+    assert!(!ui.has("switcher-footer"));
     ui.key(Key::Right);
     assert_eq!(ui.state().switcher_selected, 1);
     ui.key(Key::Enter);
