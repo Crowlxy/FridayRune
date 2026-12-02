@@ -2498,6 +2498,61 @@ mod tile_parity_tests {
         assert!(rt.state.tile_drag.is_none());
     }
 
+    /// C# `DragWatchTick`: a dragged tile resting on another tab for 500 ms switches to that tab,
+    /// and the drop lands in that tab's cell (`TileBoard.Swap` across tabs).
+    #[test]
+    fn dragging_a_tile_onto_another_tab_switches_and_moves_it_there() {
+        let mut s = FridayUiState::new();
+        s.open_window(FridayWindowKind::TileLauncher);
+        assert!(s.backend.tile_tabs().len() > 1, "the mock has a second tab");
+        let tab = s.current_tile_tab().expect("tab");
+        let from = tab.slots.iter().position(Option::is_some).expect("filled");
+        let moved = tab.slots[from].clone();
+        let mut rt = render_tiles(s);
+        let (fx, fy) = center_of(&rt, &format!("tile-{from}"));
+        let (bx, by) = center_of(&rt, "tile-tab-1");
+        rt.pointer_move(fx, fy);
+        rt.pointer_down(fx, fy);
+        rt.frame(0.016);
+        for step in 1..=10 {
+            let k = step as f32 / 10.0;
+            rt.pointer_move(fx + (bx - fx) * k, fy + (by - fy) * k);
+            rt.frame(0.016 * (step + 1) as f64);
+        }
+        rt.frame(0.2);
+        rt.update(|s, tx| {
+            s.tile_drag_tick(tx);
+        });
+        rt.frame(0.25);
+        assert_eq!(rt.state.active_tile_tab, 0, "not before 500 ms");
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        rt.update(|s, tx| {
+            s.tile_drag_tick(tx);
+        });
+        rt.frame(0.3);
+        assert_eq!(rt.state.active_tile_tab, 1, "the hovered tab is shown");
+        let to = rt
+            .state
+            .current_tile_tab()
+            .and_then(|t| {
+                (0..t.columns * t.rows).find(|i| t.slots.get(*i).is_none_or(Option::is_none))
+            })
+            .expect("an empty cell on tab 2");
+        let (tx, ty) = center_of(&rt, &format!("tile-{to}"));
+        for step in 1..=5 {
+            let k = step as f32 / 5.0;
+            rt.pointer_move(bx + (tx - bx) * k, by + (ty - by) * k);
+            rt.frame(0.3 + 0.016 * step as f64);
+        }
+        rt.frame(0.5);
+        rt.pointer_up(tx, ty);
+        rt.frame(0.6);
+        let tabs = rt.state.backend.tile_tabs();
+        assert_eq!(tabs[1].slots[to], moved, "the tile moved to the other tab");
+        assert!(tabs[0].slots[from].is_none(), "its old cell is left empty");
+        assert!(!rt.state.hide_requested);
+    }
+
     /// C# `_readOnly`: a tiles.json that cannot be read shows the status line, hides the ✕ / ＋
     /// and the empty-tab hint, and turns every edit into a no-op.
     #[test]
