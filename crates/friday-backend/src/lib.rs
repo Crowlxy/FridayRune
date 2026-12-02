@@ -2399,6 +2399,12 @@ impl FridayBackend for RealBackend {
         self.icons.trim_idle();
     }
 
+    fn local_today(&self) -> friday_core::note_editing::Date {
+        let now = win32::local_date_time();
+        friday_core::note_editing::Date::new(now.year, u32::from(now.month), u32::from(now.day))
+            .unwrap_or_else(|| friday_core::note_editing::Date::from_unix_days(0))
+    }
+
     fn index_status_hint(&self) -> Option<String> {
         #[cfg(windows)]
         if let Some(warning) = &self.raw_input_warning {

@@ -306,6 +306,11 @@ fn build(
             if s.commit_note() {
                 rune::QuitResponse::Quit
             } else {
+                // NotesWindow.PrepareForExitAsync
+                s.set_hud(
+                    "ノートを保存できていないため、Friday の終了を中止しました。保存先を確認し、保存が終わってからもう一度終了してください。",
+                    true,
+                );
                 tx.request_poll();
                 rune::QuitResponse::Defer
             }

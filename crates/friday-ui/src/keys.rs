@@ -832,7 +832,6 @@ fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         (Some('e'), false, false) => Some(NoteFormat::Code),
         (Some('k'), false, false) => Some(NoteFormat::Link),
         (Some('x'), true, false) => Some(NoteFormat::Strike),
-        (Some('h'), true, false) => Some(NoteFormat::Heading(1)),
         (Some('c'), false, true) => Some(NoteFormat::CodeBlock),
         (Some('b'), true, false) => Some(NoteFormat::Prefix("> ")),
         (Some('7' | '&'), true, false) => Some(NoteFormat::Prefix("1. ")),

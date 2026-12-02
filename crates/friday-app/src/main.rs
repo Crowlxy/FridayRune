@@ -2446,6 +2446,15 @@ fn main() {
                 s.open_window(FridayWindowKind::Notes);
                 s.note_toolbar_open = true;
             }),
+            ("notes-light", |s| {
+                s.backend.settings_mut().theme = ThemeMode::Light;
+                s.open_window(FridayWindowKind::Notes);
+                s.note_toolbar_open = true;
+            }),
+            ("notes-trash", |s| {
+                s.open_window(FridayWindowKind::Notes);
+                s.note_trash = s.backend.notes().first().map(|note| note.id.clone());
+            }),
             ("tiles", |s| {
                 s.open_window(FridayWindowKind::TileLauncher);
             }),

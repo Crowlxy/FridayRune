@@ -12,6 +12,7 @@ pub mod file_search;
 pub mod mock;
 pub mod models;
 pub mod navigation;
+pub mod note_editing;
 pub mod note_title;
 pub mod notes;
 pub mod placement;

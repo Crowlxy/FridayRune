@@ -257,6 +257,14 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         false
     }
 
+    /// Today's date on this machine (Notes `@明日` and `✅ date`). Mock and tests use UTC.
+    fn local_today(&self) -> crate::note_editing::Date {
+        let days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| (d.as_secs() / 86_400) as i64);
+        crate::note_editing::Date::from_unix_days(days)
+    }
+
     /// Optional status text when the background search index is still warming up.
     fn index_status_hint(&self) -> Option<String> {
         None

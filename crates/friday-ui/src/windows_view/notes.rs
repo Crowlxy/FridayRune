@@ -1,7 +1,9 @@
 //! The Notes editor, its searchable list, and its floating controls.
 
 use friday_core::note_title::{NoteInlineKind, note_inlines};
-use rune::{Color, Cx, El, KeyEvent, Span, TextStyle, Tx, col, el, row, spacer, text, text_input};
+use rune::{
+    Color, Cx, El, KeyEvent, Shape, Span, TextStyle, Tx, canvas, col, el, row, spacer, text, text_input,
+};
 
 use super::surface_window;
 use crate::glass::{Glass, glass_layer};
@@ -195,7 +197,7 @@ fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
     if s.note_find_open {
         let (start, end) = s.note_editor.range();
         if start < end {
-            spans.push(Span::new(start, end).bg(t.content_active_match, 0.0));
+            spans.push(Span::new(start, end).bg(find_highlight(t), 0.0));
         }
     }
     col()
@@ -212,12 +214,15 @@ fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
                 .w_full()
                 .min_h(0.0)
                 .grow(1.0)
-                .color(t.text_primary)
+                .color(note_text(t))
                 .spans(spans)
                 .strikes(strikes)
                 .reveal_caret_on_focus(true)
                 .on_edit(|s: &mut FridayUiState| &mut s.note_editor)
                 .on_input_change(FridayUiState::note_source_changed)
+                .on_input_paste(|s: &mut FridayUiState, content, tx| {
+                    s.paste_into_note(content.text(), tx)
+                })
                 .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
                     s.handle_key(ev, tx)
                 }),
@@ -273,7 +278,7 @@ fn markdown_spans(
                 Span::new(start, end)
                     .mono()
                     .size(14.0)
-                    .bg(t.control_surface, 2.0),
+                    .bg(code_fill(t), 2.0),
             );
             continue;
         }
@@ -285,6 +290,15 @@ fn markdown_spans(
             && (1..=6).contains(&hashes)
             && line_trimmed.as_bytes().get(hashes) == Some(&b' '))
         .then_some([26.0, 22.0, 17.0][hashes.saturating_sub(1).min(2)]);
+        // List, task and quote markers: WinUI hides them and draws a dot / checkbox / bar in a
+        // 23 px slot. A text field cannot draw in place of characters, so the marker stays as
+        // text in the tertiary ink the hidden markers use on the caret line.
+        if heading.is_none() && prefix <= 3 {
+            let marker = list_marker(line_trimmed);
+            if marker > 0 {
+                spans.push(Span::new(start + prefix, start + prefix + marker).color(t.text_tertiary));
+            }
+        }
         let visible_prefix = heading.map_or(0, |_| prefix + hashes + 1);
         if let Some(size) = heading {
             spans.push(Span::new(start, end).size(size).bold());
@@ -303,7 +317,7 @@ fn markdown_spans(
             let (a, b) = (base + item.content.start, base + item.content.end);
             let span = Span::new(a, b);
             match item.kind {
-                NoteInlineKind::Code => spans.push(span.mono().bg(t.control_surface, 2.0)),
+                NoteInlineKind::Code => spans.push(span.mono().bg(code_fill(t), 2.0)),
                 NoteInlineKind::Bold => spans.push(span.bold()),
                 NoteInlineKind::Italic => spans.push(span.italic()),
                 NoteInlineKind::BoldItalic => spans.push(span.bold().italic()),
@@ -331,6 +345,16 @@ fn markdown_spans(
     (spans, strikes)
 }
 
+/// The brand face `meh-blink` (Assets/Motion) at `EmptyMotionHeight` 44, eyes open.
+fn meh_face(ink: Color) -> El {
+    let shape = Shape::new()
+        .view_box(188.0, 224.0)
+        .fill_svg("M24 64 L36 52 H72 V88 L60 100 H24 Z", ink)
+        .fill_svg("M24 136 L36 124 H72 V160 L60 172 H24 Z", ink)
+        .fill_svg("M124 24 H164 L136 200 H96 Z", ink);
+    canvas(shape).key("notes-empty-face").size(44.0 * 188.0 / 224.0, 44.0)
+}
+
 fn empty_editor(t: &FridayTheme) -> El {
     let action = text_button("note-empty-create", "新しいノート", t, |s| {
         s.new_note()
@@ -345,14 +369,10 @@ fn empty_editor(t: &FridayTheme) -> El {
         .grow(1.0)
         .center()
         .gap(12.0)
-        .child(
-            text(":/")
-                .font(rune::TextStyle::new(32.0, 500.0))
-                .color(t.text_tertiary),
-        )
+        .child(meh_face(t.text_tertiary))
         .child(
             text("ノートはありません")
-                .font(typo::row_title())
+                .font(row_text())
                 .color(t.text_secondary),
         )
         .child(float(row().padding(4.0), "note-empty-glass", 18.0, t).child(action))
@@ -369,7 +389,7 @@ fn footer(s: &FridayUiState, t: &FridayTheme) -> El {
         .join(",");
     let counter = text(format!("{grouped} 文字"))
         .key("note-count")
-        .font(typo::preview_info())
+        .font(trailing())
         .color(t.text_tertiary);
     let footer = row().key("notes-footer").w_full().center_y();
     if !s.note_toolbar_available() {
@@ -530,7 +550,7 @@ fn heading_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                         Color::TRANSPARENT
                     },
                 ))
-                .child(text(label).font(typo::row_title()).color(t.text_primary))
+                .child(text(label).font(row_text()).color(t.text_primary))
                 .child(spacer())
                 .child(keycap("Ctrl", KeycapKind::Standard, t))
                 .child(keycap("Alt", KeycapKind::Standard, t))
@@ -559,7 +579,7 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     .pin(None, Some(52.0), Some(12.0), None)
     .child(glyph(glyphs::SEARCH, 16.0, t.text_secondary))
     .child(
-        text_input(&s.note_find_query, typo::row_title())
+        text_input(&s.note_find_query, row_text())
             .key("note-find-input")
             .label("ノートの中を検索")
             .single_line()
@@ -573,7 +593,7 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     )
     .child(
         text(s.note_find_label())
-            .font(typo::preview_info())
+            .font(trailing())
             .color(t.text_tertiary),
     )
     .child(
@@ -620,7 +640,7 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
         .center_y()
         .child(glyph(glyphs::SEARCH, 16.0, t.text_secondary))
         .child(
-            text_input(&s.note_switcher_query, typo::row_title())
+            text_input(&s.note_switcher_query, row_text())
                 .key("note-switcher-input")
                 .label("ノートを検索")
                 .single_line()
@@ -666,7 +686,7 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
                 } else {
                     "一致するノートはありません"
                 })
-                .font(typo::row_title())
+                .font(row_text())
                 .color(t.text_secondary),
             )
     } else {
@@ -721,7 +741,7 @@ fn note_row(s: &FridayUiState, row_index: usize, index: usize, t: &FridayTheme) 
         && s.note_rename.as_ref().is_some_and(|(id, _)| id == &note.id)
     {
         return item.child(
-            text_input(edit, typo::row_title())
+            text_input(edit, row_text())
                 .key("note-rename-input")
                 .label("名前を変える")
                 .color(t.text_primary)
@@ -761,7 +781,7 @@ fn note_row(s: &FridayUiState, row_index: usize, index: usize, t: &FridayTheme) 
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(typo::row_title())
+                .font(row_text())
                 .color(t.text_primary),
         );
     if selected || s.note_switcher_hovered == Some(row_index) {
@@ -801,7 +821,7 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
         .unwrap_or_default();
     el().key("note-trash-layer")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(Color::BLACK.alpha(0.35))
+        .fill(t.dialog_dimming)
         .center()
         .on_press(|_: &mut FridayUiState| {})
         .child(
@@ -835,7 +855,7 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
             )
             .child(
                 text("ごみ箱から元に戻せます。")
-                    .font(typo::row_title())
+                    .font(row_text())
                     .color(t.text_secondary),
             )
             .child(
@@ -885,4 +905,61 @@ fn note_button(
         .no_window_drag()
         .on_press_tx(action)
         .child(glyph(icon, 16.0, ink))
+}
+
+/// `RowTitleFontSize` at the regular weight the WinUI rows and fields use.
+fn row_text() -> TextStyle {
+    TextStyle::new(14.0, 400.0).lh(18.0)
+}
+
+/// `RowTrailingFontSize` (the character count and the find count).
+fn trailing() -> TextStyle {
+    TextStyle::new(13.0, 400.0).lh(17.0)
+}
+
+/// `NoteTextBrush`.
+fn note_text(t: &FridayTheme) -> Color {
+    if t.dark {
+        Color::WHITE.alpha(0.90)
+    } else {
+        Color::BLACK.alpha(0.95)
+    }
+}
+
+/// `NoteInlineCodeFillBrush`.
+fn code_fill(t: &FridayTheme) -> Color {
+    if t.dark {
+        Color::WHITE.alpha(0.18)
+    } else {
+        Color::BLACK.alpha(0.12)
+    }
+}
+
+/// `NoteFindHighlightBrush`.
+fn find_highlight(t: &FridayTheme) -> Color {
+    crate::tokens::rgba(0x3B, 0x82, 0xF6, if t.dark { 0.40 } else { 0.30 })
+}
+
+/// Byte length of a leading list / task / quote marker (`- `, `1. `, `- [ ] `, `> `), or 0.
+fn list_marker(line: &str) -> usize {
+    let b = line.as_bytes();
+    let space = |i: usize| b.get(i).is_some_and(|c| *c == b' ' || *c == b'\t');
+    match b.first() {
+        Some(b'-' | b'*' | b'+') if space(1) => {
+            let task = b.get(2) == Some(&b'[')
+                && matches!(b.get(3), Some(b' ' | b'x' | b'X'))
+                && b.get(4) == Some(&b']')
+                && (b.len() == 5 || space(5));
+            if task { 5.min(b.len()) } else { 1 }
+        }
+        Some(b'>') => 1,
+        _ => {
+            let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
+            if (1..=9).contains(&digits) && matches!(b.get(digits), Some(b'.' | b')')) && (b.len() == digits + 1 || space(digits + 1)) {
+                digits + 1
+            } else {
+                0
+            }
+        }
+    }
 }

@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use friday_core::models::NoteDocument;
+use friday_core::note_editing::{self, NoteEdit};
 use friday_core::note_title::{NoteInlineKind, note_inlines};
 use friday_search::text::{find_all, fold_unit};
 
@@ -30,6 +31,7 @@ impl FridayUiState {
         self.note_active_id = note.map(|n| n.id.clone());
         self.note_original = note.map(|n| n.body.clone()).unwrap_or_default();
         self.note_editor = TextEdit::new(self.note_original.clone());
+        self.note_seen_len = self.note_editor.text.len();
         self.note_dirty = false;
         self.note_save_due = None;
         self.note_find_open = false;
@@ -101,18 +103,69 @@ impl FridayUiState {
     }
 
     pub fn note_source_changed(&mut self, tx: &mut Tx) {
-        let caret = self.note_editor.focus;
-        if self.backend.settings().notes_render_markdown
-            && let Some(before) = self.note_editor.text.get(..caret)
-            && before
-                .rsplit('\n')
-                .next()
-                .is_some_and(|line| line.trim_start_matches([' ', '\t']) == "[] ")
-        {
-            self.note_editor.set_selection(caret - 3, caret);
-            self.note_editor.insert("- [ ] ");
+        let (caret, end) = self.note_editor.range();
+        let typed_space = self.note_editor.text.len() == self.note_seen_len + 1
+            && caret == end
+            && caret > 0
+            && self.note_editor.text.as_bytes()[caret - 1] == b' ';
+        if typed_space && self.backend.settings().notes_render_markdown {
+            // 段落の頭の「[] 」はタスクに、「@明日 」は期限「📅 日付」に（NoteEditor.OnTextChanged）
+            let today = self.backend.local_today();
+            self.apply_note_edit(|text, start, _| {
+                note_editing::auto_task(text, start)
+                    .or_else(|| note_editing::auto_date(text, start, today))
+            });
         }
+        self.note_seen_len = self.note_editor.text.len();
         self.mark_note_edited(tx);
+    }
+
+    /// A URL pasted over a one-line selection becomes `[selection](url)`. `false` lets the
+    /// editor paste as usual.
+    pub fn paste_into_note(&mut self, pasted: &str, tx: &mut Tx) -> bool {
+        if !self.has_active_note() || !self.backend.settings().notes_render_markdown {
+            return false;
+        }
+        let url: Vec<u16> = pasted.encode_utf16().collect();
+        if !self.apply_note_edit(|text, start, length| {
+            note_editing::paste_url(text, start, length, &url)
+        }) {
+            return false;
+        }
+        self.note_seen_len = self.note_editor.text.len();
+        self.mark_note_edited(tx);
+        true
+    }
+
+    /// Apply one ported `NoteEditing` edit (UTF-16 positions) as a single undo step.
+    pub(super) fn apply_note_edit(
+        &mut self,
+        f: impl FnOnce(&[u16], usize, usize) -> Option<NoteEdit>,
+    ) -> bool {
+        let ed = &mut self.note_editor;
+        let (a, b) = ed.range();
+        let units: Vec<u16> = ed.text.encode_utf16().collect();
+        let start = note_editing::utf16_len(&ed.text[..a]);
+        let end = note_editing::utf16_len(&ed.text[..b]);
+        let Some(edit) = f(&units, start, end - start) else {
+            return false;
+        };
+        let from = note_editing::utf8_offset(&ed.text, edit.start);
+        let to = note_editing::utf8_offset(&ed.text, edit.start + edit.length);
+        let insert = String::from_utf16_lossy(&edit.text);
+        let updated = format!("{}{insert}{}", &ed.text[..from], &ed.text[to..]);
+        let sel_a = note_editing::utf8_offset(&updated, edit.selection_start);
+        let sel_b =
+            note_editing::utf8_offset(&updated, edit.selection_start + edit.selection_length);
+        ed.undo_group(|ed| {
+            if from != to || !insert.is_empty() {
+                ed.set_selection(from, to);
+                ed.insert(&insert);
+            }
+            ed.set_selection(sel_a, sel_b);
+        });
+        self.note_dirty = true;
+        true
     }
 
     pub fn note_toolbar_available(&self) -> bool {
@@ -136,39 +189,39 @@ impl FridayUiState {
         self.focus_note_editor(tx);
     }
 
-    pub fn note_heading_level(&self) -> u8 {
-        let line = &self.note_editor.text[self.note_line_start()..];
-        let hashes = line.bytes().take_while(|byte| *byte == b'#').count();
-        if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
-            hashes.min(3) as u8
-        } else {
-            0
-        }
+    fn note_line_formatting(&self) -> note_editing::LineFormatting {
+        let ed = &self.note_editor;
+        let (a, b) = ed.range();
+        let units: Vec<u16> = ed.text.encode_utf16().collect();
+        let start = note_editing::utf16_len(&ed.text[..a]);
+        let end = note_editing::utf16_len(&ed.text[..b]);
+        note_editing::line_formatting(&units, start, end - start)
     }
 
+    pub fn note_heading_level(&self) -> u8 {
+        self.note_line_formatting().heading_level.min(3) as u8
+    }
+
+    /// Lit when pressing the button would remove the format (WinUI `NoteFormatting.IsLit`).
     pub fn note_format_active(&self, format: NoteFormat) -> bool {
-        let source = &self.note_editor.text;
-        let (start, end) = self.note_editor.range();
-        let line = &source[self.note_line_start()..];
-        if let NoteFormat::Prefix(prefix) = format {
-            let line = line.trim_start_matches([' ', '\t']);
-            return match prefix {
-                "- " => line.starts_with(prefix) && !line.starts_with("- ["),
-                "- [ ] " => {
-                    line.starts_with(prefix)
-                        || line.starts_with("- [x] ")
-                        || line.starts_with("- [X] ")
-                }
-                "1. " => line
-                    .find(". ")
-                    .is_some_and(|i| i != 0 && line[..i].bytes().all(|b| b.is_ascii_digit())),
-                _ => line.starts_with(prefix),
+        use note_editing::{LineFormat, ListKind};
+        if let Some(line) = format.line_format() {
+            let f = self.note_line_formatting();
+            return match line {
+                LineFormat::CodeBlock => f.is_code_block,
+                LineFormat::Quote => f.is_quote,
+                LineFormat::OrderedList => f.list == ListKind::Ordered,
+                LineFormat::BulletList => f.list == ListKind::Bullet,
+                LineFormat::TaskList => f.list == ListKind::Task,
+                LineFormat::Heading(0) => f.heading_level == 0,
+                LineFormat::Heading(3) => f.heading_level >= 3,
+                LineFormat::Heading(level) => f.heading_level == usize::from(level),
             };
         }
-        if format == NoteFormat::CodeBlock {
-            return note_fence_at(source, self.note_line_start()).is_some();
-        }
+        let source = &self.note_editor.text;
+        let (start, end) = self.note_editor.range();
         let offset = self.note_line_start();
+        let line = &source[offset..];
         note_inlines(line.split('\n').next().unwrap_or_default())
             .iter()
             .any(|item| {
@@ -269,113 +322,58 @@ impl FridayUiState {
             .map_or(0, |i| i + 1)
     }
 
-    pub(super) fn toggle_note_prefix(&mut self, prefix: &'static str) {
-        let (start, end) = self.note_editor.range();
-        let line_start = self.note_line_start();
-        let line = &self.note_editor.text[line_start..];
-        let unindented = line.trim_start_matches([' ', '\t']);
-        let at = line_start + line.len() - unindented.len();
-        let old = if unindented.starts_with("- [ ] ")
-            || unindented.starts_with("- [x] ")
-            || unindented.starts_with("- [X] ")
-        {
-            6
-        } else if unindented.starts_with("- ") || unindented.starts_with("> ") {
-            2
-        } else {
-            let digits = unindented
-                .bytes()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            if digits > 0 && unindented[digits..].starts_with(". ") {
-                digits + 2
-            } else {
-                0
-            }
-        };
-        let new = if self.note_format_active(NoteFormat::Prefix(prefix)) {
-            ""
-        } else {
-            prefix
-        };
-        self.note_editor.set_selection(at, at + old);
-        self.note_editor.insert(new);
-        let shift = |pos: usize| {
-            if pos < at {
-                pos
-            } else {
-                at + (pos - at).saturating_sub(old) + new.len()
-            }
-        };
-        self.note_editor.set_selection(shift(start), shift(end));
-    }
-
+    /// Enter / Ctrl+Enter / Tab / Backspace in the editor (WinUI `NoteEditor.OnPreviewKeyDown`).
     pub fn note_editor_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         if !self.has_active_note() || self.note_editor.is_composing() || ev.mods.alt {
             return false;
         }
-        let (start, end) = self.note_editor.range();
-        let line_start = self.note_line_start();
-        let source = &self.note_editor.text;
-        let line = &source[line_start..start];
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
         let markdown = self.backend.settings().notes_render_markdown;
         let ctrl = ev.mods.ctrl || ev.mods.cmd;
-        match ev.key {
-            rune::Key::Tab if !ctrl => {
-                if ev.mods.shift {
-                    let drop = if line.starts_with('\t') {
-                        1
-                    } else {
-                        indent.min(4)
-                    };
-                    if markdown && drop != 0 {
-                        self.note_editor
-                            .set_selection(line_start, line_start + drop);
-                        self.note_editor.insert("");
-                        self.note_editor.set_selection(start - drop, end - drop);
-                    }
-                } else {
-                    self.note_editor.insert("\t");
-                }
-            }
+        let shift = ev.mods.shift;
+        let today = self.backend.local_today();
+        let handled = match ev.key {
             rune::Key::Enter if ctrl => {
-                if markdown
-                    && let Some(at) = source[line_start..].find('[')
-                    && let Some(state) = source.as_bytes().get(line_start + at + 1)
-                    && matches!(state, b' ' | b'x' | b'X')
-                    && source.as_bytes().get(line_start + at + 2) == Some(&b']')
-                {
-                    let state = if *state == b' ' { "x" } else { " " };
-                    self.note_editor
-                        .set_selection(line_start + at + 1, line_start + at + 2);
-                    self.note_editor.insert(state);
-                    self.note_editor.set_selection(start, end);
+                if markdown {
+                    self.apply_note_edit(|text, start, length| {
+                        note_editing::toggle_task(text, start, length, today)
+                    });
                 }
+                true
             }
             rune::Key::Enter => {
-                if markdown && !ev.mods.shift && start == end {
-                    let line_content = &line[indent..];
-                    let continued = note_line_continuation(line_content);
-                    if let Some((old, prefix)) = continued {
-                        if line_content[old..].trim().is_empty() {
-                            self.note_editor.set_selection(line_start, start);
-                            self.note_editor.insert("");
-                        } else {
-                            self.note_editor
-                                .insert(&format!("\n{}{prefix}", &line[..indent]));
-                        }
-                    } else {
-                        self.note_editor.insert("\n");
-                    }
-                } else {
+                let (start, end) = self.note_editor.range();
+                if markdown && start == end {
+                    // 行末の「@明日」は、改行の前に期限にする
+                    self.apply_note_edit(|text, start, _| {
+                        note_editing::expand_date(text, start, today)
+                    });
+                }
+                if !(markdown && !shift && self.apply_note_edit(note_editing::return_key)) {
                     self.note_editor.insert("\n");
                 }
+                true
             }
-            _ => return false,
+            rune::Key::Tab if !ctrl => {
+                if !(markdown
+                    && self.apply_note_edit(|text, start, length| {
+                        note_editing::indent(text, start, length, shift)
+                    }))
+                    && !shift
+                {
+                    self.note_editor.insert("\t");
+                }
+                true
+            }
+            rune::Key::Backspace if !ctrl && !shift && markdown => {
+                self.apply_note_edit(note_editing::backspace)
+            }
+            _ => false,
+        };
+        if handled {
+            self.note_seen_len = self.note_editor.text.len();
+            self.mark_note_edited(tx);
         }
-        self.mark_note_edited(tx);
-        true
+        handled
     }
 
     pub fn run_note_action(&mut self, action: NoteOpenAction, tx: &mut Tx) {
@@ -769,23 +767,6 @@ impl FridayUiState {
             None => format!("{total}{more} 件"),
         }
     }
-}
-
-fn note_line_continuation(line: &str) -> Option<(usize, String)> {
-    for marker in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "> "] {
-        if line.starts_with(marker) {
-            let next = if marker.len() == 6 { "- [ ] " } else { marker };
-            return Some((marker.len(), next.to_owned()));
-        }
-    }
-    let digits = line.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits > 0
-        && line[digits..].starts_with(". ")
-        && let Ok(number) = line[..digits].parse::<u32>()
-    {
-        return Some((digits + 2, format!("{}. ", number.saturating_add(1))));
-    }
-    None
 }
 
 fn inline_matches(format: NoteFormat, kind: NoteInlineKind) -> bool {

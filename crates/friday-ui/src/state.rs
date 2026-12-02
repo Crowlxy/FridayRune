@@ -305,6 +305,8 @@ pub struct FridayUiState {
     pub note_switcher_selected: usize,
     pub note_switcher_hovered: Option<usize>,
     note_search_due: Option<f64>,
+    /// Text length after the last edit the Notes state saw (detects a single typed space).
+    note_seen_len: usize,
     pub note_rename: Option<(String, TextEdit)>,
     pub note_trash: Option<String>,
     note_find_anchor: usize,
@@ -536,6 +538,7 @@ impl FridayUiState {
             note_switcher_selected: 0,
             note_switcher_hovered: None,
             note_search_due: None,
+            note_seen_len: 0,
             note_rename: None,
             note_trash: None,
             note_find_anchor: 0,
@@ -2985,70 +2988,12 @@ impl FridayUiState {
         if !self.has_active_note() || !self.backend.settings().notes_render_markdown {
             return false;
         }
-        match fmt {
-            NoteFormat::Heading(level) => {
-                self.toggle_note_heading(level);
-                self.note_dirty = true;
-                return true;
-            }
-            NoteFormat::Prefix(prefix) => {
-                self.toggle_note_prefix(prefix);
-                self.note_dirty = true;
-                return true;
-            }
-            NoteFormat::CodeBlock => {
-                let (start, end) = self.note_editor.range();
-                let start = self.note_editor.text[..start]
-                    .rfind('\n')
-                    .map_or(0, |i| i + 1);
-                let end = self.note_editor.text[end..]
-                    .find('\n')
-                    .map_or(self.note_editor.text.len(), |i| end + i);
-                let selected = self.note_editor.text[start..end].to_owned();
-                let (source, offset) = if let Some(inner) = selected
-                    .strip_prefix("```\n")
-                    .and_then(|s| s.strip_suffix("\n```"))
-                {
-                    (inner.to_owned(), 0)
-                } else {
-                    (format!("```\n{selected}\n```"), 4)
-                };
-                self.note_editor.set_selection(start, end);
-                self.note_editor.insert(&source);
-                self.note_editor.set_caret(start + offset);
-                self.note_dirty = true;
-                return true;
-            }
-            _ => {}
+        if let Some(format) = fmt.line_format() {
+            return self.apply_note_edit(|text, start, length| {
+                friday_core::note_editing::format_line(text, start, length, format)
+            });
         }
         self.apply_note_inline(fmt)
-    }
-
-    /// Sets the current line to a level-`level` heading, or back to plain text when it already is one.
-    fn toggle_note_heading(&mut self, level: u8) {
-        let ed = &mut self.note_editor;
-        let (a, b) = ed.range();
-        let line_start = ed.text[..a].rfind('\n').map_or(0, |i| i + 1);
-        let line = &ed.text[line_start..];
-        let hashes = line.bytes().take_while(|c| *c == b'#').count();
-        let old_len = if hashes > 0 && line[hashes..].starts_with(' ') {
-            hashes + 1
-        } else {
-            0
-        };
-        let new_prefix = if level == 0 || (old_len > 0 && hashes == usize::from(level)) {
-            String::new()
-        } else {
-            format!("{} ", "#".repeat(usize::from(level.clamp(1, 6))))
-        };
-        ed.set_selection(line_start, line_start + old_len);
-        ed.insert(&new_prefix);
-        let shift = |p: usize| {
-            (p + new_prefix.len())
-                .saturating_sub(old_len)
-                .max(line_start)
-        };
-        ed.set_selection(shift(a), shift(b));
     }
 
     // ── Tiles ─────────────────────────────────────────────────────────────────
@@ -3988,10 +3933,26 @@ pub enum NoteFormat {
     Code,
     /// `[…](url)` (Ctrl+K).
     Link,
-    /// `#`…`######` line prefix toggle (Ctrl+Shift+H for level 1).
+    /// `#`…`###` heading, `Heading(0)` the plain paragraph (Ctrl+Alt+1…3 / 0).
     Heading(u8),
     Prefix(&'static str),
     CodeBlock,
+}
+
+impl NoteFormat {
+    /// The line-level formats, which the ported WinUI `NoteEditing.Format` applies.
+    pub fn line_format(self) -> Option<friday_core::note_editing::LineFormat> {
+        use friday_core::note_editing::LineFormat;
+        Some(match self {
+            NoteFormat::Heading(level) => LineFormat::Heading(level.min(3)),
+            NoteFormat::CodeBlock => LineFormat::CodeBlock,
+            NoteFormat::Prefix("> ") => LineFormat::Quote,
+            NoteFormat::Prefix("1. ") => LineFormat::OrderedList,
+            NoteFormat::Prefix("- ") => LineFormat::BulletList,
+            NoteFormat::Prefix(_) => LineFormat::TaskList,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]

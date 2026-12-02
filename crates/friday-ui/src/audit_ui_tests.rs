@@ -934,13 +934,109 @@ fn notes_formatting_shortcuts_wrap_and_unwrap_the_selection() {
         s.note_editor.replace_text("first\nsecond".to_owned());
         s.note_editor.set_caret(8);
     });
-    ui.press(Key::Command('h'), ctrl_shift());
+    let ctrl_alt = Mods {
+        ctrl: true,
+        cmd: true,
+        alt: true,
+        ..Default::default()
+    };
+    ui.press(Key::Command('1'), ctrl_alt);
     assert_eq!(ui.state().note_editor.text, "first\n# second");
+    ui.press(Key::Command('1'), ctrl_alt);
+    assert_eq!(ui.state().note_editor.text, "first\nsecond");
+    ui.press(Key::Command('3'), ctrl_alt);
+    assert_eq!(ui.state().note_editor.text, "first\n### second");
+    ui.press(Key::Command('0'), ctrl_alt);
+    assert_eq!(ui.state().note_editor.text, "first\nsecond");
+    // WinUI has no Ctrl+Shift+H.
     ui.press(Key::Command('h'), ctrl_shift());
     assert_eq!(ui.state().note_editor.text, "first\nsecond");
 
     // Plain Ctrl+X (cut) is not taken over.
     assert!(!ui.press(Key::Command('x'), ctrl()));
+}
+
+#[test]
+fn notes_editor_keys_follow_the_winui_list_helpers() {
+    let mut ui = Ui::new();
+    let plain = Mods::default();
+    let shift = Mods {
+        shift: true,
+        ..Default::default()
+    };
+    open_note(&mut ui, "リスト", "* [x] 済み");
+    ui.run(|s| s.note_editor.set_caret(s.note_editor.text.len()));
+    // Enter keeps the bullet character and starts an open task.
+    ui.press(Key::Enter, plain);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n* [ ] ");
+    // Tab nests the item by four spaces; Shift+Tab takes them back.
+    ui.press(Key::Tab, plain);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n    * [ ] ");
+    ui.press(Key::Tab, shift);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n* [ ] ");
+    // Enter on the empty item leaves the list.
+    ui.press(Key::Enter, plain);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n");
+    // Ordered lists continue and renumber.
+    ui.run(|s| {
+        s.note_editor.replace_text("1) a\n2) b".to_owned());
+        s.note_editor.set_caret(4);
+    });
+    ui.press(Key::Enter, plain);
+    assert_eq!(ui.state().note_editor.text, "1) a\n2) \n3) b");
+    // Backspace at the start of an item's text removes the marker.
+    ui.run(|s| {
+        s.note_editor.replace_text("- 牛乳".to_owned());
+        s.note_editor.set_caret(2);
+    });
+    assert!(ui.press(Key::Backspace, plain));
+    assert_eq!(ui.state().note_editor.text, "牛乳");
+    // Ctrl+Enter makes a task, then checks it with today's date.
+    ui.run(|s| s.note_editor.set_caret(0));
+    ui.press(Key::Enter, ctrl());
+    assert_eq!(ui.state().note_editor.text, "- [ ] 牛乳");
+    ui.press(Key::Enter, ctrl());
+    let today = ui.state().backend.local_today().iso();
+    assert_eq!(ui.state().note_editor.text, format!("- [x] 牛乳 ✅ {today}"));
+    ui.press(Key::Enter, ctrl());
+    assert_eq!(ui.state().note_editor.text, "- [ ] 牛乳");
+    // Tab outside a list is a tab character.
+    ui.run(|s| {
+        s.note_editor.replace_text("x".to_owned());
+        s.note_editor.set_caret(1);
+    });
+    ui.press(Key::Tab, plain);
+    assert_eq!(ui.state().note_editor.text, "x\t");
+}
+
+#[test]
+fn notes_typing_space_expands_tasks_and_dates_and_paste_links() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "入力", "");
+    ui.run(|s| {
+        s.note_editor.insert("[] ");
+        s.note_dirty = true;
+    });
+    ui.rt.update(|s, tx| s.note_source_changed(tx));
+    assert_eq!(ui.state().note_editor.text, "- [ ] ");
+    ui.run(|s| s.note_editor.insert("買う @明日"));
+    ui.rt.update(|s, tx| s.note_source_changed(tx));
+    ui.run(|s| s.note_editor.insert(" "));
+    ui.rt.update(|s, tx| s.note_source_changed(tx));
+    let tomorrow = ui.state().backend.local_today().add_days(1).iso();
+    assert_eq!(
+        ui.state().note_editor.text,
+        format!("- [ ] 買う 📅 {tomorrow} ")
+    );
+    ui.run(|s| {
+        s.note_editor.replace_text("Friday".to_owned());
+        s.note_editor.set_selection(0, 6);
+    });
+    let mut pasted = false;
+    ui.rt
+        .update(|s, tx| pasted = s.paste_into_note("https://example.com", tx));
+    assert!(pasted);
+    assert_eq!(ui.state().note_editor.text, "[Friday](https://example.com)");
 }
 
 #[test]
