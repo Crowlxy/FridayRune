@@ -360,23 +360,16 @@ fn tab_strip(s: &FridayUiState, t: &FridayTheme) -> El {
     let mut content = row()
         .key("tiles-tab-content")
         .h(TAB_HEIGHT)
+        // The `ListViewItem` margin (0,0,2,0) between tabs.
+        .gap(2.0)
         .items_end()
         .on_layout(|s: &mut FridayUiState, r: [f32; 4]| s.tile_tab_content = r);
     for (i, tab) in tabs.iter().enumerate() {
-        if i > 0 {
-            // 1×16px separators only between two resting tabs (`TileTabSeparatorHeight`).
-            let show = !lit(i) && !lit(i - 1);
-            content = content.child(el().w(1.0).h(dim::TILE_TAB_SEPARATOR_HEIGHT).mb(5.0).fill(
-                if show {
-                    t.separator
-                } else {
-                    Color::TRANSPARENT
-                },
-            ));
-        }
         // C# `CreatePageTab.Apply`: the ✕ exists only with 2+ tabs and while editable.
         let can_close = n > 1 && !s.tiles_read_only();
-        content = content.child(tab_el(s, i, &tab.name, can_close, tab_max_w, t));
+        // The 1×16 line at a tab's right edge shows only between two resting tabs.
+        let separator = i + 1 < n && !lit(i) && !lit(i + 1);
+        content = content.child(tab_el(s, i, &tab.name, can_close, separator, tab_max_w, t));
     }
     let scroller = row()
         .key("tiles-tab-scroll")
@@ -476,6 +469,7 @@ fn tab_el(
     i: usize,
     name: &str,
     can_close: bool,
+    separator: bool,
     tab_max_w: f32,
     t: &FridayTheme,
 ) -> El {
@@ -549,6 +543,21 @@ fn tab_el(
                 t.text_secondary
             }),
     );
+    if separator {
+        // `TileTabSeparatorBrush` (#24FFFFFF / #24000000), right-aligned and centred in the
+        // resting tab's height.
+        let ink = if t.dark { Color::WHITE } else { Color::BLACK };
+        tab = tab.child(
+            el().pin(
+                None,
+                Some((h - dim::TILE_TAB_SEPARATOR_HEIGHT) / 2.0),
+                Some(0.0),
+                None,
+            )
+            .size(1.0, dim::TILE_TAB_SEPARATOR_HEIGHT)
+            .fill(ink.alpha(36.0 / 255.0)),
+        );
+    }
     if can_close && (on || hovered) {
         let close_sz = dim::TILE_TAB_CLOSE_SIZE;
         tab = tab.child(
