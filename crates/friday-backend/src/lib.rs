@@ -996,7 +996,7 @@ fn fill_quicklink_fallback_target(template: &str, query: &str) -> String {
             return filled;
         }
     }
-    let encoded = percent_encode_query(query);
+    let encoded = url_encode(query);
     template
         .replace("{argument}", &encoded)
         .replace("{query}", &encoded)
@@ -1196,7 +1196,7 @@ fn definition_catalog_id(prefix: &str, section: &str, id: &str, name: &str) -> S
 
 fn build_manual_catalog(
     loaded: &LoadedSettings,
-    paths: &FridayPaths,
+    _paths: &FridayPaths,
     discover_apps: bool,
 ) -> ManualCatalog {
     let mut map = HashMap::new();

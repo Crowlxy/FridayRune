@@ -625,6 +625,7 @@ fn popovers_and_dialogs_are_thick_liquid_glass() {
             confirm_label: "削除".into(),
             cancel_label: "キャンセル".into(),
             destructive: true,
+            default_confirm: false,
             pending_action_id: "delete".into(),
             pending_target_id: friday_core::models::ItemId::from("x"),
         });
@@ -936,6 +937,7 @@ fn conditional_palette_surfaces_render() {
             confirm_label: "削除".into(),
             cancel_label: "キャンセル".into(),
             destructive: true,
+            default_confirm: false,
             pending_action_id: "delete".into(),
             pending_target_id: ItemId::from("x"),
         })

@@ -409,7 +409,6 @@ mod tests {
             dimensions: None,
             color_rgba: None,
             file_missing: false,
-            image_preview: None,
         };
         let entries = vec![clip("p1", true), clip("p2", true), clip("u1", false)];
         assert_eq!(clipboard_landing_index(&entries, ""), 2);

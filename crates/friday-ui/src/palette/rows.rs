@@ -399,7 +399,7 @@ fn row_shell(key: String, label: &str, selected: bool, idx: usize, t: &FridayThe
             s.select(idx);
             s.activate_selected();
         })
-        .on_secondary_press(move |s: &mut FridayUiState| {
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
             s.select(idx);
             s.open_popover();
         })
@@ -434,7 +434,7 @@ fn launcher_row_shell(key: String, label: &str, selected: bool, idx: usize, t: &
                 s.activate_selected_tx(tx);
             }
         })
-        .on_secondary_press(move |s: &mut FridayUiState| {
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
             s.select(idx);
             s.open_popover();
         })
@@ -471,7 +471,7 @@ pub fn ai_ask_row(s: &FridayUiState, ask: &AiAsk, selected: bool, t: &FridayThem
             s.select(0);
             s.activate_selected_tx(tx);
         })
-        .on_secondary_press(|s: &mut FridayUiState| {
+        .on_secondary_press(|s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
             s.select(0);
             s.open_popover();
         })
@@ -766,7 +766,7 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
                 s.activate_selected_tx(tx);
             }
         })
-        .on_secondary_press(|s: &mut FridayUiState| {
+        .on_secondary_press(|s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
             s.select(0);
             s.open_popover();
         })
@@ -806,7 +806,7 @@ pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
             s.select(i);
             s.activate_selected_tx(tx);
         })
-        .on_secondary_press(move |s: &mut FridayUiState| {
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
             let i = idx_self(s);
             s.select(i);
             s.open_popover();

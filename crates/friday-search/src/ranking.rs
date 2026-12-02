@@ -1165,7 +1165,7 @@ mod tests {
                             .iter()
                             .find(|&&(pos, _)| pos == i)
                             .map_or(0, |&(_, score)| score);
-                        total(quality, usage, learned, &params)
+                        total(quality, index.kind_at(i), usage, learned, &params)
                     };
                     Some((i, score))
                 })
@@ -1230,7 +1230,7 @@ mod tests {
                         .find(|&&(pos, _)| pos == i)
                         .map_or(0, |&(_, score)| score);
                     relevance::quality(&prepared.query, index.aliases_of(i), index.alias_texts())
-                        .map(|quality| (i, total(quality, usage, learned, &params)))
+                        .map(|quality| (i, total(quality, index.kind_at(i), usage, learned, &params)))
                 })
                 .collect();
             scored.sort_unstable_by(|a, b| {
@@ -1342,7 +1342,7 @@ mod tests {
                         .iter()
                         .find(|&&(i, _)| i == pos)
                         .map_or(0, |&(_, value)| value);
-                    scored.push((pos, total(quality, usage, learned, &Default::default())));
+                    scored.push((pos, total(quality, index.kind_at(pos), usage, learned, &Default::default())));
                 }
             }
             scored.sort_unstable_by(|a, b| {
@@ -1421,7 +1421,7 @@ mod tests {
                         .find(|&&(pos, _)| pos == i)
                         .map_or(0, |&(_, value)| value);
                     relevance::quality(&prepared.query, index.aliases_of(i), index.alias_texts())
-                        .map(|quality| (i, total(quality, usage, learned, &params)))
+                        .map(|quality| (i, total(quality, index.kind_at(i), usage, learned, &params)))
                 })
                 .collect();
             expected.sort_unstable_by(|a, b| {

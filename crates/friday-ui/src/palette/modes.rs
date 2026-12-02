@@ -115,7 +115,7 @@ fn task_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
         .hover(t.row_hover)
         .on_press(move |s: &mut FridayUiState| s.select(idx))
         .on_double_press(move |s: &mut FridayUiState| s.toggle_task_at(idx))
-        .on_secondary_press(move |s: &mut FridayUiState| {
+        .on_secondary_press(move |s: &mut FridayUiState, _p, _tx: &mut rune::Tx| {
             s.select(idx);
             s.open_popover();
         })
