@@ -69,6 +69,8 @@ pub enum Custom {
     ExportBackup,
     /// About 「設定ファイル」 → 開く (`open_data_folder`).
     OpenDataFolder,
+    NotesFolder,
+    NotesInbox,
     /// 「パレット位置をリセット」 (`FridayBackend::reset_palette_positions`).
     ResetPalettePositions,
     /// 一般 「更新を自動で確認する」: `FridaySettings::update_check_automatically`, disabled
@@ -736,36 +738,53 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "Markdown 形式のノートとタスクを使います。",
                         Bool(field!(notes_enabled)),
                     ),
-                    r("", "ランチャーに表示", "", Mock("notes.launcher", true)),
-                    r(
-                        "ショートカット",
-                        "Notes を開く",
-                        "",
-                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Notes)),
-                    ),
-                    r(
-                        "ショートカット",
-                        "タスクを開く",
-                        "",
-                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Tasks)),
-                    ),
                     r(
                         "保存先",
                         "ノートのフォルダ",
-                        "%USERPROFILE%\\Documents\\Friday Notes",
-                        Button("フォルダの選択（Phase 3）"),
+                        "",
+                        Control::Custom(self::Custom::NotesFolder),
+                    ),
+                    r(
+                        "表示",
+                        "Markdown を整形して表示する",
+                        "",
+                        Bool(field!(notes_render_markdown)),
                     ),
                     r(
                         "表示",
                         "書式バーを表示する",
                         "",
-                        Mock("notes.toolbar", false),
+                        Bool(field!(notes_show_formatting_bar)),
                     ),
                     r(
-                        "表示",
-                        "完了したタスクを一覧に表示する",
+                        "タスク",
+                        "タスクの追加先",
                         "",
-                        Mock("notes.done", true),
+                        Control::Custom(self::Custom::NotesInbox),
+                    ),
+                    r(
+                        "ショートカット",
+                        "ノートを開く",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Notes)),
+                    ),
+                    r(
+                        "ショートカット",
+                        "新しいノート",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::NoteCreate)),
+                    ),
+                    r(
+                        "ショートカット",
+                        "ノートを検索",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::NoteSearch)),
+                    ),
+                    r(
+                        "ショートカット",
+                        "タスクを見る",
+                        "",
+                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Tasks)),
                     ),
                 ]
             }

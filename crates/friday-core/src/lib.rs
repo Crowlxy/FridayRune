@@ -13,6 +13,7 @@ pub mod mock;
 pub mod models;
 pub mod navigation;
 pub mod note_title;
+pub mod notes;
 pub mod placement;
 pub mod services;
 pub mod settings;

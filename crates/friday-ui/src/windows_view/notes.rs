@@ -1,8 +1,7 @@
-//! Notes window (560×400, ADR-0037): draggable 52px header with centered title and a floating
-//! toolbar, toggleable Markdown formatting bar, editable body, Ctrl+F find bar, and a footer.
+//! The Notes editor, its searchable list, and its floating controls.
 
-use friday_core::models::{FridayWindowKind, HudNotice};
-use rune::{Color, Cx, El, KeyEvent, TextStyle, Tx, col, el, row, spacer, text, text_input};
+use friday_core::note_title::{NoteInlineKind, note_inlines};
+use rune::{Color, Cx, El, KeyEvent, Span, TextStyle, Tx, col, el, row, spacer, text, text_input};
 
 use super::surface_window;
 use crate::glass::{Glass, glass_layer};
@@ -10,127 +9,106 @@ use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{FridayUiState, NoteFormat};
 use crate::tokens::{FridayTheme, dim, typo};
-use crate::widgets::{glyph, glyph_button, hairline, popover_shell};
+use crate::widgets::{glyph, text_button};
 
-/// What a formatting-bar button does: a Markdown format on the selection, or a line prefix.
-#[derive(Clone, Copy)]
-enum FormatAction {
-    Format(NoteFormat),
-    Prefix(&'static str),
-}
-
-/// Formatting bar: id, label, shortcut hint, action.
-const FORMATS: [(&str, &str, &str, FormatAction); 9] = [
-    (
-        "h1",
-        "H1",
-        "Ctrl+Shift+H",
-        FormatAction::Format(NoteFormat::Heading(1)),
-    ),
-    ("h2", "H2", "", FormatAction::Format(NoteFormat::Heading(2))),
-    (
-        "bold",
-        "B",
-        "Ctrl+B",
-        FormatAction::Format(NoteFormat::Bold),
-    ),
-    (
-        "italic",
-        "I",
-        "Ctrl+I",
-        FormatAction::Format(NoteFormat::Italic),
-    ),
+const STYLE: [(&str, &str, &str, NoteFormat); 5] = [
+    ("bold", "", "太字  Ctrl+B", NoteFormat::Bold),
+    ("italic", "", "斜体  Ctrl+I", NoteFormat::Italic),
     (
         "strike",
-        "S",
-        "Ctrl+Shift+X",
-        FormatAction::Format(NoteFormat::Strike),
+        "",
+        "取り消し線  Ctrl+Shift+X",
+        NoteFormat::Strike,
+    ),
+    ("code", "", "コード  Ctrl+E", NoteFormat::Code),
+    ("link", "", "リンク  Ctrl+K", NoteFormat::Link),
+];
+
+const BLOCK: [(&str, &str, &str, NoteFormat); 2] = [
+    (
+        "code-block",
+        "",
+        "コードのブロック  Ctrl+Alt+C",
+        NoteFormat::CodeBlock,
+    ),
+    ("quote", "", "引用  Ctrl+Shift+B", NoteFormat::Prefix("> ")),
+];
+
+const LIST: [(&str, &str, &str, NoteFormat); 3] = [
+    (
+        "ordered",
+        "",
+        "番号付きリスト  Ctrl+Shift+7",
+        NoteFormat::Prefix("1. "),
     ),
     (
-        "code",
-        "コード",
-        "Ctrl+E",
-        FormatAction::Format(NoteFormat::Code),
+        "list",
+        "",
+        "箇条書き  Ctrl+Shift+8",
+        NoteFormat::Prefix("- "),
     ),
     (
-        "link",
-        "リンク",
-        "Ctrl+K",
-        FormatAction::Format(NoteFormat::Link),
+        "task",
+        "",
+        "タスク  Ctrl+Shift+9",
+        NoteFormat::Prefix("- [ ] "),
     ),
-    ("list", "リスト", "", FormatAction::Prefix("- ")),
-    ("task", "タスク", "", FormatAction::Prefix("- [ ] ")),
+];
+
+const HEADINGS: [(u8, &str); 4] = [
+    (1, "見出し 1"),
+    (2, "見出し 2"),
+    (3, "見出し 3"),
+    (0, "本文"),
 ];
 
 pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
+    let toolbar = float(
+        row().key("notes-toolbar").gap(2.0).padding(4.0),
+        "notes-toolbar-glass",
+        18.0,
+        t,
+    )
+    .role("toolbar")
+    .label("ノートの操作")
+    .child(note_button(
+        "note-new",
+        glyphs::ADD,
+        "新しいノート  Ctrl+N",
+        t.text_secondary,
+        28.0,
+        t,
+        |s, tx| {
+            s.new_note();
+            s.focus_note_editor(tx);
+        },
+    ))
+    .child(note_button(
+        "note-browse",
+        glyphs::NOTES_BROWSE,
+        "ノートを選ぶ  Ctrl+P",
+        t.text_secondary,
+        28.0,
+        t,
+        |s, tx| {
+            if s.note_switcher_open {
+                s.close_note_switcher(tx)
+            } else {
+                s.open_note_switcher(tx)
+            }
+        },
+    ))
+    .child(note_button(
+        "note-folder",
+        glyphs::FOLDER,
+        "ノートのフォルダを開く  Ctrl+O",
+        t.text_secondary,
+        28.0,
+        t,
+        |s, _| s.open_notes_folder(),
+    ));
+
     let title = s.active_note_display_title();
-    let chars = s.note_editor.text.chars().count();
-    let lines = s.note_editor.text.lines().count().max(1);
-
-    // Floating toolbar (`FloatSurfaceBrush`, NoteToolbarPadding / Radius).
-    let toolbar = row()
-        .key("notes-toolbar")
-        .role("toolbar")
-        .label("ノートの操作")
-        .gap(2.0)
-        .padding(3.0)
-        .radius(10.0)
-        .no_window_drag()
-        .child(glass_layer(
-            "notes-toolbar-glass",
-            Glass::Regular,
-            10.0,
-            t,
-            0.0,
-        ))
-        .child(glyph_button(
-            "note-new",
-            glyphs::ADD,
-            "新しいノート (Ctrl+N)",
-            false,
-            t,
-            |s: &mut FridayUiState| s.new_note(),
-        ))
-        .child(glyph_button(
-            "note-browse",
-            glyphs::NOTES_BROWSE,
-            "ノートを選ぶ (Ctrl+P)",
-            s.note_switcher_open,
-            t,
-            |s: &mut FridayUiState| {
-                s.note_switcher_open = !s.note_switcher_open;
-            },
-        ))
-        .child(glyph_button(
-            "note-folder",
-            glyphs::FOLDER,
-            "フォルダを開く",
-            false,
-            t,
-            |s: &mut FridayUiState| s.open_notes_folder(),
-        ))
-        .child(glyph_button(
-            "note-format",
-            glyphs::FORMATTING,
-            "書式バー",
-            s.note_toolbar_open,
-            t,
-            |s: &mut FridayUiState| {
-                s.note_toolbar_open = !s.note_toolbar_open;
-            },
-        ))
-        .child(glyph_button(
-            "note-close",
-            glyphs::DISMISS,
-            "閉じる (Esc)",
-            false,
-            t,
-            |s: &mut FridayUiState| {
-                s.commit_note();
-                s.open_window(FridayWindowKind::Palette);
-            },
-        ));
-
     let header = el()
         .key("notes-header")
         .w_full()
@@ -138,11 +116,10 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
         .window_drag()
         .child(
             row()
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .pin(Some(120.0), Some(0.0), Some(120.0), Some(0.0))
                 .center()
-                .px(170.0)
                 .child(
-                    text(title.as_str())
+                    text(title)
                         .key("notes-title")
                         .truncate()
                         .font(typo::row_title_bold())
@@ -151,164 +128,57 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
         )
         .child(
             row()
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .px(12.0)
+                .pin(None, Some(0.0), Some(12.0), Some(0.0))
+                .gap(4.0)
                 .center_y()
+                .child(toolbar)
                 .child(
-                    row()
-                        .key("note-back")
-                        .role("button")
-                        .label("パレットへ戻る")
-                        .h(28.0)
-                        .px(8.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(dim::RADIUS_ROW)
-                        .hover(t.row_hover)
-                        .no_window_drag()
-                        .on_press(|s: &mut FridayUiState| {
-                            s.commit_note();
-                            s.open_window(FridayWindowKind::Palette);
-                        })
-                        .child(glyph(glyphs::BACK, 12.0, t.text_secondary))
-                        .child(
-                            text("パレット")
-                                .font(typo::row_subtitle())
-                                .color(t.text_secondary),
-                        ),
-                )
-                .child(spacer())
-                .child(toolbar),
+                    note_button(
+                        "note-close",
+                        glyphs::DISMISS,
+                        "ノートを閉じる  Esc",
+                        t.text_tertiary,
+                        28.0,
+                        t,
+                        |s, tx| {
+                            s.close_notes();
+                            tx.request_poll();
+                        },
+                    )
+                    .focusable(false),
+                ),
         );
 
-    let mut content = col().key("notes-content").w_full().h_full().child(header);
-
-    if s.note_toolbar_open {
-        let mut bar = row()
-            .key("notes-format-bar")
-            .role("toolbar")
-            .label("書式")
-            .gap(2.0)
-            .padding(3.0)
-            .radius(10.0)
-            .child(glass_layer(
-                "notes-format-bar-glass",
-                Glass::Regular,
-                10.0,
-                t,
-                0.0,
-            ));
-        for (id, label, hint, action) in FORMATS {
-            let style = match id {
-                "bold" => TextStyle::new(13.0, 700.0).lh(16.0),
-                "italic" => TextStyle::new(13.0, 400.0).italic().lh(16.0),
-                _ => TextStyle::new(12.0, 600.0).lh(16.0),
-            };
-            let tip = if hint.is_empty() {
-                label.to_owned()
-            } else {
-                format!("{label} ({hint})")
-            };
-            bar = bar.child(
-                el().key(format!("fmt-{id}"))
-                    .role("button")
-                    .label(tip)
-                    .h(26.0)
-                    .min_w(28.0)
-                    .px(6.0)
-                    .radius(dim::RADIUS_ROW)
-                    .hover(t.row_hover)
-                    .center()
-                    // Keep the editor focused so the caret / selection stays where it was.
-                    .preserve_focus_on_press(true)
-                    .on_press(move |s: &mut FridayUiState| match action {
-                        FormatAction::Format(f) => {
-                            s.apply_note_format(f);
-                        }
-                        FormatAction::Prefix(p) => s.insert_markdown(p),
-                    })
-                    .child(text(label).font(style).color(t.text_primary)),
-            );
-        }
-        content = content.child(row().w_full().px(16.0).pb(6.0).child(bar));
+    let mut content = col().key("notes-content").child(header);
+    if s.has_active_note() {
+        content = content.child(editor(s, t)).child(footer(s, t));
+    } else {
+        content = content.child(empty_editor(t));
     }
-
-    content = content.child(
-        col()
-            .key("notes-body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .px(22.0)
-            .py(6.0)
-            .child(
-                text_input(&s.note_editor, typo::note_body())
-                    .key("note-editor")
-                    .label("ノート本文")
-                    .w_full()
-                    .grow(1.0)
-                    .color(t.text_primary)
-                    .placeholder("ここに入力…", t.text_secondary)
-                    .on_edit(|s: &mut FridayUiState| &mut s.note_editor)
-                    .on_input_change(|s: &mut FridayUiState, _| s.note_dirty = true)
-                    .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
-                        s.handle_key(ev, tx)
-                    }),
-            ),
-    );
-
-    content = content.child(hairline(t)).child(
-        row()
-            .key("notes-footer")
-            .w_full()
-            .h(34.0)
-            .px(16.0)
-            .gap(8.0)
-            .center_y()
-            .child(
-                text(format!("{chars} 文字 ・ {lines} 行"))
-                    .font(typo::subtitle())
-                    .color(t.text_tertiary),
-            )
-            .child(spacer())
-            .child(
-                text(if s.note_dirty {
-                    "未保存の変更"
-                } else {
-                    "保存済み"
-                })
-                .font(typo::subtitle())
-                .color(t.text_tertiary),
-            )
-            .child(
-                row()
-                    .key("note-save")
-                    .role("button")
-                    .label("保存")
-                    .h(24.0)
-                    .px(6.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(dim::RADIUS_ROW)
-                    .hover(t.row_hover)
-                    .on_press(|s: &mut FridayUiState| {
-                        s.commit_note();
-                        s.hud = Some(HudNotice {
-                            message: "ノートを保存しました".into(),
-                            is_error: false,
-                        });
-                    })
-                    .child(keycap("Ctrl", KeycapKind::Standard, t))
-                    .child(keycap("S", KeycapKind::Standard, t)),
-            ),
-    );
-
     let mut root = surface_window("notes-root", "Notes", s, t, content);
     if s.note_find_open {
         root = root.child(find_bar(s, t));
     }
+    if s.note_heading_open || s.note_switcher_open {
+        root = root.child(
+            el().key("note-dismiss-layer")
+                .pin(Some(0.0), Some(52.0), Some(0.0), Some(0.0))
+                .on_press_tx(|s: &mut FridayUiState, tx| {
+                    s.note_heading_open = false;
+                    if s.note_switcher_open {
+                        s.close_note_switcher(tx);
+                    }
+                }),
+        );
+    }
     if s.note_switcher_open {
         root = root.child(note_switcher(s, t));
+    }
+    if s.note_heading_open {
+        root = root.child(heading_menu(s, t));
+    }
+    if s.note_trash.is_some() {
+        root = root.child(trash_dialog(s, t));
     }
     if let Some(h) = &s.hud {
         root = root.child(crate::palette::overlays::hud_toast(h, false, t));
@@ -316,96 +186,703 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
     root
 }
 
-fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
-    let n = s.note_find_matches();
-    let has_q = !s.note_find_query.text.trim().is_empty();
-    row()
-        .key("note-find-bar")
-        .role("search")
-        .label("ノート内を検索")
-        .pin(None, Some(56.0), Some(14.0), None)
-        .w(260.0)
-        .h(34.0)
-        .px(10.0)
-        .gap(8.0)
-        .center_y()
-        .radius(10.0)
-        .fill(t.menu_surface)
-        .border(1.0, t.card_stroke)
-        .shadow(6.0, 16.0, Color::BLACK.alpha(0.28))
-        .child(glyph(glyphs::SEARCH, 16.0, t.text_tertiary))
+fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
+    let (mut spans, strikes) = if s.backend.settings().notes_render_markdown {
+        markdown_spans(&s.note_editor.text, s.note_editor.range(), t)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    if s.note_find_open {
+        let (start, end) = s.note_editor.range();
+        if start < end {
+            spans.push(Span::new(start, end).bg(t.content_active_match, 0.0));
+        }
+    }
+    col()
+        .key("notes-body")
+        .w_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .px(16.0)
+        .pt(6.0)
         .child(
-            text_input(&s.note_find_query, typo::row_subtitle())
-                .key("note-find-input")
-                .label("検索語")
-                .single_line()
+            text_input(&s.note_editor, TextStyle::new(15.0, 400.0).lh(18.0))
+                .key("note-editor")
+                .label("ノート本文")
+                .w_full()
+                .min_h(0.0)
                 .grow(1.0)
-                .min_w(0.0)
                 .color(t.text_primary)
-                .placeholder("ノート内を検索", t.text_tertiary)
-                .on_edit(|s: &mut FridayUiState| &mut s.note_find_query)
+                .spans(spans)
+                .strikes(strikes)
+                .reveal_caret_on_focus(true)
+                .on_edit(|s: &mut FridayUiState| &mut s.note_editor)
+                .on_input_change(FridayUiState::note_source_changed)
                 .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
                     s.handle_key(ev, tx)
                 }),
         )
+}
+
+type Strike = (usize, usize, Option<Color>);
+
+fn markdown_spans(
+    source: &str,
+    selected: (usize, usize),
+    t: &FridayTheme,
+) -> (Vec<Span>, Vec<Strike>) {
+    let mut spans = Vec::new();
+    let mut strikes = Vec::new();
+    let mut offset = 0;
+    let mut fence: Option<(u8, usize)> = None;
+    for raw in source.split_inclusive('\n') {
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let start = offset;
+        let end = start + line.len();
+        offset += raw.len();
+        let active = selected.0 <= end && selected.1 >= start;
+        let line_trimmed = line.trim_start_matches(' ');
+        let prefix = line.len() - line_trimmed.len();
+        let first = line_trimmed.as_bytes().first().copied().unwrap_or_default();
+        if prefix <= 3 && matches!(first, b'`' | b'~') {
+            let run = line_trimmed
+                .bytes()
+                .take_while(|byte| *byte == first)
+                .count();
+            if (fence.is_none() && run >= 3)
+                || fence.is_some_and(|(marker, width)| {
+                    first == marker && run >= width && line_trimmed[run..].trim().is_empty()
+                })
+            {
+                fence = if fence.is_none() {
+                    Some((first, run))
+                } else {
+                    None
+                };
+                spans.push(
+                    Span::new(start, end)
+                        .color(t.text_tertiary)
+                        .mono()
+                        .size(if active { 14.0 } else { 8.0 }),
+                );
+                continue;
+            }
+        }
+        if fence.is_some() {
+            spans.push(
+                Span::new(start, end)
+                    .mono()
+                    .size(14.0)
+                    .bg(t.control_surface, 2.0),
+            );
+            continue;
+        }
+        let hashes = line_trimmed
+            .bytes()
+            .take_while(|byte| *byte == b'#')
+            .count();
+        let heading = (prefix <= 3
+            && (1..=6).contains(&hashes)
+            && line_trimmed.as_bytes().get(hashes) == Some(&b' '))
+        .then_some([26.0, 22.0, 17.0][hashes.saturating_sub(1).min(2)]);
+        let visible_prefix = heading.map_or(0, |_| prefix + hashes + 1);
+        if let Some(size) = heading {
+            spans.push(Span::new(start, end).size(size).bold());
+            spans.push(
+                Span::new(start, start + visible_prefix)
+                    .color(if active {
+                        t.text_tertiary
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .size(if active { size } else { 1.0 }),
+            );
+        }
+        for item in note_inlines(&line[visible_prefix..]) {
+            let base = start + visible_prefix;
+            let (a, b) = (base + item.content.start, base + item.content.end);
+            let span = Span::new(a, b);
+            match item.kind {
+                NoteInlineKind::Code => spans.push(span.mono().bg(t.control_surface, 2.0)),
+                NoteInlineKind::Bold => spans.push(span.bold()),
+                NoteInlineKind::Italic => spans.push(span.italic()),
+                NoteInlineKind::BoldItalic => spans.push(span.bold().italic()),
+                NoteInlineKind::Link => {
+                    let link = crate::tokens::rgba(59, 130, 246, 1.0);
+                    spans.push(span.color(link).underline(link));
+                }
+                NoteInlineKind::Strike => strikes.push((a, b, Some(t.text_secondary))),
+            }
+            for (marker_start, marker_end) in
+                [(base + item.outer.start, a), (b, base + item.outer.end)]
+            {
+                if marker_start < marker_end {
+                    let ink = if active {
+                        t.text_tertiary
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    let marker = Span::new(marker_start, marker_end).color(ink);
+                    spans.push(if active { marker } else { marker.size(1.0) });
+                }
+            }
+        }
+    }
+    (spans, strikes)
+}
+
+fn empty_editor(t: &FridayTheme) -> El {
+    let action = text_button("note-empty-create", "新しいノート", t, |s| {
+        s.new_note()
+    })
+    .on_press_tx(|s: &mut FridayUiState, tx| {
+        s.new_note();
+        s.focus_note_editor(tx);
+    });
+    col()
+        .key("notes-empty")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .gap(12.0)
         .child(
-            text(if has_q {
-                format!("{n} 件")
+            text(":/")
+                .font(rune::TextStyle::new(32.0, 500.0))
+                .color(t.text_tertiary),
+        )
+        .child(
+            text("ノートはありません")
+                .font(typo::row_title())
+                .color(t.text_secondary),
+        )
+        .child(float(row().padding(4.0), "note-empty-glass", 18.0, t).child(action))
+}
+
+fn footer(s: &FridayUiState, t: &FridayTheme) -> El {
+    let count = s.note_editor.text.encode_utf16().count().to_string();
+    let grouped = count
+        .as_bytes()
+        .rchunks(3)
+        .rev()
+        .map(|chunk| str::from_utf8(chunk).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(",");
+    let counter = text(format!("{grouped} 文字"))
+        .key("note-count")
+        .font(typo::preview_info())
+        .color(t.text_tertiary);
+    let footer = row().key("notes-footer").w_full().center_y();
+    if !s.note_toolbar_available() {
+        return footer.h(28.0).center().child(counter);
+    }
+    let wraps = s.note_toolbar_open && s.note_window_width < 455.0 + count.len() as f32 * 7.0;
+    let mut tools = float(
+        row()
+            .key("notes-format-bar")
+            .padding(4.0)
+            .gap(6.0)
+            .center_y(),
+        "notes-format-bar-glass",
+        18.0,
+        t,
+    )
+    .role("toolbar")
+    .label("書式");
+    if s.note_toolbar_open {
+        let heading_open = s.note_heading_open;
+        let mut first = row()
+            .gap(4.0)
+            .center_y()
+            .child(
+                note_button(
+                    "fmt-heading",
+                    "",
+                    "見出し",
+                    t.text_secondary,
+                    28.0,
+                    t,
+                    |s, tx| {
+                        s.note_heading_open = !s.note_heading_open;
+                        s.note_heading_selected = HEADINGS
+                            .iter()
+                            .position(|&(level, _)| level == s.note_heading_level())
+                            .unwrap_or(3);
+                        if s.note_heading_open {
+                            tx.focus(format!("fmt-heading-{}", s.note_heading_selected), false);
+                        }
+                    },
+                )
+                .w(44.0)
+                .fill(if heading_open || s.note_heading_level() != 0 {
+                    t.selection
+                } else {
+                    Color::TRANSPARENT
+                }),
+            )
+            .child(format_group(&STYLE, s, t));
+        let second = row()
+            .gap(4.0)
+            .child(format_group(&BLOCK, s, t))
+            .child(format_group(&LIST, s, t));
+        if wraps {
+            tools = tools.child(col().gap(4.0).child(first).child(second));
+        } else {
+            first = first.child(second);
+            tools = tools.child(first);
+        }
+    }
+    tools = tools.child(
+        note_button(
+            "note-format",
+            glyphs::FORMATTING,
+            "書式  Ctrl+Alt+T",
+            t.text_secondary,
+            28.0,
+            t,
+            FridayUiState::toggle_note_toolbar,
+        )
+        .fill(if s.note_toolbar_open {
+            t.selection
+        } else {
+            Color::TRANSPARENT
+        }),
+    );
+    footer
+        .h(if wraps { 84.0 } else { 52.0 })
+        .pl(16.0)
+        .pr(8.0)
+        .child(counter)
+        .child(spacer())
+        .child(tools)
+}
+
+fn format_group(
+    formats: &[(&str, &str, &str, NoteFormat)],
+    s: &FridayUiState,
+    t: &FridayTheme,
+) -> El {
+    let mut group = row().gap(2.0);
+    for &(id, icon, label, format) in formats {
+        group = group.child(
+            note_button(
+                format!("fmt-{id}"),
+                icon,
+                label,
+                t.text_secondary,
+                28.0,
+                t,
+                move |s, tx| {
+                    if s.apply_note_format(format) {
+                        s.mark_note_edited(tx);
+                    }
+                    s.focus_note_editor(tx);
+                },
+            )
+            .preserve_focus_on_press(true)
+            .fill(if s.note_format_active(format) {
+                t.selection
             } else {
-                String::new()
-            })
+                Color::TRANSPARENT
+            }),
+        );
+    }
+    group
+}
+
+fn heading_menu(s: &FridayUiState, t: &FridayTheme) -> El {
+    let mut items = float(
+        col()
+            .key("note-heading-menu")
+            .w(220.0)
+            .padding(6.0)
+            .gap(2.0),
+        "notes-heading-glass",
+        12.0,
+        t,
+    )
+    .role("menu")
+    .label("見出し")
+    .pin(None, None, Some(20.0), Some(52.0));
+    for (index, &(level, label)) in HEADINGS.iter().enumerate() {
+        items = items.child(
+            row()
+                .key(format!("fmt-heading-{index}"))
+                .role("menuitemradio")
+                .label(label)
+                .checked(s.note_heading_level() == level)
+                .focusable(true)
+                .w_full()
+                .h(36.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(dim::RADIUS_ROW)
+                .hover(t.row_hover)
+                .on_press_tx(move |s: &mut FridayUiState, tx| {
+                    s.choose_note_heading(level, tx);
+                })
+                .child(glyph(
+                    "",
+                    16.0,
+                    if s.note_heading_level() == level {
+                        t.text_secondary
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                ))
+                .child(text(label).font(typo::row_title()).color(t.text_primary))
+                .child(spacer())
+                .child(keycap("Ctrl", KeycapKind::Standard, t))
+                .child(keycap("Alt", KeycapKind::Standard, t))
+                .child(keycap(&level.to_string(), KeycapKind::Standard, t)),
+        );
+    }
+    items
+}
+
+fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
+    float(
+        row()
+            .key("note-find-bar")
+            .w(280.0)
+            .h(34.0)
+            .pl(10.0)
+            .pr(4.0)
+            .gap(6.0)
+            .center_y(),
+        "notes-find-glass",
+        12.0,
+        t,
+    )
+    .role("search")
+    .label("ノートの中を検索")
+    .pin(None, Some(52.0), Some(12.0), None)
+    .child(glyph(glyphs::SEARCH, 16.0, t.text_secondary))
+    .child(
+        text_input(&s.note_find_query, typo::row_title())
+            .key("note-find-input")
+            .label("ノートの中を検索")
+            .single_line()
+            .grow(1.0)
+            .min_w(0.0)
+            .color(t.text_primary)
+            .placeholder("ノートの中を検索…", t.text_secondary)
+            .on_edit(|s: &mut FridayUiState| &mut s.note_find_query)
+            .on_input_change(|s: &mut FridayUiState, _| s.note_find_query_changed())
+            .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx)),
+    )
+    .child(
+        text(s.note_find_label())
             .font(typo::preview_info())
             .color(t.text_tertiary),
-        )
-        .child(glyph_button(
-            "note-find-close",
-            glyphs::DISMISS,
-            "検索を閉じる",
-            false,
+    )
+    .child(
+        note_button(
+            "note-find-prev",
+            "",
+            "前を探す  Shift+Enter",
+            t.text_secondary,
+            24.0,
             t,
-            |s: &mut FridayUiState| s.note_find_open = false,
-        ))
+            |s, _| s.step_note_find(false),
+        )
+        .preserve_focus_on_press(true),
+    )
+    .child(
+        note_button(
+            "note-find-next",
+            "",
+            "次を探す  Enter",
+            t.text_secondary,
+            24.0,
+            t,
+            |s, _| s.step_note_find(true),
+        )
+        .preserve_focus_on_press(true),
+    )
+    .child(note_button(
+        "note-find-close",
+        "",
+        "検索を閉じる  Esc",
+        t.text_tertiary,
+        24.0,
+        t,
+        FridayUiState::close_note_find,
+    ))
 }
 
 fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
-    let mut list = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
-    for (i, n) in s.backend.notes().iter().enumerate() {
-        let on = i == s.active_note_idx;
-        let title = if on {
-            s.active_note_display_title()
+    let mut search = row()
+        .w_full()
+        .h(34.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .child(glyph(glyphs::SEARCH, 16.0, t.text_secondary))
+        .child(
+            text_input(&s.note_switcher_query, typo::row_title())
+                .key("note-switcher-input")
+                .label("ノートを検索")
+                .single_line()
+                .min_w(0.0)
+                .grow(1.0)
+                .color(t.text_primary)
+                .placeholder("ノートを検索…", t.text_secondary)
+                .on_edit(|s: &mut FridayUiState| &mut s.note_switcher_query)
+                .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx))
+                .on_input_change(FridayUiState::schedule_note_search),
+        );
+    if !s.note_switcher_query.text.is_empty() {
+        search = search.child(note_button(
+            "note-switcher-clear",
+            "",
+            "検索を消す",
+            t.text_tertiary,
+            22.0,
+            t,
+            |s, tx| {
+                s.note_switcher_query.clear();
+                s.schedule_note_search(tx);
+                tx.focus("note-switcher-input", false);
+            },
+        ));
+    }
+    let mut list = col().w_full().padding(8.0);
+    let mut count = 0usize;
+    while let Some(index) = s.note_row_index(count) {
+        list = list.child(note_row(s, count, index, t));
+        count += 1;
+    }
+    let body = if count == 0 {
+        col()
+            .w_full()
+            .h(96.0)
+            .gap(8.0)
+            .center()
+            .child(glyph(glyphs::DOCUMENT, 16.0, t.text_secondary))
+            .child(
+                text(if s.note_switcher_query.text.trim().is_empty() {
+                    "ノートはありません"
+                } else {
+                    "一致するノートはありません"
+                })
+                .font(typo::row_title())
+                .color(t.text_secondary),
+            )
+    } else {
+        col()
+            .key("note-switcher-scroll")
+            .w_full()
+            .h((16.0 + 36.0 * count as f32)
+                .min(206.0)
+                .min((s.note_window_height - 142.0).max(38.0)))
+            .scroll(rune::ScrollSpec::default())
+            .child(list)
+    };
+    row()
+        .key("note-switcher-anchor")
+        .pin(Some(0.0), Some(108.0), Some(0.0), None)
+        .center()
+        .child(
+            float(
+                col().key("note-switcher").w(300.0),
+                "notes-switcher-glass",
+                12.0,
+                t,
+            )
+            .role("dialog")
+            .label("ノートを選ぶ")
+            .child(search)
+            .child(body),
+        )
+}
+
+fn note_row(s: &FridayUiState, row_index: usize, index: usize, t: &FridayTheme) -> El {
+    let note = &s.backend.notes()[index];
+    let selected = row_index == s.note_switcher_selected;
+    let mut item = row()
+        .key(format!("note-item-{row_index}"))
+        .w_full()
+        .h(36.0)
+        .px(8.0)
+        .gap(12.0)
+        .center_y()
+        .radius(dim::RADIUS_ROW)
+        .role("option")
+        .checked(selected)
+        .fill(if selected {
+            t.selection
         } else {
-            n.display_title()
-        };
-        list = list.child(
-            row()
-                .key(format!("note-item-{i}"))
-                .role("menuitem")
-                .label(title.as_str())
-                .checked(on)
-                .w_full()
-                .h(40.0)
-                .px(10.0)
-                .gap(10.0)
-                .center_y()
-                .radius(dim::RADIUS_POPOVER_ROW)
-                .fill(if on { t.selection } else { Color::TRANSPARENT })
-                .hover(t.row_hover)
-                .on_press(move |s: &mut FridayUiState| s.switch_note(i))
-                .child(glyph(glyphs::NOTE, 16.0, t.text_secondary))
-                .child(
-                    text(title.as_str())
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .font(typo::row_title())
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(n.updated_label.as_str())
-                        .font(typo::preview_info())
-                        .color(t.text_tertiary),
-                ),
+            Color::TRANSPARENT
+        })
+        .hover(t.row_hover)
+        .child(glyph(glyphs::DOCUMENT, 16.0, t.text_secondary));
+    if let Some((_, edit)) = &s.note_rename
+        && s.note_rename.as_ref().is_some_and(|(id, _)| id == &note.id)
+    {
+        return item.child(
+            text_input(edit, typo::row_title())
+                .key("note-rename-input")
+                .label("名前を変える")
+                .color(t.text_primary)
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .on_edit(|s: &mut FridayUiState| match &mut s.note_rename {
+                    Some((_, edit)) => edit,
+                    None => &mut s.note_switcher_query,
+                })
+                .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx)),
         );
     }
-    popover_shell("note-switcher", 280.0, t, list).pin(None, Some(52.0), Some(12.0), None)
+    let title = if index == s.active_note_idx {
+        s.active_note_display_title()
+    } else {
+        note.display_title()
+    };
+    item = item
+        .label(title.as_str())
+        .preserve_focus_on_press(true)
+        .on_press_tx(move |s: &mut FridayUiState, tx| {
+            if let Some(index) = s.note_row_index(row_index) {
+                s.switch_note(index);
+            }
+            if !s.note_switcher_open {
+                s.focus_note_editor(tx);
+            }
+        })
+        .on_hover_change(move |s: &mut FridayUiState, hovered, _| {
+            if hovered || s.note_switcher_hovered == Some(row_index) {
+                s.note_switcher_hovered = hovered.then_some(row_index);
+            }
+        })
+        .child(
+            text(title)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(typo::row_title())
+                .color(t.text_primary),
+        );
+    if selected || s.note_switcher_hovered == Some(row_index) {
+        item = item.child(
+            row()
+                .gap(2.0)
+                .child(note_button(
+                    format!("note-rename-{row_index}"),
+                    glyphs::EDIT,
+                    "名前を変える  F2",
+                    t.text_secondary,
+                    24.0,
+                    t,
+                    move |s, tx| s.begin_note_rename(row_index, tx),
+                ))
+                .child(note_button(
+                    format!("note-trash-{row_index}"),
+                    glyphs::TRASH,
+                    "ごみ箱へ移す  Shift+Delete",
+                    crate::tokens::fixed::DESTRUCTIVE,
+                    24.0,
+                    t,
+                    move |s, tx| s.confirm_note_trash(row_index, tx),
+                )),
+        );
+    }
+    item
+}
+
+fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
+    let title = s
+        .backend
+        .notes()
+        .iter()
+        .find(|note| Some(&note.id) == s.note_trash.as_ref())
+        .map(|note| note.display_title())
+        .unwrap_or_default();
+    el().key("note-trash-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .fill(Color::BLACK.alpha(0.35))
+        .center()
+        .on_press(|_: &mut FridayUiState| {})
+        .child(
+            float(
+                col()
+                    .key("note-trash-dialog")
+                    .w(360.0)
+                    .padding(18.0)
+                    .gap(12.0),
+                "note-trash-glass",
+                18.0,
+                t,
+            )
+            .role("alertdialog")
+            .label("ごみ箱へ移す")
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(glyph(
+                        glyphs::TRASH,
+                        16.0,
+                        crate::tokens::fixed::DESTRUCTIVE,
+                    ))
+                    .child(
+                        text(format!("「{title}」をごみ箱へ移しますか？"))
+                            .min_w(0.0)
+                            .font(typo::row_title_bold())
+                            .color(t.text_primary),
+                    ),
+            )
+            .child(
+                text("ごみ箱から元に戻せます。")
+                    .font(typo::row_title())
+                    .color(t.text_secondary),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(spacer())
+                    .child(
+                        text_button("note-trash-cancel", "キャンセル", t, |_| {}).on_press_tx(
+                            |s: &mut FridayUiState, tx| s.finish_note_trash(false, tx),
+                        ),
+                    )
+                    .child(
+                        text_button("note-trash-confirm", "ごみ箱へ移す", t, |_| {})
+                            .fill(crate::tokens::fixed::DESTRUCTIVE.alpha(0.32))
+                            .on_press_tx(|s: &mut FridayUiState, tx| s.finish_note_trash(true, tx)),
+                    ),
+            ),
+        )
+}
+
+fn float(base: El, key: &str, radius: f32, t: &FridayTheme) -> El {
+    base.radius(radius)
+        .border(1.0, t.card_stroke)
+        .no_window_drag()
+        .child(glass_layer(key, Glass::Regular, radius, t, 0.0))
+}
+
+fn note_button(
+    key: impl Into<String>,
+    icon: &str,
+    label: &str,
+    ink: Color,
+    size: f32,
+    t: &FridayTheme,
+    action: impl Fn(&mut FridayUiState, &mut Tx) + 'static,
+) -> El {
+    el().key(key.into())
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .size(size, size)
+        .radius(dim::RADIUS_ROW)
+        .hover(t.row_hover)
+        .press_scale(0.95)
+        .center()
+        .no_window_drag()
+        .on_press_tx(action)
+        .child(glyph(icon, 16.0, ink))
 }

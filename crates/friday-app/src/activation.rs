@@ -86,6 +86,7 @@ unsafe extern "system" {
     fn IsIconic(hwnd: isize) -> i32;
     fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
     fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn MonitorFromPoint(point: Point, flags: u32) -> isize;
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
@@ -195,6 +196,29 @@ pub(super) fn mouse_button_down() -> bool {
 pub(super) fn is_foreground(window: &WindowHandle) -> bool {
     // SAFETY: GetForegroundWindow takes no arguments and returns a borrowed HWND.
     raw_hwnd(window).is_some_and(|hwnd| hwnd == unsafe { GetForegroundWindow() })
+}
+
+pub(super) fn foreground_hwnd() -> isize {
+    // SAFETY: GetForegroundWindow takes no arguments and returns a borrowed HWND.
+    unsafe { GetForegroundWindow() }
+}
+
+pub(super) fn restore_notes_foreground(window: &WindowHandle, previous: isize) {
+    // SAFETY: The visibility query accepts a borrowed HWND and fails safely when it has closed.
+    if previous != 0 && is_foreground(window) && unsafe { IsWindowVisible(previous) != 0 } {
+        // SAFETY: This borrowed HWND was visible at the time of the preceding check.
+        unsafe { SetForegroundWindow(previous) };
+    }
+}
+
+pub(super) fn set_notes_title(window: &WindowHandle, title: &str) {
+    if let Some(hwnd) = raw_hwnd(window) {
+        let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        // SAFETY: Rune owns hwnd and title is live and NUL-terminated for the call.
+        unsafe {
+            SetWindowTextW(hwnd, title.as_ptr());
+        }
+    }
 }
 
 pub(super) fn monitor_at_point(x: i32, y: i32) -> Option<MonitorContext> {

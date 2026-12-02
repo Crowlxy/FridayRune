@@ -195,7 +195,7 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
             SearchItem {
                 id: ItemId::from("friday:notes"),
                 kind: ItemKind::BuiltinFeature,
-                title: "Notes を開く".to_owned(),
+                title: "ノートを開く".to_owned(),
                 location: None,
                 target_path: "friday://notes".to_owned(),
                 section: "よく使う項目".to_owned(),
@@ -204,7 +204,7 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
                     tone: Some(TileTone::Amber),
                 },
                 pinned: false,
-                primary_action_label: "Notes を開く".to_owned(),
+                primary_action_label: "ノートを開く".to_owned(),
                 match_ranges: Vec::new(),
                 arguments: Vec::new(),
                 opens_mode: None,
@@ -241,7 +241,7 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
             SearchItem {
                 id: ItemId::from("friday:tasks"),
                 kind: ItemKind::BuiltinFeature,
-                title: "ノートのタスク".to_owned(),
+                title: "タスクを見る".to_owned(),
                 location: None,
                 target_path: "friday://tasks".to_owned(),
                 section: "よく使う項目".to_owned(),

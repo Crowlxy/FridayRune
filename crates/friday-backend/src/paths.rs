@@ -71,6 +71,23 @@ impl FridayPaths {
         self.local.join("palette-positions.json")
     }
 
+    pub fn load_notes_window_state(&self) -> friday_core::notes::NotesWindowState {
+        fs::read(self.local.join("notes-window.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_notes_window_state(
+        &self,
+        state: &friday_core::notes::NotesWindowState,
+    ) -> io::Result<()> {
+        write_atomic(
+            &self.local.join("notes-window.json"),
+            &serde_json::to_vec_pretty(state)?,
+        )
+    }
+
     pub fn snippets_json(&self) -> PathBuf {
         self.roaming.join("snippets.json")
     }

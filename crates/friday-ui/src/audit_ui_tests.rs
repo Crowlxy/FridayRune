@@ -917,17 +917,17 @@ fn notes_formatting_shortcuts_wrap_and_unwrap_the_selection() {
     assert_eq!(ui.state().note_editor.text, "*hello* ~~world~~");
     ui.run(|s| s.note_editor.set_caret(0));
     ui.press(Key::Command('e'), ctrl());
-    assert!(ui.state().note_editor.text.starts_with("`code`"));
-    assert_eq!(ui.state().note_editor.selected(), "code");
+    assert!(ui.state().note_editor.text.starts_with("``"));
+    assert_eq!(ui.state().note_editor.range(), (1, 1));
 
-    // Link: the URL is selected so typing replaces it.
+    // Link: typing starts in the empty destination.
     ui.run(|s| {
         s.note_editor.replace_text("Friday".to_owned());
         s.note_editor.set_selection(0, 6);
     });
     ui.press(Key::Command('k'), ctrl());
-    assert_eq!(ui.state().note_editor.text, "[Friday](https://)");
-    assert_eq!(ui.state().note_editor.selected(), "https://");
+    assert_eq!(ui.state().note_editor.text, "[Friday]()");
+    assert_eq!(ui.state().note_editor.range(), (9, 9));
 
     // Heading toggles on the caret's line.
     ui.run(|s| {
@@ -953,7 +953,7 @@ fn notes_toolbar_buttons_apply_formats() {
     });
     ui.settle();
     for id in [
-        "h1", "h2", "bold", "italic", "strike", "code", "link", "list", "task",
+        "heading", "bold", "italic", "strike", "code", "link", "list", "task",
     ] {
         assert!(ui.has(&format!("fmt-{id}")), "{id} button");
     }
@@ -965,6 +965,61 @@ fn notes_toolbar_buttons_apply_formats() {
             .unwrap()
     });
     assert_eq!(ui.state().note_editor.text, "## ~~abc~~");
+}
+
+#[test]
+fn notes_find_uses_selection_and_wraps_in_both_directions() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "検索", "ｶﾞ ガ が");
+    ui.run(|s| s.note_editor.set_selection(7, 10));
+    ui.press(Key::Command('f'), ctrl());
+    assert_eq!(ui.state().note_find_query.text, "ガ");
+    assert_eq!(ui.state().note_find_label(), "2 / 3");
+    ui.press(Key::Enter, Mods::default());
+    assert_eq!(ui.state().note_find_label(), "3 / 3");
+    ui.press(Key::Enter, Mods::default());
+    assert_eq!(ui.state().note_find_label(), "1 / 3");
+    ui.press(
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(ui.state().note_find_label(), "3 / 3");
+    ui.press(Key::Escape, Mods::default());
+    assert!(!ui.state().note_find_open);
+    assert_eq!(ui.state().note_editor.selected(), "が");
+}
+
+#[test]
+fn notes_browser_can_rename_cancel_trash_and_select_the_next_note() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "原稿", "編集本文");
+    ui.press(Key::Command('p'), ctrl());
+    assert!(ui.has("note-switcher-input"));
+    ui.press(Key::Function(2), Mods::default());
+    ui.run(|s| {
+        s.note_rename
+            .as_mut()
+            .unwrap()
+            .1
+            .replace_text("改名".to_owned())
+    });
+    ui.press(Key::Enter, Mods::default());
+    assert_eq!(ui.state().active_note_display_title(), "改名");
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    ui.press(Key::Delete, shift);
+    assert!(ui.has("note-trash-dialog"));
+    ui.press(Key::Escape, Mods::default());
+    assert_eq!(ui.state().active_note_display_title(), "改名");
+    ui.press(Key::Delete, shift);
+    ui.click("note-trash-confirm");
+    assert!(ui.state().backend.notes().iter().all(|n| n.title != "改名"));
+    assert!(ui.state().has_active_note());
 }
 
 // ── Image previews & switcher thumbnails ───────────────────────────────────

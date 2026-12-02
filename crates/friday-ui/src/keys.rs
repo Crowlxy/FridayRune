@@ -3,7 +3,7 @@
 //! On Windows, Ctrl+letter / digit / punctuation arrives as `Key::Command(c)` (rune-edit), so
 //! shortcuts go through [`command_char`], never a bare `Key::Text` comparison.
 
-use friday_core::models::{FridayWindowKind, HudNotice, PaletteMode};
+use friday_core::models::{FridayWindowKind, PaletteMode};
 use friday_core::navigation::{
     EscapeContext, EscapeOutcome, evaluate_empty_backspace, evaluate_escape,
 };
@@ -660,60 +660,194 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
 }
 
 fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
-    match cmd {
-        Some('f') => {
-            s.note_find_open = !s.note_find_open;
-            if s.note_find_open {
-                tx.focus("note-find-input", false);
-            }
-            return true;
-        }
-        Some('n') => {
-            s.new_note();
-            return true;
-        }
-        Some('p') => {
-            s.note_switcher_open = !s.note_switcher_open;
-            return true;
-        }
-        Some('s') => {
-            s.commit_note();
-            s.hud = Some(HudNotice {
-                message: "ノートを保存しました".into(),
-                is_error: false,
-            });
-            return true;
-        }
-        // Markdown formatting: wrap the selection (or a placeholder) in place.
-        Some(c) if !ev.mods.alt => {
-            let shift = ev.mods.shift;
-            let applied = match (c, shift) {
-                ('b', false) => s.apply_note_format(NoteFormat::Bold),
-                ('i', false) => s.apply_note_format(NoteFormat::Italic),
-                ('e', false) => s.apply_note_format(NoteFormat::Code),
-                ('k', false) => s.apply_note_format(NoteFormat::Link),
-                ('x', true) => s.apply_note_format(NoteFormat::Strike),
-                ('h', true) => s.apply_note_format(NoteFormat::Heading(1)),
-                _ => false,
-            };
-            if applied {
-                return true;
-            }
-        }
-        _ => {}
+    if s.note_editor.is_composing()
+        || s.note_find_query.is_composing()
+        || s.note_switcher_query.is_composing()
+        || s.note_rename
+            .as_ref()
+            .is_some_and(|(_, edit)| edit.is_composing())
+    {
+        return false;
     }
-    if ev.key == Key::Escape {
-        if s.note_switcher_open {
-            s.note_switcher_open = false;
-        } else if s.note_find_open {
-            s.note_find_open = false;
-        } else {
-            s.commit_note();
-            s.open_window(FridayWindowKind::Palette);
+    if s.note_trash.is_some() {
+        match ev.key {
+            Key::Escape => s.finish_note_trash(false, tx),
+            Key::Enter => s.finish_note_trash(tx.focused() != Some("note-trash-cancel"), tx),
+            Key::Tab => return false,
+            _ => {}
         }
         return true;
     }
-    false
+    let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    let shift = ev.mods.shift;
+    let alt = ev.mods.alt;
+    let cmd = cmd.or_else(|| {
+        ctrl.then(|| tx.key_base())
+            .flatten()
+            .map(|c| c.to_ascii_lowercase())
+    });
+    if s.note_heading_open {
+        match ev.key {
+            Key::Escape => {
+                s.note_heading_open = false;
+                s.focus_note_editor(tx);
+                return true;
+            }
+            Key::Up | Key::Down => {
+                s.note_heading_selected = if ev.key == Key::Up {
+                    s.note_heading_selected.saturating_sub(1)
+                } else {
+                    (s.note_heading_selected + 1).min(3)
+                };
+                tx.focus(format!("fmt-heading-{}", s.note_heading_selected), true);
+                return true;
+            }
+            Key::Enter => {
+                s.choose_note_heading([1, 2, 3, 0][s.note_heading_selected], tx);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if s.note_switcher_open {
+        if s.note_rename.is_some() {
+            match ev.key {
+                Key::Escape | Key::Enter => {
+                    s.finish_note_rename(ev.key == Key::Enter, tx);
+                    return true;
+                }
+                _ if cmd == Some('w') && !alt && !shift => {
+                    s.close_note_switcher(tx);
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        let row = s.note_switcher_selected;
+        match ev.key {
+            Key::Up | Key::Down => {
+                let next = if ev.key == Key::Up {
+                    row.saturating_sub(1)
+                } else {
+                    row + 1
+                };
+                if s.note_row_index(next).is_some() {
+                    s.note_switcher_selected = next;
+                    tx.scroll_into_view(format!("note-item-{next}"));
+                }
+                return true;
+            }
+            Key::Enter => {
+                if let Some(index) = s.note_row_index(row) {
+                    s.switch_note(index);
+                    s.focus_note_editor(tx);
+                }
+                return true;
+            }
+            Key::Function(2) => {
+                s.begin_note_rename(row, tx);
+                return true;
+            }
+            Key::Delete if shift => {
+                s.confirm_note_trash(row, tx);
+                return true;
+            }
+            Key::Escape => {
+                s.close_note_switcher(tx);
+                return true;
+            }
+            _ if !alt && !shift && matches!(cmd, Some('p' | 'w')) => {
+                s.close_note_switcher(tx);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if s.note_find_open && (tx.focused() == Some("note-find-input") || ev.key == Key::Escape) {
+        match ev.key {
+            Key::Enter => {
+                s.step_note_find(!shift);
+                return true;
+            }
+            Key::Escape => {
+                s.close_note_find(tx);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    if ev.key == Key::Escape {
+        s.close_notes();
+        tx.request_poll();
+        return true;
+    }
+    if ev.key == Key::Function(6) && !ctrl && !alt {
+        let title = tx.focus_within("notes-toolbar");
+        let format = tx.focus_within("notes-format-bar");
+        let bar = s.has_active_note() && s.note_toolbar_available();
+        if (!shift && title || shift && !title && !format) && bar {
+            tx.focus("note-format", true);
+        } else if (!shift && !title && !format) || (shift && (format || !title && !bar)) {
+            tx.focus("note-new", true);
+        } else {
+            s.focus_note_editor(tx);
+        }
+        return true;
+    }
+    match (cmd, shift, alt) {
+        (Some('n'), false, false) => {
+            s.new_note();
+            s.focus_note_editor(tx);
+            return true;
+        }
+        (Some('p'), false, false) => {
+            s.open_note_switcher(tx);
+            return true;
+        }
+        (Some('o'), false, false) => {
+            s.open_notes_folder();
+            return true;
+        }
+        (Some('w'), false, false) => {
+            s.close_notes();
+            tx.request_poll();
+            return true;
+        }
+        (Some('f'), false, false) => {
+            s.open_note_find(tx);
+            return true;
+        }
+        (Some('t'), false, true) => {
+            s.toggle_note_toolbar(tx);
+            return true;
+        }
+        _ => {}
+    }
+    if s.note_switcher_open || tx.focused().is_some_and(|key| key != "note-editor") {
+        return false;
+    }
+    let format = match (cmd, shift, alt) {
+        (Some('b'), false, false) => Some(NoteFormat::Bold),
+        (Some('i'), false, false) => Some(NoteFormat::Italic),
+        (Some('e'), false, false) => Some(NoteFormat::Code),
+        (Some('k'), false, false) => Some(NoteFormat::Link),
+        (Some('x'), true, false) => Some(NoteFormat::Strike),
+        (Some('h'), true, false) => Some(NoteFormat::Heading(1)),
+        (Some('c'), false, true) => Some(NoteFormat::CodeBlock),
+        (Some('b'), true, false) => Some(NoteFormat::Prefix("> ")),
+        (Some('7' | '&'), true, false) => Some(NoteFormat::Prefix("1. ")),
+        (Some('8' | '*'), true, false) => Some(NoteFormat::Prefix("- ")),
+        (Some('9' | '('), true, false) => Some(NoteFormat::Prefix("- [ ] ")),
+        (Some(key @ '0'..='3'), false, true) => Some(NoteFormat::Heading(key as u8 - b'0')),
+        _ => None,
+    };
+    if let Some(format) = format {
+        if s.apply_note_format(format) {
+            s.mark_note_edited(tx);
+        }
+        return true;
+    }
+    s.note_editor_key(ev, tx)
 }
 
 fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {

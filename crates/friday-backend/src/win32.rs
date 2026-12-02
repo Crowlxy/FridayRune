@@ -296,6 +296,7 @@ mod imp {
     };
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
+    use std::path::Path;
     use std::process::Command;
     use std::ptr;
 
@@ -528,6 +529,18 @@ mod imp {
             b_len: i32,
             ignore_case: Bool,
         ) -> i32;
+        fn CompareStringEx(
+            locale: *const u16,
+            flags: u32,
+            a: *const u16,
+            a_len: i32,
+            b: *const u16,
+            b_len: i32,
+            version: *const core::ffi::c_void,
+            reserved: *mut core::ffi::c_void,
+            param: isize,
+        ) -> i32;
+        fn MoveFileW(source: *const u16, destination: *const u16) -> i32;
         fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
         fn GetProcAddress(module: Handle, name: *const u8) -> *const std::ffi::c_void;
         fn GetLocalTime(lp_system_time: *mut SystemTime);
@@ -757,16 +770,26 @@ mod imp {
     }
 
     pub fn trash_file(path: &str) -> Result<(), String> {
+        trash_file_with_owner(path, 0, 0)
+    }
+
+    pub(crate) fn trash_note_file(path: &str) -> Result<(), String> {
+        const FOF_WANTNUKEWARNING: u16 = 0x4000;
+        let owner = PASTEABLE_OWN_HWND.load(std::sync::atomic::Ordering::Relaxed);
+        trash_file_with_owner(path, owner, FOF_WANTNUKEWARNING)
+    }
+
+    fn trash_file_with_owner(path: &str, owner: isize, flags: u16) -> Result<(), String> {
         // SHFileOperationW requires a double-NUL-terminated string list.
         let mut from: Vec<u16> = OsStr::new(path).encode_wide().collect();
         from.push(0);
         from.push(0);
         let mut op = ShFileOpStructW {
-            hwnd: 0,
+            hwnd: owner,
             w_func: FO_DELETE,
             p_from: from.as_ptr(),
             p_to: ptr::null(),
-            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI,
+            f_flags: FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | flags,
             f_any_operations_aborted: 0,
             h_name_mappings: ptr::null_mut(),
             lpsz_progress_title: ptr::null(),
@@ -777,6 +800,46 @@ mod imp {
             Ok(())
         } else {
             Err(format!("ゴミ箱へ移動できませんでした (code {rc})"))
+        }
+    }
+
+    pub(crate) fn compare_japanese(a: &str, b: &str) -> std::cmp::Ordering {
+        let locale = to_wide_null("ja-JP");
+        let (wide_a, wide_b) = (to_wide_null(a), to_wide_null(b));
+        // SAFETY: These are live UTF-16 strings; the three optional parameters are unused.
+        let result = unsafe {
+            CompareStringEx(
+                locale.as_ptr(),
+                1,
+                wide_a.as_ptr(),
+                -1,
+                wide_b.as_ptr(),
+                -1,
+                ptr::null(),
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if result == 0 {
+            a.cmp(b)
+        } else {
+            result.cmp(&2)
+        }
+    }
+
+    pub(crate) fn rename_note_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+        let wide = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let (source, destination) = (wide(source), wide(destination));
+        // SAFETY: Both arguments point to live, NUL-terminated UTF-16 paths.
+        if unsafe { MoveFileW(source.as_ptr(), destination.as_ptr()) } == 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     }
 
@@ -2084,6 +2147,26 @@ mod imp {
     }
     pub fn trash_file(_path: &str) -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())
+    }
+
+    pub(crate) fn trash_note_file(path: &str) -> Result<(), String> {
+        trash_file(path)
+    }
+
+    pub(crate) fn compare_japanese(a: &str, b: &str) -> std::cmp::Ordering {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+
+    pub(crate) fn rename_note_file(
+        source: &std::path::Path,
+        destination: &std::path::Path,
+    ) -> std::io::Result<()> {
+        std::fs::hard_link(source, destination)?;
+        if let Err(error) = std::fs::remove_file(source) {
+            let _ = std::fs::remove_file(destination);
+            return Err(error);
+        }
+        Ok(())
     }
     pub fn empty_recycle_bin() -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())

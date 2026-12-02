@@ -72,7 +72,6 @@ pub struct LoadedSettings {
     pub clipboard_exclude_passwords: bool,
     pub clipboard_excluded_apps: Vec<String>,
     pub clipboard_excluded_titles: Vec<String>,
-    pub notes_folder: Option<PathBuf>,
     pub window_gap: i32,
     pub ai: AiConfig,
 }
@@ -162,6 +161,14 @@ impl LoadedSettings {
         }
         if let Some(hk) = nested_str(&raw, "notes", "hotkey") {
             s.notes_hotkey = hk;
+        }
+        s.notes_create_hotkey = nested_str(&raw, "notes", "createHotkey").unwrap_or_default();
+        s.notes_search_hotkey = nested_str(&raw, "notes", "searchHotkey").unwrap_or_default();
+        s.notes_render_markdown = nested_bool(&raw, "notes", "renderMarkdown").unwrap_or(true);
+        s.notes_show_formatting_bar =
+            nested_bool(&raw, "notes", "showFormattingBar").unwrap_or(true);
+        if let Some(value) = nested_str(&raw, "notes", "taskInbox") {
+            s.notes_task_inbox = value;
         }
         if let Some(hk) = nested_str(&raw, "navigation", "switchWindowsHotkey") {
             s.switcher_hotkey = hk;
@@ -377,13 +384,13 @@ impl LoadedSettings {
             .unwrap_or("Google")
             .to_owned();
 
-        let notes_folder = raw
+        s.notes_folder = raw
             .get("notes")
             .and_then(|v| v.get("folder"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+            .unwrap_or_default()
+            .to_owned();
 
         let window_gap = raw
             .get("windowManagement")
@@ -414,7 +421,6 @@ impl LoadedSettings {
             quicklinks,
             commands,
             web_search_engine,
-            notes_folder,
             window_gap,
             ai,
         }
@@ -642,6 +648,37 @@ impl LoadedSettings {
         set_nested_bool(&mut self.raw, "navigation", "enabled", s.navigation_enabled);
         set_nested_bool(&mut self.raw, "ai", "enabled", s.ai_enabled);
         set_nested_str(&mut self.raw, "notes", "hotkey", &s.notes_hotkey);
+        set_nested_str(
+            &mut self.raw,
+            "notes",
+            "createHotkey",
+            &s.notes_create_hotkey,
+        );
+        set_nested_str(
+            &mut self.raw,
+            "notes",
+            "searchHotkey",
+            &s.notes_search_hotkey,
+        );
+        set_nested_str(&mut self.raw, "notes", "folder", s.notes_folder.trim());
+        set_nested_str(
+            &mut self.raw,
+            "notes",
+            "taskInbox",
+            s.notes_task_inbox.trim(),
+        );
+        set_nested_bool(
+            &mut self.raw,
+            "notes",
+            "renderMarkdown",
+            s.notes_render_markdown,
+        );
+        set_nested_bool(
+            &mut self.raw,
+            "notes",
+            "showFormattingBar",
+            s.notes_show_formatting_bar,
+        );
         set_nested_str(
             &mut self.raw,
             "navigation",
@@ -1255,66 +1292,178 @@ fn default_tile_tabs() -> Vec<TileTab> {
 
 // ---------- Notes (`notes/*.md`) & Live Markdown Tasks ----------
 
-pub fn notes_dir(paths: &FridayPaths, override_dir: Option<&Path>) -> PathBuf {
-    override_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| paths.default_notes_dir())
+pub fn notes_dir(paths: &FridayPaths, configured: &str) -> PathBuf {
+    let folder = if configured.trim().is_empty() {
+        paths.default_notes_dir()
+    } else {
+        paths.roaming.join(expand_windows_vars(configured.trim()))
+    };
+    std::path::absolute(&folder).unwrap_or(folder)
+}
+
+fn expand_windows_vars(raw: &str) -> String {
+    let mut expanded = String::new();
+    let mut rest = raw;
+    while let Some((before, after)) = rest.split_once('%') {
+        expanded.push_str(before);
+        let Some((name, tail)) = after.split_once('%') else {
+            expanded.push('%');
+            expanded.push_str(after);
+            return expanded;
+        };
+        if let Ok(value) = std::env::var(name) {
+            expanded.push_str(&value);
+        } else {
+            expanded.push('%');
+            expanded.push_str(name);
+            expanded.push('%');
+        }
+        rest = tail;
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
+pub fn read_note(path: &Path) -> io::Result<String> {
+    let source = fs::read_to_string(path)?;
+    let source = source.strip_prefix('\u{feff}').unwrap_or(&source);
+    Ok(source.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
 pub fn load_notes(dir: &Path) -> Vec<NoteDocument> {
+    read_notes(dir).unwrap_or_default()
+}
+
+pub fn read_notes(dir: &Path) -> io::Result<Vec<NoteDocument>> {
     let now = now_unix();
-    let mut entries: Vec<(i64, NoteDocument)> = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
+    let mut entries = Vec::new();
+    match fs::read_dir(dir) {
+        Ok(rd) => {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if !metadata.is_file() || entry.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    // Hide hidden, system and reparse-point files, as the WinUI repository does.
+                    if metadata.file_attributes() & 0x406 != 0 {
+                        continue;
+                    }
+                }
+                if !path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                {
+                    continue;
+                }
+                let Ok(body) = read_note(&path) else {
+                    continue;
+                };
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("無題")
+                    .to_owned();
+                let modified = metadata.modified().ok();
+                let modified_unix = modified
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(now);
+                let (updated_label, _) = format_relative_time(modified_unix, now);
+                entries.push((
+                    modified,
+                    friday_core::note_title::note_display_title(&title, &body),
+                    NoteDocument {
+                        id: path.to_string_lossy().into_owned(),
+                        title,
+                        body,
+                        updated_label,
+                    },
+                ));
             }
-            if !path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    entries.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| crate::win32::compare_japanese(&a.1, &b.1))
+    });
+    Ok(entries.into_iter().map(|(_, _, doc)| doc).collect())
+}
+
+// Resolve only immediate Markdown children of the configured folder.
+pub fn note_path<'a>(dir: &Path, id: &'a str) -> Result<&'a Path, String> {
+    let path = Path::new(id);
+    if path.parent() == Some(dir)
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        Ok(path)
+    } else {
+        Err("ノートの保存先が変わりました。".into())
+    }
+}
+
+pub fn claim_note(
+    dir: &Path,
+    title: &str,
+    except: Option<&Path>,
+    mut write: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<PathBuf> {
+    fs::create_dir_all(dir)?;
+    let occupied = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<Vec<_>>>()?;
+    for number in 1..10_000 {
+        let name = if number == 1 {
+            format!("{title}.md")
+        } else {
+            format!("{title} {number}.md")
+        };
+        let path = dir.join(&name);
+        if except == Some(path.as_path()) && path.is_file() {
+            return Ok(path);
+        }
+        let is_source = except.is_some_and(|old| {
+            crate::win32::eq_ordinal_ignore_case(&old.to_string_lossy(), &path.to_string_lossy())
+        });
+        if !is_source
+            && occupied
+                .iter()
+                .any(|other| crate::win32::eq_ordinal_ignore_case(&other.to_string_lossy(), &name))
+        {
+            continue;
+        }
+        match write(&path) {
+            Ok(()) => return Ok(path),
+            Err(error)
+                if !is_source
+                    && (error.kind() == io::ErrorKind::AlreadyExists || path.is_dir()) =>
             {
                 continue;
             }
-            let Ok(body) = fs::read_to_string(&path) else {
-                continue;
-            };
-            let title = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("無題")
-                .to_owned();
-            let modified = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(now);
-            let (updated_label, _) = format_relative_time(modified, now);
-            entries.push((
-                modified,
-                NoteDocument {
-                    id: path.to_string_lossy().into_owned(),
-                    title,
-                    body,
-                    updated_label,
-                },
-            ));
+            Err(error) => return Err(error),
         }
     }
-    entries.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let mut notes: Vec<NoteDocument> = entries.into_iter().map(|(_, doc)| doc).collect();
-    if notes.is_empty() {
-        notes.push(NoteDocument {
-            id: String::new(),
-            title: "無題".to_owned(),
-            body: String::new(),
-            updated_label: "新規".to_owned(),
-        });
+    Err(io::Error::other("空いている名前が見つかりません。"))
+}
+
+pub fn write_new_note(path: &Path, body: &str) -> io::Result<()> {
+    let mut file = fs::File::create_new(path)?;
+    if let Err(error) = file.write_all(body.as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(error);
     }
-    notes
+    Ok(())
 }
 
 pub fn save_note(dir: &Path, note: &mut NoteDocument) -> io::Result<()> {
