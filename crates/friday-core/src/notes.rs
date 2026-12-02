@@ -93,3 +93,19 @@ mod tests {
         assert_eq!(aside_title(&"😀".repeat(101)).encode_utf16().count(), 199);
     }
 }
+
+/// File state captured before reading a note for the editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoteStamp {
+    pub modified: std::time::SystemTime,
+    pub len: u64,
+}
+
+impl NoteStamp {
+    pub fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        Some(Self {
+            modified: metadata.modified().ok()?,
+            len: metadata.len(),
+        })
+    }
+}

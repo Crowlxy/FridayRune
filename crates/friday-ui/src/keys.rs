@@ -766,7 +766,7 @@ fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
     if s.note_find_open && (tx.focused() == Some("note-find-input") || ev.key == Key::Escape) {
         match ev.key {
             Key::Enter => {
-                s.step_note_find(!shift);
+                s.step_note_find(!shift, tx);
                 return true;
             }
             Key::Escape => {
@@ -782,6 +782,7 @@ fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         return true;
     }
     if ev.key == Key::Function(6) && !ctrl && !alt {
+        s.note_heading_open = false;
         let title = tx.focus_within("notes-toolbar");
         let format = tx.focus_within("notes-format-bar");
         let bar = s.has_active_note() && s.note_toolbar_available();

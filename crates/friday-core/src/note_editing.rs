@@ -981,6 +981,43 @@ fn phrase_at_end(before: &[u16]) -> Option<(usize, &[u16])> {
         .then(|| (at, &before[at + 1..]))
 }
 
+/// Append the palette's task outside any unclosed fenced code block.
+pub fn append_task(source: &str, content: &str, today: Date) -> String {
+    let line = content
+        .split_whitespace()
+        .map(|word| {
+            word.strip_prefix('@')
+                .and_then(|phrase| parse_date_phrase(phrase, today))
+                .map_or_else(|| word.to_owned(), |date| format!("📅 {}", date.iso()))
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let units = u(source);
+    let markdown = Markdown::parse(&units);
+    let mut output = source.to_owned();
+    if !source.is_empty() && !source.ends_with('\n') {
+        output.push('\n');
+    }
+    if let Some(&(first, last)) = markdown.fences.last()
+        && markdown.lines[last].kind != LineKind::FenceClose
+        && let Some((marker, len)) = opens_fence(
+            &units,
+            markdown.lines[first].start,
+            markdown.lines[first].end,
+        )
+    {
+        output.extend(std::iter::repeat_n(
+            char::from_u32(u32::from(marker)).unwrap_or('`'),
+            len,
+        ));
+        output.push('\n');
+    }
+    output.push_str("- [ ] ");
+    output.push_str(&line);
+    output.push('\n');
+    output
+}
+
 /// Paste an http(s) URL over a one-line selection: `[selection](url)`.
 pub fn paste_url(s: &[u16], start: usize, length: usize, pasted: &[u16]) -> Option<NoteEdit> {
     let url = trim(pasted);

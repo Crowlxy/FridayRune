@@ -299,6 +299,7 @@ pub struct FridayUiState {
     pub note_dirty: bool,
     note_active_id: Option<String>,
     note_original: String,
+    note_stamp: Option<friday_core::notes::NoteStamp>,
     note_save_due: Option<f64>,
     pub note_switcher_query: TextEdit,
     pub note_switcher_rows: Vec<usize>,
@@ -315,6 +316,8 @@ pub struct FridayUiState {
     pub note_window_width: f32,
     pub note_window_height: f32,
     note_notice_due: Option<f64>,
+    note_empty_since: Option<f64>,
+    pub note_empty_eyes: u8,
     pub note_open_action: Option<NoteOpenAction>,
     pub notes_inbox_edit: TextEdit,
     pub notes_folder_pick_requested: bool,
@@ -532,6 +535,7 @@ impl FridayUiState {
             note_dirty: false,
             note_active_id: None,
             note_original: initial_note_body,
+            note_stamp: None,
             note_save_due: None,
             note_switcher_query: TextEdit::new(""),
             note_switcher_rows: Vec::new(),
@@ -547,6 +551,8 @@ impl FridayUiState {
             note_window_width: dim::NOTES_WIDTH,
             note_window_height: dim::NOTES_HEIGHT,
             note_notice_due: None,
+            note_empty_since: None,
+            note_empty_eyes: 0,
             note_open_action: None,
             notes_inbox_edit,
             notes_folder_pick_requested: false,
@@ -2185,6 +2191,21 @@ impl FridayUiState {
         if required.is_empty() && self.flag_invalid_choice() {
             return;
         }
+        if item.id.0 == "friday:note-task-add" {
+            if !required.is_empty() {
+                self.flag_missing_arguments(&required);
+                return;
+            }
+            match self.backend.add_note_task(&values["内容"]) {
+                Ok(title) => {
+                    self.backend.record_launch(&item.id, &self.query.text);
+                    self.clear_arguments();
+                    self.set_hud(format!("「{title}」にタスクを追加しました"), false);
+                }
+                Err(error) => self.set_hud(error, true),
+            }
+            return;
+        }
         let template_args = quicklink_arguments(&item.target_path);
         let resolved = if template_args.is_empty() {
             if !required.is_empty() {
@@ -2976,6 +2997,7 @@ impl FridayUiState {
         self.backend
             .notes()
             .get(self.active_note_idx)
+            .filter(|note| self.note_active_id.as_ref() == Some(&note.id))
             .map(|n| friday_core::note_title::note_display_title(&n.title, &self.note_editor.text))
             .unwrap_or_else(|| "Notes".to_owned())
     }

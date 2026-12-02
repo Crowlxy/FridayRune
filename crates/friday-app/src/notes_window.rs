@@ -200,7 +200,14 @@ fn restore_bounds(window: &WindowHandle, initial: bool) {
     let saved = LIFETIME.with(|l| l.borrow().saved.clone());
     if let (Some(x), Some(y), Some(width), Some(height)) =
         (saved.x, saved.y, saved.width, saved.height)
-        && let Some(monitor) = activation::monitor_at_point(x.saturating_add(width / 2), y)
+        && width > 0
+        && height > 0
+        && let Some(monitor) = activation::monitor_overlapping_rect(
+            x,
+            y,
+            width,
+            (52.0 * cursor_monitor.scale).round() as i32,
+        )
     {
         let area = monitor.work_area;
         let scale = monitor.scale;

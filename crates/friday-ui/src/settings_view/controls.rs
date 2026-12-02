@@ -71,6 +71,9 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
         block = block.child(card);
         if head_off && !section.is_empty() {
             block = block.opacity(0.5);
+            if cat == SettingsCategory::Notes {
+                block = block.inert();
+            }
         }
         page = page.child(block);
     }
@@ -202,10 +205,10 @@ fn setting_row(
 
     let mut control = control_el(s, &key, spec, t);
     if cat == SettingsCategory::Notes
-        && idx > 0
-        && (!s.backend.settings().notes_enabled
-            || (spec.title == "書式バーを表示する" && !s.backend.settings().notes_render_markdown))
+        && spec.title == "書式バーを表示する"
+        && !s.backend.settings().notes_render_markdown
     {
+        labels = labels.opacity(0.5);
         control = control.disabled(true).opacity(0.5);
     }
     if is_wide(&spec.control) {

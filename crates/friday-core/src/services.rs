@@ -122,6 +122,7 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         &mut self,
         id: &str,
         _original: &str,
+        _stamp: Option<crate::notes::NoteStamp>,
         body: &str,
     ) -> Result<(String, Option<String>), String> {
         let index = self
@@ -161,6 +162,8 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
                 title,
                 body: String::new(),
                 updated_label: "たった今".into(),
+                read_error: None,
+                stamp: None,
             },
         );
         Ok(id)
@@ -175,6 +178,10 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
             .ok_or("ノートが見つかりません。")?;
         note.title = title;
         Ok(note.id.clone())
+    }
+
+    fn add_note_task(&mut self, _content: &str) -> Result<String, String> {
+        Err("タスクを追加できません。".into())
     }
 
     fn trash_note(&mut self, id: &str) -> Result<(), String> {

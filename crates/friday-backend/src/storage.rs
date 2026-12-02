@@ -1330,6 +1330,14 @@ pub fn read_note(path: &Path) -> io::Result<String> {
     Ok(source.replace("\r\n", "\n").replace('\r', "\n"))
 }
 
+pub fn note_read_error(title: &str, error: &io::Error) -> String {
+    if error.kind() == io::ErrorKind::InvalidData {
+        format!("「{title}」は UTF-8 ではないため開けません。")
+    } else {
+        format!("ノートを読めません: {error}")
+    }
+}
+
 pub fn load_notes(dir: &Path) -> Vec<NoteDocument> {
     read_notes(dir).unwrap_or_default()
 }
@@ -1362,15 +1370,17 @@ pub fn read_notes(dir: &Path) -> io::Result<Vec<NoteDocument>> {
                 {
                     continue;
                 }
-                let Ok(body) = read_note(&path) else {
-                    continue;
-                };
                 let title = path
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("無題")
                     .to_owned();
-                let modified = metadata.modified().ok();
+                let (body, read_error) = match read_note(&path) {
+                    Ok(body) => (body, None),
+                    Err(error) => (String::new(), Some(note_read_error(&title, &error))),
+                };
+                let stamp = friday_core::notes::NoteStamp::from_metadata(&metadata);
+                let modified = stamp.map(|stamp| stamp.modified);
                 let modified_unix = modified
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map(|d| d.as_secs() as i64)
@@ -1384,6 +1394,8 @@ pub fn read_notes(dir: &Path) -> io::Result<Vec<NoteDocument>> {
                         title,
                         body,
                         updated_label,
+                        read_error,
+                        stamp,
                     },
                 ));
             }
@@ -2106,6 +2118,8 @@ mod tests {
             title: "無題 2".to_owned(),
             body: body.clone(),
             updated_label: String::new(),
+            read_error: None,
+            stamp: None,
         }];
         let tasks = extract_tasks(&notes);
         assert_eq!(tasks.len(), 2);
@@ -2133,6 +2147,8 @@ mod tests {
             title: ". Meeting .".to_owned(),
             body: String::new(),
             updated_label: String::new(),
+            read_error: None,
+            stamp: None,
         };
         save_note(&root, &mut note).unwrap();
         assert_eq!(Path::new(&note.id), root.join("Meeting 2.md"));

@@ -311,6 +311,10 @@ pub struct NoteDocument {
     pub title: String,
     pub body: String,
     pub updated_label: String,
+    #[serde(skip)]
+    pub read_error: Option<String>,
+    #[serde(skip)]
+    pub stamp: Option<crate::notes::NoteStamp>,
 }
 
 impl NoteDocument {

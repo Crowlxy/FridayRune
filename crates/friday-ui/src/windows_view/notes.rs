@@ -2,7 +2,8 @@
 
 use friday_core::note_title::{NoteInlineKind, note_inlines};
 use rune::{
-    Color, Cx, El, KeyEvent, Shape, Span, TextStyle, Tx, canvas, col, el, row, spacer, text, text_input,
+    Align, Color, Cx, El, KeyEvent, LineFill, Shape, Span, TextHighlight, TextStyle, Tx, canvas,
+    col, el, row, spacer, text, text_input,
 };
 
 use super::surface_window;
@@ -123,6 +124,9 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
                 .child(
                     text(title)
                         .key("notes-title")
+                        .w_full()
+                        .min_w(0.0)
+                        .align(Align::Center)
                         .truncate()
                         .font(typo::row_title_bold())
                         .color(t.text_primary),
@@ -155,7 +159,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
     if s.has_active_note() {
         content = content.child(editor(s, t)).child(footer(s, t));
     } else {
-        content = content.child(empty_editor(t));
+        content = content.child(empty_editor(s.note_empty_eyes, t));
     }
     let mut root = surface_window("notes-root", "Notes", s, t, content);
     if s.note_find_open {
@@ -189,24 +193,21 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
 }
 
 fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
-    let (mut spans, strikes) = if s.backend.settings().notes_render_markdown {
+    let (spans, strikes, line_fills) = if s.backend.settings().notes_render_markdown {
         markdown_spans(&s.note_editor.text, s.note_editor.range(), t)
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new())
     };
-    if s.note_find_open {
-        let (start, end) = s.note_editor.range();
-        if start < end {
-            spans.push(Span::new(start, end).bg(find_highlight(t), 0.0));
-        }
-    }
+    let (start, end) = s.note_editor.range();
+    let highlight = (s.note_find_open && start < end)
+        .then(|| TextHighlight::new(start..end, find_highlight(t)).key("note-find-hit"));
     col()
         .key("notes-body")
         .w_full()
         .min_h(0.0)
         .grow(1.0)
-        .px(16.0)
-        .pt(6.0)
+        .scroll(rune::ScrollSpec::default())
+        .scroll_margin(6.0)
         .child(
             text_input(&s.note_editor, TextStyle::new(15.0, 400.0).lh(18.0))
                 .key("note-editor")
@@ -214,9 +215,13 @@ fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
                 .w_full()
                 .min_h(0.0)
                 .grow(1.0)
+                .px(16.0)
+                .pt(6.0)
                 .color(note_text(t))
+                .text_highlights(highlight)
                 .spans(spans)
                 .strikes(strikes)
+                .line_fills(line_fills)
                 .reveal_caret_on_focus(true)
                 .on_edit(|s: &mut FridayUiState| &mut s.note_editor)
                 .on_input_change(FridayUiState::note_source_changed)
@@ -235,11 +240,12 @@ fn markdown_spans(
     source: &str,
     selected: (usize, usize),
     t: &FridayTheme,
-) -> (Vec<Span>, Vec<Strike>) {
+) -> (Vec<Span>, Vec<Strike>, Vec<LineFill>) {
     let mut spans = Vec::new();
     let mut strikes = Vec::new();
+    let mut line_fills = Vec::new();
     let mut offset = 0;
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence: Option<(u8, usize, usize)> = None;
     for raw in source.split_inclusive('\n') {
         let line = raw.strip_suffix('\n').unwrap_or(raw);
         let start = offset;
@@ -255,15 +261,15 @@ fn markdown_spans(
                 .take_while(|byte| *byte == first)
                 .count();
             if (fence.is_none() && run >= 3)
-                || fence.is_some_and(|(marker, width)| {
+                || fence.is_some_and(|(marker, width, _)| {
                     first == marker && run >= width && line_trimmed[run..].trim().is_empty()
                 })
             {
-                fence = if fence.is_none() {
-                    Some((first, run))
+                if let Some((_, _, from)) = fence.take() {
+                    line_fills.push(LineFill::new(from, end).bg(code_fill(t)));
                 } else {
-                    None
-                };
+                    fence = Some((first, run, start));
+                }
                 spans.push(
                     Span::new(start, end)
                         .color(t.text_tertiary)
@@ -274,12 +280,7 @@ fn markdown_spans(
             }
         }
         if fence.is_some() {
-            spans.push(
-                Span::new(start, end)
-                    .mono()
-                    .size(14.0)
-                    .bg(code_fill(t), 2.0),
-            );
+            spans.push(Span::new(start, end).mono().size(14.0));
             continue;
         }
         let hashes = line_trimmed
@@ -295,8 +296,13 @@ fn markdown_spans(
         // text in the tertiary ink the hidden markers use on the caret line.
         if heading.is_none() && prefix <= 3 {
             let marker = list_marker(line_trimmed);
+            if first == b'>' {
+                line_fills.push(LineFill::new(start, end).left_bar(2.0, t.text_tertiary));
+            }
             if marker > 0 {
-                spans.push(Span::new(start + prefix, start + prefix + marker).color(t.text_tertiary));
+                spans.push(
+                    Span::new(start + prefix, start + prefix + marker).color(t.text_tertiary),
+                );
             }
         }
         let visible_prefix = heading.map_or(0, |_| prefix + hashes + 1);
@@ -342,20 +348,36 @@ fn markdown_spans(
             }
         }
     }
-    (spans, strikes)
+    if let Some((_, _, from)) = fence {
+        line_fills.push(LineFill::new(from, source.len()).bg(code_fill(t)));
+    }
+    (spans, strikes, line_fills)
 }
 
-/// The brand face `meh-blink` (Assets/Motion) at `EmptyMotionHeight` 44, eyes open.
-fn meh_face(ink: Color) -> El {
+/// The three eye shapes in the brand's 44-point meh-blink motion.
+fn meh_face(eyes: u8, ink: Color) -> El {
+    let (first, second) = match eyes {
+        1 => (
+            "M24 88 L36 76 H72 V88 L60 100 H24 Z",
+            "M24 160 L36 148 H72 V160 L60 172 H24 Z",
+        ),
+        2 => ("M24 84 H72 V100 H24 Z", "M24 156 H72 V172 H24 Z"),
+        _ => (
+            "M24 64 L36 52 H72 V88 L60 100 H24 Z",
+            "M24 136 L36 124 H72 V160 L60 172 H24 Z",
+        ),
+    };
     let shape = Shape::new()
         .view_box(188.0, 224.0)
-        .fill_svg("M24 64 L36 52 H72 V88 L60 100 H24 Z", ink)
-        .fill_svg("M24 136 L36 124 H72 V160 L60 172 H24 Z", ink)
+        .fill_svg(first, ink)
+        .fill_svg(second, ink)
         .fill_svg("M124 24 H164 L136 200 H96 Z", ink);
-    canvas(shape).key("notes-empty-face").size(44.0 * 188.0 / 224.0, 44.0)
+    canvas(shape)
+        .key("notes-empty-face")
+        .size(44.0 * 188.0 / 224.0, 44.0)
 }
 
-fn empty_editor(t: &FridayTheme) -> El {
+fn empty_editor(eyes: u8, t: &FridayTheme) -> El {
     let action = text_button("note-empty-create", "新しいノート", t, |s| {
         s.new_note()
     })
@@ -369,7 +391,7 @@ fn empty_editor(t: &FridayTheme) -> El {
         .grow(1.0)
         .center()
         .gap(12.0)
-        .child(meh_face(t.text_tertiary))
+        .child(meh_face(eyes, t.text_tertiary))
         .child(
             text("ノートはありません")
                 .font(row_text())
@@ -588,7 +610,7 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
             .color(t.text_primary)
             .placeholder("ノートの中を検索…", t.text_secondary)
             .on_edit(|s: &mut FridayUiState| &mut s.note_find_query)
-            .on_input_change(|s: &mut FridayUiState, _| s.note_find_query_changed())
+            .on_input_change(FridayUiState::note_find_query_changed)
             .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx)),
     )
     .child(
@@ -604,7 +626,7 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
             t.text_secondary,
             24.0,
             t,
-            |s, _| s.step_note_find(false),
+            |s, tx| s.step_note_find(false, tx),
         )
         .preserve_focus_on_press(true),
     )
@@ -616,7 +638,7 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
             t.text_secondary,
             24.0,
             t,
-            |s, _| s.step_note_find(true),
+            |s, tx| s.step_note_find(true, tx),
         )
         .preserve_focus_on_press(true),
     )
@@ -632,6 +654,8 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
 }
 
 fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
+    let top = 108.0_f32.min((s.note_window_height - 132.0).max(52.0));
+    let available = (s.note_window_height - top - 36.0).max(0.0);
     let mut search = row()
         .w_full()
         .h(34.0)
@@ -676,7 +700,7 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
     let body = if count == 0 {
         col()
             .w_full()
-            .h(96.0)
+            .h(96.0_f32.min(available))
             .gap(8.0)
             .center()
             .child(glyph(glyphs::DOCUMENT, 16.0, t.text_secondary))
@@ -693,15 +717,13 @@ fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
         col()
             .key("note-switcher-scroll")
             .w_full()
-            .h((16.0 + 36.0 * count as f32)
-                .min(206.0)
-                .min((s.note_window_height - 142.0).max(38.0)))
+            .h((16.0 + 36.0 * count as f32).min(206.0).min(available))
             .scroll(rune::ScrollSpec::default())
             .child(list)
     };
     row()
         .key("note-switcher-anchor")
-        .pin(Some(0.0), Some(108.0), Some(0.0), None)
+        .pin(Some(0.0), Some(top), Some(0.0), None)
         .center()
         .child(
             float(
@@ -755,7 +777,7 @@ fn note_row(s: &FridayUiState, row_index: usize, index: usize, t: &FridayTheme) 
                 .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx)),
         );
     }
-    let title = if index == s.active_note_idx {
+    let title = if s.has_active_note() && index == s.active_note_idx {
         s.active_note_display_title()
     } else {
         note.display_title()
@@ -955,7 +977,10 @@ fn list_marker(line: &str) -> usize {
         Some(b'>') => 1,
         _ => {
             let digits = b.iter().take_while(|c| c.is_ascii_digit()).count();
-            if (1..=9).contains(&digits) && matches!(b.get(digits), Some(b'.' | b')')) && (b.len() == digits + 1 || space(digits + 1)) {
+            if (1..=9).contains(&digits)
+                && matches!(b.get(digits), Some(b'.' | b')'))
+                && (b.len() == digits + 1 || space(digits + 1))
+            {
                 digits + 1
             } else {
                 0

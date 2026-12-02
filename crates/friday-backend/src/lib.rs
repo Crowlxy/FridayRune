@@ -46,7 +46,7 @@ use std::thread;
 #[cfg(feature = "bench")]
 use friday_core::bench::{self, Detail};
 use friday_core::models::{
-    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter,
+    ActionEntry, AiProviderSummary, AiTurn, ArgumentSpec, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, IconBitmap, IconHint, IndexStatus, ItemId, ItemKind,
     MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData, QuicklinkEntry,
     RegisteredFolderItem, SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem,
@@ -216,7 +216,11 @@ impl RealBackend {
             eprintln!("Friday backup recovery: {error}");
         }
         let notes_root = notes_dir(&paths, &loaded_settings.settings.notes_folder);
-        let notes = load_notes(&notes_root);
+        let notes = if loaded_settings.settings.notes_enabled {
+            load_notes(&notes_root)
+        } else {
+            Vec::new()
+        };
         let tasks = extract_tasks(&notes);
         let tile_tabs = load_tiles(&paths);
         let snippets = load_snippets(&paths);
@@ -468,6 +472,16 @@ impl RealBackend {
             Ok(()) => self.loaded_settings = settings,
             Err(error) => eprintln!("Friday AI settings: {error}"),
         }
+    }
+
+    fn replace_notes_root(&mut self, root: PathBuf) {
+        self.notes = if self.loaded_settings.settings.notes_enabled {
+            load_notes(&root)
+        } else {
+            Vec::new()
+        };
+        self.tasks = extract_tasks(&self.notes);
+        self.notes_root = root;
     }
 
     fn apply_settings(&mut self) -> Result<(), String> {
@@ -1083,6 +1097,21 @@ fn build_manual_catalog(
                 command.target_path = format!("friday://{}", &id[7..]);
                 insert(command, CoreItemKind::Command, Vec::new());
             }
+        }
+        if item.id.0 == "friday:tasks" {
+            let mut command = item.clone();
+            command.id = ItemId::from("friday:note-task-add");
+            command.title = "タスクを追加".into();
+            command.primary_action_label.clone_from(&command.title);
+            command.target_path = "friday://note-task-add".into();
+            command.opens_mode = None;
+            command.arguments = vec![ArgumentSpec {
+                name: "内容".into(),
+                placeholder: "内容".into(),
+                required: true,
+                choices: Vec::new(),
+            }];
+            insert(command, CoreItemKind::Command, Vec::new());
         }
         insert(item, CoreItemKind::Command, aliases);
     }
@@ -2110,6 +2139,10 @@ impl WorkspaceService for RealBackend {
     }
 }
 
+fn note_stamp(path: &Path) -> Option<friday_core::notes::NoteStamp> {
+    friday_core::notes::NoteStamp::from_metadata(&fs::metadata(path).ok()?)
+}
+
 impl FridayBackend for RealBackend {
     #[cfg(windows)]
     fn update_status(&self) -> friday_core::models::UpdateStatus {
@@ -2169,10 +2202,8 @@ impl FridayBackend for RealBackend {
             .save(&self.paths, &snapshot)
             .map_err(|error| format!("設定を保存できません: {error}"))?;
         let root = notes_dir(&self.paths, &snapshot.notes_folder);
-        if root != self.notes_root {
-            self.notes = load_notes(&root);
-            self.tasks = extract_tasks(&self.notes);
-            self.notes_root = root;
+        if root != self.notes_root || snapshot.notes_enabled != notes_were_enabled {
+            self.replace_notes_root(root);
         }
         if snapshot.notes_enabled != notes_were_enabled {
             self.rebuild_manual_catalog();
@@ -2202,6 +2233,7 @@ impl FridayBackend for RealBackend {
         &mut self,
         id: &str,
         original: &str,
+        stamp: Option<friday_core::notes::NoteStamp>,
         body: &str,
     ) -> Result<(String, Option<String>), String> {
         let path = storage::note_path(&self.notes_root, id)?;
@@ -2209,9 +2241,10 @@ impl FridayBackend for RealBackend {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("無題");
+        let current_stamp = note_stamp(path);
         let disk = storage::read_note(path);
         let aside = match &disk {
-            Ok(disk) => disk != original,
+            Ok(disk) => disk != original || stamp.is_some_and(|stamp| Some(stamp) != current_stamp),
             Err(error) if error.kind() == std::io::ErrorKind::InvalidData => true,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
             Err(error) => return Err(format!("保存できませんでした: {error}")),
@@ -2231,14 +2264,20 @@ impl FridayBackend for RealBackend {
             .unwrap_or(title);
         let saved_id = saved.to_string_lossy().into_owned();
         self.notes.retain(|n| n.id != id && n.id != saved_id);
-        if aside && let Ok(disk) = disk {
+        if aside {
+            let (body, read_error) = match disk {
+                Ok(body) => (body, None),
+                Err(error) => (String::new(), Some(storage::note_read_error(title, &error))),
+            };
             self.notes.insert(
                 0,
                 NoteDocument {
                     id: id.to_owned(),
                     title: title.to_owned(),
-                    body: disk,
+                    body,
                     updated_label: "たった今".into(),
+                    read_error,
+                    stamp: current_stamp,
                 },
             );
         }
@@ -2249,6 +2288,8 @@ impl FridayBackend for RealBackend {
                 title: saved_title.to_owned(),
                 body: body.to_owned(),
                 updated_label: "たった今".into(),
+                read_error: None,
+                stamp: note_stamp(&saved),
             },
         );
         self.tasks = extract_tasks(&self.notes);
@@ -2261,7 +2302,9 @@ impl FridayBackend for RealBackend {
     fn create_note(&mut self) -> Result<String, String> {
         self.refresh_notes()?;
         if let Some(note) = self.notes.iter().find(|n| {
-            friday_core::note_title::is_unnamed_note_title(&n.title) && n.body.trim().is_empty()
+            n.read_error.is_none()
+                && friday_core::note_title::is_unnamed_note_title(&n.title)
+                && n.body.trim().is_empty()
         }) {
             return Ok(note.id.clone());
         }
@@ -2284,6 +2327,8 @@ impl FridayBackend for RealBackend {
                     .into_owned(),
                 body: String::new(),
                 updated_label: "たった今".into(),
+                read_error: None,
+                stamp: note_stamp(&path),
             },
         );
         Ok(id)
@@ -2313,6 +2358,39 @@ impl FridayBackend for RealBackend {
         }
         self.tasks = extract_tasks(&self.notes);
         Ok(renamed)
+    }
+
+    fn add_note_task(&mut self, content: &str) -> Result<String, String> {
+        if !self.loaded_settings.settings.notes_enabled {
+            return Err("ノートが無効です。".into());
+        }
+        if content.trim().is_empty() {
+            return Err("足すタスクの内容がありません。".into());
+        }
+        let title =
+            friday_core::notes::validate_title(&self.loaded_settings.settings.notes_task_inbox)?;
+        fs::create_dir_all(&self.notes_root)
+            .map_err(|e| format!("ノートのフォルダを作れません: {e}"))?;
+        let path = self.notes_root.join(format!("{title}.md"));
+        let stamp = note_stamp(&path);
+        let (path, body) = match storage::read_note(&path) {
+            Ok(body) => (path, body),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (
+                storage::claim_note(&self.notes_root, title, None, |path| {
+                    storage::write_new_note(path, "")
+                })
+                .map_err(|e| format!("ノートを作れません: {e}"))?,
+                String::new(),
+            ),
+            Err(error) => return Err(storage::note_read_error(title, &error)),
+        };
+        let new_body = friday_core::note_editing::append_task(&body, content, self.local_today());
+        let (saved, _) = self.save_note_edit(&path.to_string_lossy(), &body, stamp, &new_body)?;
+        Ok(Path::new(&saved)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned())
     }
 
     fn trash_note(&mut self, id: &str) -> Result<(), String> {
@@ -2554,10 +2632,10 @@ impl FridayBackend for RealBackend {
             let previous =
                 std::mem::replace(&mut self.loaded_settings, LoadedSettings::load(&self.paths));
             let root = notes_dir(&self.paths, &self.loaded_settings.settings.notes_folder);
-            if root != self.notes_root {
-                self.notes = load_notes(&root);
-                self.tasks = extract_tasks(&self.notes);
-                self.notes_root = root;
+            if root != self.notes_root
+                || previous.settings.notes_enabled != self.loaded_settings.settings.notes_enabled
+            {
+                self.replace_notes_root(root);
             }
             self.rebuild_manual_catalog();
             if self.background_index
@@ -3376,6 +3454,8 @@ mod tests {
             title: "Meeting".to_owned(),
             body: "second".to_owned(),
             updated_label: String::new(),
+            read_error: None,
+            stamp: None,
         };
         save_note(&dir, &mut note).unwrap();
         assert_eq!(Path::new(&note.id), dir.join("Meeting 2.md"));
@@ -3402,17 +3482,29 @@ mod tests {
         fs::write(dir.join("壊れた.md"), [0xff]).unwrap();
         let mut backend = RealBackend::start_in(paths, false);
         backend.refresh_notes().unwrap();
-        assert_eq!(backend.notes().len(), 1);
-        assert_eq!(backend.notes()[0].body, "# 予定\n本文\n末尾");
-        assert_eq!(backend.notes()[0].display_title(), "予定");
-        let id = backend.notes()[0].id.clone();
-        fs::write(&original, "外部編集").unwrap();
+        assert_eq!(backend.notes().len(), 2);
+        let unreadable = backend
+            .notes()
+            .iter()
+            .find(|n| n.title == "壊れた")
+            .unwrap();
+        assert_eq!(
+            unreadable.read_error.as_deref(),
+            Some("「壊れた」は UTF-8 ではないため開けません。")
+        );
+        let note = backend.notes().iter().find(|n| n.title == "無題").unwrap();
+        assert_eq!(note.body, "# 予定\n本文\n末尾");
+        assert_eq!(note.display_title(), "予定");
+        let (id, stamp) = (note.id.clone(), note.stamp);
+        // The normalized text is unchanged, but the C# file stamp detects the BOM and CRLF edit.
+        fs::write(&original, "# 予定\n本文\n末尾").unwrap();
         let (saved, notice) = backend
-            .save_note_edit(&id, "# 予定\n本文\n末尾", "アプリ編集")
+            .save_note_edit(&id, "# 予定\n本文\n末尾", stamp, "アプリ編集")
             .unwrap();
         assert!(notice.unwrap().contains("上書きせずに"));
-        assert_eq!(fs::read_to_string(&original).unwrap(), "外部編集");
+        assert_eq!(fs::read_to_string(&original).unwrap(), "# 予定\n本文\n末尾");
         assert_eq!(fs::read_to_string(&saved).unwrap(), "アプリ編集");
+        assert_eq!(fs::read(dir.join("壊れた.md")).unwrap(), [0xff]);
 
         let empty = backend.create_note().unwrap();
         assert!(empty.ends_with("無題 2.md"));
@@ -3868,9 +3960,29 @@ mod tests {
         fs::write(&note_file, before).unwrap();
 
         let mut backend = RealBackend::start_in(paths, false);
+        assert!(backend.notes().is_empty());
+        backend.settings_mut().notes_enabled = true;
+        backend.notify_settings_changed().unwrap();
         let open_tasks = backend.search_tasks("", false);
         assert_eq!(open_tasks.len(), 1);
         assert_eq!(open_tasks[0].text, "議事録共有");
+        let add = backend.search_launcher(1, "タスクを追加", false);
+        assert!(
+            add.items
+                .iter()
+                .any(|item| item.id.0 == "friday:note-task-add")
+        );
+        let inbox = ndir.join("タスク.md");
+        fs::write(&inbox, "~~~rust\ncode").unwrap();
+        assert_eq!(
+            backend.add_note_task(" 見積     @明日 ",).unwrap(),
+            "タスク"
+        );
+        let tomorrow = backend.local_today().add_days(1).iso();
+        assert_eq!(
+            fs::read_to_string(inbox).unwrap(),
+            format!("~~~rust\ncode\n~~~\n- [ ] 見積 📅 {tomorrow}\n")
+        );
 
         let prefix = format!("task:{}", note_file.display());
         for line in [2, 5, 7] {

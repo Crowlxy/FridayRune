@@ -26,9 +26,14 @@ impl FridayUiState {
     }
 
     pub(super) fn load_note_index(&mut self, index: usize) {
-        self.active_note_idx = index;
         let note = self.backend.notes().get(index);
+        if let Some(error) = note.and_then(|note| note.read_error.clone()) {
+            self.set_note_notice(error, true);
+            return;
+        }
+        self.active_note_idx = index;
         self.note_active_id = note.map(|n| n.id.clone());
+        self.note_stamp = note.and_then(|n| n.stamp);
         self.note_original = note.map(|n| n.body.clone()).unwrap_or_default();
         self.note_editor = TextEdit::new(self.note_original.clone());
         self.note_seen_len = self.note_editor.text.len();
@@ -38,7 +43,9 @@ impl FridayUiState {
     }
 
     pub fn restore_notes(&mut self, filename: Option<&str>, tx: &mut Tx) {
-        self.refresh_notes_list();
+        if !self.read_note_list() {
+            return;
+        }
         let index = self.backend.notes().iter().position(|note| {
             Path::new(&note.id)
                 .file_name()
@@ -84,12 +91,15 @@ impl FridayUiState {
 
     fn select_note_id(&mut self, id: &str) {
         if let Some(index) = self.backend.notes().iter().position(|note| note.id == id) {
+            let note = &self.backend.notes()[index];
             if self.note_active_id.as_deref() != Some(id)
-                || self.note_original != self.backend.notes()[index].body
+                || self.note_original != note.body
+                || note.read_error.is_some()
             {
                 self.load_note_index(index);
             } else {
                 self.active_note_idx = index;
+                self.note_stamp = note.stamp;
             }
         }
     }
@@ -414,10 +424,12 @@ impl FridayUiState {
             self.note_dirty = false;
             return true;
         }
-        match self
-            .backend
-            .save_note_edit(&id, &self.note_original, &self.note_editor.text)
-        {
+        match self.backend.save_note_edit(
+            &id,
+            &self.note_original,
+            self.note_stamp,
+            &self.note_editor.text,
+        ) {
             Ok((saved, notice)) => {
                 self.note_original.clone_from(&self.note_editor.text);
                 self.note_active_id = Some(saved.clone());
@@ -443,7 +455,7 @@ impl FridayUiState {
         if self.active_window != FridayWindowKind::Notes {
             return false;
         }
-        let mut changed = false;
+        let mut changed = self.poll_note_empty_motion(now, tx);
         if self.note_save_due.is_some_and(|due| now >= due) && !self.note_editor.is_composing() {
             self.commit_note();
             changed = true;
@@ -468,6 +480,25 @@ impl FridayUiState {
             }
         }
         changed
+    }
+
+    fn poll_note_empty_motion(&mut self, now: f64, tx: &mut Tx) -> bool {
+        if self.has_active_note() || self.backend.settings().reduced_motion {
+            self.note_empty_since = None;
+            return std::mem::take(&mut self.note_empty_eyes) != 0;
+        }
+        // The hold frames of Assets/Motion/meh-blink.json (25 fps, 80 frames).
+        let start = *self.note_empty_since.get_or_insert(now);
+        let elapsed_frames = ((now - start) * 25.0 + 1e-7).floor() as u64;
+        let (eyes, next) = match elapsed_frames % 80 {
+            0..60 => (0, 60),
+            60..62 => (1, 62),
+            62..66 => (2, 66),
+            66..68 => (1, 68),
+            _ => (0, 140),
+        };
+        tx.wake_at(start + (elapsed_frames / 80 * 80 + next) as f64 / 25.0);
+        std::mem::replace(&mut self.note_empty_eyes, eyes) != eyes
     }
 
     fn set_note_notice(&mut self, message: impl Into<String>, is_error: bool) {
@@ -500,17 +531,33 @@ impl FridayUiState {
             self.note_heading_open = false;
             self.note_rename = None;
             self.note_trash = None;
+            self.note_empty_since = None;
+            self.note_empty_eyes = 0;
             self.hide_requested = true;
             self.active_window = FridayWindowKind::Palette;
         }
     }
 
     pub fn refresh_notes_list(&mut self) {
+        if self.read_note_list() {
+            self.sync_note_buffer();
+        }
+    }
+
+    fn read_note_list(&mut self) -> bool {
         if let Err(error) = self.backend.refresh_notes() {
             self.set_note_notice(error, true);
-            return;
+            return false;
         }
-        self.sync_note_buffer();
+        if let Some(id) = &self.note_active_id {
+            self.active_note_idx = self
+                .backend
+                .notes()
+                .iter()
+                .position(|note| &note.id == id)
+                .unwrap_or(self.backend.notes().len());
+        }
+        true
     }
 
     pub(super) fn sync_note_buffer(&mut self) {
@@ -534,7 +581,9 @@ impl FridayUiState {
 
     pub fn open_note_switcher(&mut self, tx: &mut Tx) {
         self.commit_note();
-        self.refresh_notes_list();
+        if !self.read_note_list() {
+            return;
+        }
         self.note_switcher_open = true;
         self.note_heading_open = false;
         self.note_rename = None;
@@ -595,7 +644,11 @@ impl FridayUiState {
         self.note_switcher_selected = self
             .note_switcher_rows
             .iter()
-            .position(|&index| index == self.active_note_idx)
+            .position(|&index| {
+                notes
+                    .get(index)
+                    .is_some_and(|note| self.note_active_id.as_deref() == Some(&note.id))
+            })
             .unwrap_or(0);
     }
 
@@ -674,9 +727,11 @@ impl FridayUiState {
             match self.backend.trash_note(&id) {
                 Ok(()) => {
                     if self.note_active_id.as_deref() == Some(&id) {
-                        self.load_note_index(0);
+                        self.load_note_index(self.backend.notes().len());
                         if let Some(successor) = successor {
                             self.select_note_id(&successor);
+                        } else {
+                            self.load_note_index(0);
                         }
                     }
                     self.update_note_rows();
@@ -706,7 +761,7 @@ impl FridayUiState {
         self.note_find_open = true;
         self.note_find_query
             .set_selection(0, self.note_find_query.text.len());
-        self.select_note_find(self.note_find_anchor, true, false);
+        self.note_find_query_changed(tx);
         tx.focus("note-find-input", false);
     }
 
@@ -715,20 +770,21 @@ impl FridayUiState {
         self.focus_note_editor(tx);
     }
 
-    pub fn note_find_query_changed(&mut self) {
-        self.select_note_find(self.note_find_anchor, true, false);
+    pub fn note_find_query_changed(&mut self, tx: &mut Tx) {
+        self.select_note_find(self.note_find_anchor, true, false, tx);
     }
 
-    pub fn step_note_find(&mut self, forward: bool) {
+    pub fn step_note_find(&mut self, forward: bool, tx: &mut Tx) {
         let (start, end) = self.note_editor.range();
         self.select_note_find(
             if forward { end.max(start + 1) } else { start },
             forward,
             true,
+            tx,
         );
     }
 
-    fn select_note_find(&mut self, anchor: usize, forward: bool, keep_anchor: bool) {
+    fn select_note_find(&mut self, anchor: usize, forward: bool, keep_anchor: bool, tx: &mut Tx) {
         let matches = note_matches(&self.note_editor.text, &self.note_find_query.text);
         let found = if forward {
             matches
@@ -743,6 +799,8 @@ impl FridayUiState {
         };
         if let Some(&(start, end)) = found {
             self.note_editor.set_selection(start, end);
+            // Leave room above the match for the floating search bar.
+            tx.scroll_key_to("note-editor/note-find-hit", 38.0);
             if keep_anchor {
                 self.note_find_anchor = start;
             }

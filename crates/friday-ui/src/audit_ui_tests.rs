@@ -872,6 +872,8 @@ fn open_note(ui: &mut Ui, title: &str, body: &str) {
                 title,
                 body,
                 updated_label: "たった今".to_owned(),
+                read_error: None,
+                stamp: None,
             },
         );
         s.active_note_idx = 0;
@@ -997,7 +999,10 @@ fn notes_editor_keys_follow_the_winui_list_helpers() {
     assert_eq!(ui.state().note_editor.text, "- [ ] 牛乳");
     ui.press(Key::Enter, ctrl());
     let today = ui.state().backend.local_today().iso();
-    assert_eq!(ui.state().note_editor.text, format!("- [x] 牛乳 ✅ {today}"));
+    assert_eq!(
+        ui.state().note_editor.text,
+        format!("- [x] 牛乳 ✅ {today}")
+    );
     ui.press(Key::Enter, ctrl());
     assert_eq!(ui.state().note_editor.text, "- [ ] 牛乳");
     // Tab outside a list is a tab character.
@@ -1010,14 +1015,39 @@ fn notes_editor_keys_follow_the_winui_list_helpers() {
 }
 
 #[test]
+fn unreadable_note_is_listed_and_leaves_the_editor_untouched() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "会議", "この本文を残す");
+    let error = "「壊れた」は UTF-8 ではないため開けません。";
+    ui.run(|s| {
+        s.backend.notes_mut().push(NoteDocument {
+            id: "note:broken".to_owned(),
+            title: "壊れた".to_owned(),
+            body: String::new(),
+            updated_label: String::new(),
+            read_error: Some(error.to_owned()),
+            stamp: None,
+        });
+    });
+    ui.press(Key::Command('p'), ctrl());
+    assert!(ui.shows_text("壊れた"));
+    ui.key(Key::Down);
+    ui.key(Key::Enter);
+    assert_eq!(ui.state().note_editor.text, "この本文を残す");
+    assert_eq!(ui.state().active_note_display_title(), "会議");
+    assert_eq!(ui.state().hud.as_ref().unwrap().message, error);
+}
+
+#[test]
 fn notes_typing_space_expands_tasks_and_dates_and_paste_links() {
     let mut ui = Ui::new();
     open_note(&mut ui, "入力", "");
-    ui.run(|s| {
-        s.note_editor.insert("[] ");
-        s.note_dirty = true;
-    });
-    ui.rt.update(|s, tx| s.note_source_changed(tx));
+    for character in ["[", "]", " "] {
+        ui.rt.update(|s, tx| {
+            s.note_editor.insert(character);
+            s.note_source_changed(tx);
+        });
+    }
     assert_eq!(ui.state().note_editor.text, "- [ ] ");
     ui.run(|s| s.note_editor.insert("買う @明日"));
     ui.rt.update(|s, tx| s.note_source_changed(tx));
@@ -1086,6 +1116,26 @@ fn notes_find_uses_selection_and_wraps_in_both_directions() {
     ui.press(Key::Escape, Mods::default());
     assert!(!ui.state().note_find_open);
     assert_eq!(ui.state().note_editor.selected(), "が");
+}
+
+#[test]
+fn notes_find_reveals_a_match_below_the_visible_editor() {
+    let mut ui = Ui::new();
+    let source = format!("head\n{}far away", "filler\n".repeat(80));
+    open_note(&mut ui, "長いノート", &source);
+    ui.press(Key::Command('f'), ctrl());
+    ui.rt.update(|s, tx| {
+        s.note_find_query.replace_text("far away".into());
+        s.note_find_query_changed(tx);
+    });
+    ui.settle();
+    assert_eq!(ui.state().note_editor.selected(), "far away");
+    let hit = ui.rt.layout("note-find-hit").expect("find highlight");
+    let body = ui.rect("notes-body");
+    assert!(
+        hit[1] >= body[1] && hit[1] < body[1] + body[3],
+        "{hit:?} outside {body:?}"
+    );
 }
 
 #[test]

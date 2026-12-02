@@ -390,9 +390,10 @@ impl FridayBackend for SharedBackendProxy {
         &mut self,
         id: &str,
         original: &str,
+        stamp: Option<friday_core::notes::NoteStamp>,
         body: &str,
     ) -> Result<(String, Option<String>), String> {
-        self.notes_op(|backend| backend.save_note_edit(id, original, body))
+        self.notes_op(|backend| backend.save_note_edit(id, original, stamp, body))
     }
 
     fn create_note(&mut self) -> Result<String, String> {
@@ -401,6 +402,10 @@ impl FridayBackend for SharedBackendProxy {
 
     fn rename_note(&mut self, id: &str, title: &str) -> Result<String, String> {
         self.notes_op(|backend| backend.rename_note(id, title))
+    }
+
+    fn add_note_task(&mut self, content: &str) -> Result<String, String> {
+        self.notes_op(|backend| backend.add_note_task(content))
     }
 
     fn trash_note(&mut self, id: &str) -> Result<(), String> {
