@@ -1020,14 +1020,17 @@ fn unreadable_note_is_listed_and_leaves_the_editor_untouched() {
     open_note(&mut ui, "会議", "この本文を残す");
     let error = "「壊れた」は UTF-8 ではないため開けません。";
     ui.run(|s| {
-        s.backend.notes_mut().push(NoteDocument {
-            id: "note:broken".to_owned(),
-            title: "壊れた".to_owned(),
-            body: String::new(),
-            updated_label: String::new(),
-            read_error: Some(error.to_owned()),
-            stamp: None,
-        });
+        s.backend.notes_mut().insert(
+            1,
+            NoteDocument {
+                id: "note:broken".to_owned(),
+                title: "壊れた".to_owned(),
+                body: String::new(),
+                updated_label: String::new(),
+                read_error: Some(error.to_owned()),
+                stamp: None,
+            },
+        );
     });
     ui.press(Key::Command('p'), ctrl());
     assert!(ui.shows_text("壊れた"));

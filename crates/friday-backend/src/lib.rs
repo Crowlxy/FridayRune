@@ -3999,9 +3999,11 @@ mod tests {
         let disk = fs::read_to_string(&note_file).unwrap();
         let today = win32::local_date_time();
         let stamp = format!(" ✅ {:04}-{:02}-{:02}", today.year, today.month, today.day);
+        // C# `NotesRepository.Load` normalises CRLF/CR to LF and `Save` writes LF.
         assert_eq!(
             disk,
             before
+                .replace("\r\n", "\n")
                 .replace("* [X] 見積書", "* [ ] 見積書")
                 .replace("- [ ] 議事録共有", &format!("- [x] 議事録共有{stamp}"))
         );

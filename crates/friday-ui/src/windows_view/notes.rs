@@ -216,7 +216,6 @@ fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
                 .key("note-editor")
                 .label("ノート本文")
                 .w_full()
-                .min_h(0.0)
                 .grow(1.0)
                 .px(16.0)
                 .pt(6.0)
