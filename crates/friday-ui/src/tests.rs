@@ -1040,7 +1040,7 @@ fn anim_frame(ui: &mut Ui, now: f64) -> f32 {
 }
 
 #[test]
-fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
+fn compact_expansion_springs_open_on_typing_and_collapses_at_once_on_clear() {
     use crate::tokens::dim;
     let mut ui = Ui::new();
     ui.with(|s| s.backend.settings_mut().window_mode = WindowMode::Compact);
@@ -1094,30 +1094,16 @@ fn compact_expansion_springs_open_on_typing_and_back_on_clear() {
     );
     assert!(!ui.has("palette-body-veil"), "veil lifts once open");
 
-    // Clearing the query collapses back with a subtle micro-cushion below 64, then settles.
+    // Clearing the query collapses at once: C# `UpdateShape` animates only the expansion
+    // (`ResizeToPanel(animate: !collapsed && AppWindow.IsVisible)`).
     ui.with(|s| {
         s.query.replace_text(String::new());
         s.refresh_results();
     });
     assert!(ui.state().is_compact());
-    let mut min_raw = f32::MAX;
-    let mut seen_mid = false;
-    now = 20.0;
-    anim_frame(&mut ui, now);
-    while now < 20.8 {
-        now += 1.0 / 60.0;
-        let h = anim_frame(&mut ui, now);
-        min_raw = min_raw.min(ui.state().expansion_spring.value);
-        seen_mid |= h > 100.0 && h < 400.0 && ui.has("palette-footer");
-    }
-    assert!(seen_mid, "body and footer stay mounted while collapsing");
-    assert!(
-        min_raw < dim::PANEL_COMPACT_HEIGHT - 1.0,
-        "undershoot, got {min_raw}"
-    );
-    assert_eq!(palette_root_h(&ui), dim::PANEL_COMPACT_HEIGHT);
-    assert!(!ui.has("palette-footer"));
+    assert_eq!(anim_frame(&mut ui, 20.0), dim::PANEL_COMPACT_HEIGHT);
     assert!(ui.state().expansion_spring.is_settled());
+    assert!(!ui.has("palette-footer"));
     assert_eq!(
         ui.state().desired_window_size(),
         (dim::PANEL_WIDTH, dim::PANEL_COMPACT_HEIGHT),
@@ -1168,10 +1154,51 @@ fn down_and_escape_drive_the_spring_both_ways() {
         s.pop_to_root();
     });
     assert!(ui.state().is_compact(), "Pop to Root collapses it");
-    // Collapse keeps the spring (user decision DEC-0006; C# collapses instantly).
-    anim_frame(&mut ui, 4.0);
-    let closing = anim_frame(&mut ui, 4.08);
-    assert!(closing > dim::PANEL_COMPACT_HEIGHT && closing < dim::PANEL_HEIGHT);
+    // C# collapses without the spring.
+    assert_eq!(anim_frame(&mut ui, 4.0), dim::PANEL_COMPACT_HEIGHT);
+}
+
+#[test]
+fn a_shape_change_while_hidden_is_in_place_on_the_next_show() {
+    use crate::tokens::dim;
+    let mut ui = Ui::new();
+    ui.with(|s| s.backend.settings_mut().window_mode = WindowMode::Compact);
+    anim_frame(&mut ui, 1.0);
+    ui.with(|s| s.query.replace_text("a".to_owned()));
+    for i in 0..=60 {
+        anim_frame(&mut ui, 2.0 + f64::from(i) / 60.0);
+    }
+    assert_eq!(palette_root_h(&ui), dim::PANEL_HEIGHT);
+
+    // Hidden with the query, then reset (Pop to Root timeout / Esc that resets): the bar is
+    // 64 px on the first shown frame, no spring from 475 and no 475 px window in flight.
+    ui.with(|s| {
+        s.window_visible = false;
+        s.pop_to_root();
+    });
+    ui.with(|s| {
+        s.land_palette_shape();
+        s.window_visible = true;
+    });
+    assert!(ui.state().expansion_spring.is_settled());
+    assert_eq!(
+        ui.state().desired_window_size(),
+        (dim::PANEL_WIDTH, dim::PANEL_COMPACT_HEIGHT)
+    );
+    assert_eq!(anim_frame(&mut ui, 5.0), dim::PANEL_COMPACT_HEIGHT);
+
+    // The other way: a screen opened while hidden (a mode hotkey) is full height at once.
+    ui.with(|s| {
+        s.window_visible = false;
+        s.navigate_to(PaletteMode::Clipboard, false);
+        s.land_palette_shape();
+        s.window_visible = true;
+    });
+    assert_eq!(
+        ui.state().desired_window_size(),
+        (dim::PANEL_WIDTH, dim::PANEL_HEIGHT)
+    );
+    assert_eq!(anim_frame(&mut ui, 6.0), dim::PANEL_HEIGHT);
 }
 
 #[test]

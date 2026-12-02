@@ -139,14 +139,14 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
                 s.selected = 0;
                 return true;
             }
-            Key::Up | Key::Enter | Key::Tab | Key::Right | Key::PageUp | Key::PageDown => {
+            Key::Up | Key::Enter | Key::Tab | Key::Right => {
                 return true;
             }
             _ => {}
         }
-        if matches!(cmd, Some('k') | Some('e'))
-            || (ev.mods.shift && matches!(cmd, Some('c') | Some('f')))
-        {
+        // C# `Root_KeyDown` swallows Ctrl+K on the bar; Ctrl+Shift+C / F act on no row there.
+        // Ctrl+E still edits the selected row (`HandleLauncherActionKey` has no shape check).
+        if cmd == Some('k') || (ev.mods.shift && matches!(cmd, Some('c') | Some('f'))) {
             return true;
         }
     }
@@ -526,14 +526,15 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
-    // AI screen: ↑↓ / PageUp / PageDown scroll the conversation; Esc stops in-flight generation first.
+    // AI screen: ↑↓ scroll the conversation; Esc stops in-flight generation first (C#
+    // `QueryBox_KeyDown`, which has no PageUp / PageDown case).
     if s.mode == PaletteMode::Ai {
         match ev.key {
-            Key::Down | Key::PageDown => {
+            Key::Down => {
                 tx.scroll_page("ai-pane", 1);
                 return true;
             }
-            Key::Up | Key::PageUp => {
+            Key::Up => {
                 tx.scroll_page("ai-pane", -1);
                 return true;
             }
@@ -545,10 +546,8 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         }
     }
 
-    let count = s.selectable_count();
-    // Home / End move the caret while there is text; with Ctrl, or an empty field, they jump
-    // the list like PageUp / PageDown always do (a single-line field has no pages).
-    let list_jump = ev.mods.ctrl || ev.mods.cmd || s.query.text.is_empty();
+    // PageUp / PageDown / Home / End are not list keys: C# `QueryBox_KeyDown` has no case for
+    // them, so they stay with the search field (caret) and the selection never moves.
     match ev.key {
         Key::Down if s.is_compact() => {
             s.manually_expanded = true;
@@ -558,12 +557,6 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         // Clamped, not wrapped (Friday `MainWindow.Palette.MoveSelection`).
         Key::Down => move_selection(s, tx, s.selected + 1),
         Key::Up => move_selection(s, tx, s.selected.saturating_sub(1)),
-        Key::PageDown if !s.is_compact() => move_selection(s, tx, s.selected + PAGE_ROWS),
-        Key::PageUp if !s.is_compact() => {
-            move_selection(s, tx, s.selected.saturating_sub(PAGE_ROWS))
-        }
-        Key::Home if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, 0),
-        Key::End if list_jump && !s.is_compact() && count > 0 => move_selection(s, tx, count - 1),
         Key::Enter => {
             s.activate_selected_tx(tx);
             true
@@ -666,10 +659,6 @@ fn run_shortcut_action(s: &mut FridayUiState, keys: &[&str], fallbacks: &[&str])
         None => false,
     }
 }
-
-/// Rows PageUp / PageDown step: one viewport of 38pt rows in the 369pt body, less one row
-/// kept for context (as a Windows list view pages).
-pub const PAGE_ROWS: usize = 8;
 
 /// Moves the palette selection to `target` (clamped to the list) and scrolls its row into view.
 fn move_selection(s: &mut FridayUiState, tx: &mut Tx, target: usize) -> bool {

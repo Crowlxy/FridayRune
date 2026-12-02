@@ -749,7 +749,10 @@ fn calculator_card_copies_continues_and_offers_actions() {
         "{:?}",
         ui.log()
     );
-    assert!(!ui.state().hide_requested, "C# `CopyToClipboard` stays open");
+    assert!(
+        !ui.state().hide_requested,
+        "C# `CopyToClipboard` stays open"
+    );
 
     ui.ctrl_key(Key::Enter);
     let next = friday_core::calculator::continuation_query("14").expect("continuable");

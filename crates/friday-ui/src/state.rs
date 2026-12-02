@@ -807,11 +807,24 @@ impl FridayUiState {
         }
     }
 
+    /// Lands the palette height at its target with no animation. C# `ShowPalette` runs
+    /// `UpdateShape()` before `AppWindow.Show()`, and `ResizeToPanel(animate: … && IsVisible)`
+    /// never animates a hidden window, so a shape change made while hidden (Pop to Root, a
+    /// screen hotkey) is already in place on the first shown frame.
+    pub fn land_palette_shape(&mut self) {
+        let target = self.target_palette_height();
+        self.expansion_spring.snap_to(target);
+        self.last_frame_time = None;
+        self.last_drawn_height.set(Some(target));
+        self.has_animated_frame = true;
+    }
+
     /// Advances the expansion spring to frame time `now` (seconds). Returns `true` while it moves.
     ///
     /// The first call seeds the spring from what the view last drew (or the target). A change of
     /// target after a quiet period restarts the frame clock so idle time is never integrated.
-    /// Reduce Motion lands the height at once.
+    /// Reduce Motion lands the height at once, and so does a collapse to the Compact bar: C#
+    /// `UpdateShape` animates only the expansion (`ResizeToPanel(animate: !collapsed && …)`).
     pub fn step_expansion(&mut self, now: f64) -> bool {
         let target = self.target_palette_height();
         if !self.has_animated_frame {
@@ -826,6 +839,8 @@ impl FridayUiState {
         if self.backend.settings().reduced_motion
             || switched
             || self.active_window != FridayWindowKind::Palette
+            || !self.window_visible
+            || target <= dim::PANEL_COMPACT_HEIGHT
         {
             let moved = self.expansion_spring.value != target;
             self.expansion_spring.snap_to(target);

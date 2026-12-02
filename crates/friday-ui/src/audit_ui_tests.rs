@@ -339,6 +339,15 @@ impl Ui {
         self.press(key, Mods::default())
     }
 
+    /// Selects `row` and scrolls it into view, as keyboard navigation does.
+    fn select_and_reveal(&mut self, row: usize) {
+        self.rt.update(|s, tx| {
+            s.select(row);
+            crate::keys::reveal_selection(s, tx);
+        });
+        self.frame();
+    }
+
     fn has(&self, key: &str) -> bool {
         self.rt
             .elements()
@@ -501,8 +510,8 @@ fn launcher_builds_only_the_mounted_window_of_200_rows() {
     assert_eq!(k1, k2);
     assert!(Rc::ptr_eq(&a, &b), "no rebuild per frame");
 
-    // Ctrl+End reaches an unbuilt row and shows it.
-    assert!(ui.press(Key::End, ctrl()));
+    // Selecting an unbuilt row reaches it and shows it.
+    ui.select_and_reveal(199);
     ui.settle();
     assert_eq!(ui.state().selected, 199);
     assert!(ui.has("item-199-v-199"));
@@ -551,7 +560,7 @@ fn clipboard_snippet_and_task_lists_build_only_mounted_rows() {
     let rows = ui.count_prefix("split-row-");
     assert!(rows > 0 && rows < 60, "{rows} clipboard rows built of 200");
     assert!(ui.has("clip-section-0"), "pinned header leads");
-    assert!(ui.press(Key::End, Mods::default()));
+    ui.select_and_reveal(199);
     ui.settle();
     assert!(ui.has("split-row-199"));
 

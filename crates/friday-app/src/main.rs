@@ -1010,7 +1010,6 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
-
     // Zero-allocation hotkey change detection via shared settings revision counter.
     let current_rev = bridge
         .settings_rev
@@ -2213,6 +2212,10 @@ fn show_palette(
     } else {
         s.requery_on_show();
     }
+    if !visible {
+        // C# `ShowPalette`: `UpdateShape()` before `AppWindow.Show()` — no spring on a hidden window.
+        s.land_palette_shape();
+    }
     show_from_shortcut(s, handle);
     tx.focus_when_shown("search-input", true);
 }
@@ -2453,28 +2456,13 @@ fn register_configured_shortcuts(
                 eprintln!("Friday shortcut {chord}: {err}");
                 log_lines.push(format!("{mode:?} {chord} -> ERR: {err}"));
                 // C# `RegisterHotkey`: any failure (conflict or an unreadable chord) falls back
-                // to Alt+Space, then Ctrl+Alt+Space. A fallback another Friday hotkey already
-                // uses is skipped so it is not stolen from that screen.
+                // to Alt+Space, then Ctrl+Alt+Space (the Launcher registers first, as in C#).
                 if mode == PaletteMode::Launcher {
-                    let used_elsewhere = |sc: &Shortcut| {
-                        [
-                            &st.file_search_hotkey,
-                            &st.clipboard_hotkey,
-                            &st.snippet_hotkey,
-                            &st.tasks_hotkey,
-                            &st.ai_hotkey,
-                            &st.notes_hotkey,
-                            &st.switcher_hotkey,
-                            &st.tile_hotkey,
-                        ]
-                        .iter()
-                        .any(|chord| chord.parse::<Shortcut>().as_ref().ok() == Some(sc))
-                    };
                     for (name, sc) in [
                         (DEFAULT_PALETTE_HOTKEY, &default),
                         (FALLBACK_PALETTE_HOTKEY, &fallback),
                     ] {
-                        if shortcut.as_ref().ok() == Some(sc) || used_elsewhere(sc) {
+                        if shortcut.as_ref().ok() == Some(sc) {
                             continue;
                         }
                         match register(sc.clone()) {
