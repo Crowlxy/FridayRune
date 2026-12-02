@@ -27,6 +27,16 @@ Guide for coding agents (Antigravity, Claude Code, Codex, etc.) working in this 
 - Do NOT install another MinGW/WinLibs (winget etc.) and do NOT change the persistent PATH or switch the default toolchain to MSVC without asking the user.
 - PowerShell script execution is disabled. Call `npm.cmd`, `rust-anything.cmd` (with the `.cmd` suffix), not the `.ps1` shims.
 
+## target/ lives on E: (junction)
+
+- To save space on C:, `target/` in the main checkout and in every T3 worktree (`C:\Users\hru00\.t3\worktrees\fridayrune\*`) is a junction to `E:\cargo-target\...` (a USB SSD). Paths are unchanged: `target\release\friday.exe` and all cargo commands work as before.
+- Never run `cargo clean` and never delete or recreate a `target` folder: if the junction disappears, the next build recreates `target` on C: and fills the disk.
+- Do not set `CARGO_TARGET_DIR` (it moves the exe output).
+- If a build fails because E: cannot be found, the USB SSD is disconnected: stop and report it; do not delete or recreate `target`.
+- New heavy worktrees (anything that builds the workspace) go on E:, not under `C:\Users\hru00\.t3\worktrees`:
+  `git worktree add -b <branch> E:\worktrees\fridayrune\<name> main`. Their `target/` is then on E: directly (no junction, no `CARGO_TARGET_DIR`).
+  Remove them with `git worktree remove` once merged.
+
 ## rust-anything
 
 [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything) v5.1.0 is installed globally via npm
