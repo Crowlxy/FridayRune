@@ -1003,9 +1003,7 @@ fn fill_quicklink_fallback_target(template: &str, query: &str) -> String {
         .replace("{q}", &encoded)
 }
 
-fn dedup_shortcut_hits(
-    hits: Vec<friday_search::ranking::Hit>,
-) -> Vec<friday_search::ranking::Hit> {
+fn dedup_shortcut_hits(hits: Vec<friday_search::ranking::Hit>) -> Vec<friday_search::ranking::Hit> {
     struct Wrapper(friday_search::ranking::Hit);
     impl friday_core::palette::ShortcutDedupHit for Wrapper {
         fn dedup_id(&self) -> &str {
@@ -1408,10 +1406,9 @@ impl SearchService for RealBackend {
                 (CoreItemKind::Snippet, "スニペット"),
                 (CoreItemKind::Command, "Commands"),
             ] {
-                for h in hits
-                    .iter()
-                    .filter(|h| !h.pinned && h.kind == kind && !is_win_setting(h) && !is_sys_action(h))
-                {
+                for h in hits.iter().filter(|h| {
+                    !h.pinned && h.kind == kind && !is_win_setting(h) && !is_sys_action(h)
+                }) {
                     items.push(self.hit_to_search_item(h, "", sec));
                 }
             }
@@ -1877,7 +1874,12 @@ impl ActionService for RealBackend {
                 vec![
                     ActionEntry {
                         id: "toggle-task".to_owned(),
-                        label: if done { "未完了に戻す" } else { "済みにする" }.to_owned(),
+                        label: if done {
+                            "未完了に戻す"
+                        } else {
+                            "済みにする"
+                        }
+                        .to_owned(),
                         glyph: if done { '\u{F291}' } else { '\u{F28D}' },
                         shortcut: vec!["↵".to_owned()],
                         destructive: false,
@@ -1906,7 +1908,9 @@ impl ActionService for RealBackend {
             }
             PaletteMode::FileSearch => {
                 let target_path = self.resolve_target_path(id);
-                let is_dir = target_path.as_deref().is_some_and(|p| Path::new(p).is_dir());
+                let is_dir = target_path
+                    .as_deref()
+                    .is_some_and(|p| Path::new(p).is_dir());
                 let open_label = if is_dir {
                     "フォルダを開く"
                 } else {

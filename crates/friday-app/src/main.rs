@@ -2141,8 +2141,7 @@ fn apply_pop_to_root_on_show(s: &mut FridayUiState) -> bool {
         return false;
     };
     let keep_ai = s.mode == PaletteMode::Ai
-        && (s.ai_in_flight()
-            || ai_done_count(s) > bridge.ai_done_at_hide.load(Ordering::Relaxed));
+        && (s.ai_in_flight() || ai_done_count(s) > bridge.ai_done_at_hide.load(Ordering::Relaxed));
     let timeout = Duration::from_secs(u64::from(s.backend.settings().pop_to_root_seconds));
     if hidden_at.elapsed() >= timeout && !keep_ai {
         s.pop_to_root();

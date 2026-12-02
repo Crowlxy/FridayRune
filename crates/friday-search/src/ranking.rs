@@ -1230,7 +1230,9 @@ mod tests {
                         .find(|&&(pos, _)| pos == i)
                         .map_or(0, |&(_, score)| score);
                     relevance::quality(&prepared.query, index.aliases_of(i), index.alias_texts())
-                        .map(|quality| (i, total(quality, index.kind_at(i), usage, learned, &params)))
+                        .map(|quality| {
+                            (i, total(quality, index.kind_at(i), usage, learned, &params))
+                        })
                 })
                 .collect();
             scored.sort_unstable_by(|a, b| {
@@ -1342,7 +1344,16 @@ mod tests {
                         .iter()
                         .find(|&&(i, _)| i == pos)
                         .map_or(0, |&(_, value)| value);
-                    scored.push((pos, total(quality, index.kind_at(pos), usage, learned, &Default::default())));
+                    scored.push((
+                        pos,
+                        total(
+                            quality,
+                            index.kind_at(pos),
+                            usage,
+                            learned,
+                            &Default::default(),
+                        ),
+                    ));
                 }
             }
             scored.sort_unstable_by(|a, b| {
@@ -1421,7 +1432,9 @@ mod tests {
                         .find(|&&(pos, _)| pos == i)
                         .map_or(0, |&(_, value)| value);
                     relevance::quality(&prepared.query, index.aliases_of(i), index.alias_texts())
-                        .map(|quality| (i, total(quality, index.kind_at(i), usage, learned, &params)))
+                        .map(|quality| {
+                            (i, total(quality, index.kind_at(i), usage, learned, &params))
+                        })
                 })
                 .collect();
             expected.sort_unstable_by(|a, b| {
@@ -1864,7 +1877,12 @@ mod tests {
     #[test]
     fn launcher_kind_boost_lifts_romaji_app_above_prefix_file_without_breaking_p1() {
         let mut idx = index_with(vec![
-            item("app", ItemKind::Application, "めもちょう", r"C:\notepad.exe"),
+            item(
+                "app",
+                ItemKind::Application,
+                "めもちょう",
+                r"C:\notepad.exe",
+            ),
             file("file", "memo.txt", r"C:\docs\memo.txt"),
             file("exact", "memo", r"C:\docs\memo"),
         ]);
@@ -1874,7 +1892,12 @@ mod tests {
         assert_eq!(hits[0].id, "exact");
         // Without exact file, romaji prefix app ("めもちょう") beats prefix file ("memo.txt") via ADR-0197.
         let idx2 = index_with(vec![
-            item("app", ItemKind::Application, "めもちょう", r"C:\notepad.exe"),
+            item(
+                "app",
+                ItemKind::Application,
+                "めもちょう",
+                r"C:\notepad.exe",
+            ),
             file("file", "memo.txt", r"C:\docs\memo.txt"),
         ]);
         let hits2 = search(&idx2, "memo", 1_000, 10, &params);

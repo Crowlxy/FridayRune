@@ -767,7 +767,8 @@ mod imp {
             return false;
         }
         let bytes = trimmed.as_bytes();
-        if !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || !matches!(bytes[2], b'\\' | b'/') {
+        if !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || !matches!(bytes[2], b'\\' | b'/')
+        {
             return false;
         }
         let root = format!("{}:\\", bytes[0] as char);

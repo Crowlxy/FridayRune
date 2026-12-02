@@ -1191,15 +1191,13 @@ impl FridayUiState {
             PaletteMode::FileSearch => self
                 .selected_search_item()
                 .map(|i| i.primary_action_label.clone()),
-            PaletteMode::Clipboard => {
-                (!self.clipboard_items.is_empty()).then(|| {
-                    if self.backend.settings().clipboard_default_copy {
-                        "コピー".to_owned()
-                    } else {
-                        self.paste_action_label()
-                    }
-                })
-            }
+            PaletteMode::Clipboard => (!self.clipboard_items.is_empty()).then(|| {
+                if self.backend.settings().clipboard_default_copy {
+                    "コピー".to_owned()
+                } else {
+                    self.paste_action_label()
+                }
+            }),
             PaletteMode::Snippets => {
                 (!self.snippet_items.is_empty()).then(|| self.paste_action_label())
             }
@@ -1427,7 +1425,8 @@ impl FridayUiState {
     /// current screen (`mode`, `query`, `selected`) onto `self.nav`; otherwise prepares `mode` as
     /// the root of a fresh navigation stack (`PaletteNavigation.Navigate`).
     pub fn navigate_mode(&mut self, mode: PaletteMode, push_current: bool) {
-        self.nav.update_current(self.query.text.clone(), self.selected);
+        self.nav
+            .update_current(self.query.text.clone(), self.selected);
         if push_current && mode != PaletteMode::Launcher {
             self.nav.push(mode);
         } else {
@@ -2351,8 +2350,7 @@ impl FridayUiState {
                 destructive: false,
                 default_confirm: true,
                 pending_action_id: AI_BROWSER_OPEN.to_owned(),
-                pending_target_id: ItemId(format!("{provider}
-{}", ask.prompt)),
+                pending_target_id: ItemId(format!("{provider}\n{}", ask.prompt)),
             });
             return;
         }
@@ -2367,8 +2365,7 @@ impl FridayUiState {
 
     /// Confirmed browser hand-off: copies the question, opens the provider page, hides on success.
     fn open_ai_browser(&mut self, target: &ItemId) -> bool {
-        let Some((provider, prompt)) = target.0.split_once('
-') else {
+        let Some((provider, prompt)) = target.0.split_once('\n') else {
             return false;
         };
         let url = match provider {
@@ -2695,12 +2692,7 @@ impl FridayUiState {
                 self.set_hud(notice, false);
                 let hides = matches!(
                     action_id,
-                    "open"
-                        | "open-admin"
-                        | "reveal"
-                        | "paste"
-                        | "paste_plain"
-                        | "paste_snippet"
+                    "open" | "open-admin" | "reveal" | "paste" | "paste_plain" | "paste_snippet"
                 ) || (action_id == "copy-text"
                     && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
                 if hides && self.active_window == FridayWindowKind::Palette {

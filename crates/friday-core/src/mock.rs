@@ -938,10 +938,8 @@ impl MockBackend {
         if q.is_empty() {
             return Vec::new();
         }
-        let section = crate::palette::fallback_section_title(
-            q,
-            crate::palette::FALLBACK_TITLE_QUERY_LIMIT,
-        );
+        let section =
+            crate::palette::fallback_section_title(q, crate::palette::FALLBACK_TITLE_QUERY_LIMIT);
         vec![
             SearchItem {
                 id: "fb:google".into(),
@@ -1501,7 +1499,12 @@ impl ActionService for MockBackend {
                 vec![
                     ActionEntry {
                         id: "toggle-task".into(),
-                        label: if done { "未完了に戻す" } else { "済みにする" }.into(),
+                        label: if done {
+                            "未完了に戻す"
+                        } else {
+                            "済みにする"
+                        }
+                        .into(),
                         glyph: if done { '\u{F291}' } else { '\u{F28D}' },
                         shortcut: vec!["↵".into()],
                         destructive: false,
@@ -1619,9 +1622,8 @@ impl ActionService for MockBackend {
                 let is_danger = id.0 == "sys:restart";
                 let pinned = item.is_some_and(|i| i.pinned);
                 let is_folder = item.is_some_and(|i| i.kind == ItemKind::Folder);
-                let can_reveal = item.is_none_or(|i| {
-                    crate::palette::can_reveal_kind(i.kind, &i.target_path)
-                });
+                let can_reveal =
+                    item.is_none_or(|i| crate::palette::can_reveal_kind(i.kind, &i.target_path));
                 let open_label = if is_danger {
                     "PC を再起動".to_owned()
                 } else {

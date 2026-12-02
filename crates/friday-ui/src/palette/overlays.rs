@@ -305,14 +305,11 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
         .scroll_fade(ScrollFade::strength(12.0));
     if actions.is_empty() {
         list = list.child(
-            el().w_full()
-                .h(36.0)
-                .center()
-                .child(
-                    text("該当なし")
-                        .font(typo::row_title())
-                        .color(t.text_tertiary),
-                ),
+            el().w_full().h(36.0).center().child(
+                text("該当なし")
+                    .font(typo::row_title())
+                    .color(t.text_tertiary),
+            ),
         );
     } else {
         // Preserve section separators across filtered subsets (C# PopoverMenu.ApplyFilter).

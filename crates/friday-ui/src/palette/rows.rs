@@ -1,9 +1,7 @@
 //! Launcher list, item rows, icons, section headers, empty states, and calculator / color cards.
 
 use friday_core::calculator::{CalcCard, ColorCard};
-use friday_core::models::{
-    IconHint, ItemKind, MatchRange, SearchItem, SearchStatus, TileTone,
-};
+use friday_core::models::{IconHint, ItemKind, MatchRange, SearchItem, SearchStatus, TileTone};
 use friday_core::palette::{AiAsk, ai_ask_title};
 use rune::tok::motion;
 use rune::{
@@ -475,12 +473,11 @@ pub fn ai_ask_row(s: &FridayUiState, ask: &AiAsk, selected: bool, t: &FridayThem
             s.select(0);
             s.open_popover();
         })
-        .child(
-            el().size(24.0, 24.0)
-                .pt(2.0)
-                .center()
-                .child(glyph(glyphs::AI, 20.0, t.text_secondary)),
-        )
+        .child(el().size(24.0, 24.0).pt(2.0).center().child(glyph(
+            glyphs::AI,
+            20.0,
+            t.text_secondary,
+        )))
         .child(
             col()
                 .grow(1.0)
