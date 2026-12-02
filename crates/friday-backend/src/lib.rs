@@ -694,16 +694,15 @@ impl RealBackend {
             CoreItemKind::Command => ItemKind::Command,
             CoreItemKind::File | CoreItemKind::Snippet => ItemKind::File,
         };
-        let parent_loc = self.paths.parent_display(&hit.path);
+        // ADR-0106: parent path is shown ONLY for File and Folder rows.
+        let parent_loc = matches!(kind, ItemKind::File | ItemKind::Folder)
+            .then(|| self.paths.parent_display(&hit.path))
+            .flatten();
         let icon = match kind {
             ItemKind::Application => icon_for_app(&hit.name),
             _ => icon_for_path(&hit.path, is_dir),
         };
-        let primary_action_label = if is_dir {
-            "フォルダを開く".to_owned()
-        } else {
-            "開く".to_owned()
-        };
+        let primary_action_label = friday_core::palette::kind_open_verb(kind).to_owned();
         SearchItem {
             id: ItemId(hit.id.clone()),
             kind,
@@ -799,75 +798,157 @@ impl RealBackend {
     }
 
     fn build_fallbacks(&self, query: &str) -> Vec<SearchItem> {
+        use friday_core::palette::{
+            FALLBACK_AI_ID, FALLBACK_FILE_SEARCH_ID, FALLBACK_TITLE_QUERY_LIMIT,
+            FALLBACK_WEB_SEARCH_ID, FallbackEntry, FallbackKind, fallback_open_verb,
+            fallback_quicklink_id, fallback_section_title, order_and_filter_fallbacks,
+            web_search_fallback_title,
+        };
         let q = query.trim();
         if q.is_empty() {
             return Vec::new();
         }
         let engine = &self.loaded_settings.web_search_engine;
-        let mut out = Vec::new();
-        if let Ok(web_url) = format_web_search_url(
+        let web_url = format_web_search_url(
             engine,
             self.loaded_settings.web_search_custom_url.as_deref(),
             q,
-        ) {
-            let engine_name = match engine.to_ascii_lowercase().as_str() {
-                "yahoo" | "yahoojapan" => "Yahoo! JAPAN",
-                "custom" => "Web",
-                _ => engine,
-            };
-            out.push(SearchItem {
-                id: ItemId(format!("fallback:web:{q}")),
-                kind: ItemKind::WebFallback,
-                title: format!("{engine_name} で「{q}」を検索"),
-                location: Some("ブラウザで開く".to_owned()),
-                target_path: web_url,
-                section: "フォールバック".to_owned(),
-                icon: IconHint::Browser,
-                pinned: false,
-                primary_action_label: "Web 検索".to_owned(),
-                match_ranges: Vec::new(),
-                arguments: Vec::new(),
-                opens_mode: None,
-                opens_window: None,
+        )
+        .ok();
+        let mut candidates = Vec::new();
+        if let Some(url) = web_url {
+            candidates.push(FallbackEntry {
+                id: FALLBACK_WEB_SEARCH_ID.to_owned(),
+                kind: FallbackKind::WebSearch,
+                title: web_search_fallback_title(engine),
+                link: Some(url),
             });
         }
-        out.push(SearchItem {
-            id: ItemId(format!("fallback:files:{q}")),
-            kind: ItemKind::FileSearchFallback,
-            title: format!("ファイル検索で「{q}」を探す"),
-            location: Some("ファイル検索".to_owned()),
-            target_path: q.to_owned(),
-            section: "フォールバック".to_owned(),
-            icon: IconHint::Glyph {
-                codepoint: '\u{F3AF}',
-                tone: Some(TileTone::Teal),
-            },
-            pinned: false,
-            primary_action_label: "ファイル検索".to_owned(),
-            match_ranges: Vec::new(),
-            arguments: Vec::new(),
-            opens_mode: Some(PaletteMode::FileSearch),
-            opens_window: None,
-        });
-        if self.loaded_settings.settings.ai_enabled {
-            out.push(SearchItem {
-                id: ItemId(format!("fallback:ai:{q}")),
-                kind: ItemKind::AiFallback,
-                title: format!("AI に「{q}」を聞く"),
-                location: Some("AI".to_owned()),
-                target_path: q.to_owned(),
-                section: "フォールバック".to_owned(),
-                icon: IconHint::Glyph {
-                    codepoint: '\u{F708}',
-                    tone: Some(TileTone::Purple),
-                },
-                pinned: false,
-                primary_action_label: "AI に聞く".to_owned(),
-                match_ranges: Vec::new(),
-                arguments: Vec::new(),
-                opens_mode: Some(PaletteMode::Ai),
-                opens_window: None,
+        // ADR-0018 / Fallbacks.cs: only offer File Search fallback when search folders exist.
+        if !self.loaded_settings.registered_folders.is_empty() {
+            candidates.push(FallbackEntry {
+                id: FALLBACK_FILE_SEARCH_ID.to_owned(),
+                kind: FallbackKind::FileSearch,
+                title: "ファイルを検索".to_owned(),
+                link: None,
             });
+        }
+        for ql in self.loaded_settings.quicklinks.iter().filter(|ql| {
+            ql.enabled && !ql.name.trim().is_empty() && !parse_placeholders(&ql.path).is_empty()
+        }) {
+            candidates.push(FallbackEntry {
+                id: fallback_quicklink_id(&ql.path),
+                kind: FallbackKind::Quicklink,
+                title: ql.name.clone(),
+                link: Some(ql.path.clone()),
+            });
+        }
+        if self.loaded_settings.settings.ai_enabled {
+            candidates.push(FallbackEntry {
+                id: FALLBACK_AI_ID.to_owned(),
+                kind: FallbackKind::Ai,
+                title: "AI に聞く".to_owned(),
+                link: None,
+            });
+        }
+
+        let ordered = order_and_filter_fallbacks(
+            candidates,
+            &self.loaded_settings.settings.fallbacks_order,
+            &self.loaded_settings.settings.fallbacks_disabled,
+        );
+        let section = fallback_section_title(q, FALLBACK_TITLE_QUERY_LIMIT);
+
+        let mut out = Vec::with_capacity(ordered.len());
+        for entry in ordered {
+            let verb = fallback_open_verb(entry.kind).to_owned();
+            match entry.kind {
+                FallbackKind::WebSearch => {
+                    let Some(url) = entry.link else { continue };
+                    out.push(SearchItem {
+                        id: ItemId(format!("fallback:web:{q}")),
+                        kind: ItemKind::WebFallback,
+                        title: entry.title,
+                        location: None,
+                        target_path: url,
+                        section: section.clone(),
+                        icon: IconHint::Browser,
+                        pinned: false,
+                        primary_action_label: verb,
+                        match_ranges: Vec::new(),
+                        arguments: Vec::new(),
+                        opens_mode: None,
+                        opens_window: None,
+                    });
+                }
+                FallbackKind::FileSearch => {
+                    out.push(SearchItem {
+                        id: ItemId(format!("fallback:files:{q}")),
+                        kind: ItemKind::FileSearchFallback,
+                        title: entry.title,
+                        location: None,
+                        target_path: q.to_owned(),
+                        section: section.clone(),
+                        icon: IconHint::Glyph {
+                            codepoint: '\u{F3AF}',
+                            tone: Some(TileTone::Teal),
+                        },
+                        pinned: false,
+                        primary_action_label: verb,
+                        match_ranges: Vec::new(),
+                        arguments: Vec::new(),
+                        opens_mode: Some(PaletteMode::FileSearch),
+                        opens_window: None,
+                    });
+                }
+                FallbackKind::Quicklink => {
+                    let Some(template) = entry.link else { continue };
+                    let filled = fill_quicklink_fallback_target(&template, q);
+                    let is_web = friday_core::tile_sizing::is_web_target(&filled);
+                    out.push(SearchItem {
+                        id: ItemId(format!("fallback:ql:{filled}")),
+                        kind: ItemKind::Quicklink,
+                        title: entry.title,
+                        location: None,
+                        target_path: filled,
+                        section: section.clone(),
+                        icon: if is_web {
+                            IconHint::Browser
+                        } else {
+                            IconHint::Glyph {
+                                codepoint: '\u{F4E5}',
+                                tone: Some(TileTone::Teal),
+                            }
+                        },
+                        pinned: false,
+                        primary_action_label: verb,
+                        match_ranges: Vec::new(),
+                        arguments: Vec::new(),
+                        opens_mode: None,
+                        opens_window: None,
+                    });
+                }
+                FallbackKind::Ai => {
+                    out.push(SearchItem {
+                        id: ItemId(format!("fallback:ai:{q}")),
+                        kind: ItemKind::AiFallback,
+                        title: entry.title,
+                        location: None,
+                        target_path: q.to_owned(),
+                        section: section.clone(),
+                        icon: IconHint::Glyph {
+                            codepoint: '\u{EB34}',
+                            tone: Some(TileTone::Purple),
+                        },
+                        pinned: false,
+                        primary_action_label: verb,
+                        match_ranges: Vec::new(),
+                        arguments: Vec::new(),
+                        opens_mode: Some(PaletteMode::Ai),
+                        opens_window: None,
+                    });
+                }
+            }
         }
         out
     }
@@ -878,6 +959,81 @@ impl RealBackend {
             let _ = save_learning(&self.paths, idx.export_learning());
         }
     }
+
+    fn resolve_target_name(&self, id: &ItemId) -> Option<String> {
+        if let Some(item) = self.manual_items.get(&id.0) {
+            return Some(item.title.clone());
+        }
+        if let Some(path) = self.resolve_target_path(id) {
+            let trimmed = path.trim_end_matches(['\\', '/']);
+            if let Some(name) = Path::new(trimmed).file_name() {
+                return Some(name.to_string_lossy().into_owned());
+            }
+            return Some(path);
+        }
+        None
+    }
+
+    fn item_has_recent_use(&self, id: &ItemId) -> bool {
+        let pinned = *self.favorites.get(&id.0).unwrap_or(&false);
+        if pinned {
+            return false;
+        }
+        self.index.read().ok().is_some_and(|idx| {
+            idx.export_usage()
+                .iter()
+                .any(|u| u.id == id.0 && !u.pinned && (u.uses > 0 || u.last_used_unix.is_some()))
+        })
+    }
+}
+
+fn fill_quicklink_fallback_target(template: &str, query: &str) -> String {
+    let args = friday_core::template::quicklink_arguments(template);
+    if let Some(first) = args.first() {
+        let mut values = HashMap::new();
+        values.insert(first.name.clone(), query.to_owned());
+        if let Ok(filled) = friday_core::template::quicklink_try_fill(template, &values) {
+            return filled;
+        }
+    }
+    let encoded = percent_encode_query(query);
+    template
+        .replace("{argument}", &encoded)
+        .replace("{query}", &encoded)
+        .replace("{q}", &encoded)
+}
+
+fn dedup_shortcut_hits(
+    hits: Vec<friday_search::ranking::Hit>,
+) -> Vec<friday_search::ranking::Hit> {
+    struct Wrapper(friday_search::ranking::Hit);
+    impl friday_core::palette::ShortcutDedupHit for Wrapper {
+        fn dedup_id(&self) -> &str {
+            &self.0.id
+        }
+        fn dedup_name(&self) -> &str {
+            &self.0.name
+        }
+        fn dedup_path(&self) -> &str {
+            &self.0.path
+        }
+        fn dedup_is_app(&self) -> bool {
+            self.0.kind == CoreItemKind::Application
+        }
+        fn dedup_is_file(&self) -> bool {
+            self.0.kind == CoreItemKind::File
+        }
+        fn dedup_is_folder(&self) -> bool {
+            self.0.kind == CoreItemKind::Folder
+        }
+        fn dedup_pinned(&self) -> bool {
+            self.0.pinned
+        }
+    }
+    friday_core::palette::without_shortcut_duplicates(hits.into_iter().map(Wrapper).collect())
+        .into_iter()
+        .map(|w| w.0)
+        .collect()
 }
 
 fn index_targets(paths: &FridayPaths, folders: &[RegisteredFolder]) -> Vec<RegisteredFolder> {
@@ -1066,7 +1222,18 @@ fn build_manual_catalog(
     };
 
     for (item, aliases) in builtin_features() {
-        insert(item, CoreItemKind::Command, aliases);
+        let enabled = match item.id.0.as_str() {
+            "friday:clipboard-history" => loaded.settings.clipboard_enabled,
+            "friday:snippets" => loaded.settings.snippets_enabled,
+            "friday:notes" | "friday:tasks" => loaded.settings.notes_enabled,
+            "friday:tiles" => loaded.settings.tile_launcher_enabled,
+            "friday:switcher" => loaded.settings.navigation_enabled,
+            "friday:ai" => loaded.settings.ai_enabled,
+            _ => true,
+        };
+        if enabled {
+            insert(item, CoreItemKind::Command, aliases);
+        }
     }
 
     for ql in loaded.quicklinks.iter().filter(|entry| entry.enabled) {
@@ -1085,23 +1252,19 @@ fn build_manual_catalog(
             )),
             kind: ItemKind::Quicklink,
             title: ql.name.clone(),
-            location: Some(if is_web {
-                "Quicklink (Web)".to_owned()
-            } else {
-                paths.shorten_display(&ql.path)
-            }),
+            location: None,
             target_path: ql.path.clone(),
             section: "Quicklinks".to_owned(),
             icon: if is_web {
                 IconHint::Browser
             } else {
                 IconHint::Glyph {
-                    codepoint: '\u{F4FB}',
+                    codepoint: '\u{F4E5}',
                     tone: Some(TileTone::Teal),
                 }
             },
             pinned: false,
-            primary_action_label: "開く".to_owned(),
+            primary_action_label: "Quicklink を開く".to_owned(),
             match_ranges: Vec::new(),
             arguments: args,
             opens_mode: None,
@@ -1119,15 +1282,15 @@ fn build_manual_catalog(
             id: ItemId(definition_catalog_id("cmd", "commands", &cmd.id, &cmd.name)),
             kind: ItemKind::Command,
             title: cmd.name.clone(),
-            location: Some(cmd.command.clone()),
+            location: None,
             target_path: cmd.command.clone(),
-            section: "コマンド".to_owned(),
+            section: "Commands".to_owned(),
             icon: IconHint::Glyph {
-                codepoint: '\u{F74E}',
+                codepoint: '\u{EE6F}',
                 tone: Some(TileTone::Ink),
             },
             pinned: false,
-            primary_action_label: "実行".to_owned(),
+            primary_action_label: "Command を実行".to_owned(),
             match_ranges: Vec::new(),
             arguments: Vec::new(),
             opens_mode: None,
@@ -1142,12 +1305,12 @@ fn build_manual_catalog(
                 id: ItemId(app.id),
                 kind: ItemKind::Application,
                 title: app.name.clone(),
-                location: Some("アプリ".to_owned()),
+                location: None,
                 target_path: app.path,
                 section: "アプリケーション".to_owned(),
                 icon: icon_for_app(&app.name),
                 pinned: false,
-                primary_action_label: "起動".to_owned(),
+                primary_action_label: "アプリケーションを開く".to_owned(),
                 match_ranges: Vec::new(),
                 arguments: Vec::new(),
                 opens_mode: None,
@@ -1206,55 +1369,62 @@ impl SearchService for RealBackend {
         let hits = self
             .index
             .read()
-            .map(|idx| core_search(&idx, q, now, 80, &params))
+            .map(|idx| core_search(&idx, q, now, 100, &params))
             .unwrap_or_default();
+        let hits = dedup_shortcut_hits(hits);
 
         let mut items: Vec<SearchItem> = Vec::new();
         if q.is_empty() {
-            // Show pinned / frequently used items from real usage first, then top built-in features.
-            let mut seen = std::collections::HashSet::new();
-            for h in hits.iter().take(12) {
-                if seen.insert(h.id.clone()) {
-                    let sec = if h.pinned {
-                        "お気に入り"
-                    } else {
-                        "最近使った項目"
-                    };
+            if hits.is_empty() {
+                return SearchPage {
+                    generation,
+                    status: SearchStatus::EmptyGettingStarted,
+                    items: Vec::new(),
+                    fallbacks: Vec::new(),
+                    total_count: 0,
+                    status_notice: self.index_status_hint(),
+                };
+            }
+            // C# PaletteRows.Build: お気に入り → 種別順（Application, File, Folder, Quicklink, Snippet, Command）
+            // → Windows 設定 → システム操作.
+            for h in hits.iter().filter(|h| h.pinned) {
+                items.push(self.hit_to_search_item(h, "", "お気に入り"));
+            }
+            let is_win_setting = |h: &friday_search::ranking::Hit| {
+                self.manual_items
+                    .get(&h.id)
+                    .is_some_and(|m| m.kind == ItemKind::WindowsSetting)
+            };
+            let is_sys_action = |h: &friday_search::ranking::Hit| {
+                self.manual_items
+                    .get(&h.id)
+                    .is_some_and(|m| m.kind == ItemKind::SystemAction)
+            };
+            for (kind, sec) in [
+                (CoreItemKind::Application, "アプリケーション"),
+                (CoreItemKind::File, "ファイル"),
+                (CoreItemKind::Folder, "フォルダ"),
+                (CoreItemKind::Quicklink, "Quicklinks"),
+                (CoreItemKind::Snippet, "スニペット"),
+                (CoreItemKind::Command, "Commands"),
+            ] {
+                for h in hits
+                    .iter()
+                    .filter(|h| !h.pinned && h.kind == kind && !is_win_setting(h) && !is_sys_action(h))
+                {
                     items.push(self.hit_to_search_item(h, "", sec));
                 }
             }
-            for id in &self.manual_order {
-                if items.len() >= 18 {
-                    break;
-                }
-                if let Some(it) = self.manual_items.get(id)
-                    && matches!(it.kind, ItemKind::BuiltinFeature | ItemKind::Quicklink)
-                    && seen.insert(id.clone())
-                {
-                    let mut cloned = it.clone();
-                    cloned.section = "よく使う項目".to_owned();
-                    items.push(cloned);
-                }
+            for h in hits.iter().filter(|h| !h.pinned && is_win_setting(h)) {
+                items.push(self.hit_to_search_item(h, "", "Windows 設定"));
+            }
+            for h in hits.iter().filter(|h| !h.pinned && is_sys_action(h)) {
+                items.push(self.hit_to_search_item(h, "", "システム操作"));
             }
         } else {
+            // Non-empty query: single 「検索結果」 section preserving exact ranking score order (PaletteRows.cs).
             for h in &hits {
-                let sec = if h.pinned {
-                    "お気に入り"
-                } else {
-                    match h.kind {
-                        CoreItemKind::Application => "アプリケーション",
-                        CoreItemKind::Quicklink => "Quicklinks",
-                        CoreItemKind::Command => self
-                            .manual_items
-                            .get(&h.id)
-                            .map(|m| m.section.as_str())
-                            .unwrap_or("コマンド"),
-                        CoreItemKind::File | CoreItemKind::Folder | CoreItemKind::Snippet => {
-                            "ファイルとフォルダ"
-                        }
-                    }
-                };
-                items.push(self.hit_to_search_item(h, q, sec));
+                items.push(self.hit_to_search_item(h, q, "検索結果"));
             }
         }
 
@@ -1530,48 +1700,151 @@ impl PreviewService for RealBackend {
 
 impl ActionService for RealBackend {
     fn actions_for(&self, mode: PaletteMode, id: &ItemId) -> Vec<ActionEntry> {
-        match mode {
-            PaletteMode::Clipboard => vec![
+        // Fallback rows: execute + configure fallbacks only (C# OpenActions PaletteRow.Fallback).
+        if id.0.starts_with("fallback:") || id.0.starts_with("fb:") {
+            let open_label = if id.0.starts_with("fallback:files:") || id.0.starts_with("fb:files")
+            {
+                "ファイルを検索"
+            } else if id.0.starts_with("fallback:ai:") || id.0.starts_with("fb:ai") {
+                "AI に聞く"
+            } else if id.0.starts_with("fallback:ql:") {
+                "Quicklink を開く"
+            } else {
+                "Web で検索"
+            };
+            return vec![
                 ActionEntry {
-                    id: "paste".to_owned(),
-                    label: match self.paste_target_name() {
-                        Some(app) => format!("{app} に貼り付け"),
-                        None => "貼り付け".to_owned(),
-                    },
-                    glyph: '\u{F2CA}',
-                    shortcut: vec!["Enter".to_owned()],
+                    id: "open".to_owned(),
+                    label: open_label.to_owned(),
+                    glyph: '\u{F583}',
+                    shortcut: vec!["↵".to_owned()],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: false,
                 },
                 ActionEntry {
-                    id: "copy-text".to_owned(),
-                    label: "クリップボードへコピー".to_owned(),
-                    glyph: '\u{F2CA}',
-                    shortcut: vec!["Ctrl".to_owned(), "Enter".to_owned()],
+                    id: "open-fallback-settings".to_owned(),
+                    label: "検索アクションを設定…".to_owned(),
+                    glyph: '\u{F6AA}',
+                    shortcut: vec![],
                     destructive: false,
-                    requires_confirm: false,
-                    separator_before: false,
-                },
-                ActionEntry {
-                    id: "pin".to_owned(),
-                    label: "ピン留めを切り替え".to_owned(),
-                    glyph: '\u{F5EA}',
-                    shortcut: vec!["Ctrl".to_owned(), ".".to_owned()],
-                    destructive: false,
-                    requires_confirm: false,
-                    separator_before: false,
-                },
-                ActionEntry {
-                    id: "delete-clip".to_owned(),
-                    label: "履歴から削除".to_owned(),
-                    glyph: '\u{F34D}',
-                    shortcut: vec!["Ctrl".to_owned(), "Del".to_owned()],
-                    destructive: true,
                     requires_confirm: false,
                     separator_before: true,
                 },
-            ],
+            ];
+        }
+
+        match mode {
+            PaletteMode::Clipboard => {
+                let default_copy = self.loaded_settings.settings.clipboard_default_copy;
+                let pinned = self
+                    .clipboard
+                    .entries()
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .is_some_and(|c| c.pinned);
+                let paste_label = match self.paste_target_name() {
+                    Some(app) => format!("{app} に貼り付け"),
+                    None => "貼り付け".to_owned(),
+                };
+                let (first, second) = if default_copy {
+                    (
+                        ActionEntry {
+                            id: "copy-text".to_owned(),
+                            label: "コピー".to_owned(),
+                            glyph: '\u{F32C}',
+                            shortcut: vec!["↵".to_owned()],
+                            destructive: false,
+                            requires_confirm: false,
+                            separator_before: false,
+                        },
+                        ActionEntry {
+                            id: "paste".to_owned(),
+                            label: "貼り付け".to_owned(),
+                            glyph: '\u{F2D6}',
+                            shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
+                            destructive: false,
+                            requires_confirm: false,
+                            separator_before: false,
+                        },
+                    )
+                } else {
+                    (
+                        ActionEntry {
+                            id: "paste".to_owned(),
+                            label: paste_label,
+                            glyph: '\u{F2D6}',
+                            shortcut: vec!["↵".to_owned()],
+                            destructive: false,
+                            requires_confirm: false,
+                            separator_before: false,
+                        },
+                        ActionEntry {
+                            id: "copy-text".to_owned(),
+                            label: "コピー".to_owned(),
+                            glyph: '\u{F32C}',
+                            shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
+                            destructive: false,
+                            requires_confirm: false,
+                            separator_before: false,
+                        },
+                    )
+                };
+                vec![
+                    first,
+                    second,
+                    ActionEntry {
+                        id: "paste_plain".to_owned(),
+                        label: "プレーンテキストで貼り付け".to_owned(),
+                        glyph: '\u{E36A}',
+                        shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "↵".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "paste-keep-open".to_owned(),
+                        label: "開いたまま貼り付け".to_owned(),
+                        glyph: '\u{EE5E}',
+                        shortcut: vec!["Alt".to_owned(), "↵".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "pin".to_owned(),
+                        label: if pinned {
+                            "ピン留めを外す"
+                        } else {
+                            "ピン留め"
+                        }
+                        .to_owned(),
+                        glyph: '\u{F602}',
+                        shortcut: vec!["Ctrl".to_owned(), ".".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                    ActionEntry {
+                        id: "delete-clip".to_owned(),
+                        label: "項目を削除".to_owned(),
+                        glyph: '\u{F34D}',
+                        shortcut: vec!["Ctrl".to_owned(), "Del".to_owned()],
+                        destructive: true,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                    ActionEntry {
+                        id: "clipboard:clear-all".to_owned(),
+                        label: "すべての項目を削除".to_owned(),
+                        glyph: '\u{F34D}',
+                        shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "Del".to_owned()],
+                        destructive: true,
+                        requires_confirm: true,
+                        separator_before: false,
+                    },
+                ]
+            }
             PaletteMode::Snippets => vec![
                 ActionEntry {
                     id: "paste_snippet".to_owned(),
@@ -1579,8 +1852,8 @@ impl ActionService for RealBackend {
                         Some(app) => format!("{app} に貼り付け"),
                         None => "スニペットを貼り付け".to_owned(),
                     },
-                    glyph: '\u{F2CA}',
-                    shortcut: vec!["Enter".to_owned()],
+                    glyph: '\u{F2D6}',
+                    shortcut: vec!["↵".to_owned()],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: false,
@@ -1588,60 +1861,244 @@ impl ActionService for RealBackend {
                 ActionEntry {
                     id: "copy-text".to_owned(),
                     label: "展開してコピー".to_owned(),
-                    glyph: '\u{F2CA}',
-                    shortcut: vec!["Ctrl".to_owned(), "Enter".to_owned()],
+                    glyph: '\u{F32C}',
+                    shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: false,
                 },
             ],
-            PaletteMode::Tasks => vec![
-                ActionEntry {
-                    id: "toggle-task".to_owned(),
-                    label: "完了状態を切り替え".to_owned(),
-                    glyph: '\u{EC92}',
-                    shortcut: vec!["Enter".to_owned()],
-                    destructive: false,
-                    requires_confirm: false,
-                    separator_before: false,
-                },
-                ActionEntry {
-                    id: "open-note".to_owned(),
-                    label: "元のノートを開く".to_owned(),
-                    glyph: '\u{F38E}',
-                    shortcut: vec!["Tab".to_owned()],
-                    destructive: false,
-                    requires_confirm: false,
-                    separator_before: false,
-                },
-            ],
-            _ => {
-                let is_file = self
-                    .resolve_target_path(id)
-                    .is_some_and(|p| Path::new(&p).exists());
-                let mut actions = vec![ActionEntry {
-                    id: "open".to_owned(),
-                    label: "開く".to_owned(),
-                    glyph: '\u{F5AC}',
-                    shortcut: vec!["Enter".to_owned()],
-                    destructive: false,
-                    requires_confirm: false,
-                    separator_before: false,
-                }];
-                if is_file {
-                    actions.push(ActionEntry {
+            PaletteMode::Tasks => {
+                let done = self
+                    .search_tasks("", true)
+                    .into_iter()
+                    .find(|t| &t.id == id)
+                    .is_some_and(|t| t.completed);
+                vec![
+                    ActionEntry {
+                        id: "toggle-task".to_owned(),
+                        label: if done { "未完了に戻す" } else { "済みにする" }.to_owned(),
+                        glyph: if done { '\u{F291}' } else { '\u{F28D}' },
+                        shortcut: vec!["↵".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "open-note".to_owned(),
+                        label: "ノートを開く".to_owned(),
+                        glyph: '\u{F56C}',
+                        shortcut: vec!["Tab".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "toggle-completed-tasks".to_owned(),
+                        label: "済みも見る / 済みを隠す".to_owned(),
+                        glyph: '\u{ECDA}',
+                        shortcut: vec!["Ctrl".to_owned(), "D".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                ]
+            }
+            PaletteMode::FileSearch => {
+                let target_path = self.resolve_target_path(id);
+                let is_dir = target_path.as_deref().is_some_and(|p| Path::new(p).is_dir());
+                let open_label = if is_dir {
+                    "フォルダを開く"
+                } else {
+                    "ファイルを開く"
+                };
+                let mut actions = vec![
+                    ActionEntry {
+                        id: "open".to_owned(),
+                        label: open_label.to_owned(),
+                        glyph: '\u{F583}',
+                        shortcut: vec!["↵".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
                         id: "reveal".to_owned(),
                         label: "エクスプローラーで表示".to_owned(),
-                        glyph: '\u{F423}',
-                        shortcut: vec!["Ctrl".to_owned(), "Enter".to_owned()],
+                        glyph: '\u{F419}',
+                        shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                ];
+                if is_dir {
+                    actions.push(ActionEntry {
+                        id: "enter-folder".to_owned(),
+                        label: "フォルダの中を見る".to_owned(),
+                        glyph: '\u{F182}',
+                        shortcut: vec!["Tab".to_owned()],
                         destructive: false,
                         requires_confirm: false,
                         separator_before: false,
                     });
+                }
+                actions.extend([
+                    ActionEntry {
+                        id: "quicklook".to_owned(),
+                        label: "大きく表示".to_owned(),
+                        glyph: '\u{E5F3}',
+                        shortcut: vec!["Ctrl".to_owned(), "Y".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "copy-file".to_owned(),
+                        label: "ファイルをコピー".to_owned(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    },
+                    ActionEntry {
+                        id: "copy-path".to_owned(),
+                        label: "パスをコピー".to_owned(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "C".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                    ActionEntry {
+                        id: "copy-name".to_owned(),
+                        label: "名前をコピー".to_owned(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    },
+                ]);
+                let can_forget = self.item_has_recent_use(id);
+                if can_forget {
                     actions.push(ActionEntry {
-                        id: "open-admin".to_owned(),
-                        label: "管理者として実行".to_owned(),
-                        glyph: '\u{F6B6}',
+                        id: "forget-recent".to_owned(),
+                        label: "最近使った項目から削除".to_owned(),
+                        glyph: '\u{F47F}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    });
+                }
+                actions.push(ActionEntry {
+                    id: "trash".to_owned(),
+                    label: "ゴミ箱へ移動".to_owned(),
+                    glyph: '\u{F34D}',
+                    shortcut: vec!["Ctrl".to_owned(), "Del".to_owned()],
+                    destructive: true,
+                    requires_confirm: false,
+                    separator_before: !can_forget,
+                });
+                actions
+            }
+            _ => {
+                // Launcher item actions matching C# `MainWindow.Palette.OpenActions` (NO Trash in Launcher!).
+                let manual = self.manual_items.get(&id.0);
+                let target_path = self.resolve_target_path(id).unwrap_or_default();
+                let is_dir = manual
+                    .map(|m| m.kind == ItemKind::Folder)
+                    .unwrap_or_else(|| Path::new(&target_path).is_dir());
+                let kind = manual.map(|m| m.kind).unwrap_or(if is_dir {
+                    ItemKind::Folder
+                } else if id.0.starts_with("app:") {
+                    ItemKind::Application
+                } else {
+                    ItemKind::File
+                });
+                let open_label = manual
+                    .map(|m| m.primary_action_label.clone())
+                    .unwrap_or_else(|| friday_core::palette::kind_open_verb(kind).to_owned());
+                let pinned = *self.favorites.get(&id.0).unwrap_or(&false);
+                let mut actions = vec![ActionEntry {
+                    id: "open".to_owned(),
+                    label: open_label,
+                    glyph: '\u{F583}',
+                    shortcut: vec!["↵".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                }];
+                if id.0.starts_with("quicklink:") {
+                    actions.push(ActionEntry {
+                        id: "edit-launcher-item".to_owned(),
+                        label: "Quicklink を編集".to_owned(),
+                        glyph: '\u{F3DE}',
+                        shortcut: vec!["Ctrl".to_owned(), "E".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    });
+                } else if id.0.starts_with("cmd:") {
+                    actions.push(ActionEntry {
+                        id: "edit-launcher-item".to_owned(),
+                        label: "Command を編集".to_owned(),
+                        glyph: '\u{F3DE}',
+                        shortcut: vec!["Ctrl".to_owned(), "E".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    });
+                }
+                if friday_core::palette::can_reveal_kind(kind, &target_path)
+                    && !target_path.is_empty()
+                {
+                    actions.push(ActionEntry {
+                        id: "reveal".to_owned(),
+                        label: "エクスプローラーで表示".to_owned(),
+                        glyph: '\u{F419}',
+                        shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    });
+                }
+                if kind == ItemKind::Folder {
+                    actions.push(ActionEntry {
+                        id: "enter-folder".to_owned(),
+                        label: "フォルダの中を見る".to_owned(),
+                        glyph: '\u{F182}',
+                        shortcut: vec!["Tab".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
+                    });
+                }
+                if !matches!(
+                    kind,
+                    ItemKind::BuiltinFeature | ItemKind::SystemAction | ItemKind::WindowCommand
+                ) {
+                    let is_win_setting = kind == ItemKind::WindowsSetting;
+                    actions.push(ActionEntry {
+                        id: "copy-path".to_owned(),
+                        label: if is_win_setting {
+                            "URI をコピー"
+                        } else {
+                            "パスをコピー"
+                        }
+                        .to_owned(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "C".to_owned()],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    });
+                    actions.push(ActionEntry {
+                        id: "copy-name".to_owned(),
+                        label: "名前をコピー".to_owned(),
+                        glyph: '\u{F32C}',
                         shortcut: vec![],
                         destructive: false,
                         requires_confirm: false,
@@ -1649,32 +2106,28 @@ impl ActionService for RealBackend {
                     });
                 }
                 actions.push(ActionEntry {
-                    id: "copy-path".to_owned(),
-                    label: "パスをコピー".to_owned(),
-                    glyph: '\u{F2CA}',
-                    shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "C".to_owned()],
+                    id: "favorite".to_owned(),
+                    label: if pinned {
+                        "お気に入りから外す"
+                    } else {
+                        "お気に入りに追加"
+                    }
+                    .to_owned(),
+                    glyph: if pinned { '\u{F71B}' } else { '\u{F710}' },
+                    shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "F".to_owned()],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: true,
                 });
-                actions.push(ActionEntry {
-                    id: "favorite".to_owned(),
-                    label: "お気に入りを切り替え".to_owned(),
-                    glyph: '\u{F708}',
-                    shortcut: vec!["Ctrl".to_owned(), "P".to_owned()],
-                    destructive: false,
-                    requires_confirm: false,
-                    separator_before: false,
-                });
-                if is_file {
+                if self.item_has_recent_use(id) {
                     actions.push(ActionEntry {
-                        id: "trash".to_owned(),
-                        label: "ゴミ箱へ移動".to_owned(),
-                        glyph: '\u{F34D}',
-                        shortcut: vec!["Ctrl".to_owned(), "Del".to_owned()],
-                        destructive: true,
-                        requires_confirm: true,
-                        separator_before: true,
+                        id: "forget-recent".to_owned(),
+                        label: "最近使った項目から削除".to_owned(),
+                        glyph: '\u{F47F}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: false,
                     });
                 }
                 actions
@@ -1794,9 +2247,32 @@ impl ActionService for RealBackend {
             };
         }
 
+        // Quicklink fallback (`fallback:ql:<filled_target>`).
+        if let Some(filled) = target.0.strip_prefix("fallback:ql:") {
+            let result = if friday_core::tile_sizing::is_web_target(filled) {
+                let browser = self
+                    .loaded_settings
+                    .raw
+                    .get("browser")
+                    .and_then(serde_json::Value::as_str);
+                win32::open_web_target(filled, browser)
+            } else {
+                win32::shell_open(filled)
+            };
+            return match result {
+                Ok(()) => ActionResult::Success {
+                    notice: "Quicklink を開きました".to_owned(),
+                },
+                Err(message) => ActionResult::Error { message },
+            };
+        }
+
         match action_id {
-            "copy-text" | "paste" | "paste_snippet" => {
-                let should_paste = matches!(action_id, "paste" | "paste_snippet");
+            "copy-text" | "paste" | "paste_plain" | "paste_snippet" | "paste-keep-open" => {
+                let should_paste = matches!(
+                    action_id,
+                    "paste" | "paste_plain" | "paste_snippet" | "paste-keep-open"
+                );
                 let paste_hwnd = self.last_foreground.as_ref().map(|(h, _)| *h);
                 let paste_app = self.last_foreground.as_ref().map(|(_, n)| n.clone());
 
@@ -1876,19 +2352,63 @@ impl ActionService for RealBackend {
                     notice: "コピーしました".to_owned(),
                 }
             }
-            "copy-path" => {
+            "copy-path" | "copy_path" => {
                 let Some(path) = self.resolve_target_path(target) else {
                     return ActionResult::Error {
                         message: "コピーするパスが見つかりません".to_owned(),
                     };
                 };
+                let is_uri = path.starts_with("ms-settings:");
                 match self.clipboard.write_to_system_clipboard(&path) {
                     Ok(()) => ActionResult::Success {
-                        notice: "パスをコピーしました".to_owned(),
+                        notice: if is_uri {
+                            "URI をコピーしました"
+                        } else {
+                            "パスをコピーしました"
+                        }
+                        .to_owned(),
                     },
                     Err(message) => ActionResult::Error { message },
                 }
             }
+            "copy-name" | "copy_name" => {
+                let Some(name) = self.resolve_target_name(target) else {
+                    return ActionResult::Error {
+                        message: "コピーする名前が見つかりません".to_owned(),
+                    };
+                };
+                match self.clipboard.write_to_system_clipboard(&name) {
+                    Ok(()) => ActionResult::Success {
+                        notice: "名前をコピーしました".to_owned(),
+                    },
+                    Err(message) => ActionResult::Error { message },
+                }
+            }
+            "copy-file" => {
+                let Some(path) = self.resolve_target_path(target) else {
+                    return ActionResult::Error {
+                        message: "対象パスが見つかりません".to_owned(),
+                    };
+                };
+                let is_dir = Path::new(&path).is_dir();
+                match self.clipboard.write_file_to_system_clipboard(&path) {
+                    Ok(()) => ActionResult::Success {
+                        notice: if is_dir {
+                            "フォルダをコピーしました"
+                        } else {
+                            "ファイルをコピーしました"
+                        }
+                        .to_owned(),
+                    },
+                    Err(message) => ActionResult::Error { message },
+                }
+            }
+            "forget-recent" => match self.forget_recent(target) {
+                Ok(()) => ActionResult::Success {
+                    notice: "最近使った項目から削除しました".to_owned(),
+                },
+                Err(message) => ActionResult::Error { message },
+            },
             "pin" => {
                 let pinned = self.toggle_pin_clipboard(target);
                 ActionResult::Success {
@@ -1965,18 +2485,8 @@ impl ActionService for RealBackend {
                         message: "対象パスが見つかりません".to_owned(),
                     };
                 };
-                if !confirmed {
-                    let name = Path::new(&path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| path.clone());
-                    return ActionResult::NeedsConfirmation {
-                        title: "ゴミ箱へ移動しますか？".to_owned(),
-                        message: format!("「{name}」をゴミ箱へ移動します。"),
-                        confirm_label: "ゴミ箱へ移動".to_owned(),
-                        destructive: true,
-                    };
-                }
+                // C# MainWindow.FileSearch.MoveToTrashAsync: no confirmation dialog (Recycle Bin is undoable),
+                // and rejects non-fixed / UNC drives inside `win32::trash_file`.
                 match win32::trash_file(&path) {
                     Ok(()) => ActionResult::Success {
                         notice: "ゴミ箱へ移動しました".to_owned(),
@@ -2346,6 +2856,39 @@ impl FridayBackend for RealBackend {
 
     fn stop_ai(&mut self) {
         self.ai_runner.stop(&mut self.ai_turns);
+    }
+
+    fn ask_ai_with_provider(&mut self, provider: Option<&str>, prompt: &str) {
+        let mut cfg = self.loaded_settings.ai.clone();
+        if let Some(p) = provider.filter(|p| !p.trim().is_empty()) {
+            cfg.default_provider = p.trim().to_ascii_lowercase();
+        }
+        self.ai_runner.start_turn(
+            self.loaded_settings.settings.ai_enabled,
+            &cfg,
+            prompt,
+            &mut self.ai_turns,
+        );
+    }
+
+    fn forget_recent(&mut self, id: &ItemId) -> Result<(), String> {
+        if let Ok(mut idx) = self.index.write() {
+            idx.forget_use(&id.0);
+        }
+        self.persist_usage_and_learning();
+        Ok(())
+    }
+
+    fn open_log_file(&self) -> Result<String, String> {
+        let log_path = self.paths.local.join("friday.log");
+        if log_path.exists() {
+            win32::shell_open(&log_path.to_string_lossy())?;
+            Ok("ログを開きました".to_owned())
+        } else {
+            let _ = fs::create_dir_all(&self.paths.local);
+            win32::shell_open(&self.paths.local.to_string_lossy())?;
+            Ok("ログフォルダを開きました".to_owned())
+        }
     }
 
     fn open_data_folder(&self) -> Result<String, String> {

@@ -47,6 +47,7 @@ pub enum Custom {
     SurfaceMaterial,
     Acrylic(AcrylicParam),
     PopToRoot,
+    EscapeKeyBehavior,
     AiModel,
     ApiKey,
     /// Live index summary (`FridayBackend::index_status`): count subtitle + 走査中…/最新 badge.
@@ -949,9 +950,9 @@ static GENERAL: [RowSpec; 15] = [
     ),
     r(
         "Esc キー",
-        "Esc で検索語を消してから閉じる",
-        "",
-        Control::Mock("general.esc_clear", true),
+        "Esc キーの動作",
+        "検索欄が空のときの動作です。",
+        Control::Custom(Custom::EscapeKeyBehavior),
     ),
 ];
 

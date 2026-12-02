@@ -2,7 +2,108 @@
 //! (`PaletteExpansion` parity: period 0.4s, damping ratio 0.8).
 
 use crate::models::PaletteMode;
-use crate::settings::WindowMode;
+use crate::settings::{EscapeKeyBehavior, WindowMode};
+
+/// Saved screen frame for [`PaletteNavigation`] (C# `Friday.Core.Palette.PaletteFrame`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteFrame {
+    pub mode: PaletteMode,
+    pub query: String,
+    pub selection: usize,
+}
+
+impl PaletteFrame {
+    pub fn new(mode: PaletteMode, query: impl Into<String>, selection: usize) -> Self {
+        Self {
+            mode,
+            query: query.into(),
+            selection,
+        }
+    }
+}
+
+/// Palette screen stack matching `Friday.Core.Palette.PaletteNavigation`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteNavigation {
+    previous: Vec<PaletteFrame>,
+    current: PaletteFrame,
+}
+
+impl Default for PaletteNavigation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PaletteNavigation {
+    pub fn new() -> Self {
+        Self {
+            previous: Vec::new(),
+            current: PaletteFrame::new(PaletteMode::Launcher, "", 0),
+        }
+    }
+
+    pub fn current(&self) -> &PaletteFrame {
+        &self.current
+    }
+
+    pub fn depth(&self) -> usize {
+        self.previous.len() + 1
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.previous.is_empty()
+    }
+
+    pub fn update_current(&mut self, query: impl Into<String>, selection: usize) {
+        self.current.query = query.into();
+        self.current.selection = selection;
+    }
+
+    pub fn prepare(&mut self, mode: PaletteMode) {
+        self.previous.clear();
+        self.current = PaletteFrame::new(mode, "", 0);
+    }
+
+    pub fn replace(&mut self, mode: PaletteMode) {
+        self.current = PaletteFrame::new(mode, "", 0);
+    }
+
+    pub fn push(&mut self, mode: PaletteMode) {
+        self.previous.push(self.current.clone());
+        self.current = PaletteFrame::new(mode, "", 0);
+    }
+
+    pub fn push_carrying_query(&mut self, mode: PaletteMode) {
+        self.previous.push(self.current.clone());
+        self.current.mode = mode;
+    }
+
+    pub fn pop(&mut self) -> Option<PaletteFrame> {
+        let prev = self.previous.pop()?;
+        self.current = prev.clone();
+        Some(prev)
+    }
+
+    /// Invoking while hidden (or returning to Launcher) prepares as root; moving while visible
+    /// pushes the current screen onto the back stack.
+    pub fn navigate(&mut self, mode: PaletteMode, is_palette_visible: bool) {
+        if mode == PaletteMode::Launcher || !is_palette_visible {
+            self.prepare(mode);
+        } else {
+            self.push(mode);
+        }
+    }
+
+    /// Returns to Launcher root (Shift+Esc and pop-to-root timeout).
+    pub fn return_to_root(&mut self) {
+        self.prepare(PaletteMode::Launcher);
+    }
+
+    pub fn contains(&self, mode: PaletteMode) -> bool {
+        self.current.mode == mode || self.previous.iter().any(|f| f.mode == mode)
+    }
+}
 
 /// Action decided by pressing Escape inside the palette.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14,12 +115,14 @@ pub enum EscapeOutcome {
     ClearQuery,
     LeaveFolder,
     PopMode,
+    ReturnToRoot,
     HidePalette,
+    HidePaletteAndReset,
     NoOp,
 }
 
 /// Snapshot of palette state needed to compute the Esc / Backspace ladder deterministically.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EscapeContext {
     pub dialog_open: bool,
     pub popover_open: bool,
@@ -28,10 +131,29 @@ pub struct EscapeContext {
     pub query_non_empty: bool,
     pub in_folder_drilldown: bool,
     pub mode: PaletteMode,
+    pub is_root: bool,
+    pub escape_behavior: EscapeKeyBehavior,
     pub is_ime_composing: bool,
 }
 
-/// Evaluates Friday's exact Esc ladder (preserving IME composition priority).
+impl Default for EscapeContext {
+    fn default() -> Self {
+        Self {
+            dialog_open: false,
+            popover_open: false,
+            quick_look_open: false,
+            in_arguments: false,
+            query_non_empty: false,
+            in_folder_drilldown: false,
+            mode: PaletteMode::Launcher,
+            is_root: true,
+            escape_behavior: EscapeKeyBehavior::Ladder,
+            is_ime_composing: false,
+        }
+    }
+}
+
+/// Evaluates Friday's exact Esc ladder (preserving IME composition priority, matching `PaletteEscape.cs`).
 pub fn evaluate_escape(ctx: &EscapeContext) -> EscapeOutcome {
     if ctx.is_ime_composing {
         return EscapeOutcome::NoOp;
@@ -54,7 +176,10 @@ pub fn evaluate_escape(ctx: &EscapeContext) -> EscapeOutcome {
     if ctx.in_folder_drilldown {
         return EscapeOutcome::LeaveFolder;
     }
-    if ctx.mode != PaletteMode::Launcher {
+    if ctx.escape_behavior == EscapeKeyBehavior::CloseAndPopToRoot {
+        return EscapeOutcome::HidePaletteAndReset;
+    }
+    if !ctx.is_root {
         return EscapeOutcome::PopMode;
     }
     EscapeOutcome::HidePalette
@@ -72,8 +197,11 @@ pub fn evaluate_empty_backspace(ctx: &EscapeContext) -> EscapeOutcome {
     if ctx.in_folder_drilldown {
         return EscapeOutcome::LeaveFolder;
     }
-    if ctx.mode != PaletteMode::Launcher {
+    if !ctx.is_root {
         return EscapeOutcome::PopMode;
+    }
+    if ctx.mode != PaletteMode::Launcher {
+        return EscapeOutcome::ReturnToRoot;
     }
     EscapeOutcome::NoOp
 }
@@ -173,6 +301,8 @@ mod tests {
             query_non_empty: true,
             in_folder_drilldown: true,
             mode: PaletteMode::FileSearch,
+            is_root: false,
+            escape_behavior: EscapeKeyBehavior::Ladder,
             is_ime_composing: true,
         };
         assert_eq!(evaluate_escape(&ctx), EscapeOutcome::NoOp);
@@ -190,17 +320,75 @@ mod tests {
         assert_eq!(evaluate_escape(&ctx), EscapeOutcome::LeaveFolder);
         ctx.in_folder_drilldown = false;
         assert_eq!(evaluate_escape(&ctx), EscapeOutcome::PopMode);
+        ctx.is_root = true;
         ctx.mode = PaletteMode::Launcher;
         assert_eq!(evaluate_escape(&ctx), EscapeOutcome::HidePalette);
     }
 
     #[test]
-    fn empty_backspace_never_hides_palette() {
+    fn escape_close_and_pop_to_root_clears_query_and_leaves_folder_first() {
+        let mut ctx = EscapeContext {
+            query_non_empty: true,
+            in_folder_drilldown: true,
+            mode: PaletteMode::FileSearch,
+            is_root: false,
+            escape_behavior: EscapeKeyBehavior::CloseAndPopToRoot,
+            ..Default::default()
+        };
+        assert_eq!(evaluate_escape(&ctx), EscapeOutcome::ClearQuery);
+        ctx.query_non_empty = false;
+        assert_eq!(evaluate_escape(&ctx), EscapeOutcome::LeaveFolder);
+        ctx.in_folder_drilldown = false;
+        assert_eq!(evaluate_escape(&ctx), EscapeOutcome::HidePaletteAndReset);
+    }
+
+    #[test]
+    fn empty_backspace_never_hides_palette_and_drops_non_launcher_root_to_launcher() {
         let ctx = EscapeContext {
             mode: PaletteMode::Launcher,
+            is_root: true,
             ..Default::default()
         };
         assert_eq!(evaluate_empty_backspace(&ctx), EscapeOutcome::NoOp);
+
+        let non_launcher_root = EscapeContext {
+            mode: PaletteMode::Clipboard,
+            is_root: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_empty_backspace(&non_launcher_root),
+            EscapeOutcome::ReturnToRoot
+        );
+        // Escape at non-launcher root hides palette directly (C# PaletteEscape parity).
+        assert_eq!(
+            evaluate_escape(&non_launcher_root),
+            EscapeOutcome::HidePalette
+        );
+    }
+
+    #[test]
+    fn palette_navigation_push_pop_and_prepare() {
+        let mut nav = PaletteNavigation::new();
+        assert!(nav.is_root());
+        nav.update_current("clip", 2);
+        nav.navigate(PaletteMode::Clipboard, true);
+        assert!(!nav.is_root());
+        assert_eq!(nav.current().mode, PaletteMode::Clipboard);
+        assert_eq!(nav.current().query, "");
+        assert!(nav.contains(PaletteMode::Launcher));
+        assert!(nav.contains(PaletteMode::Clipboard));
+
+        let restored = nav.pop().expect("pop frame");
+        assert_eq!(restored.mode, PaletteMode::Launcher);
+        assert_eq!(restored.query, "clip");
+        assert_eq!(restored.selection, 2);
+        assert!(nav.is_root());
+
+        // Navigating while hidden prepares as root with empty stack.
+        nav.navigate(PaletteMode::FileSearch, false);
+        assert!(nav.is_root());
+        assert_eq!(nav.current().mode, PaletteMode::FileSearch);
     }
 
     #[test]

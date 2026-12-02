@@ -175,6 +175,13 @@ impl ClipboardStore {
         Ok(())
     }
 
+    /// Copies a file/folder path as both `CF_HDROP` and text to the Windows clipboard
+    /// without duplicating it on the next clipboard poll.
+    pub fn write_file_to_system_clipboard(&mut self, path: &str) -> Result<(), String> {
+        self.last_seq = win32::write_clipboard_file(path)?;
+        Ok(())
+    }
+
     pub(crate) fn last_write_sequence(&self) -> u32 {
         self.last_seq
     }

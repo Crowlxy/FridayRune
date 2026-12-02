@@ -356,12 +356,30 @@ impl ParentPath {
     }
 }
 
-/// 基礎関連度に学習とお気に入りを足して、1 件のスコアにする。
-fn total(quality: i32, usage: &Usage, learned: i32, params: &RankingParams) -> i32 {
-    // 学習とお気に入りはどちらも `usage` の予算に属する。合計を上限で頭打ちにする
+/// ランチャー項目（アプリ・Command・Quicklink・スニペット）に与える種別の加点（ADR-0197）。
+///
+/// ローマ字の前方一致（`translation · prefix` = 2_200、shape 最小 40）が、ファイル・フォルダの
+/// 名前前方一致（`name · prefix` = 3_000、shape 最大 99）より初回から上に来る最小の丸い値。
+/// `usage` の予算（`0..=MAX_USAGE`）の中で頭打ちにするため、P1 防火壁（完全一致 6_500）は絶対に越えない。
+pub const LAUNCHER_KIND_BOOST: i32 = 900;
+
+/// 種別による基礎の加点。ファイル・フォルダは 0、ランチャーの操作対象は [`LAUNCHER_KIND_BOOST`]。
+pub fn kind_boost(kind: ItemKind) -> i32 {
+    match kind {
+        ItemKind::Application | ItemKind::Quicklink | ItemKind::Command | ItemKind::Snippet => {
+            LAUNCHER_KIND_BOOST
+        }
+        ItemKind::Folder | ItemKind::File => 0,
+    }
+}
+
+/// 基礎関連度に学習・お気に入り・種別加点を足して、1 件のスコアにする。
+fn total(quality: i32, kind: ItemKind, usage: &Usage, learned: i32, params: &RankingParams) -> i32 {
+    // 学習・お気に入り・種別加点はすべて `usage` の予算に収め、上限で頭打ちにする（P1 防火壁を守る）
     crate::measure!(
         5,
-        quality + (learned + pin_score(usage, &params.recent)).clamp(0, MAX_USAGE)
+        quality
+            + (learned + pin_score(usage, &params.recent) + kind_boost(kind)).clamp(0, MAX_USAGE)
     )
 }
 
@@ -666,7 +684,10 @@ pub fn search_cancellable(
                         && matches_expr(i, &mut scratch)
                     {
                         top.push(
-                            (i, total(quality, usages.get(i), lookup(i), params)),
+                            (
+                                i,
+                                total(quality, index.kind_at(i), usages.get(i), lookup(i), params),
+                            ),
                             &order,
                         );
                     }
@@ -697,7 +718,16 @@ pub fn search_cancellable(
                                 && matches_expr(i, &mut scratch)
                             {
                                 top.push(
-                                    (i, total(quality, usages.get(i), lookup(i), params)),
+                                    (
+                                        i,
+                                        total(
+                                            quality,
+                                            index.kind_at(i),
+                                            usages.get(i),
+                                            lookup(i),
+                                            params,
+                                        ),
+                                    ),
                                     &order,
                                 );
                             }
@@ -763,7 +793,10 @@ pub fn search_cancellable(
                 if quality.saturating_add(MAX_USAGE) < cutoff || !matches_expr(i, scratch) {
                     return None;
                 }
-                Some((i, total(quality, usages.get(i), lookup(i), params)))
+                Some((
+                    i,
+                    total(quality, index.kind_at(i), usages.get(i), lookup(i), params),
+                ))
             };
             if !use_parallel {
                 let mut top = TopCandidates::new(keep);
@@ -843,7 +876,10 @@ pub fn search_cancellable(
                         && matches_expr(i, &mut scratch)
                     {
                         top.push(
-                            (i, total(quality, usages.get(i), lookup(i), params)),
+                            (
+                                i,
+                                total(quality, index.kind_at(i), usages.get(i), lookup(i), params),
+                            ),
                             &order,
                         );
                     }
@@ -862,7 +898,16 @@ pub fn search_cancellable(
                                 && matches_expr(i, &mut scratch)
                             {
                                 top.push(
-                                    (i, total(quality, usages.get(i), lookup(i), params)),
+                                    (
+                                        i,
+                                        total(
+                                            quality,
+                                            index.kind_at(i),
+                                            usages.get(i),
+                                            lookup(i),
+                                            params,
+                                        ),
+                                    ),
                                     &order,
                                 );
                             }
@@ -890,7 +935,10 @@ pub fn search_cancellable(
                         && quality.saturating_add(MAX_USAGE) >= top.cutoff
                     {
                         top.push(
-                            (i, total(quality, usages.get(i), lookup(i), params)),
+                            (
+                                i,
+                                total(quality, index.kind_at(i), usages.get(i), lookup(i), params),
+                            ),
                             &order,
                         );
                     }
@@ -907,7 +955,16 @@ pub fn search_cancellable(
                                 && quality.saturating_add(MAX_USAGE) >= top.cutoff
                             {
                                 top.push(
-                                    (i, total(quality, usages.get(i), lookup(i), params)),
+                                    (
+                                        i,
+                                        total(
+                                            quality,
+                                            index.kind_at(i),
+                                            usages.get(i),
+                                            lookup(i),
+                                            params,
+                                        ),
+                                    ),
                                     &order,
                                 );
                             }
@@ -1802,5 +1859,35 @@ mod tests {
             (ratio - 1.0 / std::f64::consts::E).abs() < 0.01,
             "ratio={ratio}"
         );
+    }
+
+    #[test]
+    fn launcher_kind_boost_lifts_romaji_app_above_prefix_file_without_breaking_p1() {
+        let mut idx = index_with(vec![
+            item("app", ItemKind::Application, "めもちょう", r"C:\notepad.exe"),
+            file("file", "memo.txt", r"C:\docs\memo.txt"),
+            file("exact", "memo", r"C:\docs\memo"),
+        ]);
+        let params = RankingParams::default();
+        // Exact file match still beats boosted romaji prefix app (P1 firewall).
+        let hits = search(&idx, "memo", 1_000, 10, &params);
+        assert_eq!(hits[0].id, "exact");
+        // Without exact file, romaji prefix app ("めもちょう") beats prefix file ("memo.txt") via ADR-0197.
+        let idx2 = index_with(vec![
+            item("app", ItemKind::Application, "めもちょう", r"C:\notepad.exe"),
+            file("file", "memo.txt", r"C:\docs\memo.txt"),
+        ]);
+        let hits2 = search(&idx2, "memo", 1_000, 10, &params);
+        assert_eq!(hits2[0].id, "app");
+        assert_eq!(kind_boost(ItemKind::Application), LAUNCHER_KIND_BOOST);
+        assert_eq!(kind_boost(ItemKind::File), 0);
+        assert_eq!(kind_boost(ItemKind::Folder), 0);
+        // Even pinned + heavy learning cannot let app beat an exact match on file.
+        for _ in 0..1000 {
+            idx.record_use("app", "memo", 1_000);
+        }
+        idx.set_pinned("app", true);
+        let hits3 = search(&idx, "memo", 1_000, 10, &params);
+        assert_eq!(hits3[0].id, "exact");
     }
 }

@@ -71,6 +71,19 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
         if s.quick_look_open {
             root = root.child(overlays::quick_look(s, t));
         }
+        let has_menu = s.left_menu_open || s.filter_menu_open || s.popover_open;
+        if has_menu {
+            root = root.child(
+                el().key("menu-layer-backdrop")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| {
+                        s.popover_open = false;
+                        s.left_menu_open = false;
+                        s.filter_menu_open = false;
+                    }),
+            );
+        }
         if s.left_menu_open {
             root = root.child(overlays::left_menu(s, t));
         }
@@ -229,45 +242,30 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     }
 
     match s.mode {
-        // Understated Quick AI affordance: hands the typed text to AI (Tab does the same).
-        // A `content:` search is a file search (C# `HasFilePreview`): Tab never hands it to AI.
-        PaletteMode::Launcher if !has_args && !s.is_content_search() => {
-            bar = bar.child(
-                row()
-                    .key("quick-ai")
-                    .role("button")
-                    .label("AI に聞く")
-                    .focusable(true)
-                    .h(28.0)
-                    .pl(8.0)
-                    .pr(6.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(dim::RADIUS_ROW)
-                    .hover(t.row_hover)
-                    .no_window_drag()
-                    .on_press(|s: &mut FridayUiState| s.ask_ai_from_launcher())
-                    .child(crate::glass::glass_layer(
-                        "quick-ai-glass",
-                        crate::glass::Glass::Regular,
-                        dim::RADIUS_ROW,
-                        t,
-                        0.0,
-                    ))
-                    .child(glyph(glyphs::AI, 16.0, t.text_secondary))
-                    .child(
-                        text("AI に聞く")
-                            .font(typo::row_subtitle())
-                            .color(t.text_secondary),
-                    )
-                    .child(keycap("Tab", KeycapKind::Standard, t)),
-            );
-        }
         PaletteMode::FileSearch | PaletteMode::Clipboard => {
-            let label = if s.mode == PaletteMode::FileSearch {
-                s.file_filter.label()
+            let (filter_glyph, label) = if s.mode == PaletteMode::FileSearch {
+                use friday_core::models::FileTypeFilter;
+                let g = match s.file_filter {
+                    FileTypeFilter::All => glyphs::ALL_TYPES,
+                    FileTypeFilter::Folder => glyphs::FOLDER,
+                    FileTypeFilter::Document => glyphs::DOCUMENT,
+                    FileTypeFilter::Image => glyphs::IMAGE,
+                    FileTypeFilter::Audio => glyphs::AUDIO,
+                    FileTypeFilter::Video => glyphs::VIDEO,
+                    FileTypeFilter::Archive => glyphs::FILE,
+                };
+                (g, s.file_filter.label())
             } else {
-                s.clipboard_filter.label()
+                use friday_core::models::ClipboardTypeFilter;
+                let g = match s.clipboard_filter {
+                    ClipboardTypeFilter::All => glyphs::ALL_TYPES,
+                    ClipboardTypeFilter::Text => glyphs::TEXT,
+                    ClipboardTypeFilter::Link => glyphs::QUICKLINK,
+                    ClipboardTypeFilter::Image => glyphs::IMAGE,
+                    ClipboardTypeFilter::Color => glyphs::COLOR,
+                    ClipboardTypeFilter::File => glyphs::FILE,
+                };
+                (g, s.clipboard_filter.label())
             };
             bar = bar.child(
                 row()
@@ -288,37 +286,17 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                     .hover(t.row_hover)
                     .no_window_drag()
                     .on_press(|s: &mut FridayUiState| s.toggle_filter_menu())
-                    .child(glyph(glyphs::ALL_TYPES, 16.0, t.text_secondary))
+                    .child(glyph(filter_glyph, 16.0, t.text_secondary))
                     .child(text(label).font(typo::row_subtitle()).color(t.text_primary))
-                    .child(glyph(glyphs::CHEVRON_DOWN, 12.0, t.text_secondary)),
-            );
-        }
-        PaletteMode::Tasks => {
-            let label = if s.show_completed_tasks {
-                "完了を隠す"
-            } else {
-                "完了を表示"
-            };
-            bar = bar.child(
-                row()
-                    .key("tasks-completed-toggle")
-                    .role("button")
-                    .label(label)
-                    .h(28.0)
-                    .px(8.0)
-                    .gap(6.0)
-                    .center_y()
-                    .radius(dim::RADIUS_ROW)
-                    .hover(t.row_hover)
-                    .no_window_drag()
-                    .on_press(|s: &mut FridayUiState| s.toggle_show_completed())
-                    .child(
-                        text(label)
-                            .font(typo::row_subtitle())
-                            .color(t.text_secondary),
-                    )
-                    .child(keycap("Ctrl", KeycapKind::Standard, t))
-                    .child(keycap("D", KeycapKind::Standard, t)),
+                    .child(glyph(
+                        if s.filter_menu_open {
+                            glyphs::CHEVRON_UP
+                        } else {
+                            glyphs::CHEVRON_DOWN
+                        },
+                        12.0,
+                        t.text_secondary,
+                    )),
             );
         }
         _ => {}
@@ -442,10 +420,16 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .child(el().size(13.0, 1.6).radius(1.0).fill(t.text_secondary))
                 .child(el().size(8.0, 1.6).radius(1.0).fill(t.text_secondary)),
         );
-    bar = draggable(bar, s);
+    // C# MainWindow.Drag.cs: only the header drags the palette; the footer is never a drag handle.
     bar = bar.child(spacer());
 
-    if let Some(primary) = s.primary_action_label() {
+    let primary = s.primary_action_label();
+    let show_action_group = primary.is_some() || s.mode == PaletteMode::Ai;
+    if !show_action_group {
+        return bar;
+    }
+
+    if let Some(primary) = primary {
         bar = bar
             .child(
                 row()

@@ -314,6 +314,8 @@ mod imp {
     const VK_CONTROL: u16 = 0x11;
     const VK_V: u16 = 0x56;
     const CF_UNICODETEXT: u32 = 13;
+    const CF_HDROP: u32 = 15;
+    const DRIVE_FIXED: u32 = 3;
     const GMEM_MOVEABLE: u32 = 0x0002;
     const HWND_MESSAGE: Hwnd = -3;
     const GWL_EXSTYLE: i32 = -20;
@@ -548,6 +550,7 @@ mod imp {
             lpdw_size: *mut u32,
         ) -> Bool;
         fn CloseHandle(h_object: Handle) -> Bool;
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
     }
 
     #[link(name = "dwmapi")]
@@ -756,7 +759,27 @@ mod imp {
         }
     }
 
+    /// Returns whether `path` resides on a local fixed drive that supports Recycle Bin deletion
+    /// (matching C# `MainWindow.FileSearch.MoveToTrashAsync`: rejects UNC & removable drives).
+    pub fn is_fixed_drive_recyclable(path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed.len() < 3 || trimmed.starts_with(r"\\") {
+            return false;
+        }
+        let bytes = trimmed.as_bytes();
+        if !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || !matches!(bytes[2], b'\\' | b'/') {
+            return false;
+        }
+        let root = format!("{}:\\", bytes[0] as char);
+        let wide = to_wide_null(&root);
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 drive root string.
+        unsafe { GetDriveTypeW(wide.as_ptr()) == DRIVE_FIXED }
+    }
+
     pub fn trash_file(path: &str) -> Result<(), String> {
+        if !is_fixed_drive_recyclable(path) {
+            return Err("この場所のファイルはゴミ箱へ移動できません".to_owned());
+        }
         // SHFileOperationW requires a double-NUL-terminated string list.
         let mut from: Vec<u16> = OsStr::new(path).encode_wide().collect();
         from.push(0);
@@ -1198,6 +1221,106 @@ mod imp {
                 }
                 "クリップボードへ書き込めませんでした".to_owned()
             })
+        }
+    }
+
+    /// Writes a file/folder path to the Windows clipboard as both `CF_HDROP` (so Explorer/email
+    /// paste the actual file) and `CF_UNICODETEXT` (the path string), matching C# `CopyFileAsync`.
+    pub fn write_clipboard_file(path: &str) -> Result<u32, String> {
+        #[repr(C)]
+        struct DropFiles {
+            p_files: u32,
+            pt_x: i32,
+            pt_y: i32,
+            f_nc: Bool,
+            f_wide: Bool,
+        }
+        let mut hdrop_path: Vec<u16> = OsStr::new(path).encode_wide().collect();
+        hdrop_path.push(0);
+        hdrop_path.push(0);
+        let drop_bytes = size_of::<DropFiles>() + hdrop_path.len() * size_of::<u16>();
+        let text_wide: Vec<u16> = OsStr::new(path).encode_wide().chain(Some(0)).collect();
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: Allocates moveable global memory for CF_HDROP (DROPFILES + double-NUL UTF-16)
+        // and CF_UNICODETEXT, and transfers ownership to the OS clipboard on SetClipboardData success.
+        unsafe {
+            let hdrop = GlobalAlloc(GMEM_MOVEABLE, drop_bytes);
+            if hdrop == 0 {
+                return Err("クリップボードメモリを確保できませんでした".to_owned());
+            }
+            let drop_ptr = GlobalLock(hdrop);
+            if drop_ptr.is_null() {
+                let _ = GlobalFree(hdrop);
+                return Err("クリップボードメモリをロックできませんでした".to_owned());
+            }
+            let header = DropFiles {
+                p_files: size_of::<DropFiles>() as u32,
+                pt_x: 0,
+                pt_y: 0,
+                f_nc: 0,
+                f_wide: 1,
+            };
+            ptr::write_unaligned(drop_ptr.cast::<DropFiles>(), header);
+            ptr::copy_nonoverlapping(
+                hdrop_path.as_ptr().cast::<u8>(),
+                drop_ptr.add(size_of::<DropFiles>()),
+                hdrop_path.len() * size_of::<u16>(),
+            );
+            let _ = GlobalUnlock(hdrop);
+
+            let htext = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text_wide.as_slice()));
+            if htext == 0 {
+                let _ = GlobalFree(hdrop);
+                return Err("クリップボードメモリを確保できませんでした".to_owned());
+            }
+            let text_ptr = GlobalLock(htext) as *mut u16;
+            if text_ptr.is_null() {
+                let _ = GlobalFree(hdrop);
+                let _ = GlobalFree(htext);
+                return Err("クリップボードメモリをロックできませんでした".to_owned());
+            }
+            ptr::copy_nonoverlapping(text_wide.as_ptr(), text_ptr, text_wide.len());
+            let _ = GlobalUnlock(htext);
+
+            let owner = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                0,
+                0,
+                ptr::null(),
+            );
+            let mut drop_transferred = false;
+            let mut text_transferred = false;
+            let sequence = if owner != 0 && OpenClipboard(owner) != 0 {
+                if EmptyClipboard() != 0 {
+                    drop_transferred = SetClipboardData(CF_HDROP, hdrop) != 0;
+                    if drop_transferred {
+                        text_transferred = SetClipboardData(CF_UNICODETEXT, htext) != 0;
+                    }
+                }
+                let seq = drop_transferred.then(|| GetClipboardSequenceNumber());
+                let _ = CloseClipboard();
+                seq
+            } else {
+                None
+            };
+            if owner != 0 {
+                let _ = DestroyWindow(owner);
+            }
+            if !drop_transferred {
+                let _ = GlobalFree(hdrop);
+            }
+            if !text_transferred {
+                let _ = GlobalFree(htext);
+            }
+            sequence.ok_or_else(|| "コピーできません".to_owned())
         }
     }
 
@@ -2126,6 +2249,12 @@ mod imp {
     }
     pub fn write_clipboard_text_private(_text: &str) -> Result<u32, String> {
         Ok(0)
+    }
+    pub fn write_clipboard_file(_path: &str) -> Result<u32, String> {
+        Ok(0)
+    }
+    pub fn is_fixed_drive_recyclable(_path: &str) -> bool {
+        false
     }
     pub fn enumerate_windows() -> Vec<NativeWindow> {
         Vec::new()

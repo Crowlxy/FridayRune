@@ -6,10 +6,8 @@
 use friday_core::models::{
     ClipboardTypeFilter, ConfirmDialog, FileTypeFilter, FridayWindowKind, HudNotice, PaletteMode,
 };
-use friday_core::settings::{ThemeMode, WindowMode};
-use rune::{Color, El, ScrollFade, ScrollSpec, TextStyle, col, el, row, spacer, text};
+use rune::{Color, El, ScrollFade, ScrollSpec, TextStyle, col, el, row, text};
 
-use super::rows::{render_icon, render_item_icon};
 use super::split::preview_pane;
 use crate::glass::{Glass, glass_surface};
 use crate::glyphs;
@@ -18,27 +16,15 @@ use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim, fixed, typo};
 use crate::widgets::{glyph, hairline, popover_shell};
 
-/// Left menu entries (ids). Labels that show current state are computed in [`left_menu`].
-pub const LEFT_MENU_ITEMS: [&str; 7] = [
-    "settings",
-    "notes",
-    "tiles",
-    "switcher",
-    "theme",
-    "window-mode",
-    "surface",
-];
+/// Left app menu entries matching C# `MainWindow.Palette.ToggleAppMenu` (`MainWindow.Palette.cs:1072-1077`).
+pub const LEFT_MENU_ITEMS: [&str; 3] = ["settings", "log", "exit"];
 
 pub fn run_left_menu_item(s: &mut FridayUiState, idx: usize) {
     s.left_menu_open = false;
     match LEFT_MENU_ITEMS.get(idx).copied() {
         Some("settings") => s.open_window(FridayWindowKind::Settings),
-        Some("notes") => s.open_window(FridayWindowKind::Notes),
-        Some("tiles") => s.open_window(FridayWindowKind::TileLauncher),
-        Some("switcher") => s.open_window(FridayWindowKind::WindowSwitcher),
-        Some("theme") => s.toggle_theme(),
-        Some("window-mode") => s.toggle_window_mode(),
-        Some("surface") => s.toggle_surface_material(),
+        Some("log") => s.open_log_file(),
+        Some("exit") => s.exit_requested = true,
         _ => {}
     }
 }
@@ -100,48 +86,33 @@ fn menu_row(
         .child(r.trailing)
 }
 
-fn status_text(label: &str, t: &FridayTheme) -> El {
-    text(label)
-        .font(typo::row_trailing())
-        .color(t.text_tertiary)
-}
-
 pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
-    let st = s.backend.settings();
-    let theme_now = match st.theme {
-        ThemeMode::Dark => "ダーク",
-        ThemeMode::Light => "ライト",
-        ThemeMode::System => "システム",
-    };
-    let window_now = match st.window_mode {
-        WindowMode::Expanded => "拡張",
-        WindowMode::Compact => "コンパクト",
-    };
-    let entries: [(&str, &str, El); 7] = [
+    let header = format!("Friday v{}", s.display_version());
+    let entries: [(&str, &str, El, bool, bool); 3] = [
         (
             glyphs::SETTINGS,
-            "設定",
+            "設定を開く",
             keycap_row(&["Ctrl".into(), ",".into()], KeycapKind::Standard, t),
+            false,
+            false,
         ),
-        (glyphs::NOTE, "Notes", el()),
-        (glyphs::APPLICATION, "タイルランチャー", el()),
-        (glyphs::WINDOW_MGMT, "ウィンドウスイッチャー", el()),
-        (glyphs::COLOR, "テーマ切替", status_text(theme_now, t)),
-        (
-            glyphs::OPTIONS,
-            "ウィンドウモード切替",
-            status_text(window_now, t),
-        ),
-        (
-            glyphs::FORMATTING,
-            "背景",
-            status_text(st.surface_material.label(), t),
-        ),
+        (glyphs::LOG, "ログを開く", el(), false, false),
+        (glyphs::EXIT, "Friday を終了", el(), true, true),
     ];
-    let mut items = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
-    for (i, (g, label, trailing)) in entries.into_iter().enumerate() {
-        if i == 4 {
-            items = items.child(el().w_full().h(1.0).my(4.0).fill(t.separator));
+    let mut items = col().w_full().padding(dim::POPOVER_INSET).gap(1.0).child(
+        text(header)
+            .key("left-menu-header")
+            .h(16.0)
+            .mx(10.0)
+            .mt(4.0)
+            .mb(2.0)
+            .truncate()
+            .font(typo::section_header())
+            .color(t.text_secondary),
+    );
+    for (i, (g, label, trailing, sep, danger)) in entries.into_iter().enumerate() {
+        if sep {
+            items = items.child(el().w_full().h(1.0).my(4.0).mx(8.0).fill(t.separator));
         }
         items = items.child(menu_row(
             MenuRow {
@@ -150,13 +121,13 @@ pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                 label: label.to_owned(),
                 trailing,
                 selected: i == s.left_menu_selected,
-                danger: false,
+                danger,
             },
             t,
             move |s: &mut FridayUiState| run_left_menu_item(s, i),
         ));
     }
-    popover_shell("left-menu", 280.0, t, items).pin(
+    popover_shell("left-menu", dim::MENU_WIDTH, t, items).pin(
         Some(8.0),
         None,
         None,
@@ -304,7 +275,7 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
         dim::MENU_WIDTH
     };
 
-    let (title, icon) = s.selected_title().unwrap_or_else(|| {
+    let (title, _) = s.selected_title().unwrap_or_else(|| {
         (
             "アクション".to_owned(),
             friday_core::models::IconHint::Glyph {
@@ -313,92 +284,100 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
             },
         )
     });
-    let header = row()
-        .key("popover-header")
-        .w_full()
-        .h(44.0)
-        .px(14.0)
-        .gap(10.0)
-        .center_y()
-        .child(match s.selected_icon_target() {
-            Some((kind, path)) => render_item_icon(s, kind, path, &icon, 24.0, t),
-            None => render_icon(&icon, t),
-        })
-        .child(
-            text(title)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .font(typo::row_title_bold())
-                .color(t.text_primary),
-        );
 
-    let mut items = col()
+    // C# PopoverMenu.xaml: compact 16px secondary header inside RowsPanel (NO 44px icon banner).
+    let header = text(title)
+        .key("popover-header")
+        .h(16.0)
+        .mx(10.0)
+        .mt(4.0)
+        .mb(2.0)
+        .truncate()
+        .font(typo::section_header())
+        .color(t.text_secondary);
+
+    let mut list = col()
         .key("popover-actions")
         .w_full()
-        .padding(dim::POPOVER_INSET)
         .gap(1.0)
-        .max_h(260.0)
+        .max_h(204.0)
         .scroll(ScrollSpec::default())
         .scroll_fade(ScrollFade::strength(12.0));
     if actions.is_empty() {
-        items = items.child(
-            row()
-                .w_full()
-                .h(dim::MENU_ROW_HEIGHT)
-                .px(10.0)
-                .center_y()
+        list = list.child(
+            el().w_full()
+                .h(36.0)
+                .center()
                 .child(
-                    text("一致するアクションはありません")
-                        .font(typo::row_trailing())
+                    text("該当なし")
+                        .font(typo::row_title())
                         .color(t.text_tertiary),
                 ),
         );
-    }
-    let filtering = !s.popover_filter.text.is_empty();
-    for (idx, act) in actions.iter().enumerate() {
-        if act.separator_before && idx > 0 && !filtering {
-            items = items.child(el().w_full().h(1.0).my(3.0).fill(t.separator));
+    } else {
+        // Preserve section separators across filtered subsets (C# PopoverMenu.ApplyFilter).
+        let q = s.popover_filter.text.trim().to_lowercase();
+        let mut pending_sep = false;
+        let mut visible_idx = 0usize;
+        for act in &s.popover_actions {
+            if act.separator_before {
+                pending_sep = true;
+            }
+            let matches = q.is_empty() || act.label.to_lowercase().contains(&q);
+            if !matches {
+                continue;
+            }
+            if pending_sep && visible_idx > 0 {
+                list = list.child(el().w_full().h(1.0).mx(8.0).my(6.0).fill(t.separator));
+            }
+            pending_sep = false;
+            let idx = visible_idx;
+            visible_idx += 1;
+            let act_id = act.id.clone();
+            // Only the first row names the paste target (Friday `OpenClipActions`).
+            let label = if idx == 0
+                && matches!(s.mode, PaletteMode::Clipboard | PaletteMode::Snippets)
+                && matches!(act.id.as_str(), "paste" | "paste_snippet")
+            {
+                s.paste_action_label()
+            } else {
+                act.label.clone()
+            };
+            list = list.child(menu_row(
+                MenuRow {
+                    key: format!("pop-act-{idx}"),
+                    glyph: &act.glyph.to_string(),
+                    label,
+                    trailing: keycap_row(&act.shortcut, KeycapKind::Standard, t),
+                    selected: idx == s.popover_selected,
+                    danger: act.destructive,
+                },
+                t,
+                move |s: &mut FridayUiState| {
+                    if let Some(id) = s.selected_item_id() {
+                        s.run_action(&act_id, &id, false);
+                    }
+                },
+            ));
         }
-        let act_id = act.id.clone();
-        // Only the first row names the paste target (Friday `OpenClipActions`).
-        let label = if idx == 0
-            && matches!(s.mode, PaletteMode::Clipboard | PaletteMode::Snippets)
-            && matches!(act.id.as_str(), "paste" | "paste_snippet")
-        {
-            s.paste_action_label()
-        } else {
-            act.label.clone()
-        };
-        items = items.child(menu_row(
-            MenuRow {
-                key: format!("pop-act-{idx}"),
-                glyph: &act.glyph.to_string(),
-                label,
-                trailing: keycap_row(&act.shortcut, KeycapKind::Standard, t),
-                selected: idx == s.popover_selected,
-                danger: act.destructive,
-            },
-            t,
-            move |s: &mut FridayUiState| {
-                if let Some(id) = s.selected_item_id() {
-                    s.run_action(&act_id, &id, false);
-                }
-            },
-        ));
     }
 
+    let rows_panel = col()
+        .w_full()
+        .padding(dim::POPOVER_INSET)
+        .child(header)
+        .child(list);
+
+    // C# PopoverMenu.xaml: 36px search bar, Padding 18,0, no magnifying glass icon.
     let has_filter = !s.popover_filter.text.is_empty();
     let filter = row()
         .key("popover-filter")
         .role("searchbox")
         .label("アクションを検索")
         .w_full()
-        .h(40.0)
-        .px(14.0)
-        .gap(8.0)
+        .h(36.0)
+        .px(18.0)
         .center_y()
-        .child(glyph(glyphs::SEARCH, 16.0, t.text_tertiary))
         .child(
             text(if has_filter {
                 s.popover_filter.text.clone()
@@ -414,14 +393,11 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
             } else {
                 t.text_tertiary
             }),
-        )
-        .child(el().w(2.0).h(16.0).fill(t.text_secondary));
+        );
 
     let content = col()
         .w_full()
-        .child(header)
-        .child(hairline(t))
-        .child(items)
+        .child(rows_panel)
         .child(hairline(t))
         .child(filter);
     popover_shell("action-popover", width, t, content).pin(
@@ -536,6 +512,17 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
                     .color(fg),
             )
     };
+    let symbol_bg = if dlg.destructive {
+        fixed::DESTRUCTIVE.alpha(0.16)
+    } else {
+        t.control_surface
+    };
+    let symbol_fg = if dlg.destructive {
+        fixed::DESTRUCTIVE
+    } else {
+        t.text_secondary
+    };
+    // C# DialogView.xaml: width 290 (DialogCompactWidth), padding 18, 52×52 rounded-16 tinted tile.
     el().key("confirm-scrim")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .radius(dim::RADIUS_WINDOW)
@@ -546,7 +533,7 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
             el().key("confirm-dialog")
                 .role("alertdialog")
                 .label(&dlg.title)
-                .w(340.0)
+                .w(290.0)
                 .no_window_drag(),
             "confirm-dialog-glass",
             Glass::Thick,
@@ -555,45 +542,55 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
             0.0,
             col()
                 .w_full()
-                .padding(20.0)
-                .gap(14.0)
+                .padding(18.0)
+                .gap(20.0)
                 .child(
-                    row()
-                        .gap(10.0)
-                        .center_y()
-                        .child(glyph(
-                            if dlg.destructive {
-                                glyphs::DANGER
-                            } else {
-                                glyphs::INFO
-                            },
-                            24.0,
-                            if dlg.destructive {
-                                fixed::DESTRUCTIVE
-                            } else {
-                                t.text_secondary
-                            },
-                        ))
-                        .child(
-                            text(dlg.title.as_str())
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .font(typo::row_title_bold())
-                                .color(t.text_primary),
-                        ),
-                )
-                .child(
-                    text(dlg.message.as_str())
+                    col()
                         .w_full()
-                        .font(typo::row_subtitle())
-                        .color(t.text_secondary),
+                        .px(4.0)
+                        .pt(4.0)
+                        .gap(20.0)
+                        .child(
+                            el().size(52.0, 52.0)
+                                .radius(16.0)
+                                .continuous_corners()
+                                .fill(symbol_bg)
+                                .center()
+                                .child(glyph(
+                                    if dlg.destructive {
+                                        glyphs::DANGER
+                                    } else {
+                                        glyphs::INFO
+                                    },
+                                    24.0,
+                                    symbol_fg,
+                                )),
+                        )
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(6.0)
+                                .child(
+                                    text(dlg.title.as_str())
+                                        .w_full()
+                                        .wrap()
+                                        .font(TextStyle::new(15.0, 600.0).lh(20.0))
+                                        .color(t.text_primary),
+                                )
+                                .child(
+                                    text(dlg.message.as_str())
+                                        .w_full()
+                                        .wrap()
+                                        .font(typo::row_title())
+                                        .color(t.text_secondary),
+                                ),
+                        ),
                 )
                 .child(
                     row()
                         .w_full()
                         .gap(8.0)
                         .child(
-                            // Cancel is the default button for destructive confirmations (ADR-0071).
                             button(
                                 "dlg-cancel",
                                 &dlg.cancel_label,
@@ -616,30 +613,11 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
                                 s.run_action(&act_id, &target_id, true);
                             }),
                         ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(spacer())
-                        .child(keycap("Esc", KeycapKind::Hint, t))
-                        .child(
-                            text("キャンセル")
-                                .font(typo::preview_info())
-                                .color(t.text_tertiary),
-                        )
-                        .child(keycap("↵", KeycapKind::Hint, t))
-                        .child(
-                            text(dlg.confirm_label.as_str())
-                                .font(typo::preview_info())
-                                .color(t.text_tertiary),
-                        ),
                 ),
         ))
 }
 
-/// HUD (`文言 + 成功のグリフ 16`, padding 14×8) bottom-center above the footer.
+/// HUD (`文言 + 成功のグリフ 16`, padding 14×8, max width 420) bottom-center above the footer (ADR-0192).
 pub fn hud_toast(hud: &HudNotice, compact: bool, t: &FridayTheme) -> El {
     let icon = if hud.is_error {
         glyphs::DANGER
@@ -660,8 +638,9 @@ pub fn hud_toast(hud: &HudNotice, compact: bool, t: &FridayTheme) -> El {
         .key("hud-toast")
         .role("status")
         .label(hud.message.as_str())
+        .max_w(420.0)
         .no_window_drag()
-        .on_press(|s: &mut FridayUiState| s.hud = None);
+        .on_press(|s: &mut FridayUiState| s.clear_hud());
     el().key("hud-wrap")
         .pin(Some(0.0), None, Some(0.0), Some(bottom))
         .center()
@@ -677,11 +656,14 @@ pub fn hud_toast(hud: &HudNotice, compact: bool, t: &FridayTheme) -> El {
                 .py(8.0)
                 .gap(8.0)
                 .center_y()
-                .child(glyph(icon, 16.0, color))
                 .child(
                     text(hud.message.as_str())
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate()
                         .font(typo::row_title())
                         .color(t.text_primary),
-                ),
+                )
+                .child(glyph(icon, 16.0, color)),
         ))
 }
