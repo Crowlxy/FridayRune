@@ -2440,7 +2440,11 @@ fn main() {
             ("notes-find", |s| {
                 s.open_window(FridayWindowKind::Notes);
                 s.note_find_open = true;
-                s.note_find_query.replace_text("予定".to_owned());
+                let query = "営業";
+                s.note_find_query.replace_text(query.to_owned());
+                if let Some(at) = s.note_editor.text.find(query) {
+                    s.note_editor.set_selection(at, at + query.len());
+                }
             }),
             ("notes-toolbar", |s| {
                 s.open_window(FridayWindowKind::Notes);

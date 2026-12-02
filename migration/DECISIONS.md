@@ -126,3 +126,10 @@
   6. **監査体制**: 機能は Codex が rust-anything（`update-core-rs` 1,538、`audit-functional-rs` 1,334、`audit-pointer-rs` 728 全一致）で、UI/UX は Opus 5.5 が PNG 目視で監査し、劣る点が無くなるまで修正を反復。
   7. **第 2 ラウンド（v0.2.0 確定分）**: フォルダ一覧の自然順は C# `CurrentCultureIgnoreCase`（.NET 5+ は Windows の `icu.dll`）と同じ ICU 照合器で比較（`culture_order.rs`、無い環境は小文字比較へフォールバック）。「タブを追加」は C# `PageNameAsync` と同じ名前入力ダイアログ、空きマスは OS のファイル/フォルダ選択、選択枠はキー操作後のみ（WinUI `FocusState.Keyboard`）、ブラウザからのドロップは `UniformResourceLocatorW` / `UniformResourceLocator` / 単一 http(s) URL の `CF_UNICODETEXT` を受理しファイルを優先。「変更履歴」は同梱 CHANGELOG ではなく GitHub のリリースページを開く（意図的な差異）。
   8. **v0.2.1**: タイルの窓は移動だけでは大きさ・位置を変えない（C# と同じ）。大きさの再計算は辺のドラッグ・DPI 変更・タブ/グリッド変更時だけ。ホイールでのタブ切り替えと Ctrl+ホイールでの大きさ変更は C# `Root_PointerWheelChanged` に合わせた。
+
+## DEC-0013 メモの C# 互換性
+
+- **日付** 2026-12-03
+- 本文を UTF-8 の Markdown として扱い、窓の状態は旧版と同じ `notes-window.json` に保存する。読込時の更新時刻とサイズを保存直前に照合する。同じ時刻とサイズでも本文が違えば、元ファイルを残して `名前 (Friday).md` に保存する。
+- 書き込みは一時ファイルを同じディレクトリで置き換える。非 UTF-8 ファイルは一覧に載せ、開くと理由を表示する。編集中の本文は保持する。
+- 本文は Rune のテキスト入力上で書式と検索結果を描画する。短い窓ではノート一覧を上に寄せ、窓内でスクロールさせる。C# WinUI との差分は [NOTES_PARITY.md](NOTES_PARITY.md) を参照。

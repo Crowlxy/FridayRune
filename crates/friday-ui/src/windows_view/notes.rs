@@ -65,7 +65,10 @@ const HEADINGS: [(u8, &str); 4] = [
     (0, "本文"),
 ];
 
-pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
+pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> El {
+    let [width, height] = cx
+        .layout_size("notes-root")
+        .unwrap_or([s.note_window_width, s.note_window_height]);
     let toolbar = float(
         row().key("notes-toolbar").gap(2.0).padding(4.0),
         "notes-toolbar-glass",
@@ -157,7 +160,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
 
     let mut content = col().key("notes-content").child(header);
     if s.has_active_note() {
-        content = content.child(editor(s, t)).child(footer(s, t));
+        content = content.child(editor(s, t)).child(footer(s, width, t));
     } else {
         content = content.child(empty_editor(s.note_empty_eyes, t));
     }
@@ -178,7 +181,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
         );
     }
     if s.note_switcher_open {
-        root = root.child(note_switcher(s, t));
+        root = root.child(note_switcher(s, height, t));
     }
     if s.note_heading_open {
         root = root.child(heading_menu(s, t));
@@ -400,7 +403,7 @@ fn empty_editor(eyes: u8, t: &FridayTheme) -> El {
         .child(float(row().padding(4.0), "note-empty-glass", 18.0, t).child(action))
 }
 
-fn footer(s: &FridayUiState, t: &FridayTheme) -> El {
+fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
     let count = s.note_editor.text.encode_utf16().count().to_string();
     let grouped = count
         .as_bytes()
@@ -417,7 +420,7 @@ fn footer(s: &FridayUiState, t: &FridayTheme) -> El {
     if !s.note_toolbar_available() {
         return footer.h(28.0).center().child(counter);
     }
-    let wraps = s.note_toolbar_open && s.note_window_width < 455.0 + count.len() as f32 * 7.0;
+    let wraps = s.note_toolbar_open && width < 455.0 + count.len() as f32 * 7.0;
     let mut tools = float(
         row()
             .key("notes-format-bar")
@@ -653,9 +656,9 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     ))
 }
 
-fn note_switcher(s: &FridayUiState, t: &FridayTheme) -> El {
-    let top = 108.0_f32.min((s.note_window_height - 132.0).max(52.0));
-    let available = (s.note_window_height - top - 36.0).max(0.0);
+fn note_switcher(s: &FridayUiState, height: f32, t: &FridayTheme) -> El {
+    let top = 108.0_f32.min((height - 132.0).max(52.0));
+    let available = (height - top - 36.0).max(0.0);
     let mut search = row()
         .w_full()
         .h(34.0)

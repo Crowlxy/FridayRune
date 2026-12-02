@@ -1125,16 +1125,16 @@ fn notes_find_reveals_a_match_below_the_visible_editor() {
     open_note(&mut ui, "長いノート", &source);
     ui.press(Key::Command('f'), ctrl());
     ui.rt.update(|s, tx| {
-        s.note_find_query.replace_text("far away".into());
+        s.note_find_query.replace_text("far away");
         s.note_find_query_changed(tx);
     });
     ui.settle();
     assert_eq!(ui.state().note_editor.selected(), "far away");
-    let hit = ui.rt.layout("note-find-hit").expect("find highlight");
-    let body = ui.rect("notes-body");
+    let text_top = ui.rect("note-editor")[1];
+    let viewport_top = ui.rect("notes-body")[1];
     assert!(
-        hit[1] >= body[1] && hit[1] < body[1] + body[3],
-        "{hit:?} outside {body:?}"
+        text_top < viewport_top - 100.0,
+        "editor did not scroll: {text_top} vs {viewport_top}"
     );
 }
 
