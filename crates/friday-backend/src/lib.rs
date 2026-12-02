@@ -2171,7 +2171,12 @@ impl FridayBackend for RealBackend {
             eprintln!("タイルの登録データを保存できません: {error}");
             self.tile_tabs = load_tiles(&self.paths);
             self.tiles_read_only = tiles_file_unreadable(&self.paths);
-            error.to_string()
+            // The OS message alone, like .NET's `IOException.Message` (no ` (os error N)`).
+            let text = error.to_string();
+            match text.rfind(" (os error ") {
+                Some(at) if text.ends_with(')') => text[..at].trim_end().to_owned(),
+                _ => text,
+            }
         })
     }
 

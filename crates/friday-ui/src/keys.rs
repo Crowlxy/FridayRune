@@ -822,7 +822,9 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         }
         return true;
     }
-    if s.tile_search_open {
+    // C# `SearchBox_KeyDown` runs only while the field has the focus; a clicked tile keeps its
+    // arrows and Enter.
+    if s.tile_search_open && tx.focused().is_none_or(|k| k == "tile-search-input") {
         // C# `SearchBox_KeyDown`: Up / Down move the highlighted hit, Enter opens it (the tab does
         // not change) and Ctrl+Enter jumps to its tile instead.
         let hits = crate::windows_view::tiles::tile_search_hits(s);
@@ -866,6 +868,8 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         if next != s.active_tile_tab {
             s.select_tile_tab(next);
         }
+        // One focus visual at a time: the tab's ring replaces the grid's.
+        s.tile_keyboard_focus = false;
         tx.focus(format!("tile-tab-{next}"), true);
         return true;
     }

@@ -3004,9 +3004,20 @@ fn focused_tab_arrows_move_the_tab_selection() {
         s.select_tile_tab(0);
     });
     ui.settle();
+    ui.key(Key::Right);
+    assert!(ui.state().tile_keyboard_focus, "the grid shows its ring");
     ui.click("tile-tab-0");
+    assert!(
+        !ui.state().tile_keyboard_focus,
+        "a tab press takes the focus"
+    );
+    ui.run(|s| s.tile_keyboard_focus = true);
     ui.key(Key::Left);
     assert_eq!(ui.state().active_tile_tab, 0, "stops at the first tab");
+    assert!(
+        !ui.state().tile_keyboard_focus,
+        "only the focused tab shows a focus visual"
+    );
     ui.key(Key::Right);
     assert_eq!(ui.state().active_tile_tab, 1);
     ui.key(Key::End);
@@ -3090,4 +3101,77 @@ fn esc_from_search_focuses_the_first_registered_tile() {
     assert_eq!(ui.state().selected_tile_slot, first);
     ui.key(Key::Escape);
     assert!(ui.state().hide_requested);
+}
+
+#[test]
+fn wheel_over_the_open_search_bar_keeps_the_tab() {
+    // C# `OnWheel`: `IsInside(e.OriginalSource, SearchPanel)` leaves the wheel to the panel; the
+    // same wheel over the tiles switches tabs.
+    fn searching() -> Ui {
+        let mut ui = tiles_ui();
+        open_tiles(&mut ui);
+        ui.run(|s| {
+            if s.backend.tile_tabs().len() < 2 {
+                s.add_tile_tab();
+            }
+            s.select_tile_tab(0);
+            s.open_tile_search();
+            s.tile_search.replace_text("経".to_owned());
+        });
+        ui.settle();
+        assert!(ui.has("tile-result-0"), "results are shown");
+        ui
+    }
+    fn wheel_at(ui: &mut Ui, key: &str, dy: f32) -> usize {
+        let r = ui.rect(key);
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        ui.rt.pointer_move(x, y);
+        ui.rt
+            .wheel_event(rune::WheelEvent::new(0.0, dy).at(x, y).notch(true));
+        ui.settle();
+        ui.state().active_tile_tab
+    }
+    for key in ["tile-result-0", "tile-search-input"] {
+        for dy in [-40.0, 40.0] {
+            let mut ui = searching();
+            assert_eq!(
+                wheel_at(&mut ui, key, dy),
+                0,
+                "wheel over {key} keeps the tab"
+            );
+        }
+    }
+    let mut ui = searching();
+    assert_eq!(
+        wheel_at(&mut ui, "tile-0", -40.0),
+        1,
+        "wheel over the tiles switches tabs"
+    );
+    assert!(ui.state().tile_search_open);
+}
+
+#[test]
+fn tiles_stay_usable_while_the_search_bar_is_open() {
+    // C# has no click-outside close for `SearchPanel`: a tile under it still opens.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let filled = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    ui.run(|s| {
+        s.open_tile_search();
+        s.ctrl_held = true;
+    });
+    ui.settle();
+    ui.click(&format!("tile-{filled}"));
+    assert!(ui.state().tile_search_open, "the bar stays open");
+    assert!(!ui.state().hide_requested, "Ctrl keeps the window");
+    ui.run(|s| s.ctrl_held = false);
+    ui.click(&format!("tile-{filled}"));
+    assert!(
+        ui.state().hide_requested,
+        "the tile opened and the window hides"
+    );
 }

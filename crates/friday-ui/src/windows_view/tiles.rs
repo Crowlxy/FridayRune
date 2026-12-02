@@ -507,7 +507,10 @@ fn tab_el(
         } else {
             face.alpha(face.a * 0.5)
         })
-        .on_press(move |s: &mut FridayUiState| s.select_tile_tab(i))
+        .on_press(move |s: &mut FridayUiState| {
+            s.tile_keyboard_focus = false;
+            s.select_tile_tab(i);
+        })
         .on_double_press(move |s: &mut FridayUiState| s.begin_tile_tab_rename(i))
         .on_secondary_press(move |s: &mut FridayUiState, p, _tx: &mut Tx| {
             s.open_tile_tab_context(i, [p.x, p.y]);
@@ -1222,16 +1225,13 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
         field = field.hover(t.row_hover);
     }
     panel = panel.child(field);
-    // A press anywhere else closes the bar; nothing dims the board (C# overlays it plainly).
-    el().key("tile-search-scrim")
-        .pin(Some(0.0), Some(TITLEBAR_HEIGHT), Some(0.0), Some(0.0))
-        .on_background_press(|s: &mut FridayUiState| s.close_tile_search())
-        .child(
-            col()
-                .key("tile-search-anchor")
-                .pin(Some(BOARD_PAD), None, Some(BOARD_PAD), Some(BOARD_PAD))
-                .child(panel),
-        )
+    // C# `SearchPanel` lies over the bottom of the board only: the tiles above stay usable (a
+    // click opens a tile, the wheel switches tabs) and the bar closes only by Esc, opening a
+    // result or hiding the window.
+    col()
+        .key("tile-search-anchor")
+        .pin(Some(BOARD_PAD), None, Some(BOARD_PAD), Some(BOARD_PAD))
+        .child(panel)
 }
 
 // ── Menus ──────────────────────────────────────────────────────────────────
@@ -2520,13 +2520,19 @@ mod tile_parity_tests {
             rt.frame(0.016 * (step + 1) as f64);
         }
         rt.frame(0.2);
-        rt.update(|s, tx| {
+        let over = |rt: &Runtime<FridayUiState>| rt.state.tile_drag.and_then(|d| d.over_tab);
+        assert_eq!(over(&rt).map(|(t, _)| t), Some(1), "the drag is over tab 2");
+        // Real time decides the 500 ms, so set the start of the wait instead of sleeping.
+        let now = std::time::Instant::now();
+        rt.update(move |s, tx| {
+            s.tile_drag.as_mut().unwrap().over_tab = Some((1, now));
             s.tile_drag_tick(tx);
         });
         rt.frame(0.25);
         assert_eq!(rt.state.active_tile_tab, 0, "not before 500 ms");
-        std::thread::sleep(std::time::Duration::from_millis(550));
-        rt.update(|s, tx| {
+        let earlier = now - std::time::Duration::from_millis(600);
+        rt.update(move |s, tx| {
+            s.tile_drag.as_mut().unwrap().over_tab = Some((1, earlier));
             s.tile_drag_tick(tx);
         });
         rt.frame(0.3);
