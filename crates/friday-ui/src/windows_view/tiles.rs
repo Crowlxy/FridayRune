@@ -17,7 +17,7 @@ use friday_core::models::{FridayWindowKind, IconHint, ItemId, ItemKind, TileSize
 use friday_core::tile_sizing::{is_web_target, tile_window_dip_size};
 use rune::{
     Align, Beat, Color, Curve, Cx, Easing, El, KeyEvent, LineCap, ScrollSpec, Sequence, Shape,
-    TextStyle, Tx, canvas, col, el, row, spacer, text, text_input,
+    TextStyle, Tx, WheelEvent, canvas, col, el, row, spacer, text, text_input,
 };
 
 use super::surface_window;
@@ -65,6 +65,11 @@ pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
         .key("tiles-content")
         .w_full()
         .h_full()
+        // C# `Root_PointerWheelChanged`: the wheel switches tabs, Ctrl + wheel steps the size.
+        .on_wheel(|s: &mut FridayUiState, e: WheelEvent, _tx: &mut Tx| {
+            let over_grid = e.y >= TITLEBAR_HEIGHT + TAB_HEIGHT + GRID_GAP;
+            s.wheel_tiles(e.dy, e.mods.ctrl, e.precise && !e.notch, over_grid)
+        })
         .child(titlebar(s, t))
         .child(board);
     let mut root = surface_window("tiles-root", "タイルランチャー", s, t, content);
@@ -784,10 +789,17 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
         g = g.child(line);
     }
 
+    let content_h = tab.rows as f32 * ch + tab.rows.saturating_sub(1) as f32 * GRID_GAP;
     let scroll = col()
         .w_full()
         .h_full()
         .scroll(ScrollSpec::default())
+        .on_layout(move |s: &mut FridayUiState, r: [f32; 4]| {
+            let overflow = content_h > r[3] + 0.5;
+            if s.tile_grid_overflow != overflow {
+                s.tile_grid_overflow = overflow;
+            }
+        })
         .child(g);
 
     let mut wrap = el()
@@ -798,21 +810,32 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
         .child(scroll);
 
     if tab.slots.iter().all(Option::is_none) {
+        // A narrow grid (4-column Small) cannot hold the second line: break it at the comma
+        // rather than leave one character on a line of its own or run past the edge.
+        let board_w = current_window_dip(s).0 - BOARD_PAD * 2.0;
+        let prompt = if board_w < 360.0 {
+            "ファイル・フォルダ・Web のリンクを
+ここへドラッグするか、
+空きマスをクリックして登録します"
+        } else {
+            "ファイル・フォルダ・Web のリンクを
+ここへドラッグするか、空きマスをクリックして登録します"
+        };
         // Centered overlay over the empty grid (TileWindow.xaml EmptyTabHint) — never shifts cells.
         wrap = wrap.child(
             col()
                 .pin(Some(12.0), Some(0.0), Some(12.0), Some(0.0))
                 .center()
                 .child(
-                    text(
-                        "ファイル・フォルダ・Web のリンクを\nここへドラッグするか、空きマスをクリックして登録します",
-                    )
-                    .key("tile-empty-prompt")
-                    .wrap()
-                    // `SettingsSubtitle`, centred lines (C# `EmptyHint`).
-                    .align(Align::Center)
-                    .font(typo::subtitle())
-                    .color(t.text_secondary),
+                    text(prompt)
+                        .key("tile-empty-prompt")
+                        // Japanese has no spaces: a still narrower board may break anywhere.
+                        .max_w((board_w - 24.0).max(120.0))
+                        .wrap_anywhere()
+                        // `SettingsSubtitle`, centred lines (C# `EmptyHint`).
+                        .align(Align::Center)
+                        .font(typo::subtitle())
+                        .color(t.text_secondary),
                 ),
         );
     }

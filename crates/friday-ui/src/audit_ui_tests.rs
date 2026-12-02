@@ -2519,6 +2519,50 @@ fn tile_menu_labels_match_the_csharp_flyout_and_search_item_opens_search() {
 }
 
 #[test]
+fn mouse_wheel_switches_tabs_and_ctrl_wheel_steps_tile_size_like_csharp() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| {
+        while s.backend.tile_tabs().len() < 3 {
+            s.add_tile_tab();
+        }
+        s.select_tile_tab(0);
+    });
+    ui.settle();
+    let r = ui.rect("tile-0");
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    let wheel = |ui: &mut Ui, dy: f32, mods: Mods| {
+        ui.rt.pointer_move(x, y);
+        ui.rt.wheel_event(
+            rune::WheelEvent::new(0.0, dy)
+                .at(x, y)
+                .mods(mods)
+                .notch(true),
+        );
+        ui.settle();
+    };
+    // C# `Root_PointerWheelChanged`: wheel down = next tab, up = previous, clamped at the ends.
+    wheel(&mut ui, -40.0, Mods::default());
+    assert_eq!(ui.state().active_tile_tab, 1);
+    wheel(&mut ui, -40.0, Mods::default());
+    wheel(&mut ui, -40.0, Mods::default());
+    assert_eq!(ui.state().active_tile_tab, 2);
+    wheel(&mut ui, 40.0, Mods::default());
+    assert_eq!(ui.state().active_tile_tab, 1);
+    // Ctrl + wheel steps the tile size and stays on the tab.
+    let before = ui.state().current_tile_tab().map(|t| t.size);
+    wheel(&mut ui, 40.0, ctrl());
+    let after = ui.state().current_tile_tab().map(|t| t.size);
+    assert_eq!(ui.state().active_tile_tab, 1);
+    assert_ne!(before, after);
+    // A dialog keeps the wheel.
+    ui.run(|s| s.begin_tile_tab_rename(1));
+    ui.settle();
+    wheel(&mut ui, -40.0, Mods::default());
+    assert_eq!(ui.state().active_tile_tab, 1);
+}
+
+#[test]
 fn right_clicking_a_tab_offers_rename_and_delete_like_csharp() {
     let mut ui = tiles_ui();
     open_tiles(&mut ui);

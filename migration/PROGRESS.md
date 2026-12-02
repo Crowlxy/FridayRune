@@ -158,3 +158,11 @@
   - OSS 公開（リポジトリ公開、MIT `LICENSE`、`README.md`）。
 - **rust-anything**: `update-core-rs` 1,538/1,538、`tiles-rs` 1,718/1,718、`audit-functional-rs` 1,334/1,334、`audit-pointer-rs` 728/728（全 exact・緩和なし）。
 - **検証**: `cargo fmt --check` / `cargo clippy --workspace --tests -D warnings` PASS、`cargo test --workspace` **508/508 PASS**（app 7 / backend 99 / core 42 / search 181 / ui 176 / ui-glass 3）。
+
+## 2026-12-02 — v0.2.1: タイルランチャーのタイトルバー移動・ホイールでのタブ切り替え
+
+- **不具合**: タイトルバーを押すと窓が 432×298 → 448×337 に膨らみ（中身との隙間）、ドラッグでは窓が消えた。原因は (1) グリッド吸着用サブクラスが「移動だけ」の `WM_EXITSIZEMOVE` でも窓サイズを再計算して中央へ戻していたこと、(2) その再計算が Rune の `window.resize`（標準フレーム分 16×39 を加算）を使っていたこと。タブ切り替えで大きさが変わるときも同じ隙間が出ていた。
+- **修正**: `WM_SIZING` が来た移動/サイズ変更ループだけ再計算する。窓の再配置は物理 px の `SetWindowPos`（`activation::set_window_bounds`）で行う。
+- **追加**: C# `Root_PointerWheelChanged` を移植。ホイールでタブを切り替え（上 = 前）、Ctrl+ホイールでタイルの大きさを変える。メニュー・検索・ダイアログ表示中や、スクロールするほど大きいグリッドの上ではホイールを奪わない。
+- **表示**: 狭いグリッド（4 列・小）で空タブの案内文が右端で切れていたのを、読点で 3 行に分けて折り返すよう修正。
+- **検証**: 実機（出荷 exe）でタイトルバーのクリック後も 432×298、ドラッグで (+150, +81) 移動、ホイールで 432×298 ⇄ 284×198 の正確な大きさで切り替え（中心維持）。`cargo test --workspace` **509/509 PASS**、clippy（lib/bin/tests）`-D warnings` PASS。

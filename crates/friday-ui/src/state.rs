@@ -341,6 +341,11 @@ pub struct FridayUiState {
     pub tile_tab_offset: usize,
     /// Tab under the pointer: shows its ✕ and hides the separators next to it.
     pub tile_hovered_tab: Option<usize>,
+    /// The tile grid is taller than its viewport (a grid bigger than the screen), so the wheel
+    /// over it scrolls instead of switching tabs (C# `TileScroll.ScrollableHeight > 0.5`).
+    pub tile_grid_overflow: bool,
+    /// Pending point-precise wheel travel (trackpads) toward the next tab step.
+    pub tile_wheel_accum: f32,
 
     // Window switcher state
     pub switcher_selected: usize,
@@ -522,6 +527,8 @@ impl FridayUiState {
             tile_tab_offset: 0,
             tile_tab_context: None,
             tile_hovered_tab: None,
+            tile_grid_overflow: false,
+            tile_wheel_accum: 0.0,
             switcher_selected: 0,
             search_page: SearchPage {
                 generation: 0,
@@ -3147,6 +3154,58 @@ impl FridayUiState {
     /// Whether a modal Tile Launcher layer (dialog, form, rename) owns the window.
     pub fn tile_modal_open(&self) -> bool {
         self.tile_dialog.is_some() || self.tile_editor.is_some() || self.tile_tab_rename.is_some()
+    }
+
+    /// Mouse wheel over the Tile Launcher (C# `Root_PointerWheelChanged`): Ctrl steps the tile
+    /// size, otherwise the wheel switches tabs (up = previous). Menus, the search panel and
+    /// dialogs keep the wheel, as does a grid that scrolls when `over_grid`. `dy` is positive when
+    /// the wheel turns up. Returns whether the wheel was consumed.
+    pub fn wheel_tiles(&mut self, dy: f32, ctrl: bool, precise: bool, over_grid: bool) -> bool {
+        const PRECISE_STEP: f32 = 48.0;
+        if dy == 0.0
+            || self.tile_modal_open()
+            || self.tile_menu_open
+            || self.tile_context.is_some()
+            || self.tile_tab_context.is_some()
+            || self.tile_search_open
+        {
+            return false;
+        }
+        let step: isize = if precise {
+            self.tile_wheel_accum += dy;
+            if self.tile_wheel_accum.abs() < PRECISE_STEP {
+                return ctrl || !(over_grid && self.tile_grid_overflow);
+            }
+            let up = self.tile_wheel_accum > 0.0;
+            self.tile_wheel_accum = 0.0;
+            if up { 1 } else { -1 }
+        } else if dy > 0.0 {
+            1
+        } else {
+            -1
+        };
+        if ctrl {
+            let sizes = [TileSize::Small, TileSize::Standard, TileSize::Large];
+            if let Some(cur) = self.current_tile_tab().map(|t| t.size)
+                && let Some(i) = sizes.iter().position(|z| *z == cur)
+            {
+                let next = i.saturating_add_signed(step).min(sizes.len() - 1);
+                if next != i {
+                    self.set_tile_size(sizes[next]);
+                }
+            }
+            return true;
+        }
+        let n = self.backend.tile_tabs().len();
+        if n <= 1 || (over_grid && self.tile_grid_overflow) {
+            return false;
+        }
+        let cur = self.active_tile_tab.min(n - 1);
+        let next = cur.saturating_add_signed(-step).min(n - 1);
+        if next != cur {
+            self.select_tile_tab(next);
+        }
+        true
     }
 
     pub fn toggle_tile_menu(&mut self) {

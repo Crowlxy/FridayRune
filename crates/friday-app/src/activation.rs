@@ -222,6 +222,9 @@ type SnapSize<S> = fn(i32, i32, MonitorContext) -> Option<(i32, i32, S)>;
 
 struct GridResize<S, F> {
     pending: Cell<Option<(i32, i32, S)>>,
+    /// A resize edge was dragged in the current move/size loop. A plain titlebar move must not
+    /// re-fit (and re-center) the window when it ends.
+    sized: Cell<bool>,
     callback: F,
     snap: SnapSize<S>,
 }
@@ -234,6 +237,7 @@ pub(super) fn on_grid_resize<S: Copy + 'static, F: Fn(Option<S>) + 'static>(
     let Some(hwnd) = raw_hwnd(window) else { return };
     let state = Box::into_raw(Box::new(GridResize {
         pending: Cell::new(None),
+        sized: Cell::new(false),
         callback,
         snap,
     }));
@@ -254,6 +258,7 @@ unsafe extern "system" fn grid_resize_proc<S: Copy, F: Fn(Option<S>)>(
 ) -> isize {
     const WM_NCDESTROY: u32 = 0x0082;
     const WM_SIZING: u32 = 0x0214;
+    const WM_ENTERSIZEMOVE: u32 = 0x0231;
     const WM_EXITSIZEMOVE: u32 = 0x0232;
     const WM_DPICHANGED: u32 = 0x02E0;
     let state = state as *mut GridResize<S, F>;
@@ -263,11 +268,15 @@ unsafe extern "system" fn grid_resize_proc<S: Copy, F: Fn(Option<S>)>(
             RemoveWindowSubclass(hwnd, grid_resize_proc::<S, F>, id);
             drop(Box::from_raw(state));
         }
+    } else if message == WM_ENTERSIZEMOVE {
+        // SAFETY: The reference data belongs to the live subclass on this thread.
+        unsafe { &*state }.sized.set(false);
     } else if message == WM_SIZING && data != 0 {
         // SAFETY: WM_SIZING supplies a writable RECT for the duration of this callback.
         let rect = unsafe { &mut *(data as *mut Rect) };
         // SAFETY: The reference data belongs to the live subclass on this thread.
         let state = unsafe { &*state };
+        state.sized.set(true);
         if let Some(mon) = monitor_for_hwnd(hwnd)
             && let Some((width, height, grid)) =
                 (state.snap)(rect.right - rect.left, rect.bottom - rect.top, mon)
@@ -288,6 +297,11 @@ unsafe extern "system" fn grid_resize_proc<S: Copy, F: Fn(Option<S>)>(
     } else if message == WM_EXITSIZEMOVE || message == WM_DPICHANGED {
         // SAFETY: The reference data is live. The callback queues its update on the event loop.
         let state = unsafe { &*state };
+        if message == WM_EXITSIZEMOVE && !state.sized.replace(false) {
+            // Moved by the titlebar only: keep the size and the spot the user dropped it at.
+            // SAFETY: Forward the original parameters to the next subclass in the active chain.
+            return unsafe { DefSubclassProc(hwnd, message, edge, data) };
+        }
         let finished = if message == WM_EXITSIZEMOVE {
             state.pending.take().and_then(|(width, height, grid)| {
                 let mut rect = Rect::default();
@@ -337,6 +351,19 @@ pub(super) fn set_window_origin(window: &WindowHandle, x: i32, y: i32) {
             0,
             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
+    }
+}
+
+/// Moves and sizes the window's outer bounds in physical pixels. The tile launcher is borderless,
+/// so its outer bounds are its client area (Rune's `resize` would add a standard frame on top).
+pub(super) fn set_window_bounds(window: &WindowHandle, x: i32, y: i32, width: i32, height: i32) {
+    let Some(hwnd) = raw_hwnd(window) else {
+        return;
+    };
+    // SAFETY: `hwnd` is a live window owned by this UI thread; moving and resizing without
+    // changing z-order / activation is safe.
+    unsafe {
+        SetWindowPos(hwnd, 0, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 

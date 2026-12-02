@@ -468,8 +468,13 @@ fn resize_and_recenter_tiles_window(
                 prev_center.is_some(),
                 prev_center,
             );
-            window.resize((layout.width_dip, layout.height_dip));
-            activation::set_window_origin(window, layout.left_px, layout.top_px);
+            activation::set_window_bounds(
+                window,
+                layout.left_px,
+                layout.top_px,
+                layout.width_px,
+                layout.height_px,
+            );
             return;
         }
     }
@@ -2509,6 +2514,14 @@ fn main() {
                 s.open_window(FridayWindowKind::TileLauncher);
                 s.selected_tile_slot = 1;
                 s.tile_keyboard_focus = true;
+            }),
+            ("tiles-empty-small", |s| {
+                // A narrow empty tab (4×2 Small): the empty-tab hint must wrap inside it.
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.add_tile_tab();
+                s.select_tile_tab(s.backend.tile_tabs().len() - 1);
+                s.set_tile_size(TileSize::Small);
+                s.set_tile_grid(4, 2);
             }),
             ("tiles-pinned", |s| {
                 s.open_window(FridayWindowKind::TileLauncher);
