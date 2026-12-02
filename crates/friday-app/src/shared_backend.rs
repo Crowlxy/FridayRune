@@ -412,15 +412,25 @@ impl FridayBackend for SharedBackendProxy {
         self.notes_op(|backend| backend.trash_note(id))
     }
 
-    fn notify_tiles_changed(&mut self) {
-        {
+    fn notify_tiles_changed(&mut self) -> Result<(), String> {
+        let result = {
             let mut guard = self.hub.backend.borrow_mut();
             *guard.tile_tabs_mut() = self.tiles_cache.clone();
-            guard.notify_tiles_changed();
+            let result = guard.notify_tiles_changed();
             self.tiles_cache = guard.tile_tabs().to_vec();
-        }
+            result
+        };
         self.tiles_rev = self.hub.tiles_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.hub.wake_all();
+        result
+    }
+
+    fn tiles_read_only(&self) -> bool {
+        self.hub.backend.borrow().tiles_read_only()
+    }
+
+    fn tile_browser_executable(&self) -> Option<String> {
+        self.hub.backend.borrow().tile_browser_executable()
     }
 
     fn refresh_switcher_windows(&mut self) {

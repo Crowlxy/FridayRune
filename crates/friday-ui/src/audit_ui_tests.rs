@@ -171,8 +171,9 @@ impl FridayBackend for Spy {
             Ok(())
         }
     }
-    fn notify_tiles_changed(&mut self) {
+    fn notify_tiles_changed(&mut self) -> Result<(), String> {
         self.push("tiles-changed");
+        self.inner.notify_tiles_changed()
     }
     fn resolve_window_thumbnail(&self, id: &str, max_w: u32, max_h: u32) -> Option<IconBitmap> {
         self.push(format!("thumb {id} {max_w}x{max_h}"));
@@ -1351,7 +1352,10 @@ fn clicking_an_empty_tile_adds_it_through_the_inline_form() {
 
     // An empty path is refused.
     ui.click("tile-editor-save");
-    assert!(ui.hud().is_some_and(|(_, err)| err));
+    assert!(
+        ui.has("tile-dialog-error"),
+        "the message stays in the dialog"
+    );
     assert!(ui.state().tile_editor.is_some());
 
     ui.run(|s| {
@@ -1391,9 +1395,14 @@ fn tiles_edit_delete_and_move_from_keyboard_and_footer() {
         .name
         .clone();
 
-    // F2 edits the selected tile; Esc closes the form.
+    // 編集 (context menu) opens the form for the tile; F2 is not a Friday key.
     ui.run(|s| s.selected_tile_slot = filled);
     ui.key(Key::Function(2));
+    assert!(
+        ui.state().tile_editor.is_none(),
+        "F2 does nothing (C# has no such key)"
+    );
+    ui.run(move |s| s.open_tile_editor(filled));
     let ed = ui.state().tile_editor.as_ref().expect("editor");
     assert!(!ed.is_new && ed.name.text == name);
     ui.run(|s| {
@@ -1414,41 +1423,50 @@ fn tiles_edit_delete_and_move_from_keyboard_and_footer() {
         "改名"
     );
 
-    // Click-to-move: 移動 then the empty slot.
+    // 別のマスへ移動 (context menu): the combo picks the empty slot, 移動 swaps the two.
     ui.run(|s| s.selected_tile_slot = filled);
     ui.settle();
-    ui.click("tile-move");
-    assert_eq!(ui.state().tile_move_from, Some(filled));
-    assert!(ui.has("tiles-move-hint"));
-    ui.click(&format!("tile-{empty}"));
+    ui.run(move |s| s.open_tile_move_dialog(filled));
+    ui.settle();
+    assert!(ui.has("tile-move-dialog"));
+    ui.run(move |s| {
+        s.tile_dialog = Some(crate::state::TileDialog::MoveTile {
+            slot: filled,
+            target: empty,
+            open: false,
+        });
+    });
+    ui.click("tile-move-apply");
     let tab = ui.state().current_tile_tab().unwrap().clone();
     assert!(tab.slots[filled].is_none());
     assert_eq!(tab.slots[empty].as_ref().unwrap().name, "改名");
-    assert_eq!(ui.state().selected_tile_slot, empty);
+    ui.run(move |s| s.selected_tile_slot = empty);
 
-    // Ctrl+→ swaps with the next cell.
+    // Ctrl+→ is only a selection step now (C# arrows ignore modifiers); nothing swaps.
     ui.take_log();
     let cols = tab.columns;
     let next = (empty + 1) % (cols * tab.rows);
     ui.press(Key::Right, ctrl());
     assert_eq!(
-        ui.state().current_tile_tab().unwrap().slots[next]
+        ui.state().current_tile_tab().unwrap().slots[empty]
             .as_ref()
             .unwrap()
             .name,
         "改名"
     );
-    assert!(ui.logged("tiles-changed"));
+    assert!(!ui.logged("tiles-changed"));
+    ui.run(move |s| s.selected_tile_slot = empty);
+    let _ = next;
 
     // Delete asks first: Enter / Esc keep the tile (Cancel is the default), 登録を解除 removes it.
     ui.key(Key::Delete);
     assert!(ui.has("tile-confirm"));
     ui.key(Key::Enter);
     assert!(ui.state().tile_dialog.is_none());
-    assert!(ui.state().current_tile_tab().unwrap().slots[next].is_some());
+    assert!(ui.state().current_tile_tab().unwrap().slots[empty].is_some());
     ui.key(Key::Delete);
     ui.click("tile-confirm-ok");
-    assert!(ui.state().current_tile_tab().unwrap().slots[next].is_none());
+    assert!(ui.state().current_tile_tab().unwrap().slots[empty].is_none());
 }
 
 #[test]
@@ -2297,26 +2315,33 @@ fn tile_tabs_add_switch_rename_and_close_with_confirmation() {
 }
 
 #[test]
-fn tile_tabs_page_with_arrows_and_cap_at_64() {
+fn tile_tabs_scroll_with_arrows_and_cap_at_64() {
     use crate::state::TILE_MAX_TABS;
-    use crate::windows_view::tiles::TAB_PAGE;
     let mut ui = tiles_ui();
     open_tiles(&mut ui);
-    while ui.state().backend.tile_tabs().len() < TAB_PAGE + 2 {
+    while ui.state().backend.tile_tabs().len() < 14 {
         ui.run(|s| s.add_tile_tab());
     }
     ui.settle();
-    // The newest (last) tab is active and visible: `<` on the left, `+` at the end.
-    assert!(ui.has("tile-tab-prev") && ui.has("tile-tab-add") && !ui.has("tile-tab-next"));
+    // The tabs overflow: the right button is `>` (not `＋`) while tabs remain on that side, and
+    // there is no `<` at the left end (C# `UpdateTabScroll`).
+    assert!(
+        ui.state().tile_tab_overflow().0,
+        "14 tabs overflow the strip"
+    );
+    assert!(ui.has("tile-tab-next") && !ui.has("tile-tab-add") && !ui.has("tile-tab-prev"));
+    for _ in 0..12 {
+        if !ui.has("tile-tab-next") {
+            break;
+        }
+        ui.click("tile-tab-next");
+        ui.settle();
+    }
+    assert!(ui.has("tile-tab-add"), "＋ returns at the right end");
+    assert!(ui.has("tile-tab-prev"), "< appears once scrolled");
     ui.click("tile-tab-prev");
     ui.settle();
-    assert!(
-        ui.has("tile-tab-next"),
-        "> replaces + while tabs remain on the right"
-    );
-    ui.click("tile-tab-next");
-    ui.settle();
-    assert!(ui.has("tile-tab-add"));
+    assert!(ui.has("tile-tab-next"));
     // Ids stay unique.
     let mut ids: Vec<String> = ui
         .state()
@@ -2361,6 +2386,9 @@ fn tile_grid_dialog_resizes_keeping_positions_and_refuses_lossy_shrinks() {
     assert!(ui.has("tile-grid-dialog"));
     ui.click("tile-grid-cols-inc");
     ui.click("tile-grid-rows-inc");
+    // The dialog edits a draft (C# `Layout_Click`): nothing changes until 適用.
+    assert_eq!(ui.state().current_tile_tab().unwrap().columns, cols);
+    ui.click("tile-grid-done");
     let tab = ui.state().current_tile_tab().unwrap().clone();
     assert_eq!((tab.columns, tab.rows), (cols + 1, rows + 1));
     assert_eq!(tab.slots.len(), (cols + 1) * (rows + 1));
@@ -2375,8 +2403,11 @@ fn tile_grid_dialog_resizes_keeping_positions_and_refuses_lossy_shrinks() {
     }
     assert!(ui.logged("tiles-changed"));
 
-    // Density applies live from the same dialog.
+    // The density is part of the same draft.
+    ui.click("tiles-menu");
+    ui.click("tile-menu-grid");
     ui.click("tile-size-Small");
+    ui.click("tile-grid-done");
     assert_eq!(
         ui.state().current_tile_tab().unwrap().size,
         friday_core::models::TileSize::Small
@@ -2389,15 +2420,18 @@ fn tile_grid_dialog_resizes_keeping_positions_and_refuses_lossy_shrinks() {
         let t = &mut s.backend.tile_tabs_mut()[tab];
         t.slots[last_col] = t.slots.iter().flatten().next().cloned();
     });
+    ui.click("tiles-menu");
+    ui.click("tile-menu-grid");
     ui.click("tile-grid-cols-dec");
+    ui.click("tile-grid-done");
     assert_eq!(ui.state().current_tile_tab().unwrap().columns, cols + 1);
-    assert!(ui.has("tile-dialog-error"));
-    // Rows can still shrink (the extra row is empty).
+    assert!(ui.has("tile-dialog-error"), "refused, the dialog stays");
+    // Rows can still shrink (the extra row is empty); Enter applies.
+    ui.click("tile-grid-cols-inc");
     ui.click("tile-grid-rows-dec");
-    assert_eq!(ui.state().current_tile_tab().unwrap().rows, rows);
-    assert!(!ui.has("tile-dialog-error"));
     ui.key(Key::Enter);
     assert!(ui.state().tile_dialog.is_none());
+    assert_eq!(ui.state().current_tile_tab().unwrap().rows, rows);
 }
 
 #[test]
@@ -2450,8 +2484,11 @@ fn tile_search_is_bottom_anchored_and_esc_exits_search_first() {
     ui.key(Key::Escape);
     assert!(!ui.state().tile_search_open);
     assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
+    assert!(!ui.state().hide_requested);
+    // The next Esc only hides the window (C# `Hide()`), it does not bring up the palette.
     ui.key(Key::Escape);
-    assert_eq!(ui.state().active_window, FridayWindowKind::Palette);
+    assert!(ui.state().hide_requested);
+    assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
 }
 
 #[test]
@@ -2495,17 +2532,14 @@ fn tile_context_menu_moves_a_tile_to_another_tab() {
     ui.run(move |s| s.open_tile_context(filled, [120.0, 160.0]));
     ui.settle();
     assert!(ui.has("tile-context") && ui.has("tile-ctx-delete"));
+    // C# `MenuFlyoutSubItem`: the sub-menu lists the other tabs; the tile goes to the first
+    // empty slot there and the shown tab does not change.
+    let target = ui.state().first_empty_slot(1).expect("empty slot");
     ui.click("tile-ctx-move-tab");
-    assert!(ui.has("tile-move-dialog"));
-    let Some(crate::state::TileDialog::MoveTile { tab, target, .. }) = ui.state().tile_dialog
-    else {
-        panic!("move dialog");
-    };
-    assert_eq!(tab, 1);
+    assert!(ui.has("tile-ctx-sub"));
     ui.take_log();
-    ui.click("tile-move-apply");
-    assert_eq!(ui.state().active_tile_tab, 1, "follows the tile");
-    assert_eq!(ui.state().selected_tile_slot, target);
+    ui.click("tile-ctx-move-tab-1");
+    assert_eq!(ui.state().active_tile_tab, 0, "the shown tab stays");
     assert_eq!(
         ui.state().backend.tile_tabs()[1].slots[target]
             .as_ref()
@@ -2535,8 +2569,8 @@ fn tile_menu_items_and_ctrl_comma_open_settings() {
     // 空きマスに登録 offers ファイル / フォルダ / URL・パス for the first empty slot (C# submenu).
     ui.click("tiles-menu");
     ui.click("tile-menu-add-empty");
-    assert!(ui.has("tile-ctx-pick-file") && ui.has("tile-ctx-pick-folder"));
-    ui.click("tile-ctx-add");
+    assert!(ui.has("tile-menu-sub-file") && ui.has("tile-menu-sub-folder"));
+    ui.click("tile-menu-sub-text");
     let ed = ui.state().tile_editor.as_ref().expect("add form");
     assert!(ed.is_new);
     assert!(ui.has("tile-editor"));
@@ -2948,9 +2982,6 @@ fn tile_add_tab_opens_the_name_dialog_like_csharp() {
             ui.click("tiles-menu");
             ui.click("tile-menu-new-tab");
         },
-        |ui: &mut Ui| {
-            ui.press(Key::Command('t'), ctrl());
-        },
     ] {
         open(&mut ui);
         ui.settle();
@@ -3109,7 +3140,7 @@ fn tile_editor_pickers_fill_path_and_default_name() {
     let ed = ui.state().tile_editor.as_ref().unwrap();
     assert_eq!(ed.path.text, r"D:\Projects\Friday");
     assert_eq!(ed.name.text, "Friday");
-    assert!(ed.folder);
+    assert_eq!(ed.known_folder, Some(true));
     // A typed name is kept.
     ui.run(|s| {
         s.tile_editor
@@ -3121,7 +3152,10 @@ fn tile_editor_pickers_fill_path_and_default_name() {
     ui.click("tile-editor-pick-file");
     ui.run(|s| s.finish_tile_pick(Ok(vec![r"D:\a.txt".to_owned()])));
     let ed = ui.state().tile_editor.as_ref().unwrap();
-    assert_eq!((ed.name.text.as_str(), ed.folder), ("作業", false));
+    assert_eq!(
+        (ed.name.text.as_str(), ed.known_folder),
+        ("作業", Some(false))
+    );
 }
 
 #[test]
@@ -3170,4 +3204,189 @@ fn tile_pin_plays_its_storyboard_only_after_a_press() {
     assert!(ui.has("tiles-pin-glyph-1") && ui.has("tiles-pin-burst-1"));
     ui.click("tiles-pin");
     assert!(!ui.state().tile_pinned && ui.has("tiles-pin-upright-2"));
+}
+
+#[test]
+fn focused_tab_arrows_move_the_tab_selection() {
+    // C# `Pages` is a single-selection ListView: ← / → / Home / End on a focused tab select the
+    // neighbouring tab and stop at the ends.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| {
+        while s.backend.tile_tabs().len() < 3 {
+            s.add_tile_tab();
+        }
+        s.select_tile_tab(0);
+    });
+    ui.settle();
+    ui.key(Key::Right);
+    assert!(ui.state().tile_keyboard_focus, "the grid shows its ring");
+    ui.click("tile-tab-0");
+    assert!(
+        !ui.state().tile_keyboard_focus,
+        "a tab press takes the focus"
+    );
+    ui.run(|s| s.tile_keyboard_focus = true);
+    ui.key(Key::Left);
+    assert_eq!(ui.state().active_tile_tab, 0, "stops at the first tab");
+    assert!(
+        !ui.state().tile_keyboard_focus,
+        "only the focused tab shows a focus visual"
+    );
+    ui.key(Key::Right);
+    assert_eq!(ui.state().active_tile_tab, 1);
+    ui.key(Key::End);
+    let last = ui.state().backend.tile_tabs().len() - 1;
+    assert_eq!(ui.state().active_tile_tab, last);
+    ui.key(Key::Right);
+    assert_eq!(ui.state().active_tile_tab, last, "stops at the last tab");
+    ui.key(Key::Home);
+    assert_eq!(ui.state().active_tile_tab, 0);
+}
+
+#[test]
+fn tab_close_selects_that_tab_first() {
+    // C# ✕: `Pages.SelectedIndex = index` before `RemovePageAsync`, so the confirmation shows over
+    // that tab and the tab after it is selected once it is gone.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| {
+        while s.backend.tile_tabs().len() < 3 {
+            s.add_tile_tab();
+        }
+        s.select_tile_tab(0);
+    });
+    let empty_tab = ui.state().backend.tile_tabs().len() - 1;
+    let before = ui.state().backend.tile_tabs().len();
+    ui.run(move |s| s.request_close_tile_tab(empty_tab));
+    assert_eq!(ui.state().backend.tile_tabs().len(), before - 1);
+    assert_eq!(ui.state().active_tile_tab, empty_tab - 1);
+    let filled = ui
+        .state()
+        .backend
+        .tile_tabs()
+        .iter()
+        .position(|t| t.slots.iter().any(Option::is_some))
+        .unwrap();
+    ui.run(move |s| {
+        s.select_tile_tab(if filled == 0 { 1 } else { 0 });
+        s.request_close_tile_tab(filled);
+    });
+    assert_eq!(ui.state().active_tile_tab, filled);
+    assert!(matches!(
+        ui.state().tile_dialog,
+        Some(crate::state::TileDialog::ConfirmCloseTab { tab }) if tab == filled
+    ));
+}
+
+#[test]
+fn wheel_switches_tabs_while_the_search_bar_is_open() {
+    // C# `OnWheel` leaves only the wheel over `SearchPanel` to the panel.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| {
+        if s.backend.tile_tabs().len() < 2 {
+            s.add_tile_tab();
+        }
+        s.select_tile_tab(0);
+        s.open_tile_search();
+        assert!(s.wheel_tiles(-120.0, false, false, false));
+    });
+    assert_eq!(ui.state().active_tile_tab, 1);
+    assert!(ui.state().tile_search_open);
+}
+
+#[test]
+fn esc_from_search_focuses_the_first_registered_tile() {
+    // C# `CloseSearch(focusTile: true)` -> `FocusFirstTile`; the next Esc hides the window.
+    let mut ui = tiles_ui();
+    let empty = open_tiles(&mut ui);
+    let first = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    ui.run(move |s| {
+        s.selected_tile_slot = empty;
+        s.open_tile_search();
+    });
+    ui.settle();
+    ui.key(Key::Escape);
+    assert!(!ui.state().tile_search_open && !ui.state().hide_requested);
+    assert_eq!(ui.state().selected_tile_slot, first);
+    ui.key(Key::Escape);
+    assert!(ui.state().hide_requested);
+}
+
+#[test]
+fn wheel_over_the_open_search_bar_keeps_the_tab() {
+    // C# `OnWheel`: `IsInside(e.OriginalSource, SearchPanel)` leaves the wheel to the panel; the
+    // same wheel over the tiles switches tabs.
+    fn searching() -> Ui {
+        let mut ui = tiles_ui();
+        open_tiles(&mut ui);
+        ui.run(|s| {
+            if s.backend.tile_tabs().len() < 2 {
+                s.add_tile_tab();
+            }
+            s.select_tile_tab(0);
+            s.open_tile_search();
+            s.tile_search.replace_text("経".to_owned());
+        });
+        ui.settle();
+        assert!(ui.has("tile-result-0"), "results are shown");
+        ui
+    }
+    fn wheel_at(ui: &mut Ui, key: &str, dy: f32) -> usize {
+        let r = ui.rect(key);
+        let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+        ui.rt.pointer_move(x, y);
+        ui.rt
+            .wheel_event(rune::WheelEvent::new(0.0, dy).at(x, y).notch(true));
+        ui.settle();
+        ui.state().active_tile_tab
+    }
+    for key in ["tile-result-0", "tile-search-input"] {
+        for dy in [-40.0, 40.0] {
+            let mut ui = searching();
+            assert_eq!(
+                wheel_at(&mut ui, key, dy),
+                0,
+                "wheel over {key} keeps the tab"
+            );
+        }
+    }
+    let mut ui = searching();
+    assert_eq!(
+        wheel_at(&mut ui, "tile-0", -40.0),
+        1,
+        "wheel over the tiles switches tabs"
+    );
+    assert!(ui.state().tile_search_open);
+}
+
+#[test]
+fn tiles_stay_usable_while_the_search_bar_is_open() {
+    // C# has no click-outside close for `SearchPanel`: a tile under it still opens.
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let filled = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    ui.run(|s| {
+        s.open_tile_search();
+        s.ctrl_held = true;
+    });
+    ui.settle();
+    ui.click(&format!("tile-{filled}"));
+    assert!(ui.state().tile_search_open, "the bar stays open");
+    assert!(!ui.state().hide_requested, "Ctrl keeps the window");
+    ui.run(|s| s.ctrl_held = false);
+    ui.click(&format!("tile-{filled}"));
+    assert!(
+        ui.state().hide_requested,
+        "the tile opened and the window hides"
+    );
 }

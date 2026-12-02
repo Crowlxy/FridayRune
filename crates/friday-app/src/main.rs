@@ -41,9 +41,8 @@ use friday_core::settings::{
     DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
 };
 use friday_core::tile_sizing::{
-    PointerLeaveTracker, TileDirection, TileWindowLayout, add_tile_slots,
-    compute_tile_window_layout, default_tile_name, is_web_target, tile_nav_next,
-    tile_window_dip_size,
+    PointerLeaveTracker, TileWindowLayout, add_tile_slots, compute_tile_window_layout,
+    default_tile_name, is_supported_tile_path, is_web_target, tile_window_dip_size,
 };
 #[cfg(windows)]
 use friday_core::tile_sizing::{compact_tile_slots, tile_grid_for_extent};
@@ -52,9 +51,9 @@ use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, notes_view, palette_view, root_view, settings_view, tiles_view};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, Key, KeyEvent, Mods,
-    Shortcut, ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle,
-    WindowOptions, WindowSpec, WindowsWindowOptions,
+    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut,
+    ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
+    WindowSpec, WindowsWindowOptions,
 };
 use window_switcher::{hide_switcher_on_ui, open_switcher};
 
@@ -1294,58 +1293,7 @@ fn tiles_overlay_open(s: &FridayUiState) -> bool {
 }
 
 fn tiles_on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let ctrl = ev.mods.ctrl || ev.mods.cmd;
-    let plain = !ctrl && !ev.mods.alt && !ev.mods.shift;
-    let handled = if !tiles_overlay_open(s) {
-        if !s.tile_search_open
-            && plain
-            && matches!(ev.key, Key::Left | Key::Right | Key::Up | Key::Down)
-        {
-            if let Some((cols, total)) = s
-                .current_tile_tab()
-                .map(|t| (t.columns, t.columns * t.rows))
-                && total > 0
-            {
-                let cur = s.selected_tile_slot.min(total - 1);
-                let dir = match ev.key {
-                    Key::Left => TileDirection::Left,
-                    Key::Right => TileDirection::Right,
-                    Key::Up => TileDirection::Up,
-                    _ => TileDirection::Down,
-                };
-                if let Some(next) = tile_nav_next(cur, dir, cols, total) {
-                    s.selected_tile_slot = next;
-                }
-                // C# `OnKeyDown` → `next.Focus(FocusState.Keyboard)`: the ring shows from now on.
-                s.tile_keyboard_focus = true;
-            }
-            true
-        } else if !s.tile_search_open && ev.key == Key::Enter && !ev.mods.alt && !ev.mods.shift {
-            if let Some(total) = s.current_tile_tab().map(|t| t.columns * t.rows)
-                && total > 0
-            {
-                let cur = s.selected_tile_slot.min(total - 1);
-                let was_moving = s.tile_move_from.is_some();
-                let was_occupied = s
-                    .current_tile_tab()
-                    .and_then(|t| t.slots.get(cur))
-                    .is_some_and(Option::is_some);
-                s.activate_tile(cur);
-                if !was_moving
-                    && was_occupied
-                    && !ctrl
-                    && !s.hud.as_ref().is_some_and(|h| h.is_error)
-                {
-                    s.hide_requested = true;
-                }
-            }
-            true
-        } else {
-            s.handle_key(ev, tx)
-        }
-    } else {
-        s.handle_key(ev, tx)
-    };
+    let handled = s.handle_key(ev, tx);
     if s.active_window == FridayWindowKind::Settings {
         let tab = s.settings_tab;
         s.active_window = FridayWindowKind::TileLauncher;
@@ -1424,7 +1372,8 @@ fn drive_tile_pick(s: &mut FridayUiState, tx: &mut Tx) -> bool {
 }
 
 fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
-    let dirty = s.poll_backend() | drive_tile_pick(s, tx);
+    let dirty =
+        s.poll_backend() | drive_tile_pick(s, tx) | s.tile_drag_tick(tx) | s.tile_tab_tick(tx);
     if s.active_window == FridayWindowKind::Settings {
         let tab = s.settings_tab;
         s.active_window = FridayWindowKind::TileLauncher;
@@ -1469,7 +1418,7 @@ fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
     // ADR-0161 / ADR-0171: hide-on-mouse-leave uses pointer-leave grace (150ms after cursor
     // enters then exits the window), NEVER focus-loss.
     if s.backend.settings().tile_auto_hide {
-        let blocked = s.tile_pinned || tiles_overlay_open(s) || s.tile_move_from.is_some();
+        let blocked = s.tile_pinned || tiles_overlay_open(s) || s.tile_drag.is_some();
         #[cfg(windows)]
         let blocked = blocked || activation::mouse_button_down();
         let inside = {
@@ -1520,8 +1469,10 @@ fn live_tiles_view(s: &FridayUiState, cx: &mut rune::Cx<FridayUiState>) -> rune:
         .on_drop_url(|s: &mut FridayUiState, url, tx| {
             let url = url.to_owned();
             with_tile_drop_slot(s, tx, move |s, slot| {
+                // C# `DropAsync`: `IsSupportedTarget` + `IsWeb`, else the status line says why.
                 if !is_web_target(&url) || url.chars().any(|c| c.is_whitespace() || c.is_control())
                 {
+                    s.set_hud("http / https の Web リンクだけ登録できます。", true);
                     return;
                 }
                 let name = default_tile_name(&url, false);
@@ -1548,7 +1499,13 @@ fn with_tile_drop_slot(
     tx: &mut Tx,
     register: impl FnOnce(&mut FridayUiState, usize) + 'static,
 ) {
-    if s.tile_modal_open() || s.tile_menu_open || s.tile_context.is_some() || s.tile_search_open {
+    // C# `AcceptsDrop`: nothing is accepted while read-only.
+    if s.tile_modal_open()
+        || s.tile_menu_open
+        || s.tile_context.is_some()
+        || s.tile_search_open
+        || s.tiles_read_only()
+    {
         return;
     }
     let Some(p) = tx.drop_point() else { return };
@@ -1570,8 +1527,7 @@ fn register_dropped_tile_paths(s: &mut FridayUiState, slot: usize, paths: &[std:
         .iter()
         .map(|path| {
             let target = path.to_str()?;
-            if !path.is_absolute() || target.starts_with("\\\\?\\") || target.starts_with("\\\\.\\")
-            {
+            if !is_supported_tile_path(target) {
                 return None;
             }
             let folder = path.is_dir();
@@ -1599,9 +1555,10 @@ fn register_dropped_tiles(s: &mut FridayUiState, slot: usize, entries: Vec<TileS
         return;
     };
     if add_tile_slots(&mut tab.slots, slot, entries) {
-        s.backend.notify_tiles_changed();
+        s.commit_tiles();
     } else {
-        s.set_hud("空きマスが足りません", true);
+        // C# `ChangeAsync` when the change does not fit.
+        s.set_hud("空きマスが足りません。別のタブへ登録してください。", true);
     }
 }
 
@@ -1623,6 +1580,16 @@ fn snap_tiles_grid(
 
 #[cfg(windows)]
 fn resize_tile_grid(s: &mut FridayUiState, cols: usize, rows: usize, size: TileSize) {
+    if s.tiles_read_only() {
+        // C# `CompleteGridResizeAsync`: the change is refused, so the window is fitted back to
+        // the tab's grid (the next poll sees a changed grid and refits).
+        if let Some(bridge) = WINDOW_BRIDGE.get()
+            && let Ok(mut last) = bridge.tiles_last_grid.lock()
+        {
+            *last = None;
+        }
+        return;
+    }
     let Some(tab) = s.backend.tile_tabs_mut().get_mut(s.active_tile_tab) else {
         return;
     };
@@ -1634,7 +1601,7 @@ fn resize_tile_grid(s: &mut FridayUiState, cols: usize, rows: usize, size: TileS
     tab.rows = rows_after;
     tab.slots = slots;
     s.selected_tile_slot = s.selected_tile_slot.min(columns * rows_after - 1);
-    s.backend.notify_tiles_changed();
+    s.commit_tiles();
 
     // A compacted board that needed more room is refit by tiles_poll.
     if (columns, rows_after) == (cols, rows)
@@ -1651,40 +1618,44 @@ fn add_tile_resize_grips(board: rune::El, s: &FridayUiState) -> rune::El {
         return board;
     }
     use rune::ResizeEdge::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+    // C# `TileResizeGrip` (6 DIP) along every edge; a press within twice that of a corner
+    // (`NoteSizingStart`, 12 DIP) sizes from the corner.
+    const GRIP: f32 = 6.0;
+    const CORNER: f32 = GRIP * 2.0;
     let edge = Some(0.0);
-    let inset = Some(8.0);
+    let inset = Some(CORNER);
     board.children([
         rune::el()
             .pin(inset, edge, inset, None)
-            .h(4.0)
+            .h(GRIP)
             .window_resize(North),
         rune::el()
             .pin(inset, None, inset, edge)
-            .h(4.0)
+            .h(GRIP)
             .window_resize(South),
         rune::el()
             .pin(edge, inset, None, inset)
-            .w(4.0)
+            .w(GRIP)
             .window_resize(West),
         rune::el()
             .pin(None, inset, edge, inset)
-            .w(4.0)
+            .w(GRIP)
             .window_resize(East),
         rune::el()
             .pin(edge, edge, None, None)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(NorthWest),
         rune::el()
             .pin(None, edge, edge, None)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(NorthEast),
         rune::el()
             .pin(edge, None, None, edge)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(SouthWest),
         rune::el()
             .pin(None, None, edge, edge)
-            .size(8.0, 8.0)
+            .size(CORNER, CORNER)
             .window_resize(SouthEast),
     ])
 }
@@ -2533,6 +2504,12 @@ fn write_hotkey_diag_log(lines: &[String]) {
 }
 
 /// First empty slot of the active tile tab, for headless scenes.
+fn scene_first_filled_tile(s: &FridayUiState) -> usize {
+    s.current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap_or(0)
+}
+
 fn scene_first_empty_tile(s: &FridayUiState) -> usize {
     s.current_tile_tab().map_or(0, |t| {
         t.slots
@@ -2814,6 +2791,59 @@ fn main() {
                 s.open_window(FridayWindowKind::TileLauncher);
                 s.tile_pinned = true;
             }),
+            ("tiles-menu", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.toggle_tile_menu();
+                s.tile_context_sub = true;
+            }),
+            ("tiles-context", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.add_tile_tab();
+                s.select_tile_tab(0);
+                let filled = scene_first_filled_tile(s);
+                s.open_tile_context(filled, [24.0, 90.0]);
+                s.tile_context_sub = true;
+            }),
+            ("tiles-grid", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                s.open_tile_grid_dialog();
+            }),
+            ("tiles-move", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                let filled = scene_first_filled_tile(s);
+                s.open_tile_move_dialog(filled);
+                if let Some(friday_ui::state::TileDialog::MoveTile { slot, target, .. }) =
+                    s.tile_dialog
+                {
+                    s.tile_dialog = Some(friday_ui::state::TileDialog::MoveTile {
+                        slot,
+                        target,
+                        open: true,
+                    });
+                }
+            }),
+            ("tiles-overflow", |s| {
+                // Tabs wider than the strip: `<` / `>` page them (C# `UpdateTabScroll`).
+                s.open_window(FridayWindowKind::TileLauncher);
+                for _ in 0..8 {
+                    s.add_tile_tab();
+                }
+                s.select_tile_tab(0);
+            }),
+            ("tiles-drag", |s| {
+                s.open_window(FridayWindowKind::TileLauncher);
+                let filled = scene_first_filled_tile(s);
+                let empty = scene_first_empty_tile(s);
+                s.tile_drag = Some(friday_ui::state::TileDrag {
+                    tab: s.active_tile_tab,
+                    slot: filled,
+                    pointer: [150.0, 170.0],
+                    grab: [30.0, 30.0],
+                    started: true,
+                    over_slot: Some(empty),
+                    over_tab: None,
+                });
+            }),
             ("settings-hotkey-record", |s| {
                 s.open_window(FridayWindowKind::Settings);
                 s.toggle_hotkey_recording(friday_ui::state::HotkeyTarget::Palette);
@@ -2985,6 +3015,7 @@ fn main() {
 #[cfg(test)]
 mod shortcut_tests {
     use super::*;
+    use rune::Key;
 
     #[test]
     fn screen_hotkeys_toggle_like_csharp() {

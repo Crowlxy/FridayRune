@@ -523,6 +523,117 @@ pub fn is_unc_target(path: &str) -> bool {
     path.starts_with(r"\\")
 }
 
+/// `Path.IsPathFullyQualified` (Windows): `\\x`, `\\?x`-style rooted paths, or `X:\` / `X:/`.
+fn is_path_fully_qualified(path: &str) -> bool {
+    let sep = |c: char| matches!(c, '\\' | '/');
+    let mut chars = path.chars();
+    let (Some(c0), Some(c1)) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    if sep(c0) {
+        return c1 == '?' || sep(c1);
+    }
+    c0.is_ascii_alphabetic() && c1 == ':' && chars.next().is_some_and(sep)
+}
+
+/// Exact port of `TileBoard.IsSupportedPath`: not blank, fully qualified, and not a `\\?\` / `\\.\`
+/// device path (an ordinal prefix test, no trimming).
+#[must_use]
+pub fn is_supported_tile_path(path: &str) -> bool {
+    !path.trim().is_empty()
+        && is_path_fully_qualified(path)
+        && !path.starts_with(r"\\?\")
+        && !path.starts_with(r"\\.\")
+}
+
+/// Exact port of `TileBoard.IsSupportedTarget`: a supported path, or an `http` / `https` URL
+/// without whitespace or control characters.
+#[must_use]
+pub fn is_supported_tile_target(target: &str) -> bool {
+    is_supported_tile_path(target)
+        || (!target.trim().is_empty()
+            && target
+                .chars()
+                .all(|c| !c.is_whitespace() && !c.is_control())
+            && is_web_target(target))
+}
+
+/// Width of each nav/add button (`ToolbarNavButton`, 28px) in the tile tab strip.
+pub const TILE_TAB_NAV_WIDTH_DIP: f32 = 28.0;
+
+/// Computes the visible tab slice `(start, end, overflowing)` for a tab strip of `available_width`
+/// DIP given each tab's natural width (`widths`) and separator width (`sep_w`).
+///
+/// Mirrors C# `TileWindow.UpdateTabScroll` (ADR-0163):
+/// - When all tabs plus the right `+` button fit inside `available_width`, returns `(0, n, false)`.
+/// - Otherwise reserves both `<` (left) and `>`/`+` (right) button widths (`2 × 28px`) so the
+///   strip never shifts sideways while paging, and shows as many consecutive tabs as fit starting
+///   at `offset` (always at least 1 tab; pulls `start` backward if scrolled past the tail).
+#[must_use]
+pub fn tile_tab_visible_range(
+    widths: &[f32],
+    available_width: f32,
+    offset: usize,
+    sep_w: f32,
+) -> (usize, usize, bool) {
+    let n = widths.len();
+    if n == 0 {
+        return (0, 0, false);
+    }
+    let total_tabs: f32 = widths.iter().sum::<f32>() + sep_w * n.saturating_sub(1) as f32;
+    if total_tabs + TILE_TAB_NAV_WIDTH_DIP <= available_width + 1.0 {
+        return (0, n, false);
+    }
+    let budget = (available_width - TILE_TAB_NAV_WIDTH_DIP * 2.0).max(46.0);
+    let mut start = offset.min(n - 1);
+    let mut used = widths[start];
+    let mut end = start + 1;
+    while end < n && used + sep_w + widths[end] <= budget + 0.5 {
+        used += sep_w + widths[end];
+        end += 1;
+    }
+    while start > 0 && end == n && used + sep_w + widths[start - 1] <= budget + 0.5 {
+        start -= 1;
+        used += sep_w + widths[start];
+    }
+    (start, end, true)
+}
+
+/// Adjusts tab scroll `offset` so `active` lies inside the visible tab window computed by
+/// [`tile_tab_visible_range`].
+#[must_use]
+pub fn tile_tab_ensure_visible(
+    widths: &[f32],
+    available_width: f32,
+    offset: usize,
+    active: usize,
+    sep_w: f32,
+) -> usize {
+    let n = widths.len();
+    if n == 0 {
+        return 0;
+    }
+    let active = active.min(n - 1);
+    let (start, end, overflowing) = tile_tab_visible_range(widths, available_width, offset, sep_w);
+    if !overflowing {
+        return 0;
+    }
+    if active < start {
+        return active;
+    }
+    if active < end {
+        return start;
+    }
+    let budget = (available_width - TILE_TAB_NAV_WIDTH_DIP * 2.0).max(46.0);
+    let mut new_start = active;
+    let mut used = widths[active];
+    while new_start > 0 && used + sep_w + widths[new_start - 1] <= budget + 0.5 {
+        new_start -= 1;
+        used += sep_w + widths[new_start];
+    }
+    new_start
+}
+
 /// Exact port of `TileTarget.DefaultName` (strips `www.` from URLs, strips launcher extensions
 /// `.lnk`/`.exe`/`.url`/`.appref-ms`/`.bat`/`.cmd` from non-folders, handles UNC share roots).
 #[must_use]

@@ -1304,6 +1304,13 @@ pub fn load_tiles(paths: &FridayPaths) -> Vec<TileTab> {
         .collect()
 }
 
+/// `tiles.json` exists but cannot be read or parsed (C# `TileWindow._readOnly`): the launcher
+/// then shows the defaults read-only and never overwrites the file.
+#[must_use]
+pub fn tiles_file_unreadable(paths: &FridayPaths) -> bool {
+    read_tiles_file(paths).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
+}
+
 fn read_tiles_file(paths: &FridayPaths) -> std::io::Result<TilesFile> {
     let text = fs::read_to_string(paths.tiles_json())?;
     serde_json::from_str(text.trim_start_matches('\u{feff}'))
@@ -2198,6 +2205,25 @@ mod tests {
         let reloaded = LoadedSettings::load(&paths).settings;
         assert!(reloaded.tile_desktop_double_click);
         assert!(!reloaded.tile_open_at_cursor);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// C# `TileWindow._readOnly`: an existing tiles.json that does not parse is reported and
+    /// never overwritten; a missing one is just empty, not read-only.
+    #[test]
+    fn unreadable_tiles_json_is_read_only_and_kept() {
+        let root = crate::tests::temp_root("tiles-read-only");
+        let paths = FridayPaths::from_root(&root);
+        assert!(
+            !tiles_file_unreadable(&paths),
+            "a missing file is not read-only"
+        );
+        let broken = b"{ \"Pages\": [ broken";
+        write_atomic(&paths.tiles_json(), broken).unwrap();
+        assert!(tiles_file_unreadable(&paths));
+        let tabs = load_tiles(&paths);
+        assert!(save_tiles(&paths, &tabs).is_err());
+        assert_eq!(fs::read(paths.tiles_json()).unwrap(), broken);
         fs::remove_dir_all(root).unwrap();
     }
 
