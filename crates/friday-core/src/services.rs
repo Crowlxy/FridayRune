@@ -114,8 +114,12 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         Ok(())
     }
 
-    /// Persist modified tile launcher tabs atomically to disk.
-    fn notify_tiles_changed(&mut self) {}
+    /// Persist modified tile launcher tabs atomically to disk. Returns `Err` with the reason when
+    /// the save failed; the tabs are then back to what is on disk (C# `ChangeAsync` keeps the old
+    /// board and says 「保存できません。変更は反映していません」).
+    fn notify_tiles_changed(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 
     /// Returns `true` when `tiles.json` exists but could not be read or parsed, so the Tile
     /// Launcher stays read-only to protect the existing file (C# `TileWindow._readOnly`).

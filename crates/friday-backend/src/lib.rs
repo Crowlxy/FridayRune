@@ -2166,12 +2166,13 @@ impl FridayBackend for RealBackend {
         Ok(())
     }
 
-    fn notify_tiles_changed(&mut self) {
-        if let Err(error) = save_tiles(&self.paths, &self.tile_tabs) {
+    fn notify_tiles_changed(&mut self) -> Result<(), String> {
+        save_tiles(&self.paths, &self.tile_tabs).map_err(|error| {
             eprintln!("タイルの登録データを保存できません: {error}");
             self.tile_tabs = load_tiles(&self.paths);
             self.tiles_read_only = tiles_file_unreadable(&self.paths);
-        }
+            error.to_string()
+        })
     }
 
     fn tiles_read_only(&self) -> bool {

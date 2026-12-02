@@ -33,6 +33,10 @@ pub struct MockBackend {
     pub simulate_share_disconnected: bool,
     /// Behave as if `tiles.json` could not be read (the Tile Launcher turns read-only).
     pub simulate_tiles_read_only: bool,
+    /// Fail every `tiles.json` save with this reason (the board reverts to the last saved one).
+    pub simulate_tiles_save_error: Option<String>,
+    /// The tabs as last saved, restored when a simulated save fails.
+    pub tiles_saved: Option<Vec<TileTab>>,
 }
 
 impl Default for MockBackend {
@@ -893,6 +897,8 @@ impl MockBackend {
             simulate_content_loading: false,
             simulate_share_disconnected: false,
             simulate_tiles_read_only: false,
+            simulate_tiles_save_error: None,
+            tiles_saved: None,
         }
     }
 
@@ -1673,6 +1679,17 @@ impl FridayBackend for MockBackend {
 
     fn tiles_read_only(&self) -> bool {
         self.simulate_tiles_read_only
+    }
+
+    fn notify_tiles_changed(&mut self) -> Result<(), String> {
+        if let Some(error) = self.simulate_tiles_save_error.clone() {
+            if let Some(saved) = self.tiles_saved.clone() {
+                self.tile_tabs = saved;
+            }
+            return Err(error);
+        }
+        self.tiles_saved = Some(self.tile_tabs.clone());
+        Ok(())
     }
 
     fn set_simulate_share_disconnected(&mut self, enabled: bool) {

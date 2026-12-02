@@ -171,8 +171,9 @@ impl FridayBackend for Spy {
             Ok(())
         }
     }
-    fn notify_tiles_changed(&mut self) {
+    fn notify_tiles_changed(&mut self) -> Result<(), String> {
         self.push("tiles-changed");
+        self.inner.notify_tiles_changed()
     }
     fn resolve_window_thumbnail(&self, id: &str, max_w: u32, max_h: u32) -> Option<IconBitmap> {
         self.push(format!("thumb {id} {max_w}x{max_h}"));

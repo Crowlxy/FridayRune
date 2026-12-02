@@ -1475,7 +1475,7 @@ fn register_dropped_tiles(s: &mut FridayUiState, slot: usize, entries: Vec<TileS
         return;
     };
     if add_tile_slots(&mut tab.slots, slot, entries) {
-        s.backend.notify_tiles_changed();
+        s.commit_tiles();
     } else {
         // C# `ChangeAsync` when the change does not fit.
         s.set_hud("空きマスが足りません。別のタブへ登録してください。", true);
@@ -1521,7 +1521,7 @@ fn resize_tile_grid(s: &mut FridayUiState, cols: usize, rows: usize, size: TileS
     tab.rows = rows_after;
     tab.slots = slots;
     s.selected_tile_slot = s.selected_tile_slot.min(columns * rows_after - 1);
-    s.backend.notify_tiles_changed();
+    s.commit_tiles();
 
     // A compacted board that needed more room is refit by tiles_poll.
     if (columns, rows_after) == (cols, rows)

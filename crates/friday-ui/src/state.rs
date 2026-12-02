@@ -3104,7 +3104,7 @@ impl FridayUiState {
         let idx = self.active_tile_tab;
         if let Some(tab) = self.backend.tile_tabs_mut().get_mut(idx) {
             tab.size = size;
-            self.backend.notify_tiles_changed();
+            self.commit_tiles();
         }
     }
 
@@ -3138,6 +3138,9 @@ impl FridayUiState {
     }
 
     fn add_tile_tab_named(&mut self, name: Option<String>) {
+        if self.tiles_read_only() {
+            return;
+        }
         if self.backend.tile_tabs().len() >= TILE_MAX_TABS {
             self.set_hud(format!("タブは {TILE_MAX_TABS} 個までです"), true);
             return;
@@ -3165,7 +3168,27 @@ impl FridayUiState {
             tabs.len() - 1
         };
         self.select_tile_tab(new_idx);
-        self.backend.notify_tiles_changed();
+        self.commit_tiles();
+    }
+
+    /// Saves the edited tabs (C# `ChangeAsync`): a save that works clears the status bar
+    /// (`SetStatus("")`); one that fails says so and the board stays as saved on disk.
+    pub fn commit_tiles(&mut self) -> bool {
+        match self.backend.notify_tiles_changed() {
+            Ok(()) => {
+                self.hud = None;
+                true
+            }
+            Err(error) => {
+                let n = self.backend.tile_tabs().len();
+                self.active_tile_tab = self.active_tile_tab.min(n.saturating_sub(1));
+                self.set_hud(
+                    format!("保存できません。変更は反映していません: {error}"),
+                    true,
+                );
+                false
+            }
+        }
     }
 
     // ── Tile Launcher chrome: menu, dialogs, context menu ─────────────────────
@@ -3479,7 +3502,7 @@ impl FridayUiState {
                     return;
                 };
                 if friday_core::tile_sizing::add_tile_slots(&mut t.slots, slot, entries) {
-                    self.backend.notify_tiles_changed();
+                    self.commit_tiles();
                 } else {
                     self.set_hud("空きマスが足りません。別のタブへ登録してください。", true);
                 }
@@ -3631,8 +3654,7 @@ impl FridayUiState {
             (old_sel / old_cols).min(rows - 1) * cols + (old_sel % old_cols).min(cols - 1);
         self.tile_grid_draft = None;
         self.cancel_tile_dialog();
-        self.backend.notify_tiles_changed();
-        true
+        self.commit_tiles()
     }
 
     /// Resizes the active tab to `cols` × `rows` (each 1…20), keeping every tile's row and
@@ -3663,8 +3685,7 @@ impl FridayUiState {
         }
         self.selected_tile_slot = sel_r.min(rows - 1) * cols + sel_c.min(cols - 1);
         self.tile_dialog_error = None;
-        self.backend.notify_tiles_changed();
-        true
+        self.commit_tiles()
     }
 
     /// Grid dialog steppers: adds `dc` columns and `dr` rows to the draft (1…20 each).
@@ -3760,8 +3781,7 @@ impl FridayUiState {
         let moved = tabs[from.0].slots[from.1].take();
         let displaced = std::mem::replace(&mut tabs[to.0].slots[to.1], moved);
         tabs[from.0].slots[from.1] = displaced;
-        self.backend.notify_tiles_changed();
-        true
+        self.commit_tiles()
     }
 
     /// The tab list's scroll as `(offset, max, viewport)` in points (C# `HorizontalOffset`,
@@ -3817,7 +3837,7 @@ impl FridayUiState {
         }
         self.tile_hovered_tab = None;
         self.selected_tile_slot = 0;
-        self.backend.notify_tiles_changed();
+        self.commit_tiles();
     }
 
     pub fn select_tile_tab(&mut self, idx: usize) {
@@ -3908,25 +3928,23 @@ impl FridayUiState {
             return false;
         };
         *cell = Some(slot);
-        self.backend.notify_tiles_changed();
         self.tile_editor = None;
         self.tile_dialog_error = None;
         self.selected_tile_slot = slot_idx;
-        true
+        self.commit_tiles()
     }
 
-    /// Removes the tile in slot `idx` of the active tab (empty slots are left alone).
+    /// Removes the tile in slot `idx` of the active tab (empty slots are left alone). Like every
+    /// saved change it clears the status bar (C# `RemoveAsync` -> `ChangeAsync`; no notice).
     pub fn delete_tile(&mut self, idx: usize) -> bool {
         let Some(cell) = self.tile_slot_mut(idx) else {
             return false;
         };
-        let Some(old) = cell.take() else {
+        if cell.take().is_none() {
             return false;
-        };
-        self.backend.notify_tiles_changed();
+        }
         self.tile_editor = None;
-        self.set_hud(format!("「{}」を削除しました", old.name), false);
-        true
+        self.commit_tiles()
     }
 
     /// Starts renaming tab `idx` in place.
@@ -3969,8 +3987,7 @@ impl FridayUiState {
             return false;
         };
         tab.name = name;
-        self.backend.notify_tiles_changed();
-        true
+        self.commit_tiles()
     }
 
     /// Closes the tab-name dialog without saving.
@@ -3979,41 +3996,40 @@ impl FridayUiState {
         self.tile_dialog_error = None;
     }
 
-    pub fn activate_tile(&mut self, idx: usize) {
+    /// A click / Enter on slot `idx` (C# `TileButton.Click`): opens a registered tile, or offers
+    /// the ファイル / フォルダ choices on an empty one. Returns whether a tile was launched.
+    pub fn activate_tile(&mut self, idx: usize) -> bool {
         self.selected_tile_slot = idx;
         let occupied = self
             .current_tile_tab()
             .and_then(|t| t.slots.get(idx))
             .is_some_and(Option::is_some);
         if occupied {
-            self.open_tile_entry_at(self.active_tile_tab, idx);
+            self.open_tile_entry_at(self.active_tile_tab, idx)
         } else {
-            // C# `TileButton.Click` on an empty slot: the ファイル / フォルダ choices at the slot.
             self.open_tile_register_choices(idx, None, false);
+            false
         }
     }
 
     /// Opens the entry in slot `idx` of tab `tab` (C# `OpenAsync`); the tab need not be the
-    /// shown one (a Ctrl+F result opens without switching).
-    pub fn open_tile_entry_at(&mut self, tab: usize, idx: usize) {
+    /// shown one (a Ctrl+F result opens without switching). A launch that works shows nothing; a
+    /// failure puts the reason on the status bar. Returns whether it launched.
+    pub fn open_tile_entry_at(&mut self, tab: usize, idx: usize) -> bool {
         let slot = self
             .backend
             .tile_tabs()
             .get(tab)
             .and_then(|t| t.slots.get(idx).cloned().flatten());
         let Some(s) = slot else {
-            return;
+            return false;
         };
-        if std::path::Path::new(&s.path).is_absolute()
-            || s.path.starts_with("http://")
-            || s.path.starts_with("https://")
-        {
-            self.run_action("open", &ItemId(s.path.clone()), false);
-        } else {
-            self.hud = Some(HudNotice {
-                message: format!("{} を開きました", s.name),
-                is_error: false,
-            });
+        match self.backend.execute("open", &ItemId(s.path), false) {
+            ActionResult::Success { .. } => true,
+            ActionResult::Error { message } | ActionResult::NeedsConfirmation { message, .. } => {
+                self.set_hud(message, true);
+                false
+            }
         }
     }
 

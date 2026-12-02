@@ -637,8 +637,7 @@ fn tile_icon(s: &FridayUiState, slot: &TileSlot, size: TileSize, t: &FridayTheme
 /// Enter / a click on a Ctrl+F result (C# `OpenFromSearchAsync` -> `OpenAsync(hit.Entry)`): the
 /// entry opens without changing the tab; a launch that works hides the window.
 pub(crate) fn open_tile_from_search(s: &mut FridayUiState, tab: usize, slot: usize) {
-    s.open_tile_entry_at(tab, slot);
-    if !s.hud.as_ref().is_some_and(|h| h.is_error) {
+    if s.open_tile_entry_at(tab, slot) {
         s.hide_requested = true;
     }
 }
@@ -646,12 +645,7 @@ pub(crate) fn open_tile_from_search(s: &mut FridayUiState, tab: usize, slot: usi
 /// Launches an occupied tile or opens the add dialog on an empty cell.
 /// Launching an occupied tile hides the window unless Ctrl is held or execution failed.
 pub(crate) fn activate_tile_and_maybe_hide(s: &mut FridayUiState, idx: usize) {
-    let was_occupied = s
-        .current_tile_tab()
-        .and_then(|tab| tab.slots.get(idx))
-        .is_some_and(Option::is_some);
-    s.activate_tile(idx);
-    if was_occupied && !s.ctrl_held && !s.hud.as_ref().is_some_and(|h| h.is_error) {
+    if s.activate_tile(idx) && !s.ctrl_held {
         s.hide_requested = true;
     }
 }
@@ -2537,6 +2531,48 @@ mod tile_parity_tests {
         };
         assert!(!has("tile-tab-close-") && !has("tile-tab-add"));
         assert!(has("tiles-status"));
+    }
+
+    /// C# `ChangeAsync`: a failed save keeps the old board and says why on the status bar.
+    #[test]
+    fn failed_tile_save_keeps_board_and_reports() {
+        let saved = friday_core::mock::MockBackend::new().tile_tabs;
+        let backend = friday_core::mock::MockBackend {
+            simulate_tiles_save_error: Some("アクセスが拒否されました。".to_owned()),
+            tiles_saved: Some(saved.clone()),
+            ..friday_core::mock::MockBackend::new()
+        };
+        let mut s = FridayUiState::with_backend(Box::new(backend));
+        s.open_window(FridayWindowKind::TileLauncher);
+        let filled = saved[0].slots.iter().position(Option::is_some).unwrap();
+        let empty = saved[0].slots.iter().position(Option::is_none).unwrap();
+        assert!(!s.swap_tiles((0, filled), (0, empty)));
+        assert_eq!(s.backend.tile_tabs(), saved.as_slice());
+        assert_eq!(
+            s.hud.as_ref().map(|h| (h.message.as_str(), h.is_error)),
+            Some((
+                "保存できません。変更は反映していません: アクセスが拒否されました。",
+                true
+            ))
+        );
+    }
+
+    /// C# `ChangeAsync` ends with `SetStatus("")` and `OpenAsync` reports only failures: a saved
+    /// change or a launch clears / leaves the status bar without a notice of its own.
+    #[test]
+    fn saved_changes_and_launches_show_no_notice() {
+        let mut s = FridayUiState::new();
+        s.open_window(FridayWindowKind::TileLauncher);
+        let filled = s
+            .current_tile_tab()
+            .and_then(|t| t.slots.iter().position(Option::is_some))
+            .expect("occupied tile");
+        s.ctrl_held = true;
+        activate_tile_and_maybe_hide(&mut s, filled);
+        assert!(s.hud.is_none(), "a launch that works shows nothing");
+        s.set_hud("前の通知", true);
+        assert!(s.delete_tile(filled));
+        assert!(s.hud.is_none(), "removing a tile clears the status bar");
     }
 
     #[test]
