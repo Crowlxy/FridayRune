@@ -449,7 +449,7 @@ fn notes_view_has_no_mock_labels_and_opens_the_real_folder() {
     ui.with(|s| s.open_window(FridayWindowKind::Notes));
     ui.settle();
     assert!(!ui.shows_text("モック"), "no fake mock labels in Notes");
-    assert!(ui.shows_text("保存済み"));
+    assert!(!ui.shows_text("保存済み"));
     ui.click("note-folder");
     assert!(ui.executed("open-notes-folder"));
     assert!(!ui.state().hud.as_ref().is_some_and(|h| h.is_error));

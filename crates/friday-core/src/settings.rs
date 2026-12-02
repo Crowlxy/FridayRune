@@ -187,6 +187,18 @@ pub struct FridaySettings {
     #[serde(default)]
     pub notes_hotkey: String,
     #[serde(default)]
+    pub notes_create_hotkey: String,
+    #[serde(default)]
+    pub notes_search_hotkey: String,
+    #[serde(default)]
+    pub notes_folder: String,
+    #[serde(default = "default_note_task_inbox")]
+    pub notes_task_inbox: String,
+    #[serde(default = "default_true")]
+    pub notes_render_markdown: bool,
+    #[serde(default = "default_true")]
+    pub notes_show_formatting_bar: bool,
+    #[serde(default)]
     pub switcher_hotkey: String,
     #[serde(default)]
     pub switcher_app_hotkey: String,
@@ -252,6 +264,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_note_task_inbox() -> String {
+    "タスク".into()
+}
+
 fn default_clipboard_retention_days() -> u32 {
     7
 }
@@ -280,6 +296,12 @@ impl Default for FridaySettings {
             clipboard_hotkey: String::new(),
             snippet_hotkey: String::new(),
             notes_hotkey: String::new(),
+            notes_create_hotkey: String::new(),
+            notes_search_hotkey: String::new(),
+            notes_folder: String::new(),
+            notes_task_inbox: default_note_task_inbox(),
+            notes_render_markdown: true,
+            notes_show_formatting_bar: true,
             switcher_hotkey: String::new(),
             switcher_app_hotkey: String::new(),
             tile_hotkey: String::new(),
@@ -294,7 +316,7 @@ impl Default for FridaySettings {
             clipboard_default_copy: false,
             snippets_enabled: true,
             snippets_global_expand: true,
-            notes_enabled: true,
+            notes_enabled: false,
             tile_launcher_enabled: true,
             tile_double_ctrl: false,
             tile_desktop_double_click: true,

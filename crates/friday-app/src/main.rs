@@ -59,6 +59,7 @@ use window_switcher::{hide_switcher_on_ui, open_switcher};
 
 #[cfg(windows)]
 mod activation;
+mod notes_window;
 mod shared_backend;
 mod window_switcher;
 
@@ -565,6 +566,10 @@ fn sync_secondary_count(reg: &OpenSecondaryWindows) {
 
 /// Lazily spawns or focuses an independent native secondary window on the UI thread.
 fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<SettingsCategory>) {
+    if kind == FridayWindowKind::Notes {
+        notes_window::open(None, false);
+        return;
+    }
     if kind == FridayWindowKind::TileLauncher {
         open_tiles_window_on_ui(None, false);
         return;
@@ -598,24 +603,7 @@ fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<Se
                 reg.settings = Some((app_h, win_h));
                 sync_secondary_count(&reg);
             }
-            FridayWindowKind::Notes => {
-                if let Some((app_h, win_h)) = reg.notes.as_ref()
-                    && app_h.is_visible()
-                {
-                    win_h.focus();
-                    return;
-                }
-                let (spec, app_h) = make_notes_window(&hub);
-                let win_h = rune::open_window(spec);
-                let w = app_h.clone();
-                hub.set_waker(FridayWindowKind::Notes, move || {
-                    if w.is_visible() {
-                        w.wake();
-                    }
-                });
-                reg.notes = Some((app_h, win_h));
-                sync_secondary_count(&reg);
-            }
+            FridayWindowKind::Notes => {}
             FridayWindowKind::TileLauncher => {}
             FridayWindowKind::WindowSwitcher => open_switcher(&mut reg, &hub, None, false),
             FridayWindowKind::Palette => {}
@@ -723,24 +711,9 @@ fn toggle_independent_tiles_on_ui(at_cursor: bool) {
 }
 
 fn toggle_independent_notes_on_ui() {
-    let is_open = UI_WINDOWS.with(|cell| {
-        cell.borrow()
-            .notes
-            .as_ref()
-            .is_some_and(|(h, _)| h.is_visible())
-    });
-    if is_open {
-        UI_WINDOWS.with(|cell| {
-            if let Some((_, win_h)) = cell.borrow().notes.as_ref() {
-                win_h.focus();
-            }
-        });
-    } else {
-        open_independent_window_on_ui(FridayWindowKind::Notes, None);
-    }
+    notes_window::open(None, true);
 }
 
-/// Thread-safe helper for tray callbacks (dispatches onto the UI thread via primary AppHandle).
 fn open_independent_window_from_any_thread(
     handle: &AppHandle<FridayUiState>,
     kind: FridayWindowKind,
@@ -776,6 +749,9 @@ fn route_palette_window_switch(s: &mut FridayUiState) -> bool {
             std::thread::sleep(std::time::Duration::from_millis(80));
             open_independent_window_from_any_thread(&handle, target);
         });
+    } else if target == FridayWindowKind::Notes {
+        let action = s.note_open_action.take();
+        notes_window::open(action, true);
     } else {
         open_independent_window_on_ui(target, tab);
     }
@@ -802,7 +778,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if !s.window_visible {
         trace::record("hidden_poll", Detail::None);
     }
-    let mut dirty = s.window_visible && s.step_animations(now, tx);
+    let mut dirty = (s.window_visible && s.step_animations(now, tx)) | s.poll_notes(now, tx);
     if s.poll_backend() {
         dirty = true;
     }
@@ -1094,7 +1070,7 @@ fn make_settings_window(
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
         poll: Some(|s, _now, _tx| {
-            let dirty = s.poll_backend();
+            let dirty = s.poll_backend() | notes_window::poll_folder_settings(s);
             if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
                 s.active_window = FridayWindowKind::Settings;
                 close_secondary_on_ui(FridayWindowKind::Settings);
@@ -1141,77 +1117,6 @@ fn make_settings_window(
         .on_close(|s, _| on_secondary_closed(FridayWindowKind::Settings, s));
     let app_h = app.handle();
     (WindowSpec::from_app("settings", app), app_h)
-}
-
-fn make_notes_window(
-    hub: &Rc<SharedBackendHub>,
-) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
-    let hub_init = Rc::clone(hub);
-    let spec = AppSpec::<FridayUiState> {
-        fonts: FRIDAY_FONTS,
-        families: FRIDAY_FAMILIES,
-        poll: Some(|s, _now, _tx| {
-            let dirty = s.poll_backend();
-            if s.active_window != FridayWindowKind::Notes || s.take_hide_request() {
-                s.commit_note_if_open();
-                s.active_window = FridayWindowKind::Notes;
-                close_secondary_on_ui(FridayWindowKind::Notes);
-            }
-            dirty
-        }),
-        on_key: Some(|s, ev, tx| {
-            let handled = s.handle_key(ev, tx);
-            if s.active_window != FridayWindowKind::Notes || s.take_hide_request() {
-                s.commit_note_if_open();
-                s.active_window = FridayWindowKind::Notes;
-                close_secondary_on_ui(FridayWindowKind::Notes);
-            }
-            handled
-        }),
-        ..AppSpec::new(
-            "Friday Notes",
-            (dim::NOTES_WIDTH, dim::NOTES_HEIGHT),
-            FridayUiState::new,
-            notes_view,
-        )
-    };
-    let app = App::new(spec)
-        .release_gpu_when_closed()
-        .cpu_first(CpuFirst::Only)
-        .font_smoothing(FontSmoothing::WindfoilChromium)
-        .windows_window(WindowsWindowOptions::default().tool_window(false))
-        .window_options(WindowOptions {
-            borderless: true,
-            transparent: false,
-            resizable: true,
-            always_on_top: false,
-            min_size: Some((360.0, 320.0)),
-            ..Default::default()
-        })
-        .on_window(|win| {
-            #[cfg(windows)]
-            if let Some(hwnd) = activation::raw_hwnd(win) {
-                win32::register_pasteable_own_window(hwnd);
-            }
-            #[cfg(not(windows))]
-            let _ = win;
-        })
-        .init(move || {
-            let mut state =
-                FridayUiState::for_window(Box::new(hub_init.proxy()), FridayWindowKind::Notes);
-            state.window_visible = true;
-            state
-        })
-        .on_close(|s, _| {
-            s.commit_note_if_open();
-            win32::register_pasteable_own_window(0);
-            on_secondary_closed(FridayWindowKind::Notes, s);
-        })
-        .on_quit(|s, _| {
-            s.commit_note_if_open();
-        });
-    let app_h = app.handle();
-    (WindowSpec::from_app("notes", app), app_h)
 }
 
 fn tiles_overlay_open(s: &FridayUiState) -> bool {
@@ -2013,7 +1918,7 @@ fn palette_hotkey(value: &str) -> &str {
 
 fn hotkey_signature(st: &FridaySettings) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}",
         st.palette_hotkey.trim(),
         st.file_search_hotkey.trim(),
         st.clipboard_hotkey.trim(),
@@ -2021,6 +1926,8 @@ fn hotkey_signature(st: &FridaySettings) -> String {
         st.tasks_hotkey.trim(),
         st.ai_hotkey.trim(),
         st.notes_hotkey.trim(),
+        st.notes_create_hotkey.trim(),
+        st.notes_search_hotkey.trim(),
         st.switcher_hotkey.trim(),
         st.switcher_app_hotkey.trim(),
         st.tile_hotkey.trim(),
@@ -2097,7 +2004,14 @@ fn register_shortcuts(
         (st.file_search_hotkey.trim(), PaletteMode::FileSearch),
         (st.clipboard_hotkey.trim(), PaletteMode::Clipboard),
         (st.snippet_hotkey.trim(), PaletteMode::Snippets),
-        (st.tasks_hotkey.trim(), PaletteMode::Tasks),
+        (
+            if st.notes_enabled {
+                st.tasks_hotkey.trim()
+            } else {
+                ""
+            },
+            PaletteMode::Tasks,
+        ),
         (st.ai_hotkey.trim(), PaletteMode::Ai),
     ] {
         if switcher_only || chord.is_empty() {
@@ -2139,6 +2053,8 @@ fn register_shortcuts(
                         &st.tasks_hotkey,
                         &st.ai_hotkey,
                         &st.notes_hotkey,
+                        &st.notes_create_hotkey,
+                        &st.notes_search_hotkey,
                         &st.switcher_hotkey,
                         &st.switcher_app_hotkey,
                         &st.tile_hotkey,
@@ -2230,6 +2146,34 @@ fn register_shortcuts(
             }
             Err(err) => {
                 log_lines.push(format!("WindowSwitcher {chord} -> ERR: {err}"));
+                failed.push(chord);
+            }
+        }
+    }
+    for (chord, action) in [
+        (
+            st.notes_create_hotkey.trim(),
+            friday_ui::state::NoteOpenAction::Create,
+        ),
+        (
+            st.notes_search_hotkey.trim(),
+            friday_ui::state::NoteOpenAction::Search,
+        ),
+    ] {
+        if switcher_only || !st.notes_enabled || chord.is_empty() {
+            continue;
+        }
+        match chord.parse::<Shortcut>().and_then(|shortcut| {
+            handle.register_shortcut(shortcut, move |_, _| {
+                notes_window::open(Some(action.clone()), false)
+            })
+        }) {
+            Ok(id) => {
+                registered_ids.push((id, None));
+                log_lines.push(format!("Notes {chord} -> OK"));
+            }
+            Err(error) => {
+                log_lines.push(format!("Notes {chord} -> ERR: {error}"));
                 failed.push(chord);
             }
         }
@@ -2510,6 +2454,36 @@ fn main() {
             }),
             ("notes", |s| {
                 s.open_window(FridayWindowKind::Notes);
+            }),
+            ("notes-empty", |s| {
+                s.backend.notes_mut().clear();
+                s.open_window(FridayWindowKind::Notes);
+            }),
+            ("notes-browse", |s| {
+                s.open_window(FridayWindowKind::Notes);
+                s.note_switcher_open = true;
+            }),
+            ("notes-find", |s| {
+                s.open_window(FridayWindowKind::Notes);
+                s.note_find_open = true;
+                let query = "営業";
+                s.note_find_query.replace_text(query.to_owned());
+                if let Some(at) = s.note_editor.text.find(query) {
+                    s.note_editor.set_selection(at, at + query.len());
+                }
+            }),
+            ("notes-toolbar", |s| {
+                s.open_window(FridayWindowKind::Notes);
+                s.note_toolbar_open = true;
+            }),
+            ("notes-light", |s| {
+                s.backend.settings_mut().theme = ThemeMode::Light;
+                s.open_window(FridayWindowKind::Notes);
+                s.note_toolbar_open = true;
+            }),
+            ("notes-trash", |s| {
+                s.open_window(FridayWindowKind::Notes);
+                s.note_trash = s.backend.notes().first().map(|note| note.id.clone());
             }),
             ("tiles", |s| {
                 s.open_window(FridayWindowKind::TileLauncher);

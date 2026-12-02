@@ -86,8 +86,10 @@ unsafe extern "system" {
     fn IsIconic(hwnd: isize) -> i32;
     fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
     fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
+    fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
     fn GetCursorPos(point: *mut Point) -> i32;
     fn MonitorFromPoint(point: Point, flags: u32) -> isize;
+    fn MonitorFromRect(rect: *const Rect, flags: u32) -> isize;
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
     fn GetMonitorInfoW(hmonitor: isize, info: *mut MonitorInfoExW) -> i32;
     fn GetDpiForWindow(hwnd: isize) -> u32;
@@ -197,10 +199,49 @@ pub(super) fn is_foreground(window: &WindowHandle) -> bool {
     raw_hwnd(window).is_some_and(|hwnd| hwnd == unsafe { GetForegroundWindow() })
 }
 
+pub(super) fn foreground_hwnd() -> isize {
+    // SAFETY: GetForegroundWindow takes no arguments and returns a borrowed HWND.
+    unsafe { GetForegroundWindow() }
+}
+
+pub(super) fn restore_notes_foreground(window: &WindowHandle, previous: isize) {
+    // SAFETY: The visibility query accepts a borrowed HWND and fails safely when it has closed.
+    if previous != 0 && is_foreground(window) && unsafe { IsWindowVisible(previous) != 0 } {
+        // SAFETY: This borrowed HWND was visible at the time of the preceding check.
+        unsafe { SetForegroundWindow(previous) };
+    }
+}
+
+pub(super) fn set_notes_title(window: &WindowHandle, title: &str) {
+    if let Some(hwnd) = raw_hwnd(window) {
+        let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+        // SAFETY: Rune owns hwnd and title is live and NUL-terminated for the call.
+        unsafe {
+            SetWindowTextW(hwnd, title.as_ptr());
+        }
+    }
+}
+
 pub(super) fn monitor_at_point(x: i32, y: i32) -> Option<MonitorContext> {
     // SAFETY: `MonitorFromPoint` accepts any screen coordinate and returns nearest HMONITOR.
     let hmon = unsafe { MonitorFromPoint(Point { x, y }, MONITOR_DEFAULTTONEAREST) };
     monitor_context_from_hmonitor(hmon, None)
+}
+
+pub(super) fn monitor_overlapping_rect(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Option<MonitorContext> {
+    let rect = Rect {
+        left: x,
+        top: y,
+        right: x.saturating_add(width),
+        bottom: y.saturating_add(height),
+    };
+    // SAFETY: The rectangle is live and 0 requests no fallback monitor.
+    monitor_context_from_hmonitor(unsafe { MonitorFromRect(&rect, 0) }, None)
 }
 
 pub(super) fn monitor_at_cursor() -> Option<MonitorContext> {

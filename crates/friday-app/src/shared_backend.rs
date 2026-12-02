@@ -83,6 +83,10 @@ impl SharedBackendHub {
         self.backend.borrow().settings().tile_launcher_enabled
     }
 
+    pub fn notes_enabled(&self) -> bool {
+        self.backend.borrow().settings().notes_enabled
+    }
+
     pub fn tile_tab_grid(&self, tab_idx: usize) -> (usize, usize, TileSize) {
         let guard = self.backend.borrow();
         let tabs = guard.tile_tabs();
@@ -294,6 +298,25 @@ impl WorkspaceService for SharedBackendProxy {
     }
 }
 
+impl SharedBackendProxy {
+    fn notes_op<T>(
+        &mut self,
+        operation: impl FnOnce(&mut RealBackend) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let result = {
+            let mut backend = self.hub.backend.borrow_mut();
+            let result = operation(&mut backend);
+            self.notes_cache = backend.notes().to_vec();
+            result
+        };
+        if result.is_ok() {
+            self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            self.hub.wake_all();
+        }
+        result
+    }
+}
+
 impl FridayBackend for SharedBackendProxy {
     fn poll_background(&mut self) -> bool {
         let mut changed = self.sync_mirrors();
@@ -331,9 +354,14 @@ impl FridayBackend for SharedBackendProxy {
     fn notify_settings_changed(&mut self) -> Result<(), String> {
         let result = {
             let mut guard = self.hub.backend.borrow_mut();
+            let changed_folder = guard.settings().notes_folder != self.settings_cache.notes_folder;
             *guard.settings_mut() = self.settings_cache.clone();
             let res = guard.notify_settings_changed();
             self.settings_cache = guard.settings().clone();
+            if changed_folder && res.is_ok() {
+                self.notes_cache = guard.notes().to_vec();
+                self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            }
             res
         };
         self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
@@ -352,6 +380,36 @@ impl FridayBackend for SharedBackendProxy {
         self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.hub.wake_all();
         result
+    }
+
+    fn refresh_notes(&mut self) -> Result<(), String> {
+        self.notes_op(|backend| backend.refresh_notes())
+    }
+
+    fn save_note_edit(
+        &mut self,
+        id: &str,
+        original: &str,
+        stamp: Option<friday_core::notes::NoteStamp>,
+        body: &str,
+    ) -> Result<(String, Option<String>), String> {
+        self.notes_op(|backend| backend.save_note_edit(id, original, stamp, body))
+    }
+
+    fn create_note(&mut self) -> Result<String, String> {
+        self.notes_op(|backend| backend.create_note())
+    }
+
+    fn rename_note(&mut self, id: &str, title: &str) -> Result<String, String> {
+        self.notes_op(|backend| backend.rename_note(id, title))
+    }
+
+    fn add_note_task(&mut self, content: &str) -> Result<String, String> {
+        self.notes_op(|backend| backend.add_note_task(content))
+    }
+
+    fn trash_note(&mut self, id: &str) -> Result<(), String> {
+        self.notes_op(|backend| backend.trash_note(id))
     }
 
     fn notify_tiles_changed(&mut self) {
@@ -594,5 +652,9 @@ impl FridayBackend for SharedBackendProxy {
 
     fn open_notes_folder(&self) -> Result<String, String> {
         self.hub.backend.borrow().open_notes_folder()
+    }
+
+    fn notes_folder_label(&self) -> String {
+        self.hub.backend.borrow().notes_folder_label()
     }
 }

@@ -27,6 +27,8 @@ use crate::motion::DampedSpring;
 use crate::palette::rows::{LauncherRowDesc, build_launcher_rows};
 use crate::tokens::dim;
 
+mod notes;
+
 /// Settings tab enum matching `SettingsCatalog.cs` (all 21 categories across 4 sections).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SettingsCategory {
@@ -297,6 +299,31 @@ pub struct FridayUiState {
     pub note_toolbar_open: bool,
     pub note_switcher_open: bool,
     pub note_dirty: bool,
+    note_active_id: Option<String>,
+    note_original: String,
+    note_stamp: Option<friday_core::notes::NoteStamp>,
+    note_save_due: Option<f64>,
+    pub note_switcher_query: TextEdit,
+    pub note_switcher_rows: Vec<usize>,
+    pub note_switcher_selected: usize,
+    pub note_switcher_hovered: Option<usize>,
+    note_search_due: Option<f64>,
+    /// Text length after the last edit the Notes state saw (detects a single typed space).
+    note_seen_len: usize,
+    pub note_rename: Option<(String, TextEdit)>,
+    pub note_trash: Option<String>,
+    note_find_anchor: usize,
+    pub note_heading_open: bool,
+    pub note_heading_selected: usize,
+    pub note_window_width: f32,
+    pub note_window_height: f32,
+    note_notice_due: Option<f64>,
+    note_empty_since: Option<f64>,
+    pub note_empty_eyes: u8,
+    pub note_open_action: Option<NoteOpenAction>,
+    pub notes_inbox_edit: TextEdit,
+    pub notes_folder_pick_requested: bool,
+    pub notes_folder_pending: Option<String>,
 
     // Tile launcher state
     pub active_tile_tab: usize,
@@ -452,6 +479,7 @@ impl FridayUiState {
             .first()
             .map(|n| n.body.clone())
             .unwrap_or_default();
+        let notes_inbox_edit = TextEdit::new(backend.settings().notes_task_inbox.clone());
         Self {
             backend,
             active_window: FridayWindowKind::Palette,
@@ -505,12 +533,36 @@ impl FridayUiState {
             backup_import_path: TextEdit::new(""),
             snippets_disabled_here: Vec::new(),
             active_note_idx: 0,
-            note_editor: TextEdit::new(initial_note_body),
+            note_editor: TextEdit::new(initial_note_body.clone()),
             note_find_open: false,
             note_find_query: TextEdit::new(""),
             note_toolbar_open: false,
             note_switcher_open: false,
             note_dirty: false,
+            note_active_id: None,
+            note_original: initial_note_body,
+            note_stamp: None,
+            note_save_due: None,
+            note_switcher_query: TextEdit::new(""),
+            note_switcher_rows: Vec::new(),
+            note_switcher_selected: 0,
+            note_switcher_hovered: None,
+            note_search_due: None,
+            note_seen_len: 0,
+            note_rename: None,
+            note_trash: None,
+            note_find_anchor: 0,
+            note_heading_open: false,
+            note_heading_selected: 0,
+            note_window_width: dim::NOTES_WIDTH,
+            note_window_height: dim::NOTES_HEIGHT,
+            note_notice_due: None,
+            note_empty_since: None,
+            note_empty_eyes: 0,
+            note_open_action: None,
+            notes_inbox_edit,
+            notes_folder_pick_requested: false,
+            notes_folder_pending: None,
             active_tile_tab: 0,
             selected_tile_slot: 0,
             tile_keyboard_focus: false,
@@ -584,6 +636,9 @@ impl FridayUiState {
         }
         let mut dirty = false;
         if self.backend.poll_background() {
+            if self.active_window == FridayWindowKind::Notes {
+                self.sync_note_buffer();
+            }
             self.refresh_results();
             dirty = true;
         }
@@ -1293,16 +1348,16 @@ impl FridayUiState {
     pub fn open_window(&mut self, window: FridayWindowKind) {
         // Leaving (or re-opening) Notes must never drop what was typed in the editor.
         self.commit_note_if_open();
+        if self.active_window == FridayWindowKind::Notes && self.note_dirty {
+            return;
+        }
         self.active_window = window;
         self.popover_open = false;
         self.left_menu_open = false;
         self.filter_menu_open = false;
         self.recording_hotkey = false;
-        if window == FridayWindowKind::Notes
-            && let Some(doc) = self.backend.notes().get(self.active_note_idx)
-        {
-            self.note_editor = TextEdit::new(doc.body.clone());
-            self.note_dirty = false;
+        if window == FridayWindowKind::Notes {
+            self.load_note_index(self.active_note_idx);
         }
         if window == FridayWindowKind::WindowSwitcher {
             self.backend.refresh_switcher_windows();
@@ -1995,6 +2050,13 @@ impl FridayUiState {
                 return;
             }
             if let Some(target_win) = item.opens_window {
+                if target_win == FridayWindowKind::Notes {
+                    self.note_open_action = match item.id.0.as_str() {
+                        "friday:note-create" => Some(NoteOpenAction::Create),
+                        "friday:notes-search" => Some(NoteOpenAction::Search),
+                        _ => None,
+                    };
+                }
                 self.open_window(target_win);
                 return;
             }
@@ -2144,6 +2206,21 @@ impl FridayUiState {
             .map(|a| a.name.clone())
             .collect();
         if required.is_empty() && self.flag_invalid_choice() {
+            return;
+        }
+        if item.id.0 == "friday:note-task-add" {
+            if !required.is_empty() {
+                self.flag_missing_arguments(&required);
+                return;
+            }
+            match self.backend.add_note_task(&values["内容"]) {
+                Ok(title) => {
+                    self.backend.record_launch(&item.id, &self.query.text);
+                    self.clear_arguments();
+                    self.set_hud(format!("「{title}」にタスクを追加しました"), false);
+                }
+                Err(error) => self.set_hud(error, true),
+            }
             return;
         }
         let template_args = quicklink_arguments(&item.target_path);
@@ -2899,39 +2976,6 @@ impl FridayUiState {
 
     // ── Notes ─────────────────────────────────────────────────────────────────
 
-    pub fn switch_note(&mut self, idx: usize) {
-        self.commit_note();
-        if let Some(doc) = self.backend.notes().get(idx) {
-            self.active_note_idx = idx;
-            self.note_editor = TextEdit::new(doc.body.clone());
-            self.note_dirty = false;
-        }
-        self.note_switcher_open = false;
-    }
-
-    pub fn commit_note(&mut self) {
-        let mut changed = false;
-        if let Some(doc) = self.backend.notes_mut().get_mut(self.active_note_idx)
-            && doc.body != self.note_editor.text
-        {
-            doc.body = self.note_editor.text.clone();
-            doc.updated_label = "たった今".into();
-            changed = true;
-        }
-        if changed || self.note_dirty {
-            match self.backend.notify_note_saved(self.active_note_idx) {
-                Ok(()) => self.note_dirty = false,
-                Err(message) => {
-                    self.note_dirty = true;
-                    self.hud = Some(HudNotice {
-                        message,
-                        is_error: true,
-                    });
-                }
-            }
-        }
-    }
-
     /// Saves the editor buffer only while Notes is the active window: elsewhere the buffer may be
     /// stale (seeded at startup, or the notes reloaded from disk since).
     pub fn commit_note_if_open(&mut self) {
@@ -2942,8 +2986,9 @@ impl FridayUiState {
 
     /// Notes 「フォルダを開く」.
     pub fn open_notes_folder(&mut self) {
-        let r = self.backend.open_notes_folder();
-        self.show_result(r);
+        if let Err(error) = self.backend.open_notes_folder() {
+            self.set_hud(error, true);
+        }
     }
 
     /// Tasks Tab: opens the task's source note in the Notes window.
@@ -2965,35 +3010,17 @@ impl FridayUiState {
         };
         // Never commit the (possibly stale) editor here: `open_window` loads the target note.
         self.active_note_idx = note_idx;
+        let line = task
+            .id
+            .0
+            .rsplit_once(':')
+            .and_then(|(_, line)| line.parse().ok());
+        self.note_open_action = Some(NoteOpenAction::Task {
+            id: notes[note_idx].id.clone(),
+            line,
+        });
         self.open_window(FridayWindowKind::Notes);
         true
-    }
-
-    pub fn new_note(&mut self) {
-        self.commit_note();
-        let new_idx = {
-            let notes = self.backend.notes_mut();
-            let taken =
-                |title: &str, id: &str| notes.iter().any(|d| d.title == title || d.id == id);
-            let mut n = notes.len() + 1;
-            while taken(&format!("新しいメモ {n}"), &format!("note:new-{n}")) {
-                n += 1;
-            }
-            notes.push(friday_core::models::NoteDocument {
-                id: format!("note:new-{n}"),
-                title: format!("新しいメモ {n}"),
-                body: String::new(),
-                updated_label: "たった今".into(),
-            });
-            notes.len() - 1
-        };
-        if let Err(message) = self.backend.notify_note_saved(new_idx) {
-            self.hud = Some(HudNotice {
-                message,
-                is_error: true,
-            });
-        }
-        self.switch_note(new_idx);
     }
 
     /// Inserts a Markdown snippet from the formatting bar at the caret.
@@ -3013,8 +3040,9 @@ impl FridayUiState {
         self.backend
             .notes()
             .get(self.active_note_idx)
+            .filter(|note| self.note_active_id.as_ref() == Some(&note.id))
             .map(|n| friday_core::note_title::note_display_title(&n.title, &self.note_editor.text))
-            .unwrap_or_else(|| "ノート".to_owned())
+            .unwrap_or_else(|| "Notes".to_owned())
     }
 
     /// Applies a Markdown format to the editor selection (toolbar button or shortcut), marking
@@ -3022,91 +3050,15 @@ impl FridayUiState {
     /// selected) and unwrap it when the markers already surround it; headings toggle the
     /// current line's `#` prefix. Returns `true` (the edit always applies).
     pub fn apply_note_format(&mut self, fmt: NoteFormat) -> bool {
-        if let NoteFormat::Heading(level) = fmt {
-            self.toggle_note_heading(level);
-            self.note_dirty = true;
-            return true;
+        if !self.has_active_note() || !self.backend.settings().notes_render_markdown {
+            return false;
         }
-        let (open, close, placeholder) = match fmt {
-            NoteFormat::Bold => ("**", "**", "太字"),
-            NoteFormat::Italic => ("*", "*", "斜体"),
-            NoteFormat::Strike => ("~~", "~~", "取り消し線"),
-            NoteFormat::Code => ("`", "`", "code"),
-            NoteFormat::Link => ("[", "](https://)", "リンク"),
-            NoteFormat::Heading(_) => unreachable!("handled above"),
-        };
-        let ed = &mut self.note_editor;
-        let (a, b) = ed.range();
-        let sel = ed.text[a..b].to_owned();
-        let before = &ed.text[..a];
-        let after = &ed.text[b..];
-        // Italic `*` must not be half of a bold `**` pair.
-        let lone = |s: &str| fmt != NoteFormat::Italic || !s.ends_with("**");
-        let lone_after = |s: &str| fmt != NoteFormat::Italic || !s.starts_with("**");
-        if fmt != NoteFormat::Link
-            && !sel.is_empty()
-            && before.ends_with(open)
-            && after.starts_with(close)
-            && lone(before)
-            && lone_after(after)
-        {
-            let start = a - open.len();
-            ed.set_selection(start, b + close.len());
-            ed.insert(&sel);
-            ed.set_selection(start, start + sel.len());
-        } else {
-            let inner = if sel.is_empty() {
-                placeholder
-            } else {
-                sel.as_str()
-            };
-            ed.insert(&format!("{open}{inner}{close}"));
-            if fmt == NoteFormat::Link {
-                // Select the URL so typing replaces it.
-                let url = a + open.len() + inner.len() + 2;
-                ed.set_selection(url, url + "https://".len());
-            } else {
-                let start = a + open.len();
-                ed.set_selection(start, start + inner.len());
-            }
+        if let Some(format) = fmt.line_format() {
+            return self.apply_note_edit(|text, start, length| {
+                friday_core::note_editing::format_line(text, start, length, format)
+            });
         }
-        self.note_dirty = true;
-        true
-    }
-
-    /// Sets the current line to a level-`level` heading, or back to plain text when it already is one.
-    fn toggle_note_heading(&mut self, level: u8) {
-        let ed = &mut self.note_editor;
-        let (a, b) = ed.range();
-        let line_start = ed.text[..a].rfind('\n').map_or(0, |i| i + 1);
-        let line = &ed.text[line_start..];
-        let hashes = line.bytes().take_while(|c| *c == b'#').count();
-        let old_len = if hashes > 0 && line[hashes..].starts_with(' ') {
-            hashes + 1
-        } else {
-            0
-        };
-        let new_prefix = if old_len > 0 && hashes == usize::from(level) {
-            String::new()
-        } else {
-            format!("{} ", "#".repeat(usize::from(level.clamp(1, 6))))
-        };
-        ed.set_selection(line_start, line_start + old_len);
-        ed.insert(&new_prefix);
-        let shift = |p: usize| {
-            (p + new_prefix.len())
-                .saturating_sub(old_len)
-                .max(line_start)
-        };
-        ed.set_selection(shift(a), shift(b));
-    }
-
-    pub fn note_find_matches(&self) -> usize {
-        let q = self.note_find_query.text.trim();
-        if q.is_empty() {
-            return 0;
-        }
-        self.note_editor.text.matches(q).count()
+        self.apply_note_inline(fmt)
     }
 
     // ── Tiles ─────────────────────────────────────────────────────────────────
@@ -4056,8 +4008,33 @@ pub enum NoteFormat {
     Code,
     /// `[…](url)` (Ctrl+K).
     Link,
-    /// `#`…`######` line prefix toggle (Ctrl+Shift+H for level 1).
+    /// `#`…`###` heading, `Heading(0)` the plain paragraph (Ctrl+Alt+1…3 / 0).
     Heading(u8),
+    Prefix(&'static str),
+    CodeBlock,
+}
+
+impl NoteFormat {
+    /// The line-level formats, which the ported WinUI `NoteEditing.Format` applies.
+    pub fn line_format(self) -> Option<friday_core::note_editing::LineFormat> {
+        use friday_core::note_editing::LineFormat;
+        Some(match self {
+            NoteFormat::Heading(level) => LineFormat::Heading(level.min(3)),
+            NoteFormat::CodeBlock => LineFormat::CodeBlock,
+            NoteFormat::Prefix("> ") => LineFormat::Quote,
+            NoteFormat::Prefix("1. ") => LineFormat::OrderedList,
+            NoteFormat::Prefix("- ") => LineFormat::BulletList,
+            NoteFormat::Prefix(_) => LineFormat::TaskList,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum NoteOpenAction {
+    Create,
+    Search,
+    Task { id: String, line: Option<usize> },
 }
 
 /// Tile Launcher inline add / edit form state.
@@ -4267,6 +4244,8 @@ pub enum HotkeyTarget {
     Clipboard,
     Snippets,
     Notes,
+    NoteCreate,
+    NoteSearch,
     Switcher,
     SwitcherApp,
     WindowCommand(&'static str),
@@ -4276,12 +4255,14 @@ pub enum HotkeyTarget {
 }
 
 impl HotkeyTarget {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Palette,
         Self::FileSearch,
         Self::Clipboard,
         Self::Snippets,
         Self::Notes,
+        Self::NoteCreate,
+        Self::NoteSearch,
         Self::Switcher,
         Self::SwitcherApp,
         Self::Tiles,
@@ -4296,7 +4277,9 @@ impl HotkeyTarget {
             Self::FileSearch => "ファイル検索",
             Self::Clipboard => "クリップボード履歴",
             Self::Snippets => "スニペット",
-            Self::Notes => "Notes",
+            Self::Notes => "ノートを開く",
+            Self::NoteCreate => "新しいノート",
+            Self::NoteSearch => "ノートを検索",
             Self::Switcher => "ウィンドウ切り替え",
             Self::SwitcherApp => "同じアプリのウィンドウを切り替える",
             Self::WindowCommand(id) => {
@@ -4322,6 +4305,7 @@ impl HotkeyTarget {
             Self::Clipboard => &["Alt+C", "Ctrl+Shift+V"],
             Self::Snippets => &["Alt+S"],
             Self::Notes => &["Alt+N"],
+            Self::NoteCreate | Self::NoteSearch => &[],
             Self::Switcher => &["Alt+W"],
             Self::SwitcherApp | Self::WindowCommand(_) => &[],
             Self::Tiles => &["Alt+T"],
@@ -4337,6 +4321,8 @@ impl HotkeyTarget {
             Self::Clipboard => &st.clipboard_hotkey,
             Self::Snippets => &st.snippet_hotkey,
             Self::Notes => &st.notes_hotkey,
+            Self::NoteCreate => &st.notes_create_hotkey,
+            Self::NoteSearch => &st.notes_search_hotkey,
             Self::Switcher => &st.switcher_hotkey,
             Self::SwitcherApp => &st.switcher_app_hotkey,
             Self::WindowCommand(id) => st
@@ -4356,6 +4342,8 @@ impl HotkeyTarget {
             Self::Clipboard => &mut st.clipboard_hotkey,
             Self::Snippets => &mut st.snippet_hotkey,
             Self::Notes => &mut st.notes_hotkey,
+            Self::NoteCreate => &mut st.notes_create_hotkey,
+            Self::NoteSearch => &mut st.notes_search_hotkey,
             Self::Switcher => &mut st.switcher_hotkey,
             Self::SwitcherApp => &mut st.switcher_app_hotkey,
             Self::WindowCommand(id) => st

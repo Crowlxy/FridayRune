@@ -249,94 +249,125 @@ fn strip_task_checkbox(s: &str) -> Option<&str> {
     }
 }
 
-fn strip_inline_markers(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut i = 0usize;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteInlineKind {
+    Code,
+    Link,
+    Strike,
+    Bold,
+    Italic,
+    BoldItalic,
+}
 
-    while i < len {
-        // Inline code: ``...``
-        if bytes[i] == b'`' {
-            let tick_count = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            let content_start = i + tick_count;
-            if let Some(close_rel) = find_closing_backticks(&input[content_start..], tick_count) {
-                let inner = &input[content_start..content_start + close_rel];
-                let trimmed = if inner.len() >= 2
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteInline {
+    pub kind: NoteInlineKind,
+    pub outer: std::ops::Range<usize>,
+    pub content: std::ops::Range<usize>,
+}
+
+pub fn note_inlines(input: &str) -> Vec<NoteInline> {
+    let mut inlines = Vec::new();
+    scan_note_inlines(input, 0, 0, &mut inlines);
+    inlines
+}
+
+fn strip_inline_markers(input: &str) -> String {
+    let mut markers: Vec<_> = note_inlines(input)
+        .into_iter()
+        .flat_map(|inline| {
+            [
+                inline.outer.start..inline.content.start,
+                inline.content.end..inline.outer.end,
+            ]
+        })
+        .collect();
+    markers.sort_unstable_by_key(|marker| marker.start);
+    let mut cursor = 0;
+    let mut visible = String::with_capacity(input.len());
+    for marker in markers {
+        if marker.start > cursor {
+            visible.push_str(&input[cursor..marker.start]);
+        }
+        cursor = cursor.max(marker.end);
+    }
+    visible.push_str(&input[cursor..]);
+    visible
+}
+
+fn scan_note_inlines(input: &str, offset: usize, depth: u8, out: &mut Vec<NoteInline>) {
+    if depth == 24 {
+        return;
+    }
+    let mut index = 0;
+    while let Some(ch) = input[index..].chars().next() {
+        if let Some((kind, content, end)) = inline_at(input, index, ch) {
+            let inner = &input[content.clone()];
+            let inner_offset = offset + content.start;
+            out.push(NoteInline {
+                kind,
+                outer: offset + index..offset + end,
+                content: inner_offset..offset + content.end,
+            });
+            if kind != NoteInlineKind::Code {
+                scan_note_inlines(inner, inner_offset, depth + 1, out);
+            }
+            index = end;
+        } else {
+            index += ch.len_utf8();
+        }
+    }
+}
+
+fn inline_at(
+    input: &str,
+    index: usize,
+    ch: char,
+) -> Option<(NoteInlineKind, std::ops::Range<usize>, usize)> {
+    use NoteInlineKind::*;
+    match ch {
+        '`' => {
+            let count = input[index..].bytes().take_while(|&b| b == b'`').count();
+            let start = index + count;
+            let close = start + find_closing_backticks(&input[start..], count)?;
+            let inner = &input[start..close];
+            let trim = usize::from(
+                inner.len() >= 2
                     && inner.starts_with(' ')
                     && inner.ends_with(' ')
-                    && !inner.bytes().all(|b| b == b' ')
-                {
-                    &inner[1..inner.len() - 1]
-                } else {
-                    inner
-                };
-                out.push_str(trimmed);
-                i = content_start + close_rel + tick_count;
-                continue;
-            }
+                    && !inner.bytes().all(|b| b == b' '),
+            );
+            Some((Code, start + trim..close - trim, close + count))
         }
-
-        // Markdown link: [label](url)
-        if bytes[i] == b'['
-            && let Some((label, end)) = parse_inline_link(input, i)
-        {
-            out.push_str(&strip_inline_markers(label));
-            i = end;
-            continue;
+        '[' => {
+            let (label, end) = parse_inline_link(input, index)?;
+            Some((Link, index + 1..index + 1 + label.len(), end))
         }
-
-        // Strikethrough: ~~text~~
-        if i + 1 < len
-            && bytes[i] == b'~'
-            && bytes[i + 1] == b'~'
-            && let Some(close_rel) = input[i + 2..].find("~~")
-            && close_rel > 0
-        {
-            out.push_str(&strip_inline_markers(&input[i + 2..i + 2 + close_rel]));
-            i = i + 2 + close_rel + 2;
-            continue;
+        '~' => {
+            let inner = input[index..].strip_prefix("~~")?;
+            let close = inner.find("~~").filter(|&i| i > 0)? + index + 2;
+            Some((Strike, index + 2..close, close + 2))
         }
-
-        // Strong / Emphasis: ***, **, *, ___, __, _
-        if matches!(bytes[i], b'*' | b'_') {
-            let delim = bytes[i];
-            let run = bytes[i..]
-                .iter()
-                .take_while(|&&b| b == delim)
+        '*' | '_' => {
+            let pattern = if ch == '*' { "***" } else { "___" };
+            let run = input[index..]
+                .bytes()
+                .take_while(|&b| b == ch as u8)
                 .count()
                 .min(3);
-            let mut matched = false;
-            for width in (1..=run).rev() {
-                let pat = if delim == b'*' {
-                    &"***"[..width]
-                } else {
-                    &"___"[..width]
-                };
-                let start_inner = i + width;
-                if let Some(close_rel) = find_closing_delim(&input[start_inner..], pat)
-                    && close_rel > 0
-                {
-                    let inner = &input[start_inner..start_inner + close_rel];
-                    if !inner.starts_with(' ') && !inner.ends_with(' ') {
-                        out.push_str(&strip_inline_markers(inner));
-                        i = start_inner + close_rel + width;
-                        matched = true;
-                        break;
-                    }
+            (1..=run).rev().find_map(|width| {
+                let start = index + width;
+                let close = start + find_closing_delim(&input[start..], &pattern[..width])?;
+                let inner = &input[start..close];
+                if inner.is_empty() || inner.starts_with(' ') || inner.ends_with(' ') {
+                    return None;
                 }
-            }
-            if matched {
-                continue;
-            }
+                let kind = [Italic, Bold, BoldItalic][width - 1];
+                Some((kind, start..close, close + width))
+            })
         }
-
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
+        _ => None,
     }
-
-    out
 }
 
 fn find_closing_backticks(s: &str, count: usize) -> Option<usize> {

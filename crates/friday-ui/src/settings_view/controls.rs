@@ -91,6 +91,9 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
         }
         if head_off && !section.is_empty() {
             block = block.opacity(0.5);
+            if cat == SettingsCategory::Notes {
+                block = block.inert();
+            }
         }
         page = page.child(block);
     }
@@ -131,7 +134,9 @@ fn read_bool(s: &FridayUiState, f: catalog::BoolField) -> bool {
 fn is_wide(c: &Control) -> bool {
     matches!(
         c,
-        Control::Custom(Custom::WindowMode | Custom::Palettes | Custom::Theme)
+        Control::Custom(
+            Custom::WindowMode | Custom::Palettes | Custom::Theme | Custom::NotesFolder
+        )
     )
 }
 
@@ -240,7 +245,14 @@ fn setting_row(
             SettingsCategory::Navigation => st.navigation_enabled,
             _ => true,
         };
-    let control = control_el(s, &key, spec, t).disabled(!enabled);
+    let mut control = control_el(s, &key, spec, t).disabled(!enabled);
+    if cat == SettingsCategory::Notes
+        && spec.title == "書式バーを表示する"
+        && !st.notes_render_markdown
+    {
+        labels = labels.opacity(0.5);
+        control = control.disabled(true).opacity(0.5);
+    }
     if is_wide(&spec.control) {
         return col()
             .key(key.clone())
@@ -1078,6 +1090,83 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             t,
             |s: &mut FridayUiState| s.open_data_folder(),
         ),
+        Custom::NotesFolder => {
+            let mut buttons = row()
+                .gap(8.0)
+                .child(
+                    settings_button("notes-folder-pick", "選ぶ…", t, |_: &mut FridayUiState| {})
+                        .on_press_tx(|s: &mut FridayUiState, tx| {
+                            s.notes_folder_pick_requested = true;
+                            tx.request_poll();
+                        }),
+                )
+                .child(settings_button(
+                    "notes-folder-open",
+                    "開く",
+                    t,
+                    FridayUiState::open_notes_folder,
+                ));
+            if !st.notes_folder.is_empty() {
+                buttons = buttons.child(
+                    settings_button(
+                        "notes-folder-reset",
+                        "既定に戻す",
+                        t,
+                        |_: &mut FridayUiState| {},
+                    )
+                    .on_press_tx(|s: &mut FridayUiState, tx| {
+                        s.notes_folder_pending = Some(String::new());
+                        tx.request_poll();
+                    }),
+                );
+            }
+            col()
+                .gap(8.0)
+                .child(
+                    text(s.backend.notes_folder_label())
+                        .font(typo::subtitle())
+                        .color(t.text_secondary)
+                        .wrap(),
+                )
+                .child(buttons)
+        }
+        Custom::NotesInbox => {
+            let mut inbox = col().w(188.0).gap(4.0).child(
+                text_input(&s.notes_inbox_edit, typo::row_title())
+                    .key("notes-inbox-input")
+                    .label("タスクの追加先")
+                    .single_line()
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .border(1.0, t.card_stroke)
+                    .color(t.text_primary)
+                    .placeholder("タスク", t.text_secondary)
+                    .on_edit(|s: &mut FridayUiState| &mut s.notes_inbox_edit)
+                    .on_focus_change(|s: &mut FridayUiState, focused, _| {
+                        if !focused {
+                            s.save_notes_inbox();
+                        }
+                    })
+                    .on_input_key(|s: &mut FridayUiState, event, _| {
+                        if event.key == rune::Key::Enter && !s.notes_inbox_edit.is_composing() {
+                            s.save_notes_inbox();
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+            );
+            if let Err(error) = friday_core::notes::validate_title(&s.notes_inbox_edit.text) {
+                inbox = inbox.child(
+                    text(error)
+                        .font(typo::subtitle())
+                        .color(crate::tokens::fixed::DESTRUCTIVE)
+                        .wrap(),
+                );
+            }
+            inbox
+        }
         Custom::AutoUpdate => {
             let enabled = s.backend.update_status().enabled;
             let switch = toggle_switch(

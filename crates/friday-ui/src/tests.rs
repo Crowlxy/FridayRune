@@ -225,7 +225,7 @@ fn secondary_windows_render_their_chrome() {
         assert!(ui.has(k), "notes: {k}");
     }
     ui.click("note-format");
-    assert!(ui.has("notes-format-bar") && ui.has("fmt-h1"));
+    assert!(ui.has("notes-format-bar") && ui.has("fmt-heading"));
     let before = ui.state().note_editor.text.len();
     ui.click("fmt-task");
     assert!(ui.state().note_editor.text.len() > before && ui.state().note_dirty);

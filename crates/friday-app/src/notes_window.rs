@@ -1,0 +1,380 @@
+//! Native lifetime and machine-local placement for the Notes window.
+
+use std::cell::RefCell;
+
+use friday_backend::paths::FridayPaths;
+use friday_core::notes::NotesWindowState;
+use friday_ui::state::NoteOpenAction;
+
+use super::*;
+
+#[derive(Default)]
+struct NotesLifetime {
+    saved: NotesWindowState,
+    title: String,
+    #[cfg(windows)]
+    previous: isize,
+}
+
+thread_local! {
+    static LIFETIME: RefCell<NotesLifetime> = RefCell::new(NotesLifetime::default());
+}
+
+pub(super) fn open(action: Option<NoteOpenAction>, toggle: bool) {
+    UI_WINDOWS.with(|cell| {
+        let mut reg = cell.borrow_mut();
+        let Some(hub) = reg.hub.as_ref().map(Rc::clone) else {
+            return;
+        };
+        if !hub.notes_enabled() {
+            return;
+        }
+        if let Some((app, window)) = reg.notes.as_ref() {
+            let visible = app.is_visible();
+            #[cfg(windows)]
+            let foreground = activation::is_foreground(window);
+            #[cfg(not(windows))]
+            let foreground = visible;
+            if toggle && action.is_none() && visible && foreground {
+                app.update(|state, tx| {
+                    state.close_notes();
+                    tx.request_poll();
+                });
+                return;
+            }
+            if !visible {
+                remember_foreground();
+                restore_bounds(window, false);
+                app.show();
+            }
+            #[cfg(windows)]
+            activation::bring_to_front(window);
+            window.focus();
+            app.update(move |state, tx| {
+                state.window_visible = true;
+                if !visible {
+                    state.refresh_notes_list();
+                }
+                if let Some(action) = action {
+                    state.run_note_action(action, tx);
+                } else {
+                    state.focus_note_editor(tx);
+                }
+            });
+            return;
+        }
+        remember_foreground();
+        let saved = FridayPaths::resolve().load_notes_window_state();
+        LIFETIME.with(|l| l.borrow_mut().saved = saved.clone());
+        let (spec, app) = build(&hub, saved.formatting_bar_expanded);
+        let window = rune::open_window(spec);
+        let wake = app.clone();
+        hub.set_waker(FridayWindowKind::Notes, move || {
+            if wake.is_visible() {
+                wake.wake();
+            }
+        });
+        reg.notes = Some((app.clone(), window));
+        sync_secondary_count(&reg);
+        app.update(move |s, tx| {
+            s.restore_notes(saved.active_note.as_deref(), tx);
+            if let Some(action) = action {
+                s.run_note_action(action, tx);
+            }
+        });
+    });
+}
+
+pub(super) fn poll_folder_settings(s: &mut FridayUiState) -> bool {
+    let folder = s.notes_folder_pending.take();
+    let pick = std::mem::take(&mut s.notes_folder_pick_requested);
+    if folder.is_none() && !pick {
+        return false;
+    }
+    let handles = UI_WINDOWS.with(|cell| {
+        let reg = cell.borrow();
+        let (settings, window) = reg.settings.as_ref()?;
+        let notes = reg
+            .notes
+            .as_ref()
+            .filter(|(app, _)| app.is_visible())
+            .map(|(app, _)| app.clone());
+        #[cfg(windows)]
+        let owner = activation::raw_hwnd(window).unwrap_or(0);
+        #[cfg(not(windows))]
+        let owner = {
+            let _ = window;
+            0
+        };
+        Some((settings.clone(), notes, owner))
+    });
+    let Some((settings, notes, owner)) = handles else {
+        return false;
+    };
+    if let Some(folder) = folder {
+        change_folder(settings, notes, folder);
+    } else {
+        let reply = settings.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("friday-notes-picker".into())
+            .spawn(
+                move || match friday_backend::file_picker::pick_paths(owner, true, false) {
+                    Ok(paths) => {
+                        if let Some(folder) = paths.into_iter().next() {
+                            reply.update(move |s, tx| {
+                                s.notes_folder_pending = Some(folder);
+                                tx.request_poll();
+                            });
+                        }
+                    }
+                    Err(error) => reply.update(move |s, _| s.set_hud(error, true)),
+                },
+            )
+        {
+            s.set_hud(error.to_string(), true);
+        }
+    }
+    true
+}
+
+fn change_folder(
+    settings: AppHandle<FridayUiState>,
+    notes: Option<AppHandle<FridayUiState>>,
+    folder: String,
+) {
+    let apply = move |saved: bool| {
+        settings.update(move |s, _| {
+            if saved {
+                s.set_notes_folder(folder);
+            } else {
+                s.set_hud(
+                    "保存できていないため、ノートの置き場所をまだ切り替えていません。",
+                    true,
+                );
+            }
+        });
+    };
+    if let Some(notes) = notes {
+        notes.update(move |s, _| apply(s.commit_note()));
+    } else {
+        apply(true);
+    }
+}
+
+fn remember_foreground() {
+    #[cfg(windows)]
+    LIFETIME.with(|l| l.borrow_mut().previous = activation::foreground_hwnd());
+}
+
+fn save(s: &FridayUiState, capture_bounds: bool) {
+    UI_WINDOWS.with(|cell| {
+        let reg = cell.borrow();
+        LIFETIME.with(|l| {
+            let mut life = l.borrow_mut();
+            #[cfg(windows)]
+            if capture_bounds
+                && let Some((_, window)) = reg.notes.as_ref()
+                && let Some(rect) = activation::window_rect(window)
+            {
+                life.saved.x = Some(rect.x as i32);
+                life.saved.y = Some(rect.y as i32);
+                life.saved.width = Some(rect.width as i32);
+                life.saved.height = Some(rect.height as i32);
+            }
+            #[cfg(not(windows))]
+            let _ = (reg, capture_bounds);
+            life.saved.active_note = s.active_note_filename();
+            life.saved.formatting_bar_expanded = s.note_toolbar_open;
+            if let Err(error) = FridayPaths::resolve().save_notes_window_state(&life.saved) {
+                eprintln!("ノートの窓の状態を保存できません: {error}");
+            }
+        });
+    });
+}
+
+#[cfg(windows)]
+fn restore_bounds(window: &WindowHandle, initial: bool) {
+    let Some(cursor_monitor) = activation::monitor_at_cursor() else {
+        return;
+    };
+    let saved = LIFETIME.with(|l| l.borrow().saved.clone());
+    if let (Some(x), Some(y), Some(width), Some(height)) =
+        (saved.x, saved.y, saved.width, saved.height)
+        && width > 0
+        && height > 0
+        && let Some(monitor) = activation::monitor_overlapping_rect(
+            x,
+            y,
+            width,
+            (52.0 * cursor_monitor.scale).round() as i32,
+        )
+    {
+        let area = monitor.work_area;
+        let scale = monitor.scale;
+        let band = (52.0 * scale).round();
+        let left = f64::from(x).max(area.x);
+        let right = (f64::from(x) + f64::from(width)).min(area.x + area.width);
+        if f64::from(y) >= area.y
+            && f64::from(y) + band <= area.y + area.height
+            && right - left >= band * 2.0
+            && f64::from(width) >= (440.0 * scale).round() / 2.0
+            && f64::from(height) >= (180.0 * scale).round() / 2.0
+        {
+            if initial {
+                activation::set_window_bounds(
+                    window,
+                    x,
+                    y,
+                    width.max((440.0 * scale).round() as i32),
+                    height.max((180.0 * scale).round() as i32),
+                );
+            }
+            return;
+        }
+    }
+    let area = cursor_monitor.work_area;
+    let scale = cursor_monitor.scale;
+    let dimension = |min: f64, preferred: f64, work: f64| {
+        (preferred * scale)
+            .round()
+            .min((work * 0.9).floor())
+            .max((min * scale).round())
+    };
+    let width = dimension(440.0, f64::from(dim::NOTES_WIDTH), area.width);
+    let height = dimension(180.0, f64::from(dim::NOTES_HEIGHT), area.height);
+    activation::set_window_bounds(
+        window,
+        (area.x + (area.width - width) / 2.0).round() as i32,
+        (area.y + (area.height - height) / 2.0).round() as i32,
+        width as i32,
+        height as i32,
+    );
+}
+
+#[cfg(not(windows))]
+fn restore_bounds(_: &WindowHandle, _: bool) {}
+
+fn build(
+    hub: &Rc<SharedBackendHub>,
+    formatting_bar_expanded: bool,
+) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
+    let hub = Rc::clone(hub);
+    let spec = AppSpec::<FridayUiState> {
+        fonts: FRIDAY_FONTS,
+        families: FRIDAY_FAMILIES,
+        poll: Some(poll),
+        on_key: Some(|s, ev, tx| s.handle_key(ev, tx)),
+        ..AppSpec::new(
+            "Notes",
+            (dim::NOTES_WIDTH, dim::NOTES_HEIGHT),
+            FridayUiState::new,
+            notes_view,
+        )
+    };
+    let app = App::new(spec)
+        .release_gpu_when_closed()
+        .cpu_first(CpuFirst::Only)
+        .font_smoothing(FontSmoothing::WindfoilChromium)
+        .windows_window(WindowsWindowOptions::default().tool_window(false))
+        .window_options(WindowOptions {
+            borderless: true,
+            transparent: false,
+            resizable: true,
+            always_on_top: true,
+            min_size: Some((440.0, 180.0)),
+            ..Default::default()
+        })
+        .on_window(|window| {
+            restore_bounds(window, true);
+            #[cfg(windows)]
+            if let Some(hwnd) = activation::raw_hwnd(window) {
+                win32::register_pasteable_own_window(hwnd);
+            }
+        })
+        .on_window_geometry(|s, geometry, _| {
+            s.note_window_width =
+                (f64::from(geometry.physical_size.0) / geometry.scale_factor) as f32;
+            s.note_window_height =
+                (f64::from(geometry.physical_size.1) / geometry.scale_factor) as f32;
+            true
+        })
+        .init(move || {
+            let mut state =
+                FridayUiState::for_window(Box::new(hub.proxy()), FridayWindowKind::Notes);
+            state.note_toolbar_open = formatting_bar_expanded;
+            state
+        })
+        .on_close_request(|s, tx| {
+            s.close_notes();
+            tx.request_poll();
+            rune::CloseResponse::Defer
+        })
+        .on_quit_request(|s, tx| {
+            if s.commit_note() {
+                rune::QuitResponse::Quit
+            } else {
+                // NotesWindow.PrepareForExitAsync
+                s.set_hud(
+                    "ノートを保存できていないため、Friday の終了を中止しました。保存先を確認し、保存が終わってからもう一度終了してください。",
+                    true,
+                );
+                tx.request_poll();
+                rune::QuitResponse::Defer
+            }
+        })
+        .on_close(|s, _| {
+            s.commit_note_if_open();
+            win32::register_pasteable_own_window(0);
+            on_secondary_closed(FridayWindowKind::Notes, s);
+        })
+        .on_quit(|s, _| {
+            s.commit_note_if_open();
+            save(s, s.window_visible);
+        });
+    let handle = app.handle();
+    (WindowSpec::from_app("notes", app), handle)
+}
+
+fn poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
+    let changed = s.poll_backend() | s.poll_notes(now, tx);
+    if s.window_visible && !s.backend.settings().notes_enabled {
+        s.close_notes();
+    }
+    let hide_requested = s.take_hide_request();
+    if s.active_window != FridayWindowKind::Notes || hide_requested {
+        s.active_window = FridayWindowKind::Notes;
+        if s.commit_note() {
+            save(s, true);
+            s.window_visible = false;
+            UI_WINDOWS.with(|cell| {
+                if let Some((app, window)) = cell.borrow().notes.as_ref() {
+                    #[cfg(windows)]
+                    LIFETIME.with(|life| {
+                        activation::restore_notes_foreground(window, life.borrow().previous)
+                    });
+                    #[cfg(not(windows))]
+                    let _ = window;
+                    app.hide();
+                }
+            });
+            return true;
+        }
+    }
+    if LIFETIME.with(|life| life.borrow().saved.formatting_bar_expanded != s.note_toolbar_open) {
+        save(s, s.window_visible);
+    }
+    #[cfg(windows)]
+    UI_WINDOWS.with(|cell| {
+        if let Some((_, window)) = cell.borrow().notes.as_ref() {
+            LIFETIME.with(|life| {
+                let mut life = life.borrow_mut();
+                let title = s.active_note_display_title();
+                if life.title != title {
+                    activation::set_notes_title(window, &title);
+                    life.title = title;
+                }
+            });
+        }
+    });
+    changed
+}

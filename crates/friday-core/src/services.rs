@@ -114,6 +114,81 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         Ok(())
     }
 
+    fn refresh_notes(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn save_note_edit(
+        &mut self,
+        id: &str,
+        _original: &str,
+        _stamp: Option<crate::notes::NoteStamp>,
+        body: &str,
+    ) -> Result<(String, Option<String>), String> {
+        let index = self
+            .notes()
+            .iter()
+            .position(|note| note.id == id)
+            .ok_or("編集中のノートが見つかりません。")?;
+        self.notes_mut()[index].body = body.to_owned();
+        self.notify_note_saved(index)?;
+        Ok((self.notes()[index].id.clone(), None))
+    }
+
+    fn create_note(&mut self) -> Result<String, String> {
+        use crate::note_title::{UNTITLED, is_unnamed_note_title};
+        if let Some(note) = self
+            .notes()
+            .iter()
+            .find(|n| is_unnamed_note_title(&n.title) && n.body.trim().is_empty())
+        {
+            return Ok(note.id.clone());
+        }
+        let title = (1..10_000)
+            .map(|n| {
+                if n == 1 {
+                    UNTITLED.to_owned()
+                } else {
+                    format!("{UNTITLED} {n}")
+                }
+            })
+            .find(|title| self.notes().iter().all(|note| note.title != *title))
+            .ok_or("空いている名前が見つかりません。")?;
+        let id = format!("note:{title}");
+        self.notes_mut().insert(
+            0,
+            NoteDocument {
+                id: id.clone(),
+                title,
+                body: String::new(),
+                updated_label: "たった今".into(),
+                read_error: None,
+                stamp: None,
+            },
+        );
+        Ok(id)
+    }
+
+    fn rename_note(&mut self, id: &str, title: &str) -> Result<String, String> {
+        let title = crate::notes::validate_title(title)?.to_owned();
+        let note = self
+            .notes_mut()
+            .iter_mut()
+            .find(|note| note.id == id)
+            .ok_or("ノートが見つかりません。")?;
+        note.title = title;
+        Ok(note.id.clone())
+    }
+
+    fn add_note_task(&mut self, _content: &str) -> Result<String, String> {
+        Err("タスクを追加できません。".into())
+    }
+
+    fn trash_note(&mut self, id: &str) -> Result<(), String> {
+        self.notes_mut().retain(|note| note.id != id);
+        Ok(())
+    }
+
     /// Persist modified tile launcher tabs atomically to disk.
     fn notify_tiles_changed(&mut self) {}
 
@@ -194,6 +269,14 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Returns `true` once when the update state changed since the last poll (UI repaint hint).
     fn poll_update(&mut self) -> bool {
         false
+    }
+
+    /// Today's date on this machine (Notes `@明日` and `✅ date`). Mock and tests use UTC.
+    fn local_today(&self) -> crate::note_editing::Date {
+        let days = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| (d.as_secs() / 86_400) as i64);
+        crate::note_editing::Date::from_unix_days(days)
     }
 
     /// Optional status text when the background search index is still warming up.
@@ -336,5 +419,14 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Opens the Notes Markdown directory in Explorer.
     fn open_notes_folder(&self) -> Result<String, String> {
         Ok("ノートフォルダを開きました".to_owned())
+    }
+
+    fn notes_folder_label(&self) -> String {
+        let folder = &self.settings().notes_folder;
+        if folder.is_empty() {
+            r"%APPDATA%\Friday\notes".into()
+        } else {
+            folder.clone()
+        }
     }
 }

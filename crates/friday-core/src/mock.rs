@@ -676,12 +676,16 @@ impl MockBackend {
                 title: "営業定例 10/6".to_owned(),
                 body: "# 営業定例 10/6\n\n- A 社の見積を 10/9 までに提出\n- 経費精算の締めは 10/31\n\n保存は、自動。".to_owned(),
                 updated_label: "今日 12:40".to_owned(),
+                read_error: None,
+                stamp: None,
             },
             NoteDocument {
                 id: "note:2".into(),
                 title: "Q4 企画メモ".to_owned(),
                 body: "# Q4 企画メモ\n\n## 優先タスク\n- Liquid Glass UI の実機検証\n- 日本語 IME 変換中のキー処理確認\n\n`cargo test --workspace` で検証する。".to_owned(),
                 updated_label: "昨日 17:15".to_owned(),
+                read_error: None,
+                stamp: None,
             },
         ];
 

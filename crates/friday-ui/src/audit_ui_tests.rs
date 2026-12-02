@@ -872,6 +872,8 @@ fn open_note(ui: &mut Ui, title: &str, body: &str) {
                 title,
                 body,
                 updated_label: "たった今".to_owned(),
+                read_error: None,
+                stamp: None,
             },
         );
         s.active_note_idx = 0;
@@ -917,30 +919,157 @@ fn notes_formatting_shortcuts_wrap_and_unwrap_the_selection() {
     assert_eq!(ui.state().note_editor.text, "*hello* ~~world~~");
     ui.run(|s| s.note_editor.set_caret(0));
     ui.press(Key::Command('e'), ctrl());
-    assert!(ui.state().note_editor.text.starts_with("`code`"));
-    assert_eq!(ui.state().note_editor.selected(), "code");
+    assert!(ui.state().note_editor.text.starts_with("``"));
+    assert_eq!(ui.state().note_editor.range(), (1, 1));
 
-    // Link: the URL is selected so typing replaces it.
+    // Link: typing starts in the empty destination.
     ui.run(|s| {
         s.note_editor.replace_text("Friday".to_owned());
         s.note_editor.set_selection(0, 6);
     });
     ui.press(Key::Command('k'), ctrl());
-    assert_eq!(ui.state().note_editor.text, "[Friday](https://)");
-    assert_eq!(ui.state().note_editor.selected(), "https://");
+    assert_eq!(ui.state().note_editor.text, "[Friday]()");
+    assert_eq!(ui.state().note_editor.range(), (9, 9));
 
     // Heading toggles on the caret's line.
     ui.run(|s| {
         s.note_editor.replace_text("first\nsecond".to_owned());
         s.note_editor.set_caret(8);
     });
-    ui.press(Key::Command('h'), ctrl_shift());
+    let ctrl_alt = Mods {
+        ctrl: true,
+        cmd: true,
+        alt: true,
+        ..Default::default()
+    };
+    ui.press(Key::Command('1'), ctrl_alt);
     assert_eq!(ui.state().note_editor.text, "first\n# second");
+    ui.press(Key::Command('1'), ctrl_alt);
+    assert_eq!(ui.state().note_editor.text, "first\nsecond");
+    ui.press(Key::Command('3'), ctrl_alt);
+    assert_eq!(ui.state().note_editor.text, "first\n### second");
+    ui.press(Key::Command('0'), ctrl_alt);
+    assert_eq!(ui.state().note_editor.text, "first\nsecond");
+    // WinUI has no Ctrl+Shift+H.
     ui.press(Key::Command('h'), ctrl_shift());
     assert_eq!(ui.state().note_editor.text, "first\nsecond");
 
     // Plain Ctrl+X (cut) is not taken over.
     assert!(!ui.press(Key::Command('x'), ctrl()));
+}
+
+#[test]
+fn notes_editor_keys_follow_the_winui_list_helpers() {
+    let mut ui = Ui::new();
+    let plain = Mods::default();
+    let shift = Mods {
+        shift: true,
+        ..Default::default()
+    };
+    open_note(&mut ui, "リスト", "* [x] 済み");
+    ui.run(|s| s.note_editor.set_caret(s.note_editor.text.len()));
+    // Enter keeps the bullet character and starts an open task.
+    ui.press(Key::Enter, plain);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n* [ ] ");
+    // Tab nests the item by four spaces; Shift+Tab takes them back.
+    ui.press(Key::Tab, plain);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n    * [ ] ");
+    ui.press(Key::Tab, shift);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n* [ ] ");
+    // Enter on the empty item leaves the list.
+    ui.press(Key::Enter, plain);
+    assert_eq!(ui.state().note_editor.text, "* [x] 済み\n");
+    // Ordered lists continue and renumber.
+    ui.run(|s| {
+        s.note_editor.replace_text("1) a\n2) b".to_owned());
+        s.note_editor.set_caret(4);
+    });
+    ui.press(Key::Enter, plain);
+    assert_eq!(ui.state().note_editor.text, "1) a\n2) \n3) b");
+    // Backspace at the start of an item's text removes the marker.
+    ui.run(|s| {
+        s.note_editor.replace_text("- 牛乳".to_owned());
+        s.note_editor.set_caret(2);
+    });
+    assert!(ui.press(Key::Backspace, plain));
+    assert_eq!(ui.state().note_editor.text, "牛乳");
+    // Ctrl+Enter makes a task, then checks it with today's date.
+    ui.run(|s| s.note_editor.set_caret(0));
+    ui.press(Key::Enter, ctrl());
+    assert_eq!(ui.state().note_editor.text, "- [ ] 牛乳");
+    ui.press(Key::Enter, ctrl());
+    let today = ui.state().backend.local_today().iso();
+    assert_eq!(
+        ui.state().note_editor.text,
+        format!("- [x] 牛乳 ✅ {today}")
+    );
+    ui.press(Key::Enter, ctrl());
+    assert_eq!(ui.state().note_editor.text, "- [ ] 牛乳");
+    // Tab outside a list is a tab character.
+    ui.run(|s| {
+        s.note_editor.replace_text("x".to_owned());
+        s.note_editor.set_caret(1);
+    });
+    ui.press(Key::Tab, plain);
+    assert_eq!(ui.state().note_editor.text, "x\t");
+}
+
+#[test]
+fn unreadable_note_is_listed_and_leaves_the_editor_untouched() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "会議", "この本文を残す");
+    let error = "「壊れた」は UTF-8 ではないため開けません。";
+    ui.run(|s| {
+        s.backend.notes_mut().insert(
+            1,
+            NoteDocument {
+                id: "note:broken".to_owned(),
+                title: "壊れた".to_owned(),
+                body: String::new(),
+                updated_label: String::new(),
+                read_error: Some(error.to_owned()),
+                stamp: None,
+            },
+        );
+    });
+    ui.press(Key::Command('p'), ctrl());
+    assert!(ui.shows_text("壊れた"));
+    ui.key(Key::Down);
+    ui.key(Key::Enter);
+    assert_eq!(ui.state().note_editor.text, "この本文を残す");
+    assert_eq!(ui.state().active_note_display_title(), "会議");
+    assert_eq!(ui.state().hud.as_ref().unwrap().message, error);
+}
+
+#[test]
+fn notes_typing_space_expands_tasks_and_dates_and_paste_links() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "入力", "");
+    for character in ["[", "]", " "] {
+        ui.rt.update(|s, tx| {
+            s.note_editor.insert(character);
+            s.note_source_changed(tx);
+        });
+    }
+    assert_eq!(ui.state().note_editor.text, "- [ ] ");
+    ui.run(|s| s.note_editor.insert("買う @明日"));
+    ui.rt.update(|s, tx| s.note_source_changed(tx));
+    ui.run(|s| s.note_editor.insert(" "));
+    ui.rt.update(|s, tx| s.note_source_changed(tx));
+    let tomorrow = ui.state().backend.local_today().add_days(1).iso();
+    assert_eq!(
+        ui.state().note_editor.text,
+        format!("- [ ] 買う 📅 {tomorrow} ")
+    );
+    ui.run(|s| {
+        s.note_editor.replace_text("Friday".to_owned());
+        s.note_editor.set_selection(0, 6);
+    });
+    let mut pasted = false;
+    ui.rt
+        .update(|s, tx| pasted = s.paste_into_note("https://example.com", tx));
+    assert!(pasted);
+    assert_eq!(ui.state().note_editor.text, "[Friday](https://example.com)");
 }
 
 #[test]
@@ -953,7 +1082,7 @@ fn notes_toolbar_buttons_apply_formats() {
     });
     ui.settle();
     for id in [
-        "h1", "h2", "bold", "italic", "strike", "code", "link", "list", "task",
+        "heading", "bold", "italic", "strike", "code", "link", "list", "task",
     ] {
         assert!(ui.has(&format!("fmt-{id}")), "{id} button");
     }
@@ -965,6 +1094,81 @@ fn notes_toolbar_buttons_apply_formats() {
             .unwrap()
     });
     assert_eq!(ui.state().note_editor.text, "## ~~abc~~");
+}
+
+#[test]
+fn notes_find_uses_selection_and_wraps_in_both_directions() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "検索", "ｶﾞ ガ が");
+    ui.run(|s| s.note_editor.set_selection(7, 10));
+    ui.press(Key::Command('f'), ctrl());
+    assert_eq!(ui.state().note_find_query.text, "ガ");
+    assert_eq!(ui.state().note_find_label(), "2 / 3");
+    ui.press(Key::Enter, Mods::default());
+    assert_eq!(ui.state().note_find_label(), "3 / 3");
+    ui.press(Key::Enter, Mods::default());
+    assert_eq!(ui.state().note_find_label(), "1 / 3");
+    ui.press(
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(ui.state().note_find_label(), "3 / 3");
+    ui.press(Key::Escape, Mods::default());
+    assert!(!ui.state().note_find_open);
+    assert_eq!(ui.state().note_editor.selected(), "が");
+}
+
+#[test]
+fn notes_find_reveals_a_match_below_the_visible_editor() {
+    let mut ui = Ui::new();
+    let source = format!("head\n{}far away", "filler\n".repeat(80));
+    open_note(&mut ui, "長いノート", &source);
+    ui.press(Key::Command('f'), ctrl());
+    ui.rt.update(|s, tx| {
+        s.note_find_query.replace_text("far away");
+        s.note_find_query_changed(tx);
+    });
+    ui.settle();
+    assert_eq!(ui.state().note_editor.selected(), "far away");
+    let text_top = ui.rect("note-editor")[1];
+    let viewport_top = ui.rect("notes-body")[1];
+    assert!(
+        text_top < viewport_top - 100.0,
+        "editor did not scroll: {text_top} vs {viewport_top}"
+    );
+}
+
+#[test]
+fn notes_browser_can_rename_cancel_trash_and_select_the_next_note() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "原稿", "編集本文");
+    ui.press(Key::Command('p'), ctrl());
+    assert!(ui.has("note-switcher-input"));
+    ui.press(Key::Function(2), Mods::default());
+    ui.run(|s| {
+        s.note_rename
+            .as_mut()
+            .unwrap()
+            .1
+            .replace_text("改名".to_owned())
+    });
+    ui.press(Key::Enter, Mods::default());
+    assert_eq!(ui.state().active_note_display_title(), "改名");
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    ui.press(Key::Delete, shift);
+    assert!(ui.has("note-trash-dialog"));
+    ui.press(Key::Escape, Mods::default());
+    assert_eq!(ui.state().active_note_display_title(), "改名");
+    ui.press(Key::Delete, shift);
+    ui.click("note-trash-confirm");
+    assert!(ui.state().backend.notes().iter().all(|n| n.title != "改名"));
+    assert!(ui.state().has_active_note());
 }
 
 // ── Image previews & switcher thumbnails ───────────────────────────────────
