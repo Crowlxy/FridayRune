@@ -207,3 +207,9 @@
   - 検索バー: 窓全体を覆って外のクリックで閉じる Rust 独自の層を撤去（C4）。バーの上のマスはクリック・ドラッグ・ホイールがそのまま効く。
   - テスト追加: ドラッグでタブ上 500 ms → 別タブへ移動、保存失敗、通知なし、タブのキー、✕、検索中のホイール（実行時のホイール入力でバーの上／マスの上）、検索中のマス操作、検索の Esc。
   - 検証: `cargo fmt --check` / clippy（lib・bins・tests、`-D warnings`）/ `cargo test --workspace` 521 件すべて成功。`tiles-*` 15 シーンを PNG で目視確認。
+
+## 2026-12-03 — v0.2.2: Notes・ウィンドウ管理・メインパネル・タイルランチャーの C# 合わせ
+
+- **統合**: `t3/window-management-parity` → `t3/notes-ui-parity` → `t3/main-palette-parity` → `t3/tile-launcher-parity` の順に main へマージ。競合はホットキー登録（切り替え・Notes 新規/検索・機能オフ時の未登録・Alt+Space → Ctrl+Alt+Space の代替）、パレットを隠す経路（ウィンドウコマンド後に元の窓へ前面を戻す処理と、貼り付けたまま表示・隠す前の後片付け）、アクション一覧（ウィンドウコマンドは「Command を実行」、パスのコピーなし）、`notify_tiles_changed` の `Result` 化で、両側の挙動を残して解消。ウィンドウコマンドの表示名は C# どおり「ウィンドウ: 」を付けない。
+- **DEC 番号**: 各ブランチで重複した DEC-0013/0014 を DEC-0015（メモ）、DEC-0016（メインパネル）、DEC-0017/0018（タイル）に振り直した。
+- **検証**: `cargo fmt` / `cargo clippy --workspace --lib --bins --tests -D warnings` PASS、`cargo test --workspace` **554/554 PASS**。出荷 exe で `tmp/window-management-live/verify.ps1`（切り替え・押したまま確定・検索・クリック・配置サイクル・パレットから配置して元の窓へ戻る・最小化/番号で復元・Delete で閉じる）全通過。専用プロファイルでホットキーからパレット・タイル・Notes の表示⇄非表示と新規ノート作成を確認。UI スナップショット 12 シーン目視。
