@@ -18,8 +18,8 @@ Rust 版パレットの挙動差分を洗い出し、状態を記録する。範
 | H4 | パレットのホットキー登録失敗時は 設定 → Alt+Space → Ctrl+Alt+Space の順に試す（ランチャーを最初に登録） | `App.xaml.cs:180, 613-632` | fixed | 同上。他のホットキーと重なる代替を飛ばす独自処理は C# に無いので削除 |
 | H5 | AI ホットキーは前面アプリの選択文字列を読んでから AI アクションを開く | `AiActions.cs:47-84` | open | AI Actions 機能（`BeginAiActions` / `AiActionEntry`）と選択文字の読み取り（`SnippetSelection` / UIA）が Rust に未移植。AI 通信もモック段階（FEATURE_MATRIX）。今は AI 画面を開くだけ（トグルしない点は C# と一致）。別タスクで AI Actions ごと移植する |
 | H6 | 非表示時は状態を保持し、`PopToRoot` 秒（既定 30 s）後に初期化 | `xaml.cs:420-459, 561-579` | match | `apply_pop_to_root_on_show` |
-| H7 | 表示のたびに再検索し、選択を先頭（クリップボードは着地行）へ | `xaml.cs:310`（`RunQueryAsync()` keepSelection: false） | fixed | `requery_on_show`（テスト `every_show_requeries_and_selects_the_top_row`） |
-| H8 | フォーカス喪失で即非表示（貼り付け中のみ例外） | `xaml.cs:194-205` | intentional | 表示直後 200 ms だけ喪失通知を無視する（`SHOW_FOCUS_GRACE`）。Win32 で前面化が確定する前に一時的な非アクティブ通知が届き、開いた直後に閉じてしまうため。猶予後は C# と同じく即非表示 |
+| H7 | 表示のたびに再検索し、選択を先頭（クリップボードは着地行）へ | `xaml.cs:310`（`RunQueryAsync()` keepSelection: false） | fixed | `requery_on_show`（テスト `every_show_requeries_and_selects_the_top_row`。クリップボードの着地行は C# `RunQueryCoreAsync` の `ClipboardRows.Landing` と同じ）。表示中のランチャーへのトレイ/再起動は前面化のみ（C# `ShowLauncher` と同じ） |
+| H8 | フォーカス喪失で即非表示（貼り付け中のみ例外） | `xaml.cs:194-205` | intentional | 表示直後 200 ms だけ喪失通知を無視する（`SHOW_FOCUS_GRACE`）。Win32 で前面化が確定する前に一時的な非アクティブ通知が届き、開いた直後に閉じてしまうため。猶予後は C# と同じく即非表示。副作用: 猶予中の本当の喪失は再確認しないので、開いた直後 200 ms 以内に他の窓へ移ると開いたまま残る（C# は隠す）|
 
 ## 2. 配置 / 形 / 高さ
 
