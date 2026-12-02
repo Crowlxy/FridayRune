@@ -1324,7 +1324,8 @@ fn build_manual_catalog(
         }
     }
     if loaded.settings.system_actions_enabled {
-        for (item, aliases) in system_actions_catalog() {
+        let (can_sleep, can_hibernate) = win32::power_capabilities();
+        for (item, aliases) in system_actions_catalog(can_sleep, can_hibernate) {
             insert(item, CoreItemKind::Command, aliases);
         }
     }
@@ -2175,50 +2176,42 @@ impl ActionService for RealBackend {
 
         // System Actions (`sys:*`) with confirmation support.
         if let Some(sys_cmd) = target.0.strip_prefix("sys:") {
-            let needs_confirm = self.loaded_settings.settings.system_actions_confirm
-                && matches!(sys_cmd, "restart" | "shutdown" | "signout" | "empty-trash");
-            if needs_confirm && !confirmed {
-                let (title, msg, label) = match sys_cmd {
-                    "restart" => (
-                        "PC を再起動しますか？",
-                        "作業中のデータは保存してください。",
-                        "再起動",
-                    ),
-                    "shutdown" => (
-                        "PC をシャットダウンしますか？",
-                        "作業中のデータは保存してください。",
-                        "シャットダウン",
-                    ),
-                    "signout" => (
-                        "サインアウトしますか？",
-                        "現在のセッションを終了します。",
-                        "サインアウト",
-                    ),
-                    _ => (
-                        "ゴミ箱を空にしますか？",
-                        "ゴミ箱内のファイルは完全に削除されます。",
-                        "空にする",
-                    ),
-                };
+            // C# `SystemActions.RequiresConfirmation` + `MainWindow.ExecuteSystemActionAsync`:
+            // only sign-out / restart / shutdown ask, titled 「{Title}しますか？」, Cancel default.
+            let label = match sys_cmd {
+                "signout" => Some("サインアウト"),
+                "restart" => Some("再起動"),
+                "shutdown" => Some("シャットダウン"),
+                _ => None,
+            };
+            if let Some(label) = label
+                && self.loaded_settings.settings.system_actions_confirm
+                && !confirmed
+            {
                 return ActionResult::NeedsConfirmation {
-                    title: title.to_owned(),
-                    message: msg.to_owned(),
+                    title: format!("{label}しますか？"),
+                    message: "開いているアプリの作業を保存してください。".to_owned(),
                     confirm_label: label.to_owned(),
                     destructive: true,
                 };
             }
+            let (can_sleep, can_hibernate) = win32::power_capabilities();
             let res = match sys_cmd {
                 "lock" => win32::lock_workstation(),
+                "sleep" if !can_sleep => Err("この PC ではスリープを使えません".to_owned()),
                 "sleep" => win32::sleep_system(),
+                "hibernate" if !can_hibernate => Err("この PC では休止状態を使えません".to_owned()),
+                "hibernate" => win32::hibernate_system(),
                 "signout" => win32::sign_out(),
                 "restart" => win32::restart_system(),
                 "shutdown" => win32::shutdown_system(),
-                "empty-trash" => win32::empty_recycle_bin(),
-                _ => Err("未対応のシステム操作です".to_owned()),
+                "recycle-bin" => win32::open_recycle_bin(),
+                _ => Err("未対応の操作です".to_owned()),
             };
+            // C# hides the palette with no success HUD; a failure shows the error in a HUD.
             return match res {
                 Ok(()) => ActionResult::Success {
-                    notice: "システム操作を実行しました".to_owned(),
+                    notice: String::new(),
                 },
                 Err(message) => ActionResult::Error { message },
             };
@@ -2466,19 +2459,6 @@ impl ActionService for RealBackend {
                 match win32::reveal_in_explorer(&path) {
                     Ok(()) => ActionResult::Success {
                         notice: "エクスプローラーで表示しました".to_owned(),
-                    },
-                    Err(message) => ActionResult::Error { message },
-                }
-            }
-            "open-admin" => {
-                let Some(path) = self.resolve_target_path(target) else {
-                    return ActionResult::Error {
-                        message: "対象パスが見つかりません".to_owned(),
-                    };
-                };
-                match win32::shell_open_as_admin(&path) {
-                    Ok(()) => ActionResult::Success {
-                        notice: "管理者として起動しました".to_owned(),
                     },
                     Err(message) => ActionResult::Error { message },
                 }

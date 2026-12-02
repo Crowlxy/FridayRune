@@ -456,44 +456,65 @@ pub fn windows_settings_catalog() -> Vec<(SearchItem, Vec<String>)> {
         .collect()
 }
 
-/// Real Windows System Actions (Lock, Sleep, Sign Out, Restart, Shutdown, Empty Recycle Bin).
-pub fn system_actions_catalog() -> Vec<(SearchItem, Vec<String>)> {
+/// Friday System Actions (C# `Friday.Core.Launching.SystemActions.Entries`: same set, titles and
+/// aliases). Sleep is listed only when the PC supports S1–S3 and hibernate only with a full
+/// hibernation file (C# `SystemActions.IsAvailable`).
+pub fn system_actions_catalog(
+    can_sleep: bool,
+    can_hibernate: bool,
+) -> Vec<(SearchItem, Vec<String>)> {
     const ACTIONS: &[(&str, &str, char, &[&str])] = &[
-        ("sys:lock", "画面をロック", '\u{F50F}', &["lock", "ロック"]),
+        (
+            "sys:lock",
+            "ロック",
+            '\u{F50F}',
+            &["lock", "lock workstation", "画面をロック"],
+        ),
         (
             "sys:sleep",
             "スリープ",
             '\u{F8A2}',
-            &["sleep", "suspend", "スリープ"],
+            &["sleep", "suspend", "省電力"],
+        ),
+        (
+            "sys:hibernate",
+            "休止状態",
+            '\u{F8A2}',
+            &["hibernate", "hibernation", "休止"],
         ),
         (
             "sys:signout",
             "サインアウト",
             '\u{F6C4}',
-            &["sign out", "logout", "ログアウト"],
+            &["sign out", "log off", "logout", "ログオフ"],
         ),
         (
             "sys:restart",
             "再起動",
             '\u{F182}',
-            &["restart", "reboot", "再起動"],
+            &["restart", "reboot", "リブート"],
         ),
         (
             "sys:shutdown",
             "シャットダウン",
             '\u{F62E}',
-            &["shutdown", "power off", "電源切る"],
+            &["shutdown", "power off", "電源を切る"],
         ),
         (
-            "sys:empty-trash",
-            "ゴミ箱を空にする",
+            "sys:recycle-bin",
+            "ごみ箱を開く",
             '\u{F34D}',
-            &["empty recycle bin", "trash", "ゴミ箱"],
+            &["recycle bin", "trash", "ごみ箱", "ゴミ箱"],
         ),
     ];
 
     ACTIONS
         .iter()
+        .filter(|(id, ..)| match *id {
+            "sys:sleep" => can_sleep,
+            "sys:hibernate" => can_hibernate,
+            _ => true,
+        })
         .map(|(id, title, glyph, aliases)| {
             (
                 SearchItem {

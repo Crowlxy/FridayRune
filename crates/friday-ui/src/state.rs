@@ -1732,6 +1732,15 @@ impl FridayUiState {
 
     /// Writes `text` to the clipboard (`copy-text`); on success shows `notice` and hides the palette.
     fn copy_and_hide(&mut self, text: &str, notice: String) -> bool {
+        let copied = self.copy_and_stay(text, notice);
+        if copied {
+            self.hide_requested = true;
+        }
+        copied
+    }
+
+    /// C# `MainWindow.CopyToClipboard`: writes `text`, shows `notice`, and keeps the palette open.
+    fn copy_and_stay(&mut self, text: &str, notice: String) -> bool {
         match self
             .backend
             .execute("copy-text", &ItemId(text.to_owned()), false)
@@ -1739,7 +1748,6 @@ impl FridayUiState {
             ActionResult::Success { .. } => {
                 self.popover_open = false;
                 self.set_hud(notice, false);
-                self.hide_requested = true;
                 true
             }
             ActionResult::Error { message } => {
@@ -1753,20 +1761,19 @@ impl FridayUiState {
         }
     }
 
-    /// Enter on the calculator card: copies the answer (not an error message) and hides.
+    /// Enter on the calculator card: copies the answer and keeps the palette open
+    /// (C# `ExecuteSelected` → `CopyToClipboard(c.Answer, "答えをコピーしました")`). An error card's
+    /// answer is its message, which C# copies the same way.
     pub fn copy_calc_answer(&mut self) -> bool {
         let Some(card) = self.selected_calc_card().cloned() else {
             return false;
         };
-        if card.is_error {
-            self.hud = Some(HudNotice {
-                message: card.answer,
-                is_error: true,
-            });
-            return false;
-        }
-        let answer = Self::calc_answer_value(&card);
-        self.copy_and_hide(&answer, format!("答え {answer} をコピーしました"))
+        let answer = if card.is_error {
+            card.answer.clone()
+        } else {
+            Self::calc_answer_value(&card)
+        };
+        self.copy_and_stay(&answer, "答えをコピーしました".to_owned())
     }
 
     /// Ctrl+Enter on the calculator card: the answer becomes the next query (`2+3` → `5`).
@@ -1792,7 +1799,8 @@ impl FridayUiState {
             return false;
         };
         let text = value.format(value.primary_format());
-        self.copy_and_hide(&text, format!("{text} をコピーしました"))
+        // C# `CopyColor`: hides, then copies with 「色をコピーしました」.
+        self.copy_and_hide(&text, "色をコピーしました".to_owned())
     }
 
     /// Runs a `calc:*` / `color:copy:*` card action. Returns `None` for any other id.
@@ -1803,7 +1811,7 @@ impl FridayUiState {
                     .and_then(|c| c.offered_conversions().into_iter().nth(i))
                     .map(|(_, text)| text)
             })?;
-            return Some(self.copy_and_hide(&text, format!("{text} をコピーしました")));
+            return Some(self.copy_and_hide(&text, "色をコピーしました".to_owned()));
         }
         let card = match action_id {
             CALC_COPY | CALC_CONTINUE | CALC_COPY_UNIT | CALC_COPY_EXPRESSION => {
@@ -1819,14 +1827,12 @@ impl FridayUiState {
                     return Some(false);
                 }
                 let text = card.answer.clone();
-                self.copy_and_hide(&text, "単位付きでコピーしました".to_owned())
+                self.copy_and_stay(&text, "単位付きでコピーしました".to_owned())
             }
             _ => {
-                if card.is_error {
-                    return Some(false);
-                }
+                // C# `HandleLauncherActionKey` / menu 「式と答えをコピー」 (also on an error card).
                 let text = format!("{} = {}", card.expression, card.answer);
-                self.copy_and_hide(&text, "コピーしました".to_owned())
+                self.copy_and_stay(&text, "コピーしました".to_owned())
             }
         })
     }
@@ -2137,6 +2143,8 @@ impl FridayUiState {
         let carry = self.query.text.trim().to_owned();
         self.push_mode(PaletteMode::Ai);
         if !carry.is_empty() {
+            // A new question from the Launcher starts a fresh conversation (C# `AskAi`).
+            self.backend.clear_ai_conversation();
             self.backend.ask_ai(&carry);
         }
     }
@@ -2266,22 +2274,42 @@ impl FridayUiState {
             return;
         }
         if let Some(item) = self.selected_search_item().cloned() {
-            if alternate {
+            let is_fallback = item.id.0.starts_with("fallback:") || item.id.0.starts_with("fb:");
+            let query = self.query.text.clone();
+            // C# `ExecuteSelected`: a fallback row ignores Ctrl (same destination as Enter); a
+            // system action does nothing on Ctrl+Enter (`ExecuteSystemActionAsync`).
+            if alternate && item.id.0.starts_with("sys:") {
+                return;
+            }
+            if alternate && !is_fallback {
                 if self.run_action("reveal", &item.id, false) {
+                    self.backend.record_launch(&item.id, &query);
                     self.hide_requested = true;
                 }
                 return;
             }
+            // C# `RecordUseOf` for Friday's built-in screens / window commands (never fallbacks).
+            if (item.opens_mode.is_some() || item.opens_window.is_some()) && !is_fallback {
+                self.backend.record_launch(&item.id, &query);
+            }
             if let Some(target_mode) = item.opens_mode {
                 let carry = self.query.text.clone();
-                self.push_mode(target_mode);
                 if target_mode == PaletteMode::Ai
                     && (item.id.0 == "fb:ai" || item.id.0.starts_with("fallback:ai:"))
                 {
-                    // C# `AskAi(new AiAsk(null, query))`: a new conversation.
+                    // C# `RunFallbackAsync` → `AskAi(new AiAsk(null, query.Trim()))`: a new
+                    // conversation; an empty question does nothing.
+                    let prompt = carry.trim();
+                    if prompt.is_empty() {
+                        return;
+                    }
+                    let prompt = prompt.to_owned();
+                    self.push_mode(target_mode);
                     self.backend.clear_ai_conversation();
-                    self.backend.ask_ai(&carry);
+                    self.backend.ask_ai(&prompt);
+                    return;
                 }
+                self.push_mode(target_mode);
                 if target_mode == PaletteMode::FileSearch {
                     // File Search fallback: the typed text stays as the File Search query.
                     let keep = item
@@ -2302,8 +2330,14 @@ impl FridayUiState {
                 self.open_window(target_win);
                 return;
             }
-            self.backend.record_launch(&item.id, &self.query.text);
-            self.run_action("open", &item.id, false);
+            // C# `LaunchAsync`: record only after a successful launch, never for fallbacks.
+            // System actions record inside `run_action` once confirmed and run.
+            if self.run_action("open", &item.id, false)
+                && !is_fallback
+                && !item.id.0.starts_with("sys:")
+            {
+                self.backend.record_launch(&item.id, &query);
+            }
             return;
         }
         if let Some(id) = self.selected_item_id() {
@@ -2555,9 +2589,11 @@ impl FridayUiState {
                 }
             }
         };
-        self.backend.record_launch(&item.id, &self.query.text);
         let action = if copy_only { "copy-text" } else { "open" };
+        let query = self.query.text.clone();
         if self.run_action(action, &ItemId(resolved), false) {
+            // C# `LaunchAsync` records only after a successful launch.
+            self.backend.record_launch(&item.id, &query);
             self.clear_arguments();
         }
     }
@@ -2689,12 +2725,25 @@ impl FridayUiState {
             ActionResult::Success { notice } => {
                 self.popover_open = false;
                 self.confirm_dialog = None;
-                self.set_hud(notice, false);
-                let hides = matches!(
-                    action_id,
-                    "open" | "open-admin" | "reveal" | "paste" | "paste_plain" | "paste_snippet"
-                ) || (action_id == "copy-text"
-                    && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
+                let launched = matches!(action_id, "open" | "reveal");
+                // C# `ExecuteSystemActionAsync`: the use is recorded once confirmed and run. Other
+                // launches are recorded by their callers (they know the item id, not the filled URL).
+                if target.0.starts_with("sys:") {
+                    self.backend.record_launch(target, &self.query.text);
+                }
+                // C# `LaunchAsync`: a successful launch hides with no success HUD.
+                if launched || target.0.starts_with("sys:") {
+                    self.clear_hud();
+                } else if !notice.is_empty() {
+                    self.set_hud(notice, false);
+                }
+                let hides = target.0.starts_with("sys:")
+                    || matches!(
+                        action_id,
+                        "open" | "reveal" | "paste" | "paste_plain" | "paste_snippet"
+                    )
+                    || (action_id == "copy-text"
+                        && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
                 if hides && self.active_window == FridayWindowKind::Palette {
                     self.hide_requested = true;
                 }

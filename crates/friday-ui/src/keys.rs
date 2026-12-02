@@ -132,13 +132,11 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     // Down expand, Esc hide, and typing edit the search box.
     if s.is_compact() && !s.left_menu_open {
         match ev.key {
+            // C# `ExpandFromCompact`: expand and select the first row. Esc / Backspace / ← fall
+            // through to the normal ladder (`HandleCollapsedKey` returns false for them).
             Key::Down => {
                 s.manually_expanded = true;
-                return true;
-            }
-            Key::Escape => {
-                s.hide_requested = true;
-                s.clear_hud();
+                s.selected = 0;
                 return true;
             }
             Key::Up | Key::Enter | Key::Tab | Key::Right | Key::PageUp | Key::PageDown => {
@@ -334,7 +332,14 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     // Ctrl+Enter: the alternate action (reveal / copy only / continue calculation / paste AI answer).
-    if ev.key == Key::Enter && ctrl && !ev.mods.shift && !ev.mods.alt {
+    // Ctrl+Shift+Enter is the same outside Clipboard and the calculator card: C# `QueryBox_KeyDown`
+    // only asks `IsCtrlDown()` (Palette.cs:709).
+    if ev.key == Key::Enter
+        && ctrl
+        && !ev.mods.alt
+        && (!ev.mods.shift
+            || (s.mode != PaletteMode::Clipboard && s.selected_calc_card().is_none()))
+    {
         s.activate_alternate_tx(tx);
         return true;
     }
@@ -350,20 +355,16 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         }
         return true;
     }
-    // Ctrl+Shift+Enter on the calculator card: copy 「式 = 答え」. An error card copies nothing
-    // and keeps the palette open (its message is never a result).
+    // Ctrl+Shift+Enter on the calculator card: copy 「式 = 答え」 and stay open
+    // (C# `HandleLauncherActionKey`, which does not look at errors).
     if ev.key == Key::Enter
         && ctrl
         && ev.mods.shift
         && !ev.mods.alt
-        && let Some(card) = s.selected_calc_card().cloned()
+        && s.selected_calc_card().is_some()
     {
-        if card.is_error {
-            s.set_hud(card.answer, true);
-        } else {
-            let target = friday_core::models::ItemId::from("calc:current");
-            s.run_action(crate::state::CALC_COPY_EXPRESSION, &target, false);
-        }
+        let target = friday_core::models::ItemId::from("calc:current");
+        s.run_action(crate::state::CALC_COPY_EXPRESSION, &target, false);
         return true;
     }
 
@@ -508,6 +509,18 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         return true;
     }
 
+    // Quick AI (Launcher header pill, user-approved DEC-0005): Tab hands the typed text to AI.
+    // Not in C# (there plain Tab with nothing to enter is swallowed). Arguments use Tab above.
+    if ev.key == Key::Tab
+        && !ev.mods.shift
+        && !ctrl
+        && s.mode == PaletteMode::Launcher
+        && !s.is_content_search()
+    {
+        s.ask_ai_from_launcher();
+        return true;
+    }
+
     // Swallow remaining plain Tab inside the palette so focus never leaks to footer buttons (C# `MainWindow.Palette.cs:733`).
     if ev.key == Key::Tab && !ctrl && !ev.mods.alt {
         return true;
@@ -539,6 +552,7 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     match ev.key {
         Key::Down if s.is_compact() => {
             s.manually_expanded = true;
+            s.selected = 0;
             true
         }
         // Clamped, not wrapped (Friday `MainWindow.Palette.MoveSelection`).
@@ -564,7 +578,9 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
                     tx.focus("search-input", false);
                 }
                 EscapeOutcome::ClearQuery => {
+                    // C#: clearing the text is a text change, which selects row 0.
                     s.query.clear();
+                    s.selected = 0;
                     s.refresh_results();
                 }
                 EscapeOutcome::LeaveFolder => s.leave_folder(),

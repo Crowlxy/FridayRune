@@ -334,9 +334,6 @@ mod imp {
     const FOF_NOCONFIRMATION: u16 = 0x0010;
     const FOF_ALLOWUNDO: u16 = 0x0040;
     const FOF_NOERRORUI: u16 = 0x0400;
-    const SHERB_NOCONFIRMATION: u32 = 0x0000_0001;
-    const SHERB_NOPROGRESSUI: u32 = 0x0000_0002;
-    const SHERB_NOSOUND: u32 = 0x0000_0004;
     const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
     const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
     const KEY_SET_VALUE: u32 = 0x0002;
@@ -421,7 +418,6 @@ mod imp {
             n_show_cmd: i32,
         ) -> Hinstance;
         fn SHFileOperationW(lp_file_op: *mut ShFileOpStructW) -> i32;
-        fn SHEmptyRecycleBinW(hwnd: Hwnd, psz_root_path: *const u16, dw_flags: u32) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -566,6 +562,7 @@ mod imp {
     #[link(name = "powrprof")]
     unsafe extern "system" {
         fn SetSuspendState(b_hibernate: u8, b_force: u8, b_wakeup_events_disabled: u8) -> u8;
+        fn GetPwrCapabilities(lp_capabilities: *mut u8) -> u8;
     }
 
     fn to_wide_null(s: &str) -> Vec<u16> {
@@ -715,27 +712,6 @@ mod imp {
         unsafe { CompareStringOrdinal(a.as_ptr(), a_len, b.as_ptr(), b_len, 1) == 2 }
     }
 
-    pub fn shell_open_as_admin(target: &str) -> Result<(), String> {
-        let verb = to_wide_null("runas");
-        let file = to_wide_null(target);
-        // SAFETY: `verb` and `file` are valid NUL-terminated UTF-16 buffers alive across the call.
-        let rc = unsafe {
-            ShellExecuteW(
-                0,
-                verb.as_ptr(),
-                file.as_ptr(),
-                ptr::null(),
-                ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if rc > 32 {
-            Ok(())
-        } else {
-            Err(format!("管理者として開けませんでした (code {rc})"))
-        }
-    }
-
     pub fn reveal_in_explorer(path: &str) -> Result<(), String> {
         let arg = format!("/select,\"{path}\"");
         let verb = to_wide_null("open");
@@ -804,20 +780,34 @@ mod imp {
         }
     }
 
-    pub fn empty_recycle_bin() -> Result<(), String> {
-        // SAFETY: Passing NULL `psz_root_path` empties the Recycle Bin for all drives.
-        let hr = unsafe {
-            SHEmptyRecycleBinW(
-                0,
-                ptr::null(),
-                SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
-            )
-        };
-        if hr == 0 || hr == -2147418113 {
-            // S_OK or E_UNEXPECTED (already empty)
+    /// C# `NativeSystemActions` `OpenRecycleBin`: opens `shell:RecycleBinFolder` in Explorer.
+    pub fn open_recycle_bin() -> Result<(), String> {
+        shell_open("shell:RecycleBinFolder")
+    }
+
+    /// `(can_sleep, can_hibernate)` from `GetPwrCapabilities`, as C# `NativeSystemActions`:
+    /// sleep needs S1–S3; hibernate needs S4, a hibernation file, and a full file (type 2).
+    pub fn power_capabilities() -> (bool, bool) {
+        // SYSTEM_POWER_CAPABILITIES is 76 bytes; read the BOOLEAN fields by offset like C#:
+        // S1..S4 at 3..=6, HiberFilePresent at 8, HiberFileType at 22.
+        let mut caps = [0u8; 128];
+        // SAFETY: `caps` is a writable buffer larger than SYSTEM_POWER_CAPABILITIES.
+        let ok = unsafe { GetPwrCapabilities(caps.as_mut_ptr()) };
+        if ok == 0 {
+            return (false, false);
+        }
+        let can_sleep = caps[3] != 0 || caps[4] != 0 || caps[5] != 0;
+        let can_hibernate = caps[6] != 0 && caps[8] != 0 && caps[22] == 2;
+        (can_sleep, can_hibernate)
+    }
+
+    pub fn hibernate_system() -> Result<(), String> {
+        // SAFETY: `SetSuspendState(1, 0, 0)` requests hibernation; no pointers are passed.
+        let ok = unsafe { SetSuspendState(1, 0, 0) };
+        if ok != 0 {
             Ok(())
         } else {
-            Err(format!("ゴミ箱を空にできませんでした (0x{hr:08X})"))
+            Err("休止状態に移行できませんでした".to_owned())
         }
     }
 
@@ -2200,16 +2190,19 @@ mod imp {
             .all(|(a, b)| a.to_uppercase().eq(b.to_uppercase()))
             && a.chars().count() == b.chars().count()
     }
-    pub fn shell_open_as_admin(_target: &str) -> Result<(), String> {
-        Err("Windows 専用機能です".to_owned())
-    }
     pub fn reveal_in_explorer(_path: &str) -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())
     }
     pub fn trash_file(_path: &str) -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())
     }
-    pub fn empty_recycle_bin() -> Result<(), String> {
+    pub fn open_recycle_bin() -> Result<(), String> {
+        Err("Windows 専用機能です".to_owned())
+    }
+    pub fn power_capabilities() -> (bool, bool) {
+        (false, false)
+    }
+    pub fn hibernate_system() -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())
     }
     pub fn lock_workstation() -> Result<(), String> {

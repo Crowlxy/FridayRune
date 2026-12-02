@@ -242,6 +242,40 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     }
 
     match s.mode {
+        // Not in C#: user-approved Quick AI affordance (DEC-0005, MAIN_PANEL_PARITY K7). Hands the
+        // typed text to AI (Tab does the same). A `content:` search is a file search: never AI.
+        PaletteMode::Launcher if !has_args && !s.is_content_search() => {
+            bar = bar.child(
+                row()
+                    .key("quick-ai")
+                    .role("button")
+                    .label("AI に聞く")
+                    .focusable(true)
+                    .h(28.0)
+                    .pl(8.0)
+                    .pr(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(dim::RADIUS_ROW)
+                    .hover(t.row_hover)
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| s.ask_ai_from_launcher())
+                    .child(crate::glass::glass_layer(
+                        "quick-ai-glass",
+                        crate::glass::Glass::Regular,
+                        dim::RADIUS_ROW,
+                        t,
+                        0.0,
+                    ))
+                    .child(glyph(glyphs::AI, 16.0, t.text_secondary))
+                    .child(
+                        text("AI に聞く")
+                            .font(typo::row_subtitle())
+                            .color(t.text_secondary),
+                    )
+                    .child(keycap("Tab", KeycapKind::Standard, t)),
+            );
+        }
         PaletteMode::FileSearch | PaletteMode::Clipboard => {
             let (filter_glyph, label) = if s.mode == PaletteMode::FileSearch {
                 use friday_core::models::FileTypeFilter;
