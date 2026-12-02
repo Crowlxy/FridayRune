@@ -96,4 +96,7 @@ Status legend: **fixed** (implemented, with verification listed below), **differ
 
 - `cargo fmt --all -- --check` and `cargo clippy --workspace --lib --bins --tests -- -D warnings` passed with the documented MinGW PATH.
 - `rust-anything gate tmp/notes-edit-port/reference/rust/noteediting-rs` passed 13,815/13,815 exact C# comparisons. `rust-anything gate tmp/notes-port/reference/rust/notefilerules-rs` passed 422/422 exact comparisons.
-- Workspace tests, final screenshots and the private-profile Win32 run are in progress.
+- `cargo test --workspace` passed (all crates, 0 failed) and clippy/fmt stayed clean after the last change.
+- Fresh-profile run with the debug exe, a private `FRIDAY_DATA_DIR` and a `settings.json` holding only the launcher hotkey (no `notes` section): Settings → Notes shows the page inert; flipping the toggle enabled Notes and persisted `notes.enabled = true`; recording the open and create hotkeys registered both live (`Notes … -> OK` in `friday-hotkeys.log`, no restart); the open hotkey showed the empty window (「ノートはありません」); a note typed there autosaved as `無題.md`; Ctrl+N created `無題 2.md`; Ctrl+P search for "alpha" listed the first note and Enter opened it; hiding wrote `notes-window.json`.
+- Observation (same as WinUI, not a bug): on an empty folder the keyboard focus sits on 「新しいノート」, so the first Space typed on a freshly opened empty Notes window activates that button and the following characters land in the new note.
+- Screenshots re-taken for `notes`, `notes-toolbar` and `notes-find` at 560×400 after the last UI change (the editor no longer sets `min_h(0)`; layout unchanged).
