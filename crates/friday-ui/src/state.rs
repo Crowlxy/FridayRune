@@ -1493,6 +1493,21 @@ impl FridayUiState {
         }
     }
 
+    /// C# `ShowPalette` ends with `RunQueryAsync()` (keepSelection: false) on every show, also
+    /// when the closed state is restored: recent items and the index may have changed, and the
+    /// selection goes back to the top (the Clipboard landing row in Clipboard).
+    pub fn requery_on_show(&mut self) {
+        self.refresh_results();
+        let top = if self.mode == PaletteMode::Clipboard {
+            clipboard_landing_index(&self.clipboard_items, &self.query.text)
+        } else {
+            0
+        };
+        if top != self.selected {
+            self.select(top);
+        }
+    }
+
     /// Shift+Esc: back to the Launcher root from any depth (mode, folder, arguments, overlays).
     pub fn return_to_root(&mut self) {
         self.focused_arg = None;
@@ -1560,7 +1575,7 @@ impl FridayUiState {
         // C# `CanForgetRecent`: only rows of the empty-query recent list (not favourites, not a
         // folder listing) offer 「最近使った項目から削除」.
         let can_forget = self.query.text.trim().is_empty()
-            && self.folder_stack.is_empty()
+            && self.folder_drilldown.is_none()
             && !self.selected_search_item().is_some_and(|i| i.pinned);
         if !can_forget {
             actions.retain(|a| a.id != "forget-recent");
