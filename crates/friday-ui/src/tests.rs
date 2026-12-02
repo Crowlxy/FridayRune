@@ -1302,3 +1302,28 @@ fn glass_popovers_enter_without_an_isolating_fade() {
     assert!(ui.state().quick_look_open);
     assert_eq!(opacity(&ui, "quick-look"), (1.0, 1.0));
 }
+
+#[test]
+fn every_show_requeries_and_selects_the_top_row() {
+    // C# `ShowPalette` → `RunQueryAsync()` (keepSelection: false), also on a restored state.
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.refresh_results();
+        s.selected = s.selectable_count().saturating_sub(1).min(2);
+    });
+    ui.with(|s| s.requery_on_show());
+    assert_eq!(ui.state().selected, 0, "Launcher: back to the first row");
+
+    ui.mode(PaletteMode::Clipboard);
+    let landing = friday_core::palette::clipboard_landing_index(
+        &ui.state().clipboard_items,
+        &ui.state().query.text,
+    );
+    ui.with(|s| s.selected = s.clipboard_items.len().saturating_sub(1));
+    ui.with(|s| s.requery_on_show());
+    assert_eq!(
+        ui.state().selected,
+        landing,
+        "Clipboard: back to the landing row"
+    );
+}
