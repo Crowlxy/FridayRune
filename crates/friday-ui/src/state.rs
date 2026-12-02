@@ -1678,10 +1678,8 @@ impl FridayUiState {
                 cfg,
             ]);
         }
+        // C# `OpenActions` builds the same menu for an error card (its `Answer` is the message).
         if let Some(card) = self.selected_calc_card() {
-            if card.is_error {
-                return Some(Vec::new());
-            }
             let mut out = vec![entry(
                 CALC_COPY.to_owned(),
                 "答えをコピー".to_owned(),

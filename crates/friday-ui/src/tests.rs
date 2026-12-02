@@ -420,9 +420,8 @@ fn tasks_space_and_ctrl_d() {
     ui.mode(PaletteMode::Tasks);
     let first = ui.state().task_items.first().cloned().expect("mock tasks");
     assert!(ui.has("task-check-0"));
-    // C# `QueryBox_KeyDown` has no Space binding: Space types into the search field.
-    ui.key(Key::Text(" ".into()));
-    assert_eq!(ui.state().query.text, " ");
+    // C# `QueryBox_KeyDown` has no Space binding: the palette leaves Space to the search field.
+    assert!(!ui.key(Key::Text(" ".into())));
     ui.with(|s| {
         s.set_query("");
         s.refresh_results();
@@ -692,14 +691,14 @@ fn quick_ai_pill_and_tab_open_ai() {
     assert!(!ui.has("quick-ai"), "pill is Launcher-only");
 
     let mut ui = Ui::new();
-    let before = ui.state().backend.ai_turns().len();
     ui.with(|s| s.set_query("今日の予定"));
     assert!(ui.key(Key::Tab));
     assert_eq!(ui.state().mode, PaletteMode::Ai);
+    // C# `AiConversation.Start` clears the previous conversation, then asks.
     assert_eq!(
         ui.state().backend.ai_turns().len(),
-        before + 1,
-        "typed text is sent to AI"
+        1,
+        "typed text is sent to AI as a fresh conversation"
     );
 }
 

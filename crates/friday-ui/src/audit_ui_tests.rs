@@ -777,7 +777,7 @@ fn clipboard_ctrl_shift_delete_confirms_then_clears_and_ctrl_delete_deletes_one(
 // ── L9: calculator error copy guard ────────────────────────────────────────
 
 #[test]
-fn calculator_error_card_never_copies_or_hides_on_any_chord() {
+fn calculator_error_card_copies_but_never_hides() {
     let q = ["1/0", "2^99999", "(1+"].into_iter().find(|q| {
         friday_core::calculator::try_evaluate_calc(q, false, true).is_some_and(|c| c.is_error)
     });
@@ -792,9 +792,10 @@ fn calculator_error_card_never_copies_or_hides_on_any_chord() {
     ui.key(Key::Enter);
     ui.press(Key::Enter, ctrl());
     ui.press(Key::Enter, ctrl_shift());
-    assert!(!ui.logged("execute copy-text"));
+    // C# copies an error card's text like any answer (`BuildCard` puts the error in `Answer`)
+    // and `CopyToClipboard` keeps the palette open.
+    assert!(ui.logged("execute copy-text"));
     assert!(!ui.state().hide_requested);
-    assert!(ui.hud().is_some_and(|(_, err)| err));
 }
 
 // ── L11: argument field width ──────────────────────────────────────────────
