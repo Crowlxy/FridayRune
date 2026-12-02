@@ -12,6 +12,7 @@ mod direct_path;
 pub mod icons;
 pub mod paths;
 pub mod preview;
+mod preview_text;
 #[cfg(any(windows, test))]
 mod raw_input;
 pub mod storage;
@@ -31,7 +32,7 @@ pub mod watcher;
 pub mod win32;
 
 #[cfg(windows)]
-pub use update_install::{AFTER_UPDATE_ARG, try_handoff_to_newer};
+pub use update_install::{AFTER_UPDATE_ARG, make_release_manifest, try_handoff_to_newer};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -72,8 +73,10 @@ use crate::clipboard::ClipboardStore;
 use crate::direct_path::{BrowseRequest, BrowseResult, CancellableLookup, DirectPath, Lookup};
 use crate::icons::IconService;
 use crate::paths::{FridayPaths, now_unix, write_atomic};
+#[cfg(test)]
+use crate::preview::build_file_preview;
 use crate::preview::{
-    build_clipboard_preview, build_clipboard_preview_with_image, build_file_preview,
+    build_clipboard_preview, build_clipboard_preview_with_image, build_file_preview_cancellable,
     build_snippet_preview,
 };
 use crate::storage::{
@@ -124,11 +127,17 @@ impl Drop for IndexWorkGuard {
 
 #[derive(Clone, PartialEq, Eq)]
 struct ContentSearchKey {
-    prefix_q: String,
-    needle: String,
+    query: String,
     filter: FileTypeFilter,
     folder_scope: String,
     index_epoch: usize,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct FilePreviewKey {
+    path: String,
+    query: Option<String>,
+    folder: bool,
 }
 
 /// Production Windows native backend for Friday.
@@ -164,8 +173,8 @@ pub struct RealBackend {
     wake: Option<Wake>,
     wake_lookup: Option<Wake>,
     wake_preview: Option<Wake>,
-    browse: Lookup<BrowseRequest, BrowseResult>,
-    preview: Lookup<(String, Option<String>), PreviewData>,
+    browse: CancellableLookup<BrowseRequest, BrowseResult>,
+    preview: CancellableLookup<FilePreviewKey, PreviewData>,
     clipboard_preview: Lookup<(ItemId, String), Option<IconBitmap>>,
     snippets: Vec<SnippetEntry>,
     notes_root: PathBuf,
@@ -281,6 +290,12 @@ impl RealBackend {
         let content_cache_bg = Arc::clone(&content_cache);
         let content_search = CancellableLookup::new(
             move |key: &ContentSearchKey, cancelled: &(dyn Fn() -> bool + Sync)| {
+                for _ in 0..8 {
+                    if cancelled() {
+                        return Vec::new();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 run_indexed_content_search(&content_index, &content_cache_bg, key, cancelled)
             },
         );
@@ -316,9 +331,15 @@ impl RealBackend {
             wake,
             wake_lookup,
             wake_preview,
-            browse: Lookup::new(BrowseRequest::browse),
-            preview: Lookup::new(move |(path, query): &(String, Option<String>)| {
-                build_file_preview(&preview_paths, path, query.as_deref())
+            browse: CancellableLookup::new(BrowseRequest::browse),
+            preview: CancellableLookup::new(move |key: &FilePreviewKey, cancelled| {
+                build_file_preview_cancellable(
+                    &preview_paths,
+                    &key.path,
+                    key.query.as_deref(),
+                    key.folder,
+                    cancelled,
+                )
             }),
             clipboard_preview: Lookup::new(move |(id, path): &(ItemId, String)| {
                 clipboard::preview_image(&clipboard_db, id, path)
@@ -708,24 +729,21 @@ impl RealBackend {
             self.browse.clear();
             return None;
         };
-        Some(self.browse_page(generation, BrowseRequest::Path(path, filter), "", None))
+        Some(self.browse_page(generation, BrowseRequest::Path(path, filter), ""))
     }
 
-    fn browse_page(
-        &self,
-        generation: u64,
-        request: BrowseRequest,
-        query: &str,
-        content_needle: Option<&str>,
-    ) -> SearchPage {
-        let folder_filter = match &request {
-            BrowseRequest::Folder(_, _, filter) => Some(*filter),
+    fn browse_page(&self, generation: u64, request: BrowseRequest, query: &str) -> SearchPage {
+        let folder = match &request {
+            BrowseRequest::Folder(path, _, filter) => Some((
+                friday_core::file_search::folder_name(&path.to_string_lossy()).to_owned(),
+                *filter,
+            )),
             BrowseRequest::Path(_, _) => None,
         };
         let result = if let Some(wake) = &self.wake_lookup {
             self.browse.get(request, wake)
         } else {
-            Ok(Some(Arc::new(request.browse())))
+            Ok(Some(Arc::new(request.browse(&|| false))))
         };
         let unreadable = result
             .as_ref()
@@ -737,14 +755,14 @@ impl RealBackend {
             .filter_map(|opt| opt.as_ref())
             .flat_map(|r| r.hits.iter())
             .map(|hit| {
-                let section = if content_needle.is_some() {
-                    "本文一致"
+                let section = if let Some((folder_name, _)) = &folder {
+                    folder_name
                 } else if hit.kind == CoreItemKind::Folder {
                     "フォルダ"
                 } else {
                     "ファイル"
                 };
-                self.hit_to_search_item(hit, content_needle.unwrap_or(query), section)
+                self.hit_to_search_item(hit, query, section)
             })
             .collect();
         let total_count = items.len();
@@ -761,17 +779,11 @@ impl RealBackend {
             items,
             fallbacks: Vec::new(),
             status_notice: match result {
-                Ok(None) => Some(if content_needle.is_some() {
-                    "本文を検索しています…".to_owned()
-                } else {
-                    "フォルダを読み込んでいます…".to_owned()
-                }),
+                Ok(None) => Some("フォルダを読み込んでいます…".to_owned()),
                 Err(_) => Some("パスを確認できませんでした".to_owned()),
                 Ok(Some(_)) => {
-                    if let Some(needle) = content_needle {
-                        Some(format!("本文検索: \"{needle}\" ({total_count} 件)"))
-                    } else if total_count == 0
-                        && let Some(filter) = folder_filter
+                    if total_count == 0
+                        && let Some((_, filter)) = folder
                     {
                         Some(friday_core::file_search::folder_empty_message(
                             query, filter, unreadable,
@@ -1179,8 +1191,9 @@ impl SearchService for RealBackend {
             };
         }
         let q = query.trim();
-        // The launcher only reaches here for non-`content:` queries (the UI routes `content:`
-        // to file search), so cancel any in-flight background content scan left from it.
+        if friday_core::file_search::content_query(q).is_some() {
+            return self.search_files(generation, q, FileTypeFilter::All, None);
+        }
         self.content_search.clear();
         if let Some(page) = self.search_direct_path(generation, q, FileTypeFilter::All) {
             return page;
@@ -1271,17 +1284,9 @@ impl SearchService for RealBackend {
         let now = now_unix();
         let params = RankingParams::default();
         let folder_scope = folder_scope.filter(|scope| !scope.is_empty());
-        let scope_query = folder_scope.map(folder_scope_query);
-
-        // Support `content:<text>` real full-text file search via `friday_search::content`.
-        // In live desktop mode (`wake_lookup.is_some()`), run asynchronously on a single-flight
-        // cancellable background worker and immediately return `SearchStatus::LoadingContent`
-        // so typing or pasting `content:…` NEVER freezes the UI thread.
-        if let Some((prefix_q, content_needle)) = split_content_query(q)
-            && !content_needle.is_empty()
-        {
-            let Ok(idx) = self.index.read() else {
-                self.browse.clear();
+        if let Some(content_query) = friday_core::file_search::content_query(q) {
+            self.browse.clear();
+            if content_query.is_empty() {
                 self.content_search.clear();
                 return SearchPage {
                     generation,
@@ -1289,35 +1294,11 @@ impl SearchService for RealBackend {
                     items: Vec::new(),
                     fallbacks: Vec::new(),
                     total_count: 0,
-                    status_notice: None,
+                    status_notice: Some(friday_core::file_search::CONTENT_BLANK_MESSAGE.to_owned()),
                 };
-            };
-            let candidate_query = build_file_search_query(prefix_q, filter, None);
-            let parsed = friday_search::query::parse(&candidate_query);
-            let has_candidates = idx
-                .content_candidates(&parsed, folder_scope.unwrap_or_default().trim())
-                .iter()
-                .next()
-                .is_some();
-            if let Some((folder, scope_query)) = folder_scope.zip(scope_query.as_deref())
-                && !has_candidates
-                && !has_indexed_folder_contents(&idx, scope_query, now, &params)
-            {
-                drop(idx);
-                self.content_search.clear();
-                return self.browse_page(
-                    generation,
-                    BrowseRequest::Folder(PathBuf::from(folder), q.to_owned(), filter),
-                    q,
-                    Some(content_needle),
-                );
             }
-            drop(idx);
-            self.browse.clear();
-
             let key = ContentSearchKey {
-                prefix_q: prefix_q.to_owned(),
-                needle: content_needle.to_owned(),
+                query: content_query.to_owned(),
                 filter,
                 folder_scope: folder_scope.unwrap_or_default().trim().to_owned(),
                 index_epoch: self.index_epoch.load(Ordering::Acquire),
@@ -1333,7 +1314,7 @@ impl SearchService for RealBackend {
                             fallbacks: Vec::new(),
                             total_count: 0,
                             status_notice: Some(format!(
-                                "本文を検索しています… \"{content_needle}\""
+                                "本文を検索しています… \"{content_query}\""
                             )),
                         };
                     }
@@ -1345,7 +1326,7 @@ impl SearchService for RealBackend {
 
             let items: Vec<SearchItem> = matched
                 .iter()
-                .map(|h| self.hit_to_search_item(h, content_needle, "本文一致"))
+                .map(|h| self.hit_to_search_item(h, "", friday_core::file_search::RESULTS_TITLE))
                 .collect();
             let total_count = items.len();
             return SearchPage {
@@ -1358,7 +1339,8 @@ impl SearchService for RealBackend {
                 items,
                 fallbacks: Vec::new(),
                 total_count,
-                status_notice: Some(format!("本文検索: \"{content_needle}\" ({total_count} 件)")),
+                status_notice: (total_count == 0)
+                    .then(|| friday_core::file_search::CONTENT_EMPTY_MESSAGE.to_owned()),
             };
         }
         // Leaving `content:` search immediately cancels any in-flight background file scan.
@@ -1372,34 +1354,38 @@ impl SearchService for RealBackend {
                 generation,
                 BrowseRequest::Folder(PathBuf::from(folder), q.to_owned(), filter),
                 q,
-                None,
             );
         }
 
         if let Some(page) = self.search_direct_path(generation, q, filter) {
             return page;
         }
-        let effective = build_file_search_query(q, filter, None);
+        let effective = friday_core::file_search::compose(q, filter);
         let index = self.index.read().ok();
         let mut hits = index.as_ref().map_or_else(Vec::new, |idx| {
-            core_search(idx, &effective, now, 200, &params)
+            core_search(
+                idx,
+                &effective,
+                now,
+                friday_core::file_search::limit(q),
+                &params,
+            )
         });
         hits.retain(|hit| {
             matches!(hit.kind, CoreItemKind::File | CoreItemKind::Folder)
                 && matches_file_type_filter(hit, filter)
+                && (!q.is_empty() || hit.score > 0.0)
         });
         drop(index);
         self.browse.clear();
+        let section = if q.is_empty() {
+            friday_core::file_search::RECENT_TITLE
+        } else {
+            friday_core::file_search::RESULTS_TITLE
+        };
         let items: Vec<SearchItem> = hits
             .iter()
-            .map(|h| {
-                let sec = if h.kind == CoreItemKind::Folder {
-                    "フォルダ"
-                } else {
-                    "ファイル"
-                };
-                self.hit_to_search_item(h, q, sec)
-            })
+            .map(|h| self.hit_to_search_item(h, q, section))
             .collect();
 
         let total_count = items.len();
@@ -1462,27 +1448,39 @@ impl PreviewService for RealBackend {
                 info: Vec::new(),
             };
         };
-        // A preview for a direct path or a network share can also require filesystem I/O.
-        if let Some(wake) = &self.wake_preview
-            && (path.starts_with("\\\\")
-                || self.browse.is_requested()
-                || preview::is_image_path(&path))
-        {
-            let key = (path, content_query.map(str::to_owned));
-            let pending_title = Path::new(&key.0)
-                .file_name()
-                .map_or_else(|| key.0.clone(), |name| name.to_string_lossy().into_owned());
-            return self.preview.get(key, wake).ok().flatten().map_or_else(
-                || PreviewData {
+        let folder = content_query.is_none()
+            && self.index.read().is_ok_and(|index| {
+                index
+                    .position_of(&id.0)
+                    .is_some_and(|pos| index.kind_at(pos) == CoreItemKind::Folder)
+            });
+        if let Some(wake) = &self.wake_preview {
+            let key = FilePreviewKey {
+                path,
+                query: content_query.map(str::to_owned),
+                folder,
+            };
+            let pending_title = Path::new(&key.path).file_name().map_or_else(
+                || key.path.clone(),
+                |name| name.to_string_lossy().into_owned(),
+            );
+            return match self.preview.get(key, wake) {
+                Ok(Some(preview)) => (*preview).clone(),
+                Ok(None) => PreviewData {
                     title: pending_title,
                     content: PreviewContent::Loading,
                     info: Vec::new(),
                 },
-                |preview| (*preview).clone(),
-            );
+                Err(error) => PreviewData {
+                    title: pending_title,
+                    content: PreviewContent::MissingFile {
+                        message: format!("見本を読み込めません: {error}"),
+                    },
+                    info: Vec::new(),
+                },
+            };
         }
-        self.preview.clear();
-        build_file_preview(&self.paths, &path, content_query)
+        build_file_preview_cancellable(&self.paths, &path, content_query, folder, &|| false)
     }
 
     fn preview_clipboard(&self, id: &ItemId) -> PreviewData {
@@ -1781,7 +1779,12 @@ impl ActionService for RealBackend {
                     };
                 }
             };
-            return match win32::shell_open(&url) {
+            let browser = self
+                .loaded_settings
+                .raw
+                .get("browser")
+                .and_then(serde_json::Value::as_str);
+            return match win32::open_web_target(&url, browser) {
                 Ok(()) => ActionResult::Success {
                     notice: "ブラウザで検索しました".to_owned(),
                 },
@@ -2005,7 +2008,17 @@ impl ActionService for RealBackend {
                         message: "対象が見つかりません".to_owned(),
                     };
                 };
-                match win32::shell_open(&path) {
+                let result = if friday_core::tile_sizing::is_web_target(&path) {
+                    let browser = self
+                        .loaded_settings
+                        .raw
+                        .get("browser")
+                        .and_then(serde_json::Value::as_str);
+                    win32::open_web_target(&path, browser)
+                } else {
+                    win32::shell_open(&path)
+                };
+                match result {
                     Ok(()) => ActionResult::Success {
                         notice: "開きました".to_owned(),
                     },
@@ -2145,7 +2158,10 @@ impl FridayBackend for RealBackend {
     }
 
     fn notify_tiles_changed(&mut self) {
-        let _ = save_tiles(&self.paths, &self.tile_tabs);
+        if let Err(error) = save_tiles(&self.paths, &self.tile_tabs) {
+            eprintln!("タイルの登録データを保存できません: {error}");
+            self.tile_tabs = load_tiles(&self.paths);
+        }
     }
 
     fn refresh_switcher_windows(&mut self) {
@@ -2557,101 +2573,22 @@ fn run_indexed_content_search(
     key: &ContentSearchKey,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Vec<friday_search::ranking::Hit> {
-    if cancelled() || key.needle.is_empty() {
-        return Vec::new();
-    }
-    let candidate_query = build_file_search_query(&key.prefix_q, key.filter, None);
+    let candidate_query = friday_core::file_search::compose(&key.query, key.filter);
     let parsed = friday_search::query::parse(&candidate_query);
-    let (candidates, filtered_ids) = {
-        let Ok(idx) = index.read() else {
-            return Vec::new();
-        };
-        let candidates = idx.content_candidates(&parsed, &key.folder_scope);
-        let filtered_ids = (!parsed.text.is_empty() || parsed.expr.is_some()).then(|| {
-            friday_search::ranking::search_cancellable(
-                &idx,
-                &candidate_query,
-                now_unix(),
-                50_000,
-                &RankingParams::default(),
-                cancelled,
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .map(|hit| hit.id)
-            .collect::<HashSet<_>>()
-        });
-        (candidates, filtered_ids)
-    };
-    if cancelled() {
+    if cancelled() || parsed.text.trim().is_empty() {
         return Vec::new();
     }
+    let candidates = match index.read() {
+        Ok(idx) => idx.content_candidates(&parsed, &key.folder_scope),
+        Err(_) => return Vec::new(),
+    };
     content_search_cached(
-        candidates.iter().filter(|(item, _)| {
-            filtered_ids
-                .as_ref()
-                .is_none_or(|ids| ids.contains(item.id()))
-        }),
-        &key.needle,
-        120,
+        candidates.iter(),
+        &parsed.text,
+        friday_core::file_search::RESULT_LIMIT,
         cancelled,
         cache,
     )
-}
-
-fn split_content_query(query: &str) -> Option<(&str, &str)> {
-    let lower = query.to_ascii_lowercase();
-    let idx = lower.find("content:")?;
-    let before = query[..idx].trim();
-    let after = query[idx + "content:".len()..].trim();
-    Some((before, after))
-}
-
-fn build_file_search_query(
-    query: &str,
-    filter: FileTypeFilter,
-    scope_query: Option<&str>,
-) -> String {
-    let mut parts = Vec::new();
-    match filter {
-        FileTypeFilter::Folder => parts.push("folder:".to_owned()),
-        FileTypeFilter::Document => {
-            parts.push("ext:pdf;doc;docx;xls;xlsx;ppt;pptx;txt;md;csv;rtf".to_owned());
-        }
-        FileTypeFilter::Image => {
-            parts.push("ext:png;jpg;jpeg;gif;webp;bmp;svg;ico;psd;avif".to_owned());
-        }
-        FileTypeFilter::Audio => parts.push("ext:mp3;wav;flac;aac;m4a;ogg".to_owned()),
-        FileTypeFilter::Video => parts.push("ext:mp4;mkv;mov;avi;webm;wmv".to_owned()),
-        FileTypeFilter::All if scope_query.is_some() => parts.push("kind:file,folder".to_owned()),
-        FileTypeFilter::All => {}
-    }
-    if let Some(scope_query) = scope_query {
-        parts.push(scope_query.to_owned());
-    }
-    if !query.is_empty() {
-        parts.push(query.to_owned());
-    } else if parts.is_empty() {
-        parts.push("file:".to_owned());
-    }
-    parts.join(" ")
-}
-
-fn folder_scope_query(folder: &str) -> String {
-    let folder = folder.trim_end_matches(['\\', '/']);
-    #[cfg(windows)]
-    let folder = folder.replace('/', "\\");
-    format!("path:startwith:\"{folder}{}\"", std::path::MAIN_SEPARATOR)
-}
-
-fn has_indexed_folder_contents(
-    index: &Index,
-    scope_query: &str,
-    now: i64,
-    params: &RankingParams,
-) -> bool {
-    let query = build_file_search_query("", FileTypeFilter::All, Some(scope_query));
-    !core_search(index, &query, now, 1, params).is_empty()
 }
 
 #[cfg(windows)]
@@ -2660,37 +2597,7 @@ fn raw_input_warning(error: &std::io::Error) -> String {
 }
 
 fn matches_file_type_filter(hit: &friday_search::ranking::Hit, filter: FileTypeFilter) -> bool {
-    if filter == FileTypeFilter::All {
-        return true;
-    }
-    if filter == FileTypeFilter::Folder {
-        return hit.kind == CoreItemKind::Folder;
-    }
-    if hit.kind != CoreItemKind::File {
-        return false;
-    }
-    let ext = Path::new(&hit.path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    match filter {
-        FileTypeFilter::Document => matches!(
-            ext.as_str(),
-            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "csv" | "rtf"
-        ),
-        FileTypeFilter::Image => matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "ico" | "psd" | "avif"
-        ),
-        FileTypeFilter::Audio => {
-            matches!(ext.as_str(), "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg")
-        }
-        FileTypeFilter::Video => {
-            matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv")
-        }
-        FileTypeFilter::All | FileTypeFilter::Folder => true,
-    }
+    friday_core::file_search::matches_entry(&hit.name, hit.kind == CoreItemKind::Folder, "", filter)
 }
 
 #[cfg(test)]
@@ -3141,10 +3048,12 @@ mod tests {
         let page = backend.search_files(4, "", FileTypeFilter::Folder, scope);
         assert_eq!(page.total_count, 1);
         assert_eq!(page.items[0].target_path, child.to_str().unwrap());
-        let page =
-            backend.search_files(5, "report content:budget", FileTypeFilter::Document, scope);
-        assert_eq!(page.total_count, 1);
-        assert_eq!(page.items[0].title, "Annual report.txt");
+        let page = backend.search_files(5, "content:budget", FileTypeFilter::Document, scope);
+        assert_eq!(page.status, SearchStatus::EmptyNoResults);
+        assert_eq!(
+            page.status_notice.as_deref(),
+            Some(friday_core::file_search::CONTENT_EMPTY_MESSAGE)
+        );
         let page = backend.search_files(6, "missing", FileTypeFilter::All, scope);
         assert_eq!(page.status, SearchStatus::EmptyNoResults);
         drop(backend);
@@ -3926,14 +3835,14 @@ mod tests {
         assert_eq!(content_page.items[0].id, id);
         let scoped = backend.search_files(
             3,
-            "mitsumori content:198,000",
-            FileTypeFilter::Document,
+            "content:\"198,000\" ext:txt",
+            FileTypeFilter::All,
             docs.to_str(),
         );
         assert_eq!(scoped.items.len(), 1);
         assert!(
             backend
-                .search_files(4, "other content:198,000", FileTypeFilter::All, None)
+                .search_files(4, "content:198,000 ext:md", FileTypeFilter::All, None)
                 .items
                 .is_empty()
         );
@@ -3949,6 +3858,115 @@ mod tests {
             other => panic!("expected text preview, got {other:?}"),
         }
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn content_search_uses_the_launcher_prefix_and_returns_200_indexed_matches() {
+        let root = temp_root("content-parity-limit");
+        let paths = FridayPaths::from_root(root.join("profile"));
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        for i in 0..205 {
+            fs::write(docs.join(format!("{i:03}.txt")), "Before 納品 予定日 after").unwrap();
+        }
+        fs::write(docs.join("extra.md"), "納品 予定日").unwrap();
+        let registered = RegisteredFolder {
+            path: docs.to_string_lossy().into_owned(),
+            max_depth: 1,
+        };
+        let backend = RealBackend::start_in(paths.clone(), false);
+        load_or_crawl_index(
+            &backend.index,
+            &paths,
+            &[registered],
+            &backend.indexed_count,
+            (&backend.index_epoch, 0),
+        );
+        let page = backend.search_launcher(1, "  CoNtEnT:\"納品 予定日\" ext:txt", false);
+        assert_eq!(page.total_count, 200);
+        assert!(page.items.iter().all(|item| item.title.ends_with(".txt")));
+        let page = backend.search_launcher(2, "content:  ", false);
+        assert_eq!(
+            page.status_notice.as_deref(),
+            Some(friday_core::file_search::CONTENT_BLANK_MESSAGE)
+        );
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn previews_match_content_offsets_and_select_eight_naturally_ordered_children() {
+        let root = temp_root("preview-parity");
+        let paths = FridayPaths::from_root(root.join("profile"));
+        let folder = root.join("docs");
+        fs::create_dir_all(folder.join("zz folder")).unwrap();
+        for n in (1..=10).rev() {
+            fs::write(folder.join(format!("file{n}.txt")), "").unwrap();
+        }
+        let preview = build_file_preview(&paths, folder.to_str().unwrap(), None);
+        let PreviewContent::Folder {
+            items,
+            remaining_count,
+        } = preview.content
+        else {
+            panic!("expected folder preview")
+        };
+        assert_eq!(remaining_count, 3);
+        assert_eq!(
+            items
+                .iter()
+                .map(|child| child.name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "zz folder",
+                "file1.txt",
+                "file2.txt",
+                "file3.txt",
+                "file4.txt",
+                "file5.txt",
+                "file6.txt",
+                "file7.txt"
+            ]
+        );
+        let empty = build_file_preview(&paths, folder.join("zz folder").to_str().unwrap(), None);
+        assert!(
+            matches!(empty.content, PreviewContent::Folder { items, remaining_count: 0 } if items.is_empty())
+        );
+
+        let backend = RealBackend::start_in(paths.clone(), false);
+        let absent = folder.join("removed").to_string_lossy().into_owned();
+        backend
+            .index
+            .write()
+            .unwrap()
+            .replace_all(vec![SearchCoreItem::at_path(
+                CoreItemKind::Folder,
+                absent.clone(),
+            )]);
+        assert!(matches!(
+            backend.preview_file(&ItemId(absent), None).content,
+            PreviewContent::MissingFile { message } if message == friday_core::file_search::FOLDER_UNREADABLE_MESSAGE
+        ));
+        drop(backend);
+
+        let text_path = folder.join("file7.txt");
+        let text = format!("{}猫İ😀納品 予定日", " ".repeat(300 * 1024));
+        fs::write(&text_path, format!("\u{feff}{text}")).unwrap();
+        let preview = build_file_preview(
+            &paths,
+            text_path.to_str().unwrap(),
+            Some("\"納品 予定日\" ext:txt"),
+        );
+        let PreviewContent::Text {
+            content, matches, ..
+        } = preview.content
+        else {
+            panic!("expected text preview")
+        };
+        assert_eq!(matches.len(), 1);
+        assert_eq!(&content[matches[0].start..matches[0].end], "納品 予定日");
+        assert_eq!(content, text);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

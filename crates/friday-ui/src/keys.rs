@@ -122,6 +122,32 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    // C# `Root_PreviewKeyDown` (MainWindow.Palette.cs:848): in Quick Look on a `content:` hit,
+    // Enter / Shift+Enter step to the next / previous match instead of opening the file.
+    // The key is taken even with no match to step to (C# sets `e.Handled` either way).
+    if ev.key == Key::Enter
+        && !ctrl
+        && !ev.mods.alt
+        && s.quick_look_open
+        && !s.popover_open
+        && friday_core::file_search::content_query(&s.query.text).is_some()
+    {
+        if let friday_core::models::PreviewContent::Text {
+            matches,
+            active_match,
+            ..
+        } = &mut s.preview.content
+            && !matches.is_empty()
+        {
+            let n = matches.len();
+            *active_match = if ev.mods.shift {
+                (*active_match + n - 1) % n
+            } else {
+                (*active_match + 1) % n
+            };
+        }
+        return true;
+    }
     match cmd {
         // Ctrl+Shift+C: copy the selected item's path.
         Some('c')
@@ -740,13 +766,15 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         }
         return true;
     }
-    if s.tile_context.is_some() || s.tile_menu_open {
+    if s.tile_context.is_some() || s.tile_tab_context.is_some() || s.tile_menu_open {
         if ev.key == Key::Escape {
             s.tile_context = None;
+            s.tile_tab_context = None;
             s.tile_menu_open = false;
             return true;
         }
         s.tile_context = None;
+        s.tile_tab_context = None;
         s.tile_menu_open = false;
     }
     if s.tile_move_from.is_some() && ev.key == Key::Escape {
@@ -754,8 +782,10 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         return true;
     }
     if cmd == Some('f') {
-        s.tile_search_open = !s.tile_search_open;
         if s.tile_search_open {
+            s.close_tile_search();
+        } else {
+            s.open_tile_search();
             tx.focus("tile-search-input", false);
         }
         return true;
@@ -763,27 +793,39 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
     if ev.key == Key::Escape {
         // Esc ends the search first, then hides the window.
         if s.tile_search_open {
-            s.tile_search_open = false;
-            s.tile_search.clear();
+            s.close_tile_search();
         } else {
             s.open_window(FridayWindowKind::Palette);
         }
         return true;
     }
     if s.tile_search_open {
-        if ev.key == Key::Enter {
-            if let Some((tab, slot)) = crate::windows_view::tiles::tile_search_hits(s)
-                .first()
-                .copied()
-            {
-                s.select_tile_tab(tab);
-                s.tile_search_open = false;
-                s.tile_search.clear();
-                s.activate_tile(slot);
+        // C# `SearchBox_KeyDown`: Up / Down move the highlighted hit, Enter opens it and
+        // Ctrl+Enter jumps to its tile instead.
+        let hits = crate::windows_view::tiles::tile_search_hits(s);
+        match ev.key {
+            Key::Up | Key::Down => {
+                let delta = if ev.key == Key::Down { 1 } else { -1 };
+                s.move_tile_search_selection(delta, hits.len());
+                // C# `ScrollIntoView` (TileWindow.xaml.cs:1583): the hit stays on screen.
+                let sel = s.tile_search_selection(hits.len());
+                tx.scroll_into_view_in("tile-search-results", format!("tile-result-{sel}"));
+                return true;
             }
-            return true;
+            Key::Enter => {
+                if let Some(&(tab, slot)) = hits.get(s.tile_search_selection(hits.len())) {
+                    if ev.mods.ctrl || ev.mods.cmd {
+                        s.jump_to_tile(tab, slot);
+                    } else {
+                        s.select_tile_tab(tab);
+                        s.close_tile_search();
+                        crate::windows_view::tiles::activate_tile_and_maybe_hide(s, slot);
+                    }
+                }
+                return true;
+            }
+            _ => return false,
         }
-        return false;
     }
     let Some((cols, rows)) = s.current_tile_tab().map(|t| (t.columns, t.rows)) else {
         return false;
@@ -820,8 +862,10 @@ fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         Key::Left => (cur + total - 1) % total,
         Key::Down => (cur + cols) % total,
         Key::Up => (cur + total - cols % total) % total,
+        // Enter on a tile is its click (C# `TileButton.Click` → `OpenAsync`): the window hides
+        // after a launch unless Ctrl is held.
         Key::Enter => {
-            s.activate_tile(cur);
+            crate::windows_view::tiles::activate_tile_and_maybe_hide(s, cur);
             return true;
         }
         Key::Tab => {

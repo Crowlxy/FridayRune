@@ -2208,6 +2208,11 @@ fn tile_search_is_bottom_anchored_and_esc_exits_search_first() {
     ui.press(Key::Command('f'), ctrl());
     assert!(ui.state().tile_search_open);
     ui.settle();
+    // C# `UpdateSearch` (TileWindow.xaml.cs:1562): no result list until something is typed.
+    assert_eq!(ui.count_prefix("tile-result-"), 0);
+    assert!(!ui.has("tile-search-results"));
+    ui.run(|s| s.tile_search.replace_text("見積".to_owned()));
+    ui.settle();
     assert!(ui.count_prefix("tile-result-") > 0);
     let input = ui.rect("tile-search-input");
     let first = ui.rect("tile-result-0");
@@ -2415,4 +2420,245 @@ fn file_search_right_arrow_drills_into_a_folder_row() {
     assert_eq!(ui.state().mode, PaletteMode::FileSearch);
     assert_eq!(ui.state().query.text, "見積");
     assert!(ui.state().folder_drilldown.is_none());
+}
+
+// ── UI/UX audit 2: Tile Launcher parity with C# TileWindow ─────────────────
+
+#[test]
+fn tile_search_arrows_move_the_hit_and_ctrl_enter_jumps_without_opening() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.press(Key::Command('f'), ctrl());
+    ui.run(|s| s.tile_search.replace_text("経".to_owned()));
+    ui.settle();
+    let hits = crate::windows_view::tiles::tile_search_hits(ui.state());
+    assert!(hits.len() >= 2, "{hits:?}");
+    // C# `SearchBox_KeyDown` (TileWindow.xaml.cs:1578): Down moves, clamped at the ends.
+    assert!(ui.key(Key::Down));
+    assert_eq!(ui.state().tile_search_selection(hits.len()), 1);
+    ui.settle();
+    assert!(ui.has("tile-result-1"));
+    for _ in 0..hits.len() + 2 {
+        ui.key(Key::Down);
+    }
+    assert_eq!(ui.state().tile_search_selection(hits.len()), hits.len() - 1);
+    ui.key(Key::Up);
+    let sel = ui.state().tile_search_selection(hits.len());
+    assert_eq!(sel, hits.len() - 2);
+    // Ctrl+Enter (C# `JumpTo`): shows that tab and selects the tile, opening nothing.
+    ui.take_log();
+    ui.press(Key::Enter, ctrl());
+    let (tab, slot) = hits[sel];
+    assert!(!ui.state().tile_search_open);
+    assert_eq!(ui.state().active_tile_tab, tab);
+    assert_eq!(ui.state().selected_tile_slot, slot);
+    assert!(!ui.state().hide_requested);
+    assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
+    // A new query starts back at the first hit (C# `UpdateSearch` → `SelectedIndex = 0`).
+    ui.press(Key::Command('f'), ctrl());
+    ui.run(|s| s.tile_search.replace_text("経".to_owned()));
+    ui.key(Key::Down);
+    ui.run(|s| s.tile_search.replace_text("経費".to_owned()));
+    assert_eq!(ui.state().tile_search_selection(2), 0);
+}
+
+#[test]
+fn tile_search_panel_uses_csharp_metrics_and_copy() {
+    // Theme.xaml:424 `TileSearchResultsMaxHeight` = 200; TileWindow.xaml.cs:1570 copy.
+    assert_eq!(crate::tokens::dim::TILE_SEARCH_RESULTS_MAX_HEIGHT, 200.0);
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.press(Key::Command('f'), ctrl());
+    ui.settle();
+    let bar = ui.rect("tile-search-bar");
+    let w = crate::tokens::dim::TILE_WINDOW_WIDTH;
+    assert!((bar[0] - 8.0).abs() < 0.5 && (bar[0] + bar[2] - (w - 8.0)).abs() < 0.5);
+    assert_eq!(ui.rect("tile-search-field")[3], 28.0, "`TileFieldHeight`");
+    ui.run(|s| s.tile_search.replace_text("存在しない".to_owned()));
+    ui.settle();
+    assert!(ui.shows_text("一致する登録はありません"));
+    assert!(!ui.shows_text("一致するタイルはありません"));
+}
+
+#[test]
+fn tile_menu_labels_match_the_csharp_flyout_and_search_item_opens_search() {
+    use crate::state::TileMenuItem;
+    let labels: Vec<&str> = TileMenuItem::ALL.iter().map(|i| i.label()).collect();
+    // TileWindow.xaml:70-83 (登録を探す… / マスの数と大きさ… / タブ名を変更… / タブを削除… / 設定).
+    assert_eq!(
+        labels,
+        [
+            "空きマスに登録…",
+            "登録を探す…",
+            "マスの数と大きさ…",
+            "タブを追加",
+            "タブ名を変更…",
+            "タブを削除…",
+            "設定",
+        ]
+    );
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.click("tiles-menu");
+    ui.click("tile-menu-search");
+    assert!(ui.state().tile_search_open && !ui.state().tile_menu_open);
+    ui.settle();
+    assert!(ui.has("tile-search-input"));
+    assert_eq!(ui.focused_key().as_deref(), Some("tile-search-input"));
+}
+
+#[test]
+fn right_clicking_a_tab_offers_rename_and_delete_like_csharp() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    if ui.state().backend.tile_tabs().len() < 2 {
+        ui.run(|s| {
+            s.add_tile_tab();
+            s.select_tile_tab(0);
+        });
+        ui.settle();
+    }
+    // C# `Pages_ContextRequested` (TileWindow.xaml.cs:560): selects the tab, then the menu.
+    let r = ui.rect("tile-tab-1");
+    let (x, y) = (r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
+    ui.rt.pointer_move(x, y);
+    ui.rt.secondary_down(x, y);
+    ui.rt.secondary_up(x, y);
+    ui.settle();
+    assert_eq!(ui.state().active_tile_tab, 1);
+    assert!(ui.has("tile-tab-ctx-rename") && ui.has("tile-tab-ctx-delete"));
+    ui.key(Key::Escape);
+    assert!(ui.state().tile_tab_context.is_none());
+    assert_eq!(ui.state().active_window, FridayWindowKind::TileLauncher);
+    ui.run(|s| s.open_tile_tab_context(1, [40.0, 60.0]));
+    ui.click("tile-tab-ctx-rename");
+    assert_eq!(ui.state().tile_tab_rename.as_ref().map(|r| r.0), Some(1));
+    // One tab left: no delete entry (ADR-0198).
+    ui.key(Key::Escape);
+    ui.run(|s| {
+        while s.backend.tile_tabs().len() > 1 {
+            s.backend.tile_tabs_mut().pop();
+        }
+        s.select_tile_tab(0);
+        s.open_tile_tab_context(0, [40.0, 60.0]);
+    });
+    ui.settle();
+    assert!(ui.has("tile-tab-ctx-rename") && !ui.has("tile-tab-ctx-delete"));
+}
+
+#[test]
+fn tile_status_bar_spans_the_board_and_wraps_up_to_three_lines() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    let long = "保存できません。変更は反映していません: アクセスが拒否されました。ほかのアプリがファイルを開いていないか確かめてから、もう一度試してください。";
+    ui.run(move |s| s.set_hud(long, true));
+    ui.settle();
+    let bar = ui.rect("tiles-status");
+    let w = crate::tokens::dim::TILE_WINDOW_WIDTH;
+    // TileWindow.xaml `StatusBar`: full width inside `TileBoardPadding`, `MaxLines="3"`.
+    assert!((bar[0] - 8.0).abs() < 0.5 && (bar[0] + bar[2] - (w - 8.0)).abs() < 0.5);
+    let line = ui.rect("tiles-status-text");
+    assert!(
+        line[3] > 20.0,
+        "wraps instead of truncating to one line: {line:?}"
+    );
+    assert!(line[3] <= 16.0 * 3.0 + 0.5, "at most three lines: {line:?}");
+    ui.click("tiles-status");
+    assert!(ui.hud().is_none());
+}
+
+#[test]
+fn tile_chrome_metrics_and_labels_follow_theme_xaml() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    // `ToolbarNavButton` 28×28 (Theme.xaml:1123).
+    let add = ui.rect("tile-tab-add");
+    assert_eq!((add[2], add[3]), (28.0, 28.0));
+    // `TileTitleBarInset` left 16 (Theme.xaml:458).
+    assert!((ui.rect("tiles-lockup")[0] - 16.0).abs() < 0.5);
+    // The selected tab's face is its glass alone (no square fill peeking under the glass's
+    // rounded corners), and the glass shares the tab's uniform radius.
+    let active = format!("tile-tab-{}", ui.state().active_tile_tab);
+    let tab = ui
+        .rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some(active.as_str()))
+        .map(|e| (e.fill.a, e.radius))
+        .unwrap();
+    assert_eq!(tab.0, 0.0, "no opaque face under the glass");
+    let glass = ui
+        .rt
+        .elements()
+        .iter()
+        .find(|e| e.key.as_deref() == Some("tile-tab-active-glass"))
+        .map(|e| e.radius)
+        .unwrap();
+    assert_eq!(tab.1, glass);
+    // Pin names (TileWindow.xaml.cs:341).
+    assert!(ui.state().backend.settings().tile_auto_hide);
+    let label = |ui: &Ui| {
+        ui.rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("tiles-pin"))
+            .and_then(|e| e.label.clone())
+    };
+    assert_eq!(label(&ui).as_deref(), Some("ピン留め"));
+    ui.click("tiles-pin");
+    assert_eq!(label(&ui).as_deref(), Some("ピン留めを解除"));
+    // Empty tab hint: centred `SettingsSubtitle`.
+    ui.run(|s| {
+        let tab = s.active_tile_tab;
+        s.backend.tile_tabs_mut()[tab].slots.fill(None);
+    });
+    ui.settle();
+    assert!(ui.has("tile-empty-prompt"));
+}
+
+#[test]
+fn enter_on_a_tile_is_its_click_and_hides_after_launching() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    // C# `TileButton.Click` → `OpenAsync`: an occupied tile launches and the window hides.
+    let filled = ui
+        .state()
+        .current_tile_tab()
+        .and_then(|t| t.slots.iter().position(Option::is_some))
+        .unwrap();
+    ui.run(move |s| s.selected_tile_slot = filled);
+    ui.key(Key::Enter);
+    assert!(ui.state().hide_requested);
+}
+
+#[test]
+fn menu_tab_delete_confirms_even_an_empty_tab_but_the_x_does_not() {
+    let mut ui = tiles_ui();
+    open_tiles(&mut ui);
+    ui.run(|s| s.add_tile_tab());
+    let empty = ui.state().backend.tile_tabs().len() - 1;
+    // C# `RemovePage_Click` / tab menu → `RemovePageAsync(confirmEmpty: true)`.
+    ui.run(move |s| s.select_tile_tab(empty));
+    ui.click("tiles-menu");
+    ui.click("tile-menu-close-tab");
+    assert_eq!(
+        ui.state().tile_dialog,
+        Some(crate::state::TileDialog::ConfirmCloseTab { tab: empty })
+    );
+    ui.settle();
+    assert!(ui.shows_text("このタブは空です。"));
+    assert!(ui.shows_text("タブを削除"));
+    ui.click("tile-confirm-cancel");
+    ui.run(move |s| s.open_tile_tab_context(empty, [60.0, 60.0]));
+    ui.click("tile-tab-ctx-delete");
+    assert_eq!(
+        ui.state().tile_dialog,
+        Some(crate::state::TileDialog::ConfirmCloseTab { tab: empty })
+    );
+    ui.click("tile-confirm-cancel");
+    // The ✕ removes an empty tab at once (`confirmEmpty: false`).
+    let n = ui.state().backend.tile_tabs().len();
+    ui.run(move |s| s.request_close_tile_tab(empty));
+    assert!(ui.state().tile_dialog.is_none());
+    assert_eq!(ui.state().backend.tile_tabs().len(), n - 1);
 }

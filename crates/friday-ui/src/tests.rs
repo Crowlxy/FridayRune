@@ -746,7 +746,9 @@ fn settings_search_finds_all_21_categories() {
             .any(|h| matches!(h, SearchHit::Category(SettingsCategory::Commands)))
     );
     assert!(
-        catalog::search("ｗｉｎｄｏｗｓ").iter().any(|h| matches!(
+        // Full-width 「ｅｓｃ」 folds to the 「Esc キー」 row (the sign-in row is 「サインイン時に開く」 as
+        // in C#, so it no longer carries "Windows").
+        catalog::search("ｅｓｃ").iter().any(|h| matches!(
             h,
             SearchHit::Row {
                 cat: SettingsCategory::General,
@@ -1009,6 +1011,8 @@ fn conditional_window_surfaces_render() {
     ui.with(|s| s.open_window(FridayWindowKind::TileLauncher));
     ui.ctrl('f');
     assert!(ui.state().tile_search_open && ui.has("tile-search-input"));
+    assert_eq!(ui.has_prefix("tile-result-"), 0, "C#: no list until typed");
+    ui.with(|s| s.tile_search.replace_text("見積"));
     assert!(ui.has_prefix("tile-result-") > 0);
     ui.with(|s| s.tile_search.replace_text("存在しないタイル"));
     assert!(ui.has("tile-search-empty"));

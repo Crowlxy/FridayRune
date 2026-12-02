@@ -1367,7 +1367,7 @@ fn general_auto_update_toggle_is_the_real_setting() {
         .expect("auto update row");
     let start = crate::settings_view::catalog::rows(cat)
         .iter()
-        .position(|r| r.title == "Windows の起動時に開始する")
+        .position(|r| r.title == "サインイン時に開く")
         .expect("start row");
     assert_eq!(idx, start + 1, "right under the sign-in toggle, as in C#");
     let key = format!("setting-{cat:?}-{idx}-control");
@@ -1488,4 +1488,169 @@ fn empty_folder_preview_keeps_the_16_9_stage() {
         "C# stops after 「空のフォルダ」"
     );
     assert_same_pane(&ui, "empty folder preview", &mut want);
+}
+
+// ---- UI/UX audit 2: Settings 情報 / 一般 (C# SettingsWindow.xaml) ----
+
+#[test]
+fn about_update_and_changelog_are_real_buttons_like_winui() {
+    use crate::state::SettingsCategory;
+    // C# SettingsWindow.xaml:1690/1703: `<Button Content="更新を確認">` / `<Button Content="開く">`,
+    // i.e. a filled, stroked face, dimmed (not hidden) while `IsEnabled = false`.
+    let face = |ui: &Ui, key: &str| {
+        ui.rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| (e.fill.a, e.border_color.map_or(0.0, |c| c.a), e.opacity))
+            .unwrap_or_else(|| panic!("no element keyed {key}"))
+    };
+    let mut ui = Ui::new();
+    let button = format!("{}-control-run", about_row_key("バージョン"));
+    let changelog = format!("{}-control-run", about_row_key("変更履歴"));
+    open_settings(&mut ui, SettingsCategory::About);
+    let (fill, stroke, opacity) = face(&ui, &button);
+    assert!(fill > 0.0 && stroke > 0.0, "filled face even when disabled");
+    assert!(opacity < 1.0, "disabled reads dimmed");
+    ui.update.borrow_mut().enabled = true;
+    ui.refresh();
+    let (fill, stroke, opacity) = face(&ui, &button);
+    assert!(fill > 0.0 && stroke > 0.0 && opacity >= 1.0);
+    let (fill, stroke, _) = face(&ui, &changelog);
+    assert!(fill > 0.0 && stroke > 0.0);
+}
+
+#[test]
+fn general_card_copy_matches_csharp() {
+    use crate::state::SettingsCategory;
+    let rows = crate::settings_view::catalog::rows(SettingsCategory::General);
+    let find = |title: &str| {
+        rows.iter()
+            .find(|r| r.title == title)
+            .unwrap_or_else(|| panic!("no row {title}"))
+    };
+    // SettingsWindow.xaml:268-300 (「一般」 card).
+    assert_eq!(find("サインイン時に開く").section, "一般");
+    assert_eq!(find("更新を自動で確認する").section, "一般");
+    let pop = find("最初の画面に戻す");
+    assert_eq!(pop.section, "一般");
+    assert_eq!(pop.subtitle, "ランチャーを閉じてからの時間です。");
+}
+
+#[test]
+fn about_header_lines_stay_inside_their_card_in_a_narrow_window() {
+    let mut ui = Ui::new();
+    open_settings(&mut ui, crate::state::SettingsCategory::About);
+    let card = ui.rect("about-header");
+    for e in ui.rt.elements().iter().filter(|e| {
+        !e.exiting
+            && e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("Native Rust") || t.starts_with("背景"))
+    }) {
+        assert!(
+            e.rect[0] + e.rect[2] <= card[0] + card[2] + 0.5,
+            "{:?} runs past the card {card:?}: {:?}",
+            e.text,
+            e.rect
+        );
+    }
+}
+
+// ---- UI/UX audit 2: `content:` preview match status (C# `PreviewMatchStatus`) ----
+
+#[test]
+fn content_preview_shows_the_match_status_and_quick_look_enter_steps_matches() {
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::Launcher);
+    ui.query("content:売上");
+    ui.settle();
+    let n = match &ui.state().preview.content {
+        friday_core::models::PreviewContent::Text { matches, .. } => matches.len(),
+        other => panic!("text preview, got {other:?}"),
+    };
+    assert!(n > 0);
+    // MainWindow.FileSearch.cs:844 — 「一致 i / n · 拡大中 Enter で次へ」 above 情報.
+    assert!(ui.has("preview-match-status"));
+    assert!(ui.shows_text(&format!("一致 1 / {n} · 拡大中 Enter で次へ")));
+    let status = ui.rect("preview-match-status");
+    let info = ui.rect("preview-info");
+    assert!(
+        status[1] >= info[1] && status[1] < info[1] + 20.0,
+        "heads the info block"
+    );
+
+    // MainWindow.Palette.cs:848 — in Quick Look, Enter / Shift+Enter step the matches.
+    ui.ctrl('y');
+    assert!(ui.state().quick_look_open);
+    ui.settle();
+    // C# `QuickLookTitle` (MainWindow.FileSearch.cs:850): 「name · status」.
+    let title = format!("{} · 一致 1 / {n}", ui.state().preview.title);
+    assert!(ui.shows_text(&title), "{title}");
+    ui.clear_log();
+    ui.key(Key::Enter);
+    let active = |ui: &Ui| match &ui.state().preview.content {
+        friday_core::models::PreviewContent::Text { active_match, .. } => *active_match,
+        _ => usize::MAX,
+    };
+    assert_eq!(active(&ui), 1 % n);
+    assert!(ui.state().quick_look_open, "Enter does not open the file");
+    assert!(!ui.executed("open"), "{:?}", ui.log());
+    ui.press(
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(active(&ui), 0);
+    ui.settle();
+    assert!(ui.shows_text(&format!("一致 1 / {n}")));
+
+    // Outside a content search there is no match status.
+    ui.key(Key::Escape);
+    ui.query("売上");
+    ui.mode(PaletteMode::FileSearch);
+    ui.query("売上");
+    ui.settle();
+    assert!(!ui.has("preview-match-status"));
+}
+
+#[test]
+fn folder_preview_rows_explain_what_a_click_does() {
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::FileSearch);
+    ui.query("見積");
+    let idx = ui
+        .state()
+        .search_page
+        .items
+        .iter()
+        .position(|i| i.kind == friday_core::models::ItemKind::Folder)
+        .expect("a folder row");
+    ui.with(move |s| {
+        s.select(idx);
+        s.refresh_preview();
+    });
+    ui.settle();
+    // MainWindow.FileSearch.cs:1041 tooltips.
+    let helps: Vec<String> = ui
+        .rt
+        .elements()
+        .iter()
+        .filter(|e| {
+            !e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("folder-child-"))
+        })
+        .filter_map(|e| e.help.clone())
+        .collect();
+    assert!(!helps.is_empty(), "folder children shown");
+    assert!(
+        helps
+            .iter()
+            .all(|h| h == "Friday で中を見る" || h == "既定のアプリで開く"),
+        "{helps:?}"
+    );
 }

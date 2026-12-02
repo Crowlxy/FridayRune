@@ -548,12 +548,17 @@ fn about_header(s: &FridayUiState, t: &FridayTheme) -> El {
                             "{} ・ Native Rust + Rune (wgpu) ・ WindfoilChromium ・ Windows システムフォント",
                             s.display_version()
                         ))
+                            // Wraps inside the card instead of running past its edge in a
+                            // narrow window.
+                            .w_full()
+                            .wrap()
                             .font(typo::subtitle())
                             .color(t.text_secondary),
                     )
                     .child(
                         text(surface)
                             .w_full()
+                            .wrap()
                             .font(typo::subtitle())
                             .color(t.text_tertiary),
                     ),

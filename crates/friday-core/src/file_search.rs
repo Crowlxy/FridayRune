@@ -16,6 +16,9 @@ pub const RESULT_LIMIT: usize = 200;
 /// Recent items limit for blank file search (`FileSearch.RecentLimit`).
 pub const RECENT_LIMIT: usize = 20;
 
+pub const RECENT_TITLE: &str = "最近使った項目";
+pub const RESULTS_TITLE: &str = "検索結果";
+
 pub const PLACEHOLDER: &str = "ファイルやフォルダを検索…";
 pub const BLANK_MESSAGE: &str = "入力してファイルとフォルダを検索";
 pub const CONTENT_BLANK_MESSAGE: &str = "content: の後に本文の検索語を入力";
@@ -49,6 +52,27 @@ pub fn limit(query: &str) -> usize {
         RECENT_LIMIT
     } else {
         RESULT_LIMIT
+    }
+}
+
+/// Keeps typed operators inside the query and applies the selected type last.
+pub fn compose(query: &str, filter: FileTypeFilter) -> String {
+    let mut typed = query.trim().to_owned();
+    if typed.bytes().filter(|&b| b == b'"').count() % 2 == 1 {
+        typed.push('"');
+    }
+    if typed.contains(['|', '!']) || typed.split(' ').any(|w| matches!(w, "OR" | "NOT" | "AND")) {
+        typed = format!("<{typed}>");
+    }
+    let operators = match filter {
+        FileTypeFilter::All => "kind:file,folder".to_owned(),
+        FileTypeFilter::Folder => "kind:folder".to_owned(),
+        _ => format!("kind:file ext:{}", extensions_for_filter(filter).join(",")),
+    };
+    if typed.is_empty() {
+        operators
+    } else {
+        format!("{typed} {operators}")
     }
 }
 
@@ -187,6 +211,9 @@ pub fn extensions_for_filter(filter: FileTypeFilter) -> &'static [&'static str] 
         FileTypeFilter::Video => &[
             "mp4", "m4v", "mov", "avi", "wmv", "mkv", "webm", "mpg", "mpeg", "3gp", "ts", "mts",
             "m2ts",
+        ],
+        FileTypeFilter::Archive => &[
+            "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "cab", "lzh",
         ],
         FileTypeFilter::All | FileTypeFilter::Folder => &[],
     }

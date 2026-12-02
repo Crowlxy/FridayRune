@@ -133,6 +133,21 @@ pub(super) struct ReleaseFile {
 }
 
 impl ReleaseManifest {
+    pub(super) fn for_executable(version: AppVersion, size: i64, sha256: String) -> Self {
+        Self {
+            version: version.to_string(),
+            channel: Some("stable".to_owned()),
+            published_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
+            feed: Some("https://github.com/Crowlxy/FridayRune/releases".to_owned()),
+            notes: Vec::new(),
+            files: vec![Some(ReleaseFile {
+                path: Some(EXE_NAME.to_owned()),
+                size,
+                sha256: Some(sha256),
+            })],
+        }
+    }
+
     pub(super) fn parse(json: &str) -> Option<Self> {
         let object = serde_json::from_str::<serde_json::Value>(json).ok()?;
         // System.Text.Json binds properties by name and ignores unknown fields.

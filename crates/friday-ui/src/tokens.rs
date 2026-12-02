@@ -49,7 +49,11 @@ pub mod dim {
     pub const TILE_DIALOG_PADDING: f32 = 14.0;
     pub const TILE_DIALOG_GAP: f32 = 10.0;
     pub const TILE_DIALOG_MARGIN: f32 = 12.0;
-    pub const TILE_SEARCH_RESULTS_MAX_HEIGHT: f32 = 160.0;
+    /// `TileSearchResultsMaxHeight` (Theme.xaml:424).
+    pub const TILE_SEARCH_RESULTS_MAX_HEIGHT: f32 = 200.0;
+    /// `TileFieldHeight` / `TileFieldInset` (Theme.xaml:454,456): the tile window's text fields.
+    pub const TILE_FIELD_HEIGHT: f32 = 28.0;
+    pub const TILE_FIELD_INSET: f32 = 10.0;
 
     pub const RADIUS_WINDOW: f32 = 10.0;
     pub const RADIUS_DIALOG: f32 = 8.0;
@@ -127,8 +131,9 @@ pub mod typo {
     pub fn note_h1() -> TextStyle {
         TextStyle::new(24.0, 700.0).lh(30.0)
     }
+    /// `TileNameFontSize` 11 at the regular weight (C# `TileFace.Name` sets no weight).
     pub fn tile_name() -> TextStyle {
-        TextStyle::new(11.0, 500.0).lh(14.0)
+        TextStyle::new(11.0, 400.0).lh(14.0)
     }
     pub fn row_trailing() -> TextStyle {
         TextStyle::new(13.0, 400.0).lh(17.0)

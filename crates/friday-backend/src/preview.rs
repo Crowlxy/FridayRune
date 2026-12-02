@@ -1,7 +1,6 @@
 //! Real filesystem, clipboard, and snippet preview builder.
 //!
-//! Reads up to 64 KB of text files (supporting UTF-8 and Shift-JIS via `encoding_rs`),
-//! enumerates up to 40 folder children, and extracts real file metadata (`size`, `modified`).
+//! Reads bounded text previews and the first eight naturally ordered folder children.
 
 use std::fs::{self, File};
 use std::io::Read;
@@ -10,20 +9,33 @@ use std::time::UNIX_EPOCH;
 
 use friday_core::calculator::try_parse_color;
 use friday_core::models::{
-    ClipboardEntry, ClipboardTypeFilter, FolderChildPreview, IconBitmap, InfoRow, MatchRange,
-    PreviewContent, PreviewData, SnippetEntry,
+    ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, FolderChildPreview, IconBitmap, InfoRow,
+    MatchRange, PreviewContent, PreviewData, SnippetEntry,
 };
 
 use crate::paths::{FridayPaths, format_bytes, format_relative_time, now_unix};
 
-const MAX_TEXT_PREVIEW_BYTES: usize = 64 * 1024;
-const MAX_FOLDER_PREVIEW_ITEMS: usize = 40;
+const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
+const MAX_FOLDER_PREVIEW_ITEMS: usize = 8;
+const MAX_CONTENT_MARKERS: usize = 4097;
+const CONTENT_UNREADABLE: &str = "本文を読み取れません（ファイルが変更された可能性があります）";
 
 /// Builds a real preview for any filesystem path (file or directory).
+#[cfg(test)]
 pub fn build_file_preview(
     paths: &FridayPaths,
     path_str: &str,
     content_query: Option<&str>,
+) -> PreviewData {
+    build_file_preview_cancellable(paths, path_str, content_query, false, &|| false)
+}
+
+pub(super) fn build_file_preview_cancellable(
+    paths: &FridayPaths,
+    path_str: &str,
+    content_query: Option<&str>,
+    folder_expected: bool,
+    cancelled: &dyn Fn() -> bool,
 ) -> PreviewData {
     let path = Path::new(path_str);
     let title = path
@@ -32,14 +44,25 @@ pub fn build_file_preview(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| path_str.to_owned());
 
-    let Ok(meta) = fs::metadata(path) else {
+    let metadata = if content_query.is_some() {
+        fs::symlink_metadata(path)
+    } else {
+        fs::metadata(path)
+    };
+    let Ok(meta) = metadata else {
         return PreviewData {
             title,
             content: PreviewContent::MissingFile {
-                message: format!(
-                    "ファイルが見つかりません:\n{}",
-                    paths.shorten_display(path_str)
-                ),
+                message: if content_query.is_some() {
+                    CONTENT_UNREADABLE.to_owned()
+                } else if folder_expected {
+                    friday_core::file_search::FOLDER_UNREADABLE_MESSAGE.to_owned()
+                } else {
+                    format!(
+                        "ファイルが見つかりません:\n{}",
+                        paths.shorten_display(path_str)
+                    )
+                },
             },
             info: vec![InfoRow {
                 label: "場所".to_owned(),
@@ -58,33 +81,38 @@ pub fn build_file_preview(
 
     let parent_display = paths.parent_display(path_str).unwrap_or_default();
 
-    if meta.is_dir() {
-        let mut children = Vec::new();
-        let mut total_count = 0usize;
-        if let Ok(rd) = fs::read_dir(path) {
-            for entry in rd.flatten() {
-                total_count += 1;
-                if children.len() < MAX_FOLDER_PREVIEW_ITEMS {
-                    let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let ext = if is_dir {
-                        String::new()
-                    } else {
-                        Path::new(&name)
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase()
-                    };
-                    children.push(FolderChildPreview { name, is_dir, ext });
+    if meta.is_dir() || folder_expected {
+        let Ok((entries, total_count)) = crate::direct_path::folder_listing(
+            path,
+            "",
+            FileTypeFilter::All,
+            MAX_FOLDER_PREVIEW_ITEMS,
+            cancelled,
+        ) else {
+            return PreviewData {
+                title,
+                content: PreviewContent::MissingFile {
+                    message: friday_core::file_search::FOLDER_UNREADABLE_MESSAGE.to_owned(),
+                },
+                info: Vec::new(),
+            };
+        };
+        let children: Vec<_> = entries
+            .into_iter()
+            .map(|entry| {
+                let is_dir = entry.kind == friday_search::index::ItemKind::Folder;
+                let ext = if is_dir {
+                    String::new()
+                } else {
+                    file_extension(Path::new(&entry.name))
+                };
+                FolderChildPreview {
+                    name: entry.name,
+                    is_dir,
+                    ext,
                 }
-            }
-        }
-        children.sort_by(|a, b| {
-            b.is_dir
-                .cmp(&a.is_dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+            })
+            .collect();
         let remaining_count = total_count.saturating_sub(children.len());
         return PreviewData {
             title,
@@ -113,11 +141,7 @@ pub fn build_file_preview(
         };
     }
 
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let ext = file_extension(path);
 
     let mut info = vec![
         InfoRow {
@@ -142,7 +166,7 @@ pub fn build_file_preview(
         },
     ];
 
-    if is_image_ext(&ext) {
+    if content_query.is_none() && is_image_ext(&ext) {
         let content = image_content(
             crate::icons::decode_image_file(path_str),
             format!("{} ({})", ext.to_uppercase(), format_bytes(meta.len())),
@@ -154,8 +178,11 @@ pub fn build_file_preview(
         };
     }
 
-    if let Some(text) = read_text_preview(path) {
+    if friday_search::content::supports(&title)
+        && let Some((text, searchable)) = read_text_preview(path, &meta, content_query.is_some())
+    {
         let matches = content_query
+            .filter(|_| searchable)
             .map(|q| find_utf8_matches(&text, q))
             .unwrap_or_default();
         if !matches.is_empty() {
@@ -178,10 +205,14 @@ pub fn build_file_preview(
     PreviewData {
         title,
         content: PreviewContent::Text {
-            content: format!(
-                "バイナリファイル ({})\n\nEnter で既定のアプリで開くことができます。",
-                format_bytes(meta.len())
-            ),
+            content: if content_query.is_some() {
+                CONTENT_UNREADABLE.to_owned()
+            } else {
+                format!(
+                    "バイナリファイル ({})\n\nEnter で既定のアプリで開くことができます。",
+                    format_bytes(meta.len())
+                )
+            },
             matches: Vec::new(),
             active_match: 0,
         },
@@ -300,13 +331,6 @@ fn image_content(bitmap: Option<IconBitmap>, caption: String) -> PreviewContent 
     }
 }
 
-pub(crate) fn is_image_path(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|ext| is_image_ext(&ext.to_ascii_lowercase()))
-}
-
 fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext,
@@ -325,37 +349,55 @@ fn is_image_ext(ext: &str) -> bool {
     )
 }
 
-fn read_text_preview(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let mut buf = vec![0u8; MAX_TEXT_PREVIEW_BYTES];
-    let n = file.read(&mut buf).ok()?;
-    buf.truncate(n);
-    // Reject binary files containing NUL bytes in the first 4 KB (unless UTF-16 BOM).
-    let has_utf16_bom = buf.starts_with(&[0xFF, 0xFE]) || buf.starts_with(&[0xFE, 0xFF]);
-    if !has_utf16_bom && buf.iter().take(4096).any(|&b| b == 0) {
-        return None;
+fn file_extension(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn read_text_preview(path: &Path, meta: &fs::Metadata, content: bool) -> Option<(String, bool)> {
+    let limit = if content {
+        friday_search::content::MAX_BYTES
+    } else {
+        MAX_TEXT_PREVIEW_BYTES
+    };
+    #[cfg(windows)]
+    if content {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & (0x400 | 0x1000 | 0x40000 | 0x400000) != 0 {
+            return Some((
+                "リンクやクラウドの未取得ファイルは本文を表示しません".to_owned(),
+                false,
+            ));
+        }
     }
-    if let Ok(s) = std::str::from_utf8(&buf) {
-        return Some(s.to_owned());
+    let oversized = || {
+        (
+            format!(
+                "このテキストは {} KB を超えるため表示できません",
+                limit / 1024
+            ),
+            false,
+        )
+    };
+    if meta.len() > limit as u64 {
+        return Some(oversized());
     }
-    if buf.starts_with(&[0xFF, 0xFE]) {
-        let (decoded, _, _) = encoding_rs::UTF_16LE.decode(&buf[2..]);
-        return Some(decoded.into_owned());
+    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
+    File::open(path)
+        .ok()?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > limit {
+        return Some(oversized());
     }
-    if buf.starts_with(&[0xFE, 0xFF]) {
-        let (decoded, _, _) = encoding_rs::UTF_16BE.decode(&buf[2..]);
-        return Some(decoded.into_owned());
-    }
-    let (decoded, _, had_errors) = encoding_rs::SHIFT_JIS.decode(&buf);
-    if !had_errors {
-        return Some(decoded.into_owned());
-    }
-    let (utf8_lossy, _, _) = encoding_rs::UTF_8.decode(&buf);
-    Some(utf8_lossy.into_owned())
+    crate::preview_text::decode_text(&buf).map(|text| (text.into_owned(), true))
 }
 
 fn find_utf8_matches(hay: &str, needle: &str) -> Vec<MatchRange> {
-    friday_search::content::find_utf8_byte_matches(hay, needle, 64)
+    friday_search::content::find_utf8_byte_matches(hay, needle, MAX_CONTENT_MARKERS)
         .into_iter()
         .map(|(start, end)| MatchRange { start, end })
         .collect()

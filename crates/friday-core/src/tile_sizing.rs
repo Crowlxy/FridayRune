@@ -29,6 +29,83 @@ pub const TILE_MAX_ROWS: i32 = 20;
 /// Grace duration in milliseconds before hiding after the pointer leaves the window (ADR-0171).
 pub const POINTER_LEAVE_GRACE_MS: i64 = 150;
 
+/// Tracks two isolated Ctrl press/release pairs, without retaining ordinary keys.
+#[derive(Default)]
+pub struct ControlDoubleTap {
+    held: u8,
+    modifiers: std::collections::HashSet<u16>,
+    alone: bool,
+    first_up: Option<i64>,
+    down_at: i64,
+}
+
+impl ControlDoubleTap {
+    pub fn interrupt(&mut self) {
+        self.alone = false;
+        self.first_up = None;
+    }
+
+    pub fn key(
+        &mut self,
+        key: u16,
+        down: bool,
+        now_ms: i64,
+        physical: Option<&dyn Fn(u16) -> bool>,
+    ) -> bool {
+        const TAP_MS: i64 = 400;
+        let bit = match key {
+            0xA2 => 1,
+            0xA3 => 2,
+            _ => {
+                if matches!(key, 0x10 | 0x12 | 0xA0 | 0xA1 | 0xA4 | 0xA5 | 0x5B | 0x5C) {
+                    if down {
+                        self.modifiers.insert(key);
+                    } else {
+                        self.modifiers.remove(&key);
+                    }
+                }
+                self.interrupt();
+                return false;
+            }
+        };
+        if down {
+            if let Some(physical) = physical {
+                for (key, bit) in [(0xA2, 1), (0xA3, 2)] {
+                    if self.held & bit != 0 && !physical(key) {
+                        self.held &= !bit;
+                    }
+                }
+                self.modifiers.retain(|&key| physical(key));
+            }
+            if self.held & bit == 0 {
+                self.alone = self.held == 0 && self.modifiers.is_empty();
+                self.held |= bit;
+                self.down_at = now_ms;
+            }
+            return false;
+        }
+        if self.held & bit == 0 {
+            return false;
+        }
+        self.held &= !bit;
+        if !self.alone || self.held != 0 || now_ms.wrapping_sub(self.down_at) > TAP_MS {
+            self.first_up = None;
+            return false;
+        }
+        self.alone = false;
+        if self
+            .first_up
+            .take()
+            .is_some_and(|first| now_ms.wrapping_sub(first) <= TAP_MS)
+        {
+            true
+        } else {
+            self.first_up = Some(now_ms);
+            false
+        }
+    }
+}
+
 const LAUNCHER_EXTENSIONS: &[&str] = &[".lnk", ".exe", ".url", ".appref-ms", ".bat", ".cmd"];
 
 /// Exact port of `TileGridSizing.FitCount`: maximum whole cells that fit in `available` physical px.
@@ -231,6 +308,94 @@ pub fn tile_window_dip_size(columns: usize, rows: usize, tile_size: TileSize) ->
     (w as f32, h as f32)
 }
 
+/// Nearest whole-cell grid for an interactive resize on this monitor.
+#[must_use]
+pub fn tile_grid_for_extent(
+    width: i32,
+    height: i32,
+    size: TileSize,
+    bounds: TileWindowLayout,
+    scale: f64,
+) -> (usize, usize) {
+    let (cell_w, cell_h) = size.cell_dims();
+    let cols = bounds.max_columns as i32;
+    let rows = bounds.max_rows as i32;
+    (
+        count(
+            width,
+            f64::from(cell_w),
+            TILE_BOARD_GAP_DIP,
+            TILE_CHROME_WIDTH_DIP * scale,
+            scale,
+            TILE_MIN_COLUMNS.min(cols),
+            cols,
+        ) as usize,
+        count(
+            height,
+            f64::from(cell_h),
+            TILE_BOARD_GAP_DIP,
+            TILE_CHROME_HEIGHT_DIP * scale,
+            scale,
+            TILE_MIN_ROWS.min(rows),
+            rows,
+        ) as usize,
+    )
+}
+
+/// Keeps tiles inside the new grid in place and moves overflow into the first free cells.
+pub fn compact_tile_slots<T: Clone>(
+    slots: &[Option<T>],
+    old_columns: usize,
+    columns: usize,
+    rows: usize,
+) -> (usize, usize, Vec<Option<T>>) {
+    let old_columns = old_columns.max(1);
+    let mut columns = columns.clamp(1, TILE_MAX_COLUMNS as usize);
+    let mut rows = rows.clamp(1, TILE_MAX_ROWS as usize);
+    let mut occupied = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| item.as_ref().map(|item| (i, item)));
+    let count = occupied.clone().count();
+    if columns * rows < count {
+        rows = count.div_ceil(columns).min(TILE_MAX_ROWS as usize);
+        columns = columns.max(count.div_ceil(rows));
+    }
+    let mut next = vec![None; columns * rows];
+    let mut outside = Vec::new();
+    for (i, item) in &mut occupied {
+        let (row, col) = (i / old_columns, i % old_columns);
+        if row < rows && col < columns {
+            next[row * columns + col] = Some(item.clone());
+        } else {
+            outside.push(item);
+        }
+    }
+    for (cell, item) in next.iter_mut().filter(|cell| cell.is_none()).zip(outside) {
+        *cell = Some(item.clone());
+    }
+    (columns, rows, next)
+}
+
+/// Inserts all items into free cells in reading order from the drop position, wrapping once.
+pub fn add_tile_slots<T>(slots: &mut [Option<T>], start: usize, entries: Vec<T>) -> bool {
+    if start >= slots.len() {
+        return false;
+    }
+    let empty: Vec<_> = (start..slots.len())
+        .chain(0..start)
+        .filter(|&i| slots[i].is_none())
+        .take(entries.len())
+        .collect();
+    if empty.len() != entries.len() {
+        return false;
+    }
+    for (i, entry) in empty.into_iter().zip(entries) {
+        slots[i] = Some(entry);
+    }
+    true
+}
+
 /// Arrow direction for grid navigation (exact port of C# `TileDirection`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileDirection {
@@ -364,7 +529,10 @@ pub fn is_unc_target(path: &str) -> bool {
 pub fn default_tile_name(target: &str, folder: bool) -> String {
     let trimmed = target.trim();
     if let Some(host) = parse_http_host(trimmed) {
-        if host.len() >= 4 && host[..4].eq_ignore_ascii_case("www.") {
+        if host
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+        {
             return host[4..].to_owned();
         }
         return host;

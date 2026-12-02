@@ -1143,10 +1143,7 @@ fn default_size() -> String {
 }
 
 pub fn load_tiles(paths: &FridayPaths) -> Vec<TileTab> {
-    let Ok(text) = fs::read_to_string(paths.tiles_json()) else {
-        return default_tile_tabs();
-    };
-    let Ok(file) = serde_json::from_str::<TilesFile>(&text) else {
+    let Ok(file) = read_tiles_file(paths) else {
         return default_tile_tabs();
     };
     if file.pages.is_empty() {
@@ -1168,7 +1165,15 @@ pub fn load_tiles(paths: &FridayPaths) -> Vec<TileTab> {
                 .into_iter()
                 .map(|slot_opt| {
                     slot_opt.map(|sl| {
-                        let is_dir = sl.folder.unwrap_or_else(|| Path::new(&sl.path).is_dir());
+                        let is_dir = sl.folder.unwrap_or_else(|| {
+                            if friday_core::tile_sizing::is_unc_target(&sl.path) {
+                                Path::new(sl.path.trim_end_matches(['\\', '/']))
+                                    .extension()
+                                    .is_none()
+                            } else {
+                                Path::new(&sl.path).is_dir()
+                            }
+                        });
                         TileSlot {
                             name: sl.name,
                             icon: icon_for_path(&sl.path, is_dir),
@@ -1195,7 +1200,18 @@ pub fn load_tiles(paths: &FridayPaths) -> Vec<TileTab> {
         .collect()
 }
 
+fn read_tiles_file(paths: &FridayPaths) -> std::io::Result<TilesFile> {
+    let text = fs::read_to_string(paths.tiles_json())?;
+    serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+}
+
 pub fn save_tiles(paths: &FridayPaths, tabs: &[TileTab]) -> std::io::Result<()> {
+    if let Err(error) = read_tiles_file(paths)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error);
+    }
     let file = TilesFile {
         pages: tabs
             .iter()

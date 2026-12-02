@@ -433,7 +433,11 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
 }
 
 pub fn quick_look(s: &FridayUiState, t: &FridayTheme) -> El {
-    let title = s.preview.title.clone();
+    // C# `QuickLookTitle.Text = $"{name} · {status}"` during a `content:` search.
+    let title = match crate::palette::split::content_match_status(s, &s.preview.content) {
+        Some(status) => format!("{} · {status}", s.preview.title),
+        None => s.preview.title.clone(),
+    };
     let close = row()
         .key("quick-look-close")
         .role("button")

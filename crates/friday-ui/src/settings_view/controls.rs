@@ -25,8 +25,8 @@ use crate::tokens::{
     typo, window_mode_hues,
 };
 use crate::widgets::{
-    badge, caption, combo, form_field, glyph, segment, segmented_track, text_button, tinted_badge,
-    toggle_switch,
+    badge, caption, combo, form_field, glyph, segment, segmented_track, settings_button,
+    settings_button_disabled, text_button, tinted_badge, toggle_switch,
 };
 
 /// Renders every catalog row of `cat`, grouped into section cards. A feature head (first row with
@@ -702,7 +702,7 @@ fn control_el(s: &FridayUiState, key: &str, spec: &RowSpec, t: &FridayTheme) -> 
         Control::Value(v) => text(v).font(typo::row_subtitle()).color(t.text_secondary),
         Control::Button(msg) => {
             let editable = spec.section == "登録済み";
-            let mut r = row().gap(4.0).center_y().child(text_button(
+            let mut r = row().gap(4.0).center_y().child(settings_button(
                 format!("{ckey}-run"),
                 if editable { "編集" } else { "開く" },
                 t,
@@ -774,7 +774,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                     s.import_backup();
                 },
             ))
-            .child(text_button(
+            .child(settings_button(
                 format!("{key}-run"),
                 "読み込む",
                 t,
@@ -897,7 +897,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 tinted_badge("最新", fixed::SUCCESS)
             }
         }
-        Custom::Rescan => text_button(
+        Custom::Rescan => settings_button(
             format!("{key}-run"),
             "再走査",
             t,
@@ -954,7 +954,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 s.notify_settings_changed();
             })
         }
-        Custom::ClearClipboard => text_button(
+        Custom::ClearClipboard => settings_button(
             format!("{key}-run"),
             "クリア",
             t,
@@ -962,19 +962,19 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 s.clear_clipboard_history();
             },
         ),
-        Custom::ExportBackup => text_button(
+        Custom::ExportBackup => settings_button(
             format!("{key}-run"),
             "書き出す",
             t,
             |s: &mut FridayUiState| s.export_backup(),
         ),
-        Custom::ResetPalettePositions => text_button(
+        Custom::ResetPalettePositions => settings_button(
             format!("{key}-run"),
             "リセット",
             t,
             |s: &mut FridayUiState| s.reset_palette_positions(),
         ),
-        Custom::OpenDataFolder => text_button(
+        Custom::OpenDataFolder => settings_button(
             format!("{key}-run"),
             "開く",
             t,
@@ -1006,22 +1006,21 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 "更新を確認"
             };
             if st.enabled && !st.busy {
-                text_button(format!("{key}-run"), label, t, |_: &mut FridayUiState| {}).on_press_tx(
-                    |s: &mut FridayUiState, tx: &mut Tx| {
+                settings_button(format!("{key}-run"), label, t, |_: &mut FridayUiState| {})
+                    .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
                         if s.press_update_button() {
                             // The staged version is launching: quit through the normal path
                             // (`on_quit` keeps an open note), like the tray 「Friday を終了」.
                             tx.quit();
                         }
-                    },
-                )
+                    })
             } else {
-                disabled_text_button(format!("{key}-run"), label, t)
+                settings_button_disabled(format!("{key}-run"), label, t)
             }
         }
         Custom::Changelog => {
-            text_button(format!("{key}-run"), "開く", t, |_: &mut FridayUiState| {}).on_press_tx(
-                |s: &mut FridayUiState, tx: &mut Tx| {
+            settings_button(format!("{key}-run"), "開く", t, |_: &mut FridayUiState| {})
+                .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
                     // The release page of the newest known version (the Rust backend has no bundled
                     // CHANGELOG.md; C# rendered that into a local HTML page).
                     let opened = s
@@ -1032,8 +1031,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                     if !opened {
                         s.set_hud("変更履歴を開けません", true);
                     }
-                },
-            )
+                })
         }
         // Rendered as whole rows by `setting_row`.
         Custom::Folders
@@ -1045,26 +1043,6 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::SnippetList
         | Custom::AddSnippet => el(),
     }
-}
-
-/// `text_button` that can't be pressed right now (C# `Button.IsEnabled = false`): same box,
-/// tertiary text, no hover, no press, out of the focus order.
-fn disabled_text_button(key: String, label: &str, t: &FridayTheme) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(label)
-        .disabled(true)
-        .h(28.0)
-        .px(8.0)
-        .center_y()
-        .radius(dim::RADIUS_ROW)
-        .no_window_drag()
-        .child(
-            text(label)
-                .font(typo::row_subtitle())
-                .color(t.text_tertiary),
-        )
 }
 
 /// Update status under 「バージョン x.y.z」: the brand loader (three blocks stepping, C#

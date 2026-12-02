@@ -336,6 +336,7 @@ mod imp {
     const SHERB_NOPROGRESSUI: u32 = 0x0000_0002;
     const SHERB_NOSOUND: u32 = 0x0000_0004;
     const HKEY_CURRENT_USER: isize = -2147483647; // 0x80000001
+    const HKEY_LOCAL_MACHINE: isize = -2147483646; // 0x80000002
     const KEY_SET_VALUE: u32 = 0x0002;
     const REG_SZ: u32 = 1;
     const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -437,6 +438,15 @@ mod imp {
             dw_type: u32,
             lp_data: *const u8,
             cb_data: u32,
+        ) -> u32;
+        fn RegGetValueW(
+            key: isize,
+            subkey: *const u16,
+            value: *const u16,
+            flags: u32,
+            kind: *mut u32,
+            data: *mut std::ffi::c_void,
+            bytes: *mut u32,
         ) -> u32;
         fn RegDeleteValueW(hkey: isize, lp_value_name: *const u16) -> u32;
         fn RegCloseKey(hkey: isize) -> u32;
@@ -561,6 +571,74 @@ mod imp {
 
     pub fn shell_open(target: &str) -> Result<(), String> {
         shell_open_with(target, None, None)
+    }
+
+    pub(crate) fn open_web_target(target: &str, browser: Option<&str>) -> Result<(), String> {
+        let Some(key) = browser.filter(|key| !key.trim().is_empty()) else {
+            return shell_open(target);
+        };
+        let exe = registered_browser(key)
+            .ok_or_else(|| format!("設定のブラウザが見つかりません: {key}"))?;
+        if target.chars().any(char::is_control) {
+            return Err("Web リンクを開けませんでした".to_owned());
+        }
+        let args = format!("\"{}\"", target.replace('"', "%22"));
+        shell_open_with(&exe, Some(&args), None)
+    }
+
+    fn registered_browser(key: &str) -> Option<String> {
+        const STRING_TYPES: u32 = 0x06;
+        if key.contains(['\\', '/', '\0']) || key.eq_ignore_ascii_case("IEXPLORE.EXE") {
+            return None;
+        }
+        let path = to_wide_null(&format!(
+            r"SOFTWARE\Clients\StartMenuInternet\{key}\shell\open\command"
+        ));
+        let mut command = vec![0u16; 32768];
+        for (hive, view) in [
+            (HKEY_CURRENT_USER, 0),
+            (HKEY_LOCAL_MACHINE, 0x0001_0000),
+            (HKEY_LOCAL_MACHINE, 0x0002_0000),
+        ] {
+            let mut bytes = (command.len() * std::mem::size_of::<u16>()) as u32;
+            // SAFETY: The predefined hives and flags are valid, the subkey is NUL terminated,
+            // and command is writable for the exact byte capacity passed to RegGetValueW.
+            let rc = unsafe {
+                RegGetValueW(
+                    hive,
+                    path.as_ptr(),
+                    ptr::null(),
+                    STRING_TYPES | view,
+                    ptr::null_mut(),
+                    command.as_mut_ptr().cast(),
+                    &mut bytes,
+                )
+            };
+            if rc != 0 {
+                continue;
+            }
+            let wide = &command[..(bytes as usize / 2).min(command.len())];
+            let command = String::from_utf16_lossy(wide)
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned();
+            let exe = if let Some(quoted) = command.strip_prefix('"') {
+                quoted
+                    .split_once('"')
+                    .map(|(name, _)| name)
+                    .unwrap_or_default()
+            } else {
+                &command[..command
+                    .to_ascii_lowercase()
+                    .find(".exe")
+                    .map_or(command.len(), |end| end + 4)]
+            };
+            let file = std::path::Path::new(exe);
+            if file.is_absolute() && file.is_file() {
+                return Some(exe.to_owned());
+            }
+        }
+        None
     }
 
     pub fn shell_open_with(
@@ -1973,6 +2051,9 @@ mod imp {
     use super::NativeWindow;
     pub fn shell_open(_target: &str) -> Result<(), String> {
         Err("Windows 専用機能です".to_owned())
+    }
+    pub(crate) fn open_web_target(target: &str, _browser: Option<&str>) -> Result<(), String> {
+        shell_open(target)
     }
     pub fn shell_open_with(
         target: &str,

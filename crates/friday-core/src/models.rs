@@ -203,16 +203,18 @@ pub enum FileTypeFilter {
     Audio,
     Video,
     Folder,
+    Archive,
 }
 
 impl FileTypeFilter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::All,
+        Self::Folder,
         Self::Document,
         Self::Image,
         Self::Audio,
         Self::Video,
-        Self::Folder,
+        Self::Archive,
     ];
 
     pub fn label(self) -> &'static str {
@@ -223,6 +225,7 @@ impl FileTypeFilter {
             Self::Audio => "音声",
             Self::Video => "動画",
             Self::Folder => "フォルダ",
+            Self::Archive => "圧縮ファイル",
         }
     }
 }

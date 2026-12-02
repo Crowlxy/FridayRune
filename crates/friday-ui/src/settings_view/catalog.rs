@@ -872,24 +872,24 @@ static GENERAL: [RowSpec; 15] = [
         "",
         Control::Custom(Custom::Hotkey(HotkeyTarget::Palette)),
     ),
+    // C# SettingsWindow.xaml:261-300: the 「一般」 card — 「サインイン時に開く」, then the automatic
+    // update check (the manual check lives in 「情報」), then 「最初の画面に戻す」.
     r(
-        "起動",
-        "Windows の起動時に開始する",
+        "一般",
+        "サインイン時に開く",
         "",
         Control::Bool(field!(start_with_windows)),
     ),
-    // C# keeps it in the 「一般」 card right under the sign-in toggle; the manual check lives
-    // in 「情報」 (SettingsWindow.xaml).
     r(
-        "起動",
+        "一般",
         "更新を自動で確認する",
         "オフにしても、「情報」から手動で確認できます。",
         Control::Custom(Custom::AutoUpdate),
     ),
     r(
-        "起動",
+        "一般",
         "最初の画面に戻す",
-        "パレットを閉じてからの時間",
+        "ランチャーを閉じてからの時間です。",
         Control::Custom(Custom::PopToRoot),
     ),
     r(

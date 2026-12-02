@@ -1080,7 +1080,7 @@ impl SearchService for MockBackend {
                 FileTypeFilter::Document => {
                     matches!(&src.icon, IconHint::FileExt(e) if e == "md" || e == "xlsx" || e == "pdf")
                 }
-                FileTypeFilter::Audio | FileTypeFilter::Video => false,
+                FileTypeFilter::Audio | FileTypeFilter::Video | FileTypeFilter::Archive => false,
             };
             if !kind_ok {
                 continue;

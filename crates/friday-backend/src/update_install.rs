@@ -2,7 +2,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::fs::MetadataExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::thread;
@@ -39,7 +39,7 @@ fn install_root() -> Result<PathBuf, String> {
                 .ok_or("更新の導入先を特定できません")?,
         )
         .join("Programs")
-        .join("Friday"),
+        .join("FridayRune"),
     };
     std::path::absolute(root).map_err(|error| format!("更新の導入先を特定できません: {error}"))
 }
@@ -60,6 +60,25 @@ pub(super) fn is_ready(directory: &Path) -> bool {
         && plain_file(&directory.join(EXE_NAME))
 }
 
+/// Writes the GitHub Releases manifest next to the executable it describes.
+pub fn make_release_manifest(exe: &Path, version: &str) -> Result<PathBuf, String> {
+    let (_, version) = normalized_release(&format!("v{version}"))
+        .ok_or("版番号は MAJOR.MINOR.PATCH で指定してください")?;
+    if exe.file_name() != Some(OsStr::new(EXE_NAME)) {
+        return Err("配布するファイル名は friday.exe にしてください".to_owned());
+    }
+    let mut file = File::open(exe).map_err(install_error)?;
+    let mut digest = Sha256::new();
+    let bytes = io::copy(&mut file, &mut digest).map_err(install_error)?;
+    let size = i64::try_from(bytes).map_err(|_| "friday.exe が大きすぎます")?;
+    let manifest =
+        ReleaseManifest::for_executable(version, size, format!("{:x}", digest.finalize()));
+    let json = manifest.serialize().map_err(|e| e.to_string())?;
+    let output = exe.with_file_name(MANIFEST_NAME);
+    crate::paths::write_atomic(&output, json.as_bytes()).map_err(install_error)?;
+    Ok(output)
+}
+
 fn versions(root: &Path) -> Vec<VersionDirectory<PathBuf>> {
     let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
@@ -72,7 +91,18 @@ fn versions(root: &Path) -> Vec<VersionDirectory<PathBuf>> {
                 return None;
             }
             let name = entry.file_name();
-            let ready = is_ready(&path);
+            if path.join("Friday.App.exe").is_file() {
+                return None;
+            }
+            let ready = is_ready(&path)
+                && read_installed_manifest(&path).is_ok_and(|manifest| {
+                    AppVersion::parse(&manifest.version)
+                        == name.to_str().and_then(AppVersion::from_directory_name)
+                        && executable_entry(&manifest).is_ok_and(|file| {
+                            fs::metadata(path.join(EXE_NAME))
+                                .is_ok_and(|metadata| metadata.len() == file.size as u64)
+                        })
+                });
             VersionDirectory::parse(name.to_str()?, path, ready)
         })
         .collect();
@@ -84,6 +114,16 @@ fn versions(root: &Path) -> Vec<VersionDirectory<PathBuf>> {
 pub(super) fn launch_version(directory: &Path, args: &[OsString]) -> Result<(), String> {
     if !is_ready(directory) {
         return Err("用意できた更新はありません".to_owned());
+    }
+    let manifest = read_installed_manifest(directory)?;
+    let version = directory
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(AppVersion::from_directory_name);
+    if version != AppVersion::parse(&manifest.version)
+        || !matches_file(&directory.join(EXE_NAME), executable_entry(&manifest)?)
+    {
+        return Err(FILE_MISMATCH.to_owned());
     }
     let mut command = Command::new(directory.join(EXE_NAME));
     command.current_dir(directory);
@@ -108,21 +148,35 @@ pub(super) fn launch_version(directory: &Path, args: &[OsString]) -> Result<(), 
     Ok(())
 }
 
+fn read_installed_manifest(directory: &Path) -> Result<ReleaseManifest, String> {
+    let marker = directory.join(MANIFEST_NAME);
+    if !plain_file(&marker) {
+        return Err("用意した release.json を読めません".to_owned());
+    }
+    let json = crate::update_feed::read_text(File::open(marker).map_err(install_error)?)?;
+    ReleaseManifest::parse(&json).ok_or_else(|| "用意した release.json を読めません".to_owned())
+}
+
 /// Launches the newest completely staged version and tells the current process to exit.
 pub fn try_handoff_to_newer(args: &[OsString]) -> Result<bool, String> {
     let current = Version::parse(CURRENT_VERSION).map_err(|_| "現在の版番号を読めません")?;
     let root = install_root()?;
     let mut directories = versions(&root);
     directories.sort_by_key(|entry| std::cmp::Reverse(entry.version));
-    if let Some(entry) = directories.into_iter().find(|entry| entry.ready) {
+    let mut failure = None;
+    for entry in directories.into_iter().filter(|entry| entry.ready) {
         let version =
             Version::parse(&entry.version.to_string()).map_err(|_| "用意した版番号を読めません")?;
         if version.cmp_precedence(&current).is_gt() {
-            launch_version(&entry.name, args)?;
-            return Ok(true);
+            match launch_version(&entry.name, args) {
+                Ok(()) => return Ok(true),
+                Err(error) => {
+                    failure.get_or_insert(error);
+                }
+            }
         }
     }
-    Ok(false)
+    failure.map_or(Ok(false), Err)
 }
 
 pub(super) fn maintain_installation(start_with_windows: bool) {
@@ -167,14 +221,15 @@ pub(super) fn maintain_installation(start_with_windows: bool) {
 }
 
 fn lock_installation(root: &Path) -> io::Result<File> {
-    let lock = OpenOptions::new()
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root.join(".update.lock"))?;
-    lock.try_lock()?;
-    Ok(lock)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(root.join(".update.lock"))
 }
 
 pub(super) fn stage(
@@ -189,11 +244,21 @@ pub(super) fn stage(
     fs::create_dir_all(&root).map_err(install_error)?;
     let _lock = lock_installation(&root).map_err(install_error)?;
     let target = root.join(version.directory_name(false));
-    if is_ready(&target) && matches_file(&target.join(EXE_NAME), file) {
+    if is_ready(&target)
+        && matches_file(&target.join(EXE_NAME), file)
+        && read_installed_manifest(&target).is_ok_and(|installed| {
+            AppVersion::parse(&installed.version) == Some(version)
+                && executable_entry(&installed).is_ok_and(|exe| {
+                    exe.size == file.size
+                        && exe
+                            .sha256
+                            .as_ref()
+                            .zip(file.sha256.as_ref())
+                            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+                })
+        })
+    {
         return Ok(target);
-    }
-    if fs::symlink_metadata(&target).is_ok() {
-        return Err("同じ版の導入先に検証できないファイルがあります".to_owned());
     }
     let partial = root.join(version.directory_name(true));
     match fs::create_dir(&partial) {
@@ -204,9 +269,9 @@ pub(super) fn stage(
     }
 
     let destination = partial.join(EXE_NAME);
+    let temp = partial.join("friday.exe.download");
+    remove_temp(&temp)?;
     if !matches_file(&destination, file) {
-        let temp = partial.join("friday.exe.download");
-        remove_temp(&temp)?;
         let result = (|| {
             let mut output = File::create_new(&temp).map_err(install_error)?;
             let copy_local = env::current_exe().ok().and_then(|path| {
@@ -245,8 +310,43 @@ pub(super) fn stage(
     output.sync_all().map_err(install_error)?;
     drop(output);
     fs::rename(temp, marker).map_err(install_error)?;
+    clear_incomplete_target(&target)?;
     fs::rename(partial, &target).map_err(install_error)?;
     Ok(target)
+}
+
+fn clear_incomplete_target(target: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(target) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(install_error(error)),
+        Ok(_) => {}
+    }
+    let unexpected = "同じ版の導入先に検証できないファイルがあります";
+    if !plain_directory(target) {
+        return Err(unexpected.to_owned());
+    }
+    let mut stale = Vec::new();
+    for entry in fs::read_dir(target).map_err(install_error)? {
+        let entry = entry.map_err(install_error)?;
+        let path = entry.path();
+        if ![EXE_NAME, MANIFEST_NAME]
+            .iter()
+            .any(|name| entry.file_name().eq_ignore_ascii_case(OsStr::new(name)))
+            || !plain_file(&path)
+        {
+            return Err(unexpected.to_owned());
+        }
+        stale.push(path);
+    }
+    // Delete the executable first: a running executable must keep its original marker.
+    stale.sort_by_key(|path| {
+        path.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new(MANIFEST_NAME)))
+    });
+    for path in stale {
+        fs::remove_file(path).map_err(install_error)?;
+    }
+    fs::remove_dir(target).map_err(install_error)
 }
 
 fn executable_entry(manifest: &ReleaseManifest) -> Result<&ReleaseFile, String> {

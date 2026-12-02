@@ -89,7 +89,7 @@ impl UpdateService {
                             "まだ確認していません"
                         }
                         .to_owned(),
-                        enabled: true,
+                        enabled: !cfg!(debug_assertions),
                         ..UpdateStatus::default()
                     },
                     ready: None,
@@ -121,7 +121,10 @@ impl UpdateService {
     }
 
     pub(super) fn check(&mut self, user_initiated: bool) {
-        if (user_initiated || self.automatic) && self.shared.begin() {
+        if (cfg!(test) || !cfg!(debug_assertions))
+            && (user_initiated || self.automatic)
+            && self.shared.begin()
+        {
             self.send(Request::Check { user_initiated });
         }
     }

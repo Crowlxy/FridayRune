@@ -110,6 +110,51 @@ pub fn text_button(
         )
 }
 
+/// Settings-row command button (C# Settings uses the WinUI `Button`: a filled, stroked face with
+/// primary text, e.g. 「更新を確認」 / 「開く」 in the guide's 情報 page). Same face as [`combo`]
+/// so a row's trailing controls read as one family.
+pub fn settings_button(
+    key: impl Into<String>,
+    label: &str,
+    t: &FridayTheme,
+    action: impl Fn(&mut FridayUiState) + 'static,
+) -> El {
+    settings_button_face(key, label, t)
+        .focusable(true)
+        .hover(t.row_hover)
+        .press_scale(0.97)
+        .on_press(action)
+}
+
+/// [`settings_button`] that can't be pressed now (C# `Button.IsEnabled = false`): the same face
+/// dimmed, no hover or press, out of the focus order.
+pub fn settings_button_disabled(key: impl Into<String>, label: &str, t: &FridayTheme) -> El {
+    settings_button_face(key, label, t)
+        .disabled(true)
+        .opacity(0.45)
+}
+
+fn settings_button_face(key: impl Into<String>, label: &str, t: &FridayTheme) -> El {
+    row()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .px(12.0)
+        .center_y()
+        .radius(7.0)
+        .continuous_corners()
+        .fill(tokens::raised_fill(t))
+        .border(1.0, tokens::raised_stroke(t))
+        .shadow(
+            1.0,
+            2.0,
+            Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
+        )
+        .no_window_drag()
+        .child(text(label).font(typo::row_subtitle()).color(t.text_primary))
+}
+
 /// Tactile 38×22 pill switch with Friday's neutral-accent "on" track (ADR-0149 — never blue):
 /// a soft recessed track at rest, and a crisp 16px knob with a subtle drop shadow.
 pub fn toggle_switch(

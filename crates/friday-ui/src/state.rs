@@ -303,6 +303,9 @@ pub struct FridayUiState {
     pub tile_hovered_slot: Option<usize>,
     pub tile_search_open: bool,
     pub tile_search: TextEdit,
+    /// Highlighted Ctrl+F result and the query it was chosen for: a new query starts back at the
+    /// first hit (C# `UpdateSearch` sets `SelectedIndex = 0`).
+    pub tile_search_selected: (usize, String),
     /// Inline add / edit form for one tile slot (`None` while closed).
     pub tile_editor: Option<TileEditor>,
     /// Click-to-move mode: the slot being moved; the next slot pressed swaps with it.
@@ -317,6 +320,8 @@ pub struct FridayUiState {
     pub tile_dialog_error: Option<String>,
     /// Right-click menu on a tile: its slot and anchor in window points.
     pub tile_context: Option<(usize, [f32; 2])>,
+    /// Right-click menu on a tab (ADR-0198): its index and anchor in window points.
+    pub tile_tab_context: Option<(usize, [f32; 2])>,
     /// First tab shown in the strip while tabs overflow (`<` / `>` page through them).
     pub tile_tab_offset: usize,
     /// Tab under the pointer: shows its ✕ and hides the separators next to it.
@@ -486,6 +491,7 @@ impl FridayUiState {
             tile_hovered_slot: None,
             tile_search_open: false,
             tile_search: TextEdit::new(""),
+            tile_search_selected: (0, String::new()),
             tile_editor: None,
             tile_move_from: None,
             tile_tab_rename: None,
@@ -494,6 +500,7 @@ impl FridayUiState {
             tile_dialog_error: None,
             tile_context: None,
             tile_tab_offset: 0,
+            tile_tab_context: None,
             tile_hovered_tab: None,
             switcher_selected: 0,
             search_page: SearchPage {
@@ -3084,6 +3091,7 @@ impl FridayUiState {
     pub fn close_tile_overlays(&mut self) {
         self.tile_menu_open = false;
         self.tile_context = None;
+        self.tile_tab_context = None;
         self.tile_dialog = None;
         self.tile_dialog_error = None;
         self.tile_editor = None;
@@ -3106,15 +3114,69 @@ impl FridayUiState {
         self.tile_menu_open = false;
         match item {
             TileMenuItem::AddToEmpty => self.register_in_first_empty(),
+            TileMenuItem::Search => self.open_tile_search(),
             TileMenuItem::GridSize => self.open_tile_grid_dialog(),
             TileMenuItem::NewTab => self.add_tile_tab(),
             TileMenuItem::RenameTab => self.begin_tile_tab_rename(self.active_tile_tab),
-            TileMenuItem::CloseTab => self.request_close_tile_tab(self.active_tile_tab),
+            TileMenuItem::CloseTab => self.request_close_tile_tab_confirmed(self.active_tile_tab),
             TileMenuItem::Settings => self.open_tile_settings(),
         }
     }
 
-    /// Ctrl+, / ⋯ › タイルランチャー設定: Settings on the タイルランチャー category.
+    /// Ctrl+F / ⋯ › 登録を探す…: the bottom search bar over the grid, empty and first-hit selected.
+    pub fn open_tile_search(&mut self) {
+        self.tile_menu_open = false;
+        self.tile_context = None;
+        self.tile_tab_context = None;
+        self.tile_search_open = true;
+        self.tile_search.clear();
+        self.tile_search_selected = (0, String::new());
+    }
+
+    /// Closes the Ctrl+F bar and forgets its query.
+    pub fn close_tile_search(&mut self) {
+        self.tile_search_open = false;
+        self.tile_search.clear();
+        self.tile_search_selected = (0, String::new());
+    }
+
+    /// Highlighted Ctrl+F result: the stored index while the query is unchanged, else the first.
+    pub fn tile_search_selection(&self, hits: usize) -> usize {
+        let (idx, query) = &self.tile_search_selected;
+        if hits == 0 || *query != self.tile_search.text {
+            0
+        } else {
+            (*idx).min(hits - 1)
+        }
+    }
+
+    /// Up / Down in the Ctrl+F field (C# `SearchBox_KeyDown`, clamped at both ends).
+    pub fn move_tile_search_selection(&mut self, delta: isize, hits: usize) {
+        if hits == 0 {
+            return;
+        }
+        let cur = self.tile_search_selection(hits) as isize;
+        let next = (cur + delta).clamp(0, hits as isize - 1) as usize;
+        self.tile_search_selected = (next, self.tile_search.text.clone());
+    }
+
+    /// Ctrl+Enter on a Ctrl+F result (C# `JumpTo`): shows that tab and selects the tile without
+    /// opening it.
+    pub fn jump_to_tile(&mut self, tab: usize, slot: usize) {
+        self.select_tile_tab(tab);
+        self.selected_tile_slot = slot;
+        self.close_tile_search();
+    }
+
+    /// Right-click on tab `idx` (ADR-0198): selects it, then offers rename / delete.
+    pub fn open_tile_tab_context(&mut self, idx: usize, at: [f32; 2]) {
+        self.tile_menu_open = false;
+        self.tile_context = None;
+        self.select_tile_tab(idx);
+        self.tile_tab_context = Some((idx, at));
+    }
+
+    /// Ctrl+, / ⋯ › 設定: Settings on the タイルランチャー category.
     pub fn open_tile_settings(&mut self) {
         self.close_tile_overlays();
         self.open_window(FridayWindowKind::Settings);
@@ -3177,6 +3239,22 @@ impl FridayUiState {
         } else {
             self.close_tile_tab(idx);
         }
+    }
+
+    /// 「タブを削除…」 from the ⋯ menu or a tab's right-click menu: always asks first, even for an
+    /// empty tab (C# `RemovePageAsync(confirmEmpty: true)`; only the ✕ skips it for empty tabs).
+    pub fn request_close_tile_tab_confirmed(&mut self, idx: usize) {
+        if self.backend.tile_tabs().get(idx).is_none() {
+            return;
+        }
+        if self.backend.tile_tabs().len() <= 1 {
+            self.set_hud("最後のタブは削除できません", true);
+            return;
+        }
+        self.tile_menu_open = false;
+        self.tile_tab_context = None;
+        self.tile_dialog_error = None;
+        self.tile_dialog = Some(TileDialog::ConfirmCloseTab { tab: idx });
     }
 
     /// The destructive button of a confirmation dialog (登録を解除 / 削除).
@@ -3416,6 +3494,7 @@ impl FridayUiState {
         self.tile_move_from = None;
         self.tile_editor = None;
         self.tile_context = None;
+        self.tile_tab_context = None;
         // Keep the chosen tab inside the visible window of the strip.
         let visible = crate::windows_view::tiles::TAB_PAGE;
         if idx < self.tile_tab_offset {
@@ -3695,6 +3774,7 @@ pub enum TileDialog {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileMenuItem {
     AddToEmpty,
+    Search,
     GridSize,
     NewTab,
     RenameTab,
@@ -3703,8 +3783,9 @@ pub enum TileMenuItem {
 }
 
 impl TileMenuItem {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::AddToEmpty,
+        Self::Search,
         Self::GridSize,
         Self::NewTab,
         Self::RenameTab,
@@ -3714,12 +3795,15 @@ impl TileMenuItem {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::AddToEmpty => "空きマスに登録",
+            // C# TileWindow.xaml MenuFlyout. 「空きマスに登録」 opens the add form straight away
+            // (C# shows a submenu), so it carries the dialog ellipsis; 「タブを追加」 adds at once.
+            Self::AddToEmpty => "空きマスに登録…",
+            Self::Search => "登録を探す…",
             Self::GridSize => "マスの数と大きさ…",
-            Self::NewTab => "新しいタブ",
-            Self::RenameTab => "タブ名を変更",
-            Self::CloseTab => "タブを削除",
-            Self::Settings => "タイルランチャー設定",
+            Self::NewTab => "タブを追加",
+            Self::RenameTab => "タブ名を変更…",
+            Self::CloseTab => "タブを削除…",
+            Self::Settings => "設定",
         }
     }
 
@@ -3727,6 +3811,7 @@ impl TileMenuItem {
     pub fn id(self) -> &'static str {
         match self {
             Self::AddToEmpty => "add-empty",
+            Self::Search => "search",
             Self::GridSize => "grid",
             Self::NewTab => "new-tab",
             Self::RenameTab => "rename-tab",

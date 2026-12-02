@@ -3,6 +3,7 @@
 
 use friday_core::placement::{ScreenPoint, ScreenRect};
 use rune::{WindowHandle, raw_window_handle::RawWindowHandle};
+use std::cell::Cell;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -37,6 +38,15 @@ unsafe extern "system" {
     fn CloseHandle(handle: isize) -> i32;
 }
 
+type SubclassProc = unsafe extern "system" fn(isize, u32, usize, isize, usize, usize) -> isize;
+
+#[link(name = "comctl32")]
+unsafe extern "system" {
+    fn SetWindowSubclass(hwnd: isize, callback: SubclassProc, id: usize, data: usize) -> i32;
+    fn RemoveWindowSubclass(hwnd: isize, callback: SubclassProc, id: usize) -> i32;
+    fn DefSubclassProc(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+}
+
 /// Run before taking the single-instance lock. A true result means this process should exit.
 pub(super) fn handle_update_startup() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -52,7 +62,7 @@ pub(super) fn handle_update_startup() -> bool {
         if process != 0 {
             // SAFETY: This handle is live and has SYNCHRONIZE access.
             unsafe {
-                WaitForSingleObject(process, 10_000);
+                WaitForSingleObject(process, 15_000);
                 CloseHandle(process);
             }
         }
@@ -69,6 +79,7 @@ pub(super) fn handle_update_startup() -> bool {
 #[link(name = "user32")]
 unsafe extern "system" {
     fn GetForegroundWindow() -> isize;
+    fn GetAsyncKeyState(key: i32) -> i16;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn BringWindowToTop(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
@@ -176,6 +187,16 @@ pub(super) fn cursor_pos() -> Option<ScreenPoint> {
     Some(ScreenPoint::new(f64::from(pt.x), f64::from(pt.y)))
 }
 
+pub(super) fn mouse_button_down() -> bool {
+    // SAFETY: These constants are the left and right mouse button virtual keys.
+    unsafe { GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 }
+}
+
+pub(super) fn is_foreground(window: &WindowHandle) -> bool {
+    // SAFETY: GetForegroundWindow takes no arguments and returns a borrowed HWND.
+    raw_hwnd(window).is_some_and(|hwnd| hwnd == unsafe { GetForegroundWindow() })
+}
+
 pub(super) fn monitor_at_point(x: i32, y: i32) -> Option<MonitorContext> {
     // SAFETY: `MonitorFromPoint` accepts any screen coordinate and returns nearest HMONITOR.
     let hmon = unsafe { MonitorFromPoint(Point { x, y }, MONITOR_DEFAULTTONEAREST) };
@@ -188,10 +209,101 @@ pub(super) fn monitor_at_cursor() -> Option<MonitorContext> {
 }
 
 pub(super) fn monitor_for_window(window: &WindowHandle) -> Option<MonitorContext> {
-    let hwnd = raw_hwnd(window)?;
+    monitor_for_hwnd(raw_hwnd(window)?)
+}
+
+fn monitor_for_hwnd(hwnd: isize) -> Option<MonitorContext> {
     // SAFETY: `hwnd` is alive during the query; `MONITOR_DEFAULTTONEAREST` always succeeds.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     monitor_context_from_hmonitor(hmon, Some(hwnd))
+}
+
+type SnapSize<S> = fn(i32, i32, MonitorContext) -> Option<(i32, i32, S)>;
+
+struct GridResize<S, F> {
+    pending: Cell<Option<(i32, i32, S)>>,
+    callback: F,
+    snap: SnapSize<S>,
+}
+
+pub(super) fn on_grid_resize<S: Copy + 'static, F: Fn(Option<S>) + 'static>(
+    window: &WindowHandle,
+    snap: SnapSize<S>,
+    callback: F,
+) {
+    let Some(hwnd) = raw_hwnd(window) else { return };
+    let state = Box::into_raw(Box::new(GridResize {
+        pending: Cell::new(None),
+        callback,
+        snap,
+    }));
+    // SAFETY: The HWND belongs to this thread. The boxed reference data lives until WM_NCDESTROY.
+    if unsafe { SetWindowSubclass(hwnd, grid_resize_proc::<S, F>, 1, state as usize) } == 0 {
+        // SAFETY: Registration failed and did not retain the allocation.
+        drop(unsafe { Box::from_raw(state) });
+    }
+}
+
+unsafe extern "system" fn grid_resize_proc<S: Copy, F: Fn(Option<S>)>(
+    hwnd: isize,
+    message: u32,
+    edge: usize,
+    data: isize,
+    id: usize,
+    state: usize,
+) -> isize {
+    const WM_NCDESTROY: u32 = 0x0082;
+    const WM_SIZING: u32 = 0x0214;
+    const WM_EXITSIZEMOVE: u32 = 0x0232;
+    const WM_DPICHANGED: u32 = 0x02E0;
+    let state = state as *mut GridResize<S, F>;
+    if message == WM_NCDESTROY {
+        // SAFETY: This removes only our subclass and releases its exclusively owned allocation.
+        unsafe {
+            RemoveWindowSubclass(hwnd, grid_resize_proc::<S, F>, id);
+            drop(Box::from_raw(state));
+        }
+    } else if message == WM_SIZING && data != 0 {
+        // SAFETY: WM_SIZING supplies a writable RECT for the duration of this callback.
+        let rect = unsafe { &mut *(data as *mut Rect) };
+        // SAFETY: The reference data belongs to the live subclass on this thread.
+        let state = unsafe { &*state };
+        if let Some(mon) = monitor_for_hwnd(hwnd)
+            && let Some((width, height, grid)) =
+                (state.snap)(rect.right - rect.left, rect.bottom - rect.top, mon)
+        {
+            if matches!(edge, 1 | 4 | 7) {
+                rect.left = rect.right - width;
+            } else {
+                rect.right = rect.left + width;
+            }
+            if matches!(edge, 3..=5) {
+                rect.top = rect.bottom - height;
+            } else {
+                rect.bottom = rect.top + height;
+            }
+            state.pending.set(Some((width, height, grid)));
+            return 1;
+        }
+    } else if message == WM_EXITSIZEMOVE || message == WM_DPICHANGED {
+        // SAFETY: The reference data is live. The callback queues its update on the event loop.
+        let state = unsafe { &*state };
+        let finished = if message == WM_EXITSIZEMOVE {
+            state.pending.take().and_then(|(width, height, grid)| {
+                let mut rect = Rect::default();
+                // SAFETY: The HWND is live and rect is a writable RECT for this call.
+                (unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+                    && (rect.right - rect.left).abs_diff(width) <= 1
+                    && (rect.bottom - rect.top).abs_diff(height) <= 1)
+                    .then_some(grid)
+            })
+        } else {
+            None
+        };
+        (state.callback)(finished);
+    }
+    // SAFETY: Forward the original parameters to the next subclass in the active chain.
+    unsafe { DefSubclassProc(hwnd, message, edge, data) }
 }
 
 pub(super) fn window_rect(window: &WindowHandle) -> Option<ScreenRect> {

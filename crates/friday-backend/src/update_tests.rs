@@ -163,6 +163,97 @@ fn run_client() {
     assert!(!root.join(format!("app-{RELEASE}.partial")).exists());
 }
 
+#[test]
+fn anonymous_release_resumes_partial_and_repairs_an_incomplete_target() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        run_client();
+        return;
+    }
+    let root = crate::tests::temp_root("github-public-update");
+    let partial = root.join(format!("app-{RELEASE}.partial"));
+    let target = root.join(format!("app-{RELEASE}"));
+    fs::create_dir(&partial).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(partial.join(EXE_NAME), PAYLOAD).unwrap();
+    fs::write(partial.join(MANIFEST_NAME), "old marker").unwrap();
+    fs::write(partial.join("friday.exe.download"), "interrupted download").unwrap();
+    fs::write(target.join(EXE_NAME), "bad payload").unwrap();
+    fs::write(target.join(MANIFEST_NAME), "bad marker").unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let mut process = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "update::tests::anonymous_release_resumes_partial_and_repairs_an_incomplete_target",
+        ])
+        .env(CHILD_ENV, "1")
+        .env("FRIDAY_INSTALL_ROOT", &root)
+        .env(
+            "FRIDAY_UPDATE_API_BASE",
+            format!("http://127.0.0.1:{port}/mock"),
+        )
+        .env_remove("FRIDAY_GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let release = json!({
+        "tag_name": format!("v{RELEASE}"),
+        "html_url": "https://github.com/Crowlxy/FridayRune/releases/tag/test",
+        "body": "変更点の本文",
+        "assets": [{"id":101,"name":EXE_NAME}, {"id":100,"name":MANIFEST_NAME}]
+    })
+    .to_string();
+    let generated = make_manifest_fixture(&root);
+    let steps = [
+        (
+            LATEST,
+            None,
+            "application/vnd.github+json",
+            "200 OK",
+            release.as_bytes(),
+        ),
+        (
+            MANIFEST_ASSET,
+            None,
+            "application/octet-stream",
+            "200 OK",
+            generated.as_slice(),
+        ),
+    ];
+    let served = serve(&server, port, &steps);
+    if served.is_err() {
+        let _ = process.kill();
+    }
+    let result = process.wait_with_output().unwrap();
+    assert!(
+        served.is_ok() && result.status.success(),
+        "{served:?}\n{}\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!target.join("friday.exe.download").exists());
+    assert!(!root.join(".update.lock").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn make_manifest_fixture(root: &std::path::Path) -> Vec<u8> {
+    let exe = root.join(EXE_NAME);
+    fs::write(&exe, PAYLOAD).unwrap();
+    let manifest = crate::make_release_manifest(&exe, RELEASE).unwrap();
+    let bytes = fs::read(manifest).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["files"][0]["size"], PAYLOAD.len());
+    assert_eq!(
+        json["files"][0]["sha256"],
+        format!("{:x}", Sha256::digest(PAYLOAD))
+    );
+    bytes
+}
+
 type MockStep<'a> = (&'a str, Option<&'a str>, &'a str, &'a str, &'a [u8]);
 
 fn serve(server: &TcpListener, port: u16, steps: &[MockStep<'_>]) -> Result<(), String> {

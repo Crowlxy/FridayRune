@@ -452,9 +452,10 @@ fn skeleton_stage_card(t: &FridayTheme, large: bool) -> El {
 fn skeleton_info_rows(t: &FridayTheme) -> El {
     let mut info = col().key("skel-info-group").w_full().gap(0.0).child(
         row().w_full().pb(6.0).center_y().child(
+            // MainWindow.xaml:563: `SectionHeaderFontSize` 12, Medium, TextSecondary.
             text("情報")
-                .font(typo::preview_info())
-                .color(t.text_tertiary),
+                .font(typo::section_header())
+                .color(t.text_secondary),
         ),
     );
     const VAL_WIDTHS: [f32; 4] = [110.0, 74.0, 136.0, 162.0];
@@ -513,6 +514,30 @@ fn skeleton_preview(t: &FridayTheme) -> El {
 }
 
 /// Right preview pane (also reused enlarged by Quick Look with `large = true`).
+/// C# `UpdateContentMarker` (MainWindow.FileSearch.cs:840): where the `content:` needle sits
+/// in the text preview, or that the body no longer contains it. `None` outside a content search
+/// or for a non-text preview.
+pub(crate) fn content_match_status(s: &FridayUiState, content: &PreviewContent) -> Option<String> {
+    let PreviewContent::Text {
+        matches,
+        active_match,
+        ..
+    } = content
+    else {
+        return None;
+    };
+    friday_core::file_search::content_query(&s.query.text)?;
+    Some(if matches.is_empty() {
+        "一致箇所なし（本文が変更された可能性があります）".to_owned()
+    } else {
+        format!(
+            "一致 {} / {} · 拡大中 Enter で次へ",
+            active_match + 1,
+            matches.len()
+        )
+    })
+}
+
 pub fn preview_pane(p: &PreviewData, s: &FridayUiState, t: &FridayTheme, large: bool) -> El {
     let pane = if large {
         col()
@@ -565,27 +590,28 @@ pub fn preview_pane(p: &PreviewData, s: &FridayUiState, t: &FridayTheme, large: 
     }
 
     if !p.info.is_empty() {
-        let mut info = col().key("preview-info").w_full().gap(0.0).child(
-            row()
-                .w_full()
-                .pb(6.0)
-                .center_y()
-                .child(
-                    text("情報")
-                        .font(typo::preview_info())
-                        .color(t.text_tertiary),
-                )
-                .child(spacer())
-                .child(match &p.content {
-                    PreviewContent::Text {
-                        matches,
-                        active_match,
-                        ..
-                    } if !matches.is_empty() => {
-                        badge(&format!("一致 {} / {}", active_match + 1, matches.len()), t)
-                    }
-                    _ => el(),
-                }),
+        let mut info = col().key("preview-info").w_full().gap(0.0);
+        // C# `PreviewMatchStatus` (MainWindow.FileSearch.cs:840): in a `content:` search the text
+        // preview says where the hit is, or that the body no longer contains it.
+        // Quick Look carries it in its title instead (C# `QuickLookTitle`).
+        if !large && let Some(status) = content_match_status(s, &p.content) {
+            info = info.child(
+                text(status)
+                    .key("preview-match-status")
+                    .w_full()
+                    .wrap()
+                    .pb(6.0)
+                    .font(typo::preview_info())
+                    .color(t.text_secondary),
+            );
+        }
+        info = info.child(
+            row().w_full().pb(6.0).center_y().child(
+                // MainWindow.xaml:563: `SectionHeaderFontSize` 12, Medium, TextSecondary.
+                text("情報")
+                    .font(typo::section_header())
+                    .color(t.text_secondary),
+            ),
         );
         for (i, r) in p.info.iter().enumerate() {
             if i > 0 {
@@ -859,6 +885,12 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                         .center_y()
                         .radius(dim::RADIUS_THUMB)
                         .hover(t.row_hover)
+                        // C# `FolderPreviewButton` tooltip (MainWindow.FileSearch.cs:1041).
+                        .help(if is_dir {
+                            "Friday で中を見る"
+                        } else {
+                            "既定のアプリで開く"
+                        })
                         .on_press(move |s: &mut FridayUiState| {
                             s.activate_folder_child(&name, is_dir);
                         })

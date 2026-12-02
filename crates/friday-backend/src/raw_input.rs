@@ -1,58 +1,10 @@
 //! Opt-in keyboard and mouse Raw Input on a dedicated, blocking Win32 message queue.
 
-use std::collections::HashSet;
+use friday_core::tile_sizing::ControlDoubleTap;
 use std::time::{Duration, Instant};
 
-const CTRL_INTERVAL: Duration = Duration::from_millis(350);
 const KEYWORD_LIMIT: usize = 256;
 const KEYWORD_TIMEOUT: Duration = Duration::from_secs(15);
-
-fn is_ctrl(vk: u16) -> bool {
-    matches!(vk, 0xA2 | 0xA3)
-}
-
-#[derive(Default)]
-struct DoubleCtrl {
-    held: HashSet<u16>,
-    pressed: Option<(u16, Instant)>,
-    first_tap: Option<Instant>,
-}
-
-impl DoubleCtrl {
-    fn key(&mut self, vk: u16, down: bool, now: Instant) -> bool {
-        if down {
-            if !self.held.insert(vk) {
-                return false;
-            }
-            if is_ctrl(vk) && self.held.len() == 1 {
-                self.pressed = Some((vk, now));
-            } else {
-                self.pressed = None;
-                self.first_tap = None;
-            }
-            return false;
-        }
-        self.held.remove(&vk);
-        if !self.pressed.is_some_and(|(pressed, _)| pressed == vk) {
-            return false;
-        }
-        let (_, start) = self.pressed.take().unwrap();
-        if now.duration_since(start) > CTRL_INTERVAL {
-            self.first_tap = None;
-            return false;
-        }
-        if self
-            .first_tap
-            .take()
-            .is_some_and(|first| now.duration_since(first) <= CTRL_INTERVAL)
-        {
-            true
-        } else {
-            self.first_tap = Some(now);
-            false
-        }
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Keyword {
@@ -128,7 +80,7 @@ mod desktop;
 
 #[cfg(windows)]
 mod platform {
-    use super::{DoubleCtrl, Keyword, KeywordMatcher, desktop};
+    use super::{ControlDoubleTap, Keyword, KeywordMatcher, desktop};
     use crate::{Wake, clipboard, win32};
     use friday_core::placement::DesktopDoubleClick;
     use friday_core::template::{
@@ -331,6 +283,10 @@ mod platform {
             })
         }
 
+        fn uses_mouse(&self) -> bool {
+            self.desktop_double_click || self.double_ctrl
+        }
+
         fn uses_keyboard(&self) -> bool {
             self.double_ctrl || !self.keywords.is_empty()
         }
@@ -410,7 +366,7 @@ mod platform {
                         registration_error: None,
                     };
                     let binding = service.shared.state.lock().unwrap().binding.clone();
-                    service.update_devices(binding.desktop_double_click, binding.uses_keyboard());
+                    service.update_devices(binding.uses_mouse(), binding.uses_keyboard());
                     Ok(service)
                 }
                 Err(error) => {
@@ -421,7 +377,7 @@ mod platform {
         }
 
         pub(crate) fn rebind(&mut self, binding: Binding) {
-            let mouse = binding.desktop_double_click;
+            let mouse = binding.uses_mouse();
             let keyboard = binding.uses_keyboard();
             {
                 let mut state = self.shared.state.lock().unwrap();
@@ -429,7 +385,7 @@ mod platform {
                     if !binding.double_ctrl {
                         self.shared.triggered.store(false, Ordering::Release);
                     }
-                    if state.binding.desktop_double_click != mouse {
+                    if state.binding.desktop_double_click != binding.desktop_double_click {
                         state.desktop_generation = state.desktop_generation.wrapping_add(1);
                         state.desktop_enabled_at = desktop::tick() as i64;
                         state.desktop_click = None;
@@ -627,18 +583,18 @@ mod platform {
         fn chord(&self) -> bool {
             self.0 & !3 != 0
         }
+    }
 
-        fn double_ctrl(&self) -> DoubleCtrl {
-            let held = Self::KEYS
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, key)| (self.0 & (1 << index) != 0).then_some(key))
-                .collect();
-            DoubleCtrl {
-                held,
-                ..DoubleCtrl::default()
-            }
-        }
+    fn is_physically_down(key: u16) -> bool {
+        // SAFETY: GetAsyncKeyState takes a scalar virtual key.
+        unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
+    }
+
+    fn own_window_is_foreground() -> bool {
+        let mut pid = 0;
+        // SAFETY: The foreground HWND is borrowed and pid is a writable DWORD.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
+        pid == std::process::id()
     }
 
     fn run(window: &InputWindow, shared: &Arc<Shared>, db: &Path) {
@@ -646,7 +602,8 @@ mod platform {
         let mut message = Message::default();
         let mut matcher = KeywordMatcher::default();
         let mut modifiers = Modifiers::current();
-        let mut double_ctrl = modifiers.double_ctrl();
+        let mut double_ctrl = ControlDoubleTap::default();
+        let started_at = Instant::now();
         let mut binding = shared.state.lock().unwrap().binding.clone();
         let mut desktop_click = DesktopDoubleClick::default();
         let mut desktop_generation = 0;
@@ -671,6 +628,12 @@ mod platform {
                 }
                 match input {
                     Some(Input::Mouse(flags)) => {
+                        if binding.double_ctrl && own_window_is_foreground() {
+                            double_ctrl.interrupt();
+                        }
+                        if !desktop::is_button_down(flags) {
+                            continue;
+                        }
                         let (generation, enabled_at) = {
                             let state = shared.state.lock().unwrap();
                             if !state.binding.desktop_double_click {
@@ -706,7 +669,7 @@ mod platform {
             let next = shared.state.lock().unwrap().binding.clone();
             if !Arc::ptr_eq(&next, &binding) {
                 modifiers = Modifiers::current();
-                double_ctrl = modifiers.double_ctrl();
+                double_ctrl = ControlDoubleTap::default();
                 matcher.clear();
                 focus = None;
                 pending = None;
@@ -728,7 +691,14 @@ mod platform {
                     let down = key.flags & 1 == 0;
                     modifiers.update(vk, down);
                     let now = Instant::now();
-                    if binding.double_ctrl && double_ctrl.key(vk, down, now) {
+                    if binding.double_ctrl
+                        && double_ctrl.key(
+                            vk,
+                            down,
+                            now.duration_since(started_at).as_millis() as i64,
+                            Some(&is_physically_down),
+                        )
+                    {
                         let state = shared.state.lock().unwrap();
                         if Arc::ptr_eq(&state.binding, &binding)
                             && !shared.triggered.swap(true, Ordering::AcqRel)
@@ -821,7 +791,8 @@ mod platform {
                 // SAFETY: The aligned, initialized buffer contains both the header and RAWMOUSE.
                 let input = unsafe { data.as_ptr().cast::<MouseInput>().read() };
                 let flags = input.mouse.buttons as u16;
-                desktop::is_button_down(flags).then_some(Input::Mouse(flags))
+                // Mouse presses (all buttons) and wheel actions interrupt a Ctrl tap.
+                (flags & 0x0D55 != 0).then_some(Input::Mouse(flags))
             }
             1 if size >= size_of::<KeyboardInput>() && header.device != 0 => {
                 // SAFETY: The aligned, initialized buffer contains both the header and RAWKEYBOARD.
@@ -1152,12 +1123,15 @@ mod platform {
         }
 
         #[test]
-        fn motion_wheel_and_releases_are_discarded_during_packet_decode() {
+        fn motion_and_releases_are_discarded_and_wheels_only_interrupt_ctrl() {
             let mut detector = DesktopDoubleClick::default();
             for flags in [0, 0x0400, 0x0800, 0x0002, 0x0008, 0x080a] {
                 let data = mouse_packet(flags);
                 for _ in 0..1000 {
-                    assert!(decode_input(&data, size_of::<MouseInput>()).is_none());
+                    assert_eq!(
+                        decode_input(&data, size_of::<MouseInput>()).is_some(),
+                        flags & 0x0C00 != 0
+                    );
                     assert_eq!(
                         desktop::detect(
                             &mut detector,
@@ -1281,7 +1255,7 @@ mod platform {
             assert!(DesktopQuery::try_new(&shared, old_generation, candidate).is_none());
             shared.state.lock().unwrap().desktop_click = Some(candidate);
             service.rebind(binding(true, false).unwrap());
-            assert_eq!(registered_devices(), [keyboard]);
+            assert_eq!(registered_devices(), [mouse, keyboard]);
             assert!(shared.state.lock().unwrap().desktop_click.is_none());
             service.rebind(binding(true, true).unwrap());
             assert_eq!(registered_devices(), [mouse, keyboard]);
@@ -1309,21 +1283,25 @@ mod tests {
 
     #[test]
     fn double_ctrl_requires_two_clean_taps_within_the_interval() {
-        let now = Instant::now();
-        let ms = |n| now + Duration::from_millis(n);
-        let mut ctrl = DoubleCtrl::default();
-        assert!(!ctrl.key(0xA2, true, ms(0)));
-        assert!(!ctrl.key(0xA2, false, ms(30)));
-        assert!(!ctrl.key(0xA3, true, ms(130)));
-        assert!(ctrl.key(0xA3, false, ms(180)));
-        assert!(!ctrl.key(0xA3, true, ms(200)));
-        assert!(!ctrl.key(0x41, true, ms(240)));
-        assert!(!ctrl.key(0x41, false, ms(250)));
-        assert!(!ctrl.key(0xA3, false, ms(300)));
-        assert!(!ctrl.key(0xA2, true, ms(380)));
-        assert!(!ctrl.key(0xA2, false, ms(420)));
-        assert!(!ctrl.key(0xA2, true, ms(800)));
-        assert!(!ctrl.key(0xA2, false, ms(840)));
+        let mut ctrl = ControlDoubleTap::default();
+        for (key, down, ms, trigger) in [
+            (0xA2, true, 0, false),
+            (0xA2, false, 30, false),
+            (0xA3, true, 410, false),
+            (0xA3, false, 430, true),
+            (0xA3, true, 500, false),
+            (0x41, true, 540, false),
+            (0xA3, false, 550, false),
+            (0xA2, true, 580, false),
+            (0xA2, false, 620, false),
+            (0xA2, true, 800, false),
+            (0xA2, false, 840, true),
+        ] {
+            assert_eq!(ctrl.key(key, down, ms, None), trigger);
+        }
+        assert!(!ctrl.key(0xA2, true, 900, None));
+        ctrl.interrupt();
+        assert!(!ctrl.key(0xA2, false, 950, None));
     }
 
     #[test]
