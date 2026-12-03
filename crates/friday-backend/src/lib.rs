@@ -168,6 +168,8 @@ pub struct RealBackend {
     settings_file_changed: Arc<AtomicBool>,
     /// Store apps listed by the background thread (`None` until it finishes; H7).
     store_apps: Arc<Mutex<Option<Vec<store_apps::StoreApp>>>>,
+    /// Start Menu / Desktop shortcuts found at start (rebuilds do not rescan the disk).
+    shortcut_apps: Vec<catalog::DiscoveredApp>,
     /// Raised when `store_apps` was filled, so the next poll adds them to the catalog.
     store_apps_ready: Arc<AtomicBool>,
     /// Backup file opened in Settings › バックアップ, until imported or closed.
@@ -250,11 +252,17 @@ impl RealBackend {
         let _ = clipboard.prune_expired(loaded_settings.settings.clipboard_retention_days);
         clipboard.observe(loaded_settings.settings.clipboard_enabled, wake.as_ref());
 
+        // Start Menu and Desktop shortcuts, read once; catalog rebuilds reuse them.
+        let shortcut_apps = if background_index {
+            discover_start_menu_apps()
+        } else {
+            Vec::new()
+        };
         let ManualCatalog {
             items: manual_items,
             order: manual_order,
             core_items: core_manual,
-        } = build_manual_catalog(&loaded_settings, &paths, background_index);
+        } = build_manual_catalog_with(&loaded_settings, &paths, &shortcut_apps, &[]);
 
         let mut initial_index = Index::new();
         // A backup import staged usage and learning for this start (C# `BackupUsagePending`).
@@ -346,6 +354,7 @@ impl RealBackend {
             settings_file_changed: Arc::new(AtomicBool::new(false)),
             opened_backup: None,
             store_apps: Arc::new(Mutex::new(None)),
+            shortcut_apps,
             store_apps_ready: Arc::new(AtomicBool::new(false)),
             preview_dirty,
             indexed_count,
@@ -456,7 +465,7 @@ impl RealBackend {
         let catalog = build_manual_catalog_with(
             &self.loaded_settings,
             &self.paths,
-            self.background_index,
+            &self.shortcut_apps,
             store.as_deref().unwrap_or_default(),
         );
         let mut index = self.index.write().unwrap();
@@ -1273,20 +1282,12 @@ fn definition_catalog_id(prefix: &str, section: &str, id: &str, name: &str) -> S
     }
 }
 
-fn build_manual_catalog(
-    loaded: &LoadedSettings,
-    paths: &FridayPaths,
-    discover_apps: bool,
-) -> ManualCatalog {
-    build_manual_catalog_with(loaded, paths, discover_apps, &[])
-}
-
-/// [`build_manual_catalog`] plus Store apps whose name no shortcut already has (C#
-/// `LoadAppsAsync`: shortcuts win over a Store app of the same name).
+/// The launcher's own items: built-in features, Quicklinks, Commands, `shortcuts` and Store apps
+/// whose name no shortcut already has (C# `LoadAppsAsync`: shortcuts win on the same name).
 fn build_manual_catalog_with(
     loaded: &LoadedSettings,
     _paths: &FridayPaths,
-    discover_apps: bool,
+    shortcuts: &[catalog::DiscoveredApp],
     store: &[store_apps::StoreApp],
 ) -> ManualCatalog {
     let mut map = HashMap::new();
@@ -1422,8 +1423,7 @@ fn build_manual_catalog_with(
         insert(item, CoreItemKind::Command, aliases);
     }
 
-    if discover_apps {
-        let shortcuts = discover_start_menu_apps();
+    {
         let mut names: HashSet<String> = shortcuts.iter().map(|a| a.name.to_lowercase()).collect();
         let packaged = store
             .iter()
@@ -1434,7 +1434,7 @@ fn build_manual_catalog_with(
                 path: format!("{}{}", store_apps::APPS_FOLDER_PREFIX, app.aumid),
                 aliases: catalog::app_aliases(&app.name),
             });
-        for app in shortcuts.into_iter().chain(packaged) {
+        for app in shortcuts.iter().cloned().chain(packaged) {
             let item = SearchItem {
                 id: ItemId(app.id),
                 kind: ItemKind::Application,
