@@ -268,23 +268,19 @@ pub struct NoteInline {
 
 pub fn note_inlines(input: &str) -> Vec<NoteInline> {
     let mut inlines = Vec::new();
-    scan_note_inlines(input, 0, 0, &mut |token| {
-        if let InlineToken::Span(inline) = token {
-            inlines.push(inline);
-        }
+    scan_note_inlines(input, 0, 0, &mut |InlineToken::Span(inline)| {
+        inlines.push(inline);
     });
     inlines
 }
 
 fn strip_inline_markers(input: &str) -> String {
     let mut markers = Vec::new();
-    scan_note_inlines(input, 0, 0, &mut |token| match token {
-        InlineToken::Span(inline) => {
-            markers.extend([
-                inline.outer.start..inline.content.start,
-                inline.content.end..inline.outer.end,
-            ]);
-        }
+    scan_note_inlines(input, 0, 0, &mut |InlineToken::Span(inline)| {
+        markers.extend([
+            inline.outer.start..inline.content.start,
+            inline.content.end..inline.outer.end,
+        ]);
     });
     markers.sort_unstable_by_key(|marker| marker.start);
     let mut cursor = 0;
