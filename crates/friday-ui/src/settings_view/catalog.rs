@@ -588,7 +588,12 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "定型文を登録して挿入します。",
                         Bool(field!(snippets_enabled)),
                     ),
-                    r("", "ランチャーに表示", "", Mock("snip.launcher", true)),
+                    r(
+                        "",
+                        "ランチャーに表示",
+                        "",
+                        Bool(field!(snippets_show_in_launcher)),
+                    ),
                     r(
                         "ショートカット",
                         "スニペットを開く",

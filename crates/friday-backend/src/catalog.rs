@@ -337,114 +337,287 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
 
 /// Real Windows Settings (`ms-settings:*`) catalog.
 pub fn windows_settings_catalog() -> Vec<(SearchItem, Vec<String>)> {
-    const PAGES: &[(&str, &str, &[&str])] = &[
+    // C# `WindowsSettingsCatalog.Pages` (ADR-0070): key, title, aliases.
+    const PAGES: &[(&str, &str, &str)] = &[
         (
-            "ms-settings:display",
-            "ディスプレイ設定",
-            &["display", "monitor", "resolution", "画面"],
+            "display",
+            "ディスプレイ",
+            "display, screen, monitor, 画面, 明るさ, 画面の明るさ, 拡大, ディスプレイの拡大, 解像度",
         ),
         (
-            "ms-settings:sound",
-            "サウンド設定",
-            &["sound", "audio", "volume", "音"],
+            "sound",
+            "サウンド",
+            "sound, audio, volume, 音量, 音, スピーカー, マイク",
+        ),
+        ("apps-volume", "音量ミキサー", "volume mixer, アプリの音量"),
+        ("notifications", "通知", "notifications, 通知の設定"),
+        (
+            "powersleep",
+            "電源",
+            "power, sleep, battery, スリープ, バッテリー, 電源とバッテリー",
         ),
         (
-            "ms-settings:bluetooth",
-            "Bluetooth とデバイス",
-            &["bluetooth", "devices", "デバイス"],
-        ),
-        (
-            "ms-settings:network-wifi",
-            "Wi-Fi・ネットワーク設定",
-            &["wifi", "network", "ネット"],
-        ),
-        (
-            "ms-settings:personalization",
-            "個人用設定・テーマ",
-            &["personalization", "theme", "wallpaper", "壁紙"],
-        ),
-        (
-            "ms-settings:colors",
-            "色・ダークモード設定",
-            &["colors", "dark mode", "light mode", "色"],
-        ),
-        (
-            "ms-settings:appsfeatures",
-            "インストール済みアプリ",
-            &["apps", "uninstall", "アプリ"],
-        ),
-        (
-            "ms-settings:startupapps",
-            "スタートアップ アプリ",
-            &["startup", "自動起動"],
-        ),
-        (
-            "ms-settings:defaultapps",
-            "既定のアプリ",
-            &["default apps", "関連付け"],
-        ),
-        (
-            "ms-settings:windowsupdate",
-            "Windows Update",
-            &["update", "更新"],
-        ),
-        (
-            "ms-settings:powersleep",
-            "電源とバッテリー",
-            &["power", "battery", "sleep", "電源"],
-        ),
-        (
-            "ms-settings:storagesense",
+            "storagesense",
             "ストレージ",
-            &["storage", "disk", "容量"],
+            "storage, disk space, ディスク容量, 空き容量",
         ),
         (
-            "ms-settings:privacy",
-            "プライバシーとセキュリティ",
-            &["privacy", "security"],
+            "storagepolicies",
+            "ストレージ センサー",
+            "storage sense, 容量の自動管理",
         ),
         (
-            "ms-settings:dateandtime",
+            "clipboard",
+            "クリップボード",
+            "clipboard, コピー履歴, Windows のクリップボード",
+        ),
+        (
+            "multitasking",
+            "マルチタスク",
+            "multitasking, snap, スナップ, 仮想デスクトップ",
+        ),
+        ("nightlight", "夜間モード", "night light, ブルーライト"),
+        (
+            "about",
+            "バージョン情報",
+            "about, system information, PC 情報, パソコンの情報",
+        ),
+        (
+            "remotedesktop",
+            "リモート デスクトップ",
+            "remote desktop, RDP, 遠隔接続",
+        ),
+        ("recovery", "回復", "recovery, リセット, 復元"),
+        (
+            "activation",
+            "ライセンス認証",
+            "activation, Windows ライセンス",
+        ),
+        (
+            "bluetooth",
+            "Bluetooth とデバイス",
+            "bluetooth, devices, ブルートゥース, デバイス",
+        ),
+        (
+            "printers",
+            "プリンターとスキャナー",
+            "printers, scanners, 印刷, プリンタ, スキャナ",
+        ),
+        ("mousetouchpad", "マウス", "mouse, ポインター, マウスの速度"),
+        (
+            "devices-touchpad",
+            "タッチパッド",
+            "touchpad, トラックパッド",
+        ),
+        ("typing", "入力", "typing, text input, 文字入力, 入力の設定"),
+        ("autoplay", "自動再生", "autoplay, メディアの自動再生"),
+        ("usb", "USB", "usb, USB の設定"),
+        (
+            "network-status",
+            "ネットワークとインターネット",
+            "network, internet, ネットワーク, インターネット, 接続",
+        ),
+        ("network-wifi", "Wi-Fi", "wifi, wireless, 無線, 無線 LAN"),
+        (
+            "network-ethernet",
+            "イーサネット",
+            "ethernet, wired, 有線 LAN",
+        ),
+        ("network-vpn", "VPN", "vpn, 仮想プライベートネットワーク"),
+        ("network-proxy", "プロキシ", "proxy, プロキシ サーバー"),
+        (
+            "network-airplanemode",
+            "機内モード",
+            "airplane mode, flight mode",
+        ),
+        (
+            "network-wifisettings",
+            "既知のネットワークの管理",
+            "known networks, 保存済み Wi-Fi",
+        ),
+        (
+            "defaultapps",
+            "既定のアプリ",
+            "default apps, 既定, デフォルトアプリ, 関連付け",
+        ),
+        (
+            "appsfeatures",
+            "インストールされているアプリ",
+            "installed apps, apps and features, アプリと機能, アンインストール",
+        ),
+        (
+            "startupapps",
+            "スタートアップ",
+            "startup apps, startup, 自動起動",
+        ),
+        (
+            "optionalfeatures",
+            "オプション機能",
+            "optional features, 追加機能",
+        ),
+        (
+            "appsforwebsites",
+            "Web サイト用のアプリ",
+            "apps for websites, ウェブサイト用のアプリ",
+        ),
+        (
+            "personalization-background",
+            "背景",
+            "background, wallpaper, 壁紙, デスクトップの背景",
+        ),
+        (
+            "personalization-colors",
+            "色",
+            "colors, accent, アクセントカラー, ダークモード",
+        ),
+        ("themes", "テーマ", "themes, theme, 外観"),
+        ("lockscreen", "ロック画面", "lock screen, ロック画面の背景"),
+        (
+            "personalization-start",
+            "スタート",
+            "start menu, スタートメニュー",
+        ),
+        ("taskbar", "タスク バー", "taskbar, タスクバー"),
+        ("fonts", "フォント", "fonts, font, 書体"),
+        (
+            "dateandtime",
             "日付と時刻",
-            &["date", "time", "clock", "時刻"],
+            "date and time, clock, timezone, 時計, 時刻, タイムゾーン",
         ),
         (
-            "ms-settings:regionlanguage",
-            "言語と地域・IME",
-            &["language", "ime", "keyboard", "言語"],
+            "regionlanguage",
+            "言語と地域",
+            "language and region, language, region, 言語, 地域",
         ),
         (
-            "ms-settings:taskbar",
-            "タスクバー設定",
-            &["taskbar", "タスクバー"],
+            "keyboard-advanced",
+            "キーボードの詳細設定",
+            "advanced keyboard, 入力言語, 入力方式",
+        ),
+        ("speech", "音声認識", "speech, speech recognition, 音声"),
+        (
+            "easeofaccess-keyboard",
+            "キーボード",
+            "keyboard, accessibility keyboard, 固定キー, フィルターキー",
         ),
         (
-            "ms-settings:about",
-            "システム情報 (PC の仕様)",
-            &["about", "system info", "スペック"],
+            "easeofaccess-mousepointer",
+            "マウス ポインターとタッチ",
+            "mouse pointer, touch, ポインターの色, ポインターの大きさ",
         ),
         (
-            "ms-settings:notifications",
-            "通知設定",
-            &["notifications", "通知"],
+            "easeofaccess-display",
+            "テキストのサイズ",
+            "text size, 文字のサイズ, 文字の大きさ",
         ),
         (
-            "ms-settings:clipboard",
-            "Windows クリップボード設定",
-            &["windows clipboard"],
+            "easeofaccess-magnifier",
+            "拡大鏡",
+            "magnifier, magnification",
+        ),
+        (
+            "easeofaccess-colorfilter",
+            "カラー フィルター",
+            "color filters, 色覚",
+        ),
+        (
+            "easeofaccess-highcontrast",
+            "コントラスト テーマ",
+            "contrast themes, high contrast, ハイコントラスト",
+        ),
+        (
+            "easeofaccess-narrator",
+            "ナレーター",
+            "narrator, screen reader, 読み上げ",
+        ),
+        (
+            "easeofaccess-visualeffects",
+            "視覚効果",
+            "visual effects, アニメーション, 透明効果",
+        ),
+        (
+            "privacy",
+            "プライバシーとセキュリティ",
+            "privacy, security, プライバシー, セキュリティ",
+        ),
+        (
+            "privacy-location",
+            "位置情報",
+            "location, GPS, 位置情報のアクセス許可",
+        ),
+        (
+            "privacy-webcam",
+            "カメラ",
+            "camera privacy, webcam, カメラのアクセス許可",
+        ),
+        (
+            "privacy-microphone",
+            "マイク",
+            "microphone privacy, マイクのアクセス許可",
+        ),
+        (
+            "privacy-feedback",
+            "診断とフィードバック",
+            "diagnostics and feedback, 診断データ",
+        ),
+        (
+            "privacy-documents",
+            "ドキュメント",
+            "documents privacy, ドキュメントのアクセス許可",
+        ),
+        (
+            "privacy-pictures",
+            "ピクチャ",
+            "pictures privacy, 写真のアクセス許可",
+        ),
+        (
+            "privacy-videos",
+            "ビデオ",
+            "videos privacy, 動画のアクセス許可",
+        ),
+        (
+            "privacy-broadfilesystemaccess",
+            "ファイル システム",
+            "file system privacy, ファイルのアクセス許可",
+        ),
+        (
+            "windowsupdate",
+            "Windows Update",
+            "windows update, 更新, Windows 更新",
+        ),
+        (
+            "windowsupdate-history",
+            "更新の履歴",
+            "update history, 更新履歴",
+        ),
+        (
+            "windowsupdate-options",
+            "Windows Update の詳細オプション",
+            "advanced update options, 更新の詳細設定",
+        ),
+        (
+            "windowsdefender",
+            "Windows セキュリティ",
+            "windows security, defender, ウイルス対策",
+        ),
+        (
+            "troubleshoot",
+            "トラブルシューティング",
+            "troubleshoot, troubleshooter, 問題の解決",
         ),
     ];
 
     PAGES
         .iter()
-        .map(|(uri, title, aliases)| {
+        .map(|(key, title, aliases)| {
+            let uri = format!("ms-settings:{key}");
             (
                 SearchItem {
                     id: ItemId::from(format!("friday:{uri}").as_str()),
                     kind: ItemKind::WindowsSetting,
                     title: (*title).to_owned(),
                     location: None,
-                    target_path: (*uri).to_owned(),
+                    target_path: uri,
                     section: "Windows 設定".to_owned(),
                     icon: IconHint::Glyph {
                         codepoint: '\u{F6AA}',
@@ -457,7 +630,7 @@ pub fn windows_settings_catalog() -> Vec<(SearchItem, Vec<String>)> {
                     opens_mode: None,
                     opens_window: None,
                 },
-                aliases.iter().map(|s| (*s).to_owned()).collect(),
+                aliases.split(", ").map(str::to_owned).collect(),
             )
         })
         .collect()

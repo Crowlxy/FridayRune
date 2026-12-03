@@ -2776,6 +2776,18 @@ impl FridayUiState {
         let Some(item) = self.selected_search_item().cloned() else {
             return;
         };
+        // A snippet listed in the Launcher fills its arguments like the Snippets screen.
+        if let Some(snippet_id) = item.id.0.strip_prefix("snippet:") {
+            if let Some(snip) = self
+                .backend
+                .search_snippets("")
+                .into_iter()
+                .find(|s| s.id.0 == snippet_id)
+            {
+                self.submit_snippet_entry(snip, &values, copy_only);
+            }
+            return;
+        }
         let required: Vec<String> = item
             .arguments
             .iter()
@@ -2848,6 +2860,15 @@ impl FridayUiState {
         let Some(snip) = self.snippet_items.get(self.selected).cloned() else {
             return;
         };
+        self.submit_snippet_entry(snip, values, copy_only);
+    }
+
+    fn submit_snippet_entry(
+        &mut self,
+        snip: SnippetEntry,
+        values: &HashMap<String, String>,
+        copy_only: bool,
+    ) {
         let expansion = self.backend.expand_snippet(&snip.id, values);
         let empty = |name: &str| values.get(name).is_none_or(|v| v.is_empty());
         let mut missing: Vec<String> = snip

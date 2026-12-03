@@ -354,6 +354,9 @@ pub struct FridaySettings {
     #[serde(default = "default_clipboard_max_items")]
     pub clipboard_max_items: u32,
     pub snippets_enabled: bool,
+    /// `snippets.showInLauncher`: snippets (and their commands) in Launcher search.
+    #[serde(default = "default_true")]
+    pub snippets_show_in_launcher: bool,
     #[serde(default = "default_true")]
     pub snippets_global_expand: bool,
     pub notes_enabled: bool,
@@ -472,6 +475,7 @@ impl Default for FridaySettings {
             clipboard_excluded_apps: Vec::new(),
             clipboard_excluded_titles: Vec::new(),
             snippets_enabled: true,
+            snippets_show_in_launcher: true,
             snippets_global_expand: true,
             notes_enabled: false,
             tile_launcher_enabled: true,

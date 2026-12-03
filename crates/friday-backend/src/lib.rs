@@ -176,6 +176,8 @@ pub struct RealBackend {
     store_apps_ready: Arc<AtomicBool>,
     /// `applications.hidden` / `aliases` the catalog was last built with.
     built_app_prefs: AppPrefs,
+    /// Whether the catalog was last built with snippets in it.
+    built_snippets_in_launcher: bool,
     /// Backup file opened in Settings › バックアップ, until imported or closed.
     opened_backup: Option<(PathBuf, backup::BackupContents)>,
     preview_dirty: Arc<AtomicBool>,
@@ -286,11 +288,18 @@ impl RealBackend {
             Vec::new()
         };
         let built_app_prefs = app_prefs(&loaded_settings);
+        let built_snippets_in_launcher = snippets_in_launcher(&loaded_settings);
         let ManualCatalog {
             items: manual_items,
             order: manual_order,
             core_items: core_manual,
-        } = build_manual_catalog_with(&loaded_settings, &shortcut_apps, &[], &shared.commands);
+        } = build_manual_catalog_with(
+            &loaded_settings,
+            &shortcut_apps,
+            &[],
+            &shared.commands,
+            &snippet_library,
+        );
 
         let mut initial_index = Index::new();
         // A backup import staged usage and learning for this start (C# `BackupUsagePending`).
@@ -385,6 +394,7 @@ impl RealBackend {
             shortcut_apps,
             store_apps_ready: Arc::new(AtomicBool::new(false)),
             built_app_prefs,
+            built_snippets_in_launcher,
             preview_dirty,
             indexed_count,
             manual_items,
@@ -594,7 +604,9 @@ impl RealBackend {
             &self.shortcut_apps,
             store.as_deref().unwrap_or_default(),
             &self.shared_defs.commands,
+            &self.snippet_library,
         );
+        self.built_snippets_in_launcher = snippets_in_launcher(&self.loaded_settings);
         let mut index = self.index.write().unwrap();
         index.replace_source_prepared(
             SOURCE_MANUAL,
@@ -744,6 +756,9 @@ impl RealBackend {
         save_snippets(&self.paths, &entries)?;
         self.snippets = entries;
         self.refresh_snippet_library();
+        if snippets_in_launcher(&self.loaded_settings) {
+            self.rebuild_manual_catalog();
+        }
         Ok(())
     }
 
@@ -1448,6 +1463,14 @@ fn listed_apps(
     shortcuts.iter().cloned().chain(packaged).collect()
 }
 
+/// Launcher item id prefix of a snippet (C# `SnippetScreen.ItemPrefix`).
+pub const SNIPPET_ITEM_PREFIX: &str = "snippet:";
+
+/// Snippets and their commands are Launcher items (C# `Snippets is { Enabled, ShowInLauncher }`).
+fn snippets_in_launcher(loaded: &LoadedSettings) -> bool {
+    loaded.settings.snippets_enabled && loaded.settings.snippets_show_in_launcher
+}
+
 /// `loadSharedDefinitions` and the files to read; empty when shared definitions are off.
 fn shared_key(loaded: &LoadedSettings) -> (bool, Vec<String>) {
     (
@@ -1472,6 +1495,7 @@ fn build_manual_catalog_with(
     shortcuts: &[catalog::DiscoveredApp],
     store: &[store_apps::StoreApp],
     shared_commands: &[shared_defs::SharedCommand],
+    snippets: &[SnippetEntry],
 ) -> ManualCatalog {
     let mut map = HashMap::new();
     let mut order = Vec::new();
@@ -1502,7 +1526,7 @@ fn build_manual_catalog_with(
             } else {
                 match item.id.0.as_str() {
                     "friday:clipboard-history" => loaded.settings.clipboard_enabled,
-                    "friday:snippets" => loaded.settings.snippets_enabled,
+                    "friday:snippets" => snippets_in_launcher(loaded),
                     "friday:notes" | "friday:tasks" => loaded.settings.notes_enabled,
                     "friday:tiles" => loaded.settings.tile_launcher_enabled,
                     "friday:ai" => loaded.settings.ai_enabled,
@@ -1631,6 +1655,39 @@ fn build_manual_catalog_with(
             CoreItemKind::Command,
             cmd.alias.iter().cloned().collect(),
         );
+    }
+
+    // Snippets (C# `SnippetItems`, `snippets.showInLauncher`): Enter pastes, like the Snippets
+    // screen; arguments are filled inline.
+    if snippets_in_launcher(loaded) {
+        for snippet in snippets.iter().filter(|s| s.enabled) {
+            let mut title = match snippet.keyword.as_deref().map(str::trim) {
+                Some(keyword) if !keyword.is_empty() => format!("{} ({keyword})", snippet.name),
+                _ => snippet.name.clone(),
+            };
+            if snippet.shared {
+                title.push_str("（共有）");
+            }
+            let item = SearchItem {
+                id: ItemId(format!("{SNIPPET_ITEM_PREFIX}{}", snippet.id.0)),
+                kind: ItemKind::Command,
+                title,
+                location: None,
+                target_path: String::new(),
+                section: "スニペット".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F2F0}',
+                    tone: Some(TileTone::Green),
+                },
+                pinned: false,
+                primary_action_label: "スニペットを貼り付け".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: snippet.arguments.clone(),
+                opens_mode: None,
+                opens_window: None,
+            };
+            insert(item, CoreItemKind::Snippet, Vec::new());
+        }
     }
 
     {
@@ -2872,6 +2929,14 @@ impl ActionService for RealBackend {
                 }
             }
             _ => {
+                // A snippet listed in the Launcher pastes like the Snippets screen.
+                if let Some(snippet_id) = target.0.strip_prefix(SNIPPET_ITEM_PREFIX) {
+                    return self.execute(
+                        "paste_snippet",
+                        &ItemId(snippet_id.to_owned()),
+                        confirmed,
+                    );
+                }
                 // Default "open" / "launch" action.
                 // Shared Commands (C# `LaunchAsync` + `CommandApprovalStore`): the first run and
                 // any change to the command line ask before running.
@@ -3108,6 +3173,7 @@ impl FridayBackend for RealBackend {
         if snapshot.notes_enabled != notes_were_enabled
             || shared_changed
             || app_prefs(&self.loaded_settings) != self.built_app_prefs
+            || snippets_in_launcher(&self.loaded_settings) != self.built_snippets_in_launcher
         {
             self.rebuild_manual_catalog();
         }
@@ -3715,6 +3781,9 @@ impl FridayBackend for RealBackend {
         if outcome.snippets_changed {
             self.snippets = load_snippets(&self.paths);
             self.refresh_snippet_library();
+            if !outcome.settings_written && snippets_in_launcher(&self.loaded_settings) {
+                self.rebuild_manual_catalog();
+            }
         }
         if outcome.settings_written {
             // The watcher will see this write too; the reload then finds nothing new.
@@ -4017,23 +4086,102 @@ fn url_encode(input: &str) -> String {
     out
 }
 
+/// Title ranges the query's words hit, for highlighting (C# `MatchHighlight.Ranges`): every
+/// folded match of each word (width, kana and case folded, up to 32), else the word's letters in
+/// order (word starts first, like an abbreviation `vsc`), merged. UTF-8 byte ranges of `title`.
 fn compute_match_ranges(title: &str, query: &str) -> Vec<MatchRange> {
-    let q = query.trim();
-    if q.is_empty() {
+    use friday_search::text::{find_all, fold_unit};
+
+    const MAX_PER_TOKEN: usize = 32;
+    if title.is_empty() {
         return Vec::new();
     }
-    // Strip operator tokens so highlight focuses on the plain search term.
-    let term = q
+    let units: Vec<u16> = title.encode_utf16().collect();
+    let mut folded: Option<Vec<u16>> = None;
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    // Operator words (`ext:`, `!x`) filter results; they are not in the title.
+    for token in query
         .split_whitespace()
-        .find(|tok| !tok.contains(':') && !tok.starts_with('!'))
-        .unwrap_or(q);
-    if term.is_empty() {
-        return Vec::new();
+        .filter(|t| !t.contains(':') && !t.starts_with('!'))
+    {
+        let token: Vec<u16> = token.encode_utf16().collect();
+        let exact = find_all(&units, &token, MAX_PER_TOKEN);
+        if !exact.is_empty() {
+            found.extend(exact.into_iter().map(|(s, l)| (s as usize, l as usize)));
+            continue;
+        }
+        let title_folded =
+            folded.get_or_insert_with(|| units.iter().map(|u| fold_unit(*u)).collect());
+        let token_folded: Vec<u16> = token.iter().map(|u| fold_unit(*u)).collect();
+        if let Some(positions) = pick_in_order(title_folded, &token_folded, true)
+            .or_else(|| pick_in_order(title_folded, &token_folded, false))
+        {
+            found.extend(positions.into_iter().map(|p| (p, 1)));
+        }
     }
-    friday_search::content::find_utf8_byte_matches(title, term, 1)
+    found.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (start, len) in found {
+        match merged.last_mut() {
+            Some(last) if start <= last.0 + last.1 => {
+                last.1 = last.1.max(start + len - last.0);
+            }
+            _ => merged.push((start, len)),
+        }
+    }
+    // UTF-16 offsets → UTF-8 byte offsets on character boundaries.
+    let mut byte_at = Vec::with_capacity(units.len() + 1);
+    for (byte, ch) in title.char_indices() {
+        byte_at.push(byte);
+        if ch.len_utf16() == 2 {
+            byte_at.push(byte);
+        }
+    }
+    byte_at.push(title.len());
+    let end_byte = |unit: usize| {
+        let unit = unit.min(units.len());
+        // A range ending inside a surrogate pair covers the whole character.
+        if unit < units.len() && unit > 0 && byte_at[unit] == byte_at[unit - 1] {
+            title[byte_at[unit]..]
+                .chars()
+                .next()
+                .map_or(title.len(), |c| byte_at[unit] + c.len_utf8())
+        } else {
+            byte_at[unit]
+        }
+    };
+    merged
         .into_iter()
-        .map(|(start, end)| MatchRange { start, end })
+        .map(|(start, len)| MatchRange {
+            start: byte_at[start.min(units.len())],
+            end: end_byte(start + len),
+        })
+        .filter(|r| r.start < r.end)
         .collect()
+}
+
+/// C# `MatchHighlight.Pick`: positions of `token`'s units in `title`, left to right; with
+/// `word_starts_only` each must start a word (no letter or digit before it).
+fn pick_in_order(title: &[u16], token: &[u16], word_starts_only: bool) -> Option<Vec<usize>> {
+    let is_word = |u: u16| char::from_u32(u32::from(u)).is_some_and(char::is_alphanumeric);
+    let mut positions = Vec::with_capacity(token.len());
+    let mut from = 0;
+    for &c in token {
+        let mut at = title[from.min(title.len())..]
+            .iter()
+            .position(|&u| u == c)
+            .map(|i| i + from);
+        while word_starts_only && let Some(i) = at.filter(|&i| i > 0 && is_word(title[i - 1])) {
+            at = title[i + 1..]
+                .iter()
+                .position(|&u| u == c)
+                .map(|j| j + i + 1);
+        }
+        let at = at?;
+        positions.push(at);
+        from = at + 1;
+    }
+    Some(positions)
 }
 
 impl RealBackend {
@@ -4930,6 +5078,88 @@ mod tests {
         backend.notify_settings_changed().unwrap();
         assert!(!backend.manual_items.contains_key(&id));
         assert_eq!(backend.search_snippets("署名").len(), 1);
+        drop(backend);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn highlight_follows_csharp_match_highlight() {
+        let ranges = |title: &str, query: &str| -> Vec<(usize, usize)> {
+            compute_match_ranges(title, query)
+                .into_iter()
+                .map(|r| (r.start, r.end))
+                .collect()
+        };
+        assert_eq!(
+            ranges("Visual Studio Code", "vsc"),
+            [(0, 1), (7, 8), (14, 15)]
+        );
+        assert_eq!(ranges("ＡＢＣ", "abc"), [(0, 9)]);
+        assert_eq!(ranges("aaa", "a"), [(0, 3)]);
+        assert_eq!(
+            ranges("見積書 2026 見積", "見積 ext:pdf"),
+            [(0, 6), (15, 21)]
+        );
+        assert_eq!(ranges("メモ😀帳", "😀"), [(6, 10)]);
+        assert!(ranges("Excel", "zz").is_empty());
+    }
+
+    #[test]
+    fn snippets_are_launcher_items_while_show_in_launcher_is_on() {
+        let root = temp_root("snippet-launcher");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(
+            &paths.snippets_json(),
+            r#"{"snippets":[{"id":"sig","name":"署名テンプレート","text":"山田","keyword":";sig"}]}"#
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let find = |backend: &RealBackend| {
+            backend
+                .search_launcher(1, "署名テンプレート", false)
+                .items
+                .into_iter()
+                .find(|i| i.id.0 == "snippet:sig")
+        };
+        let item = find(&backend).expect("listed");
+        assert_eq!(item.title, "署名テンプレート (;sig)");
+        assert!(matches!(
+            backend.execute("open", &item.id, false),
+            ActionResult::Success { notice } if notice.contains("署名テンプレート")
+        ));
+
+        backend.settings_mut().snippets_show_in_launcher = false;
+        backend.notify_settings_changed().unwrap();
+        assert!(find(&backend).is_none());
+        let saved = read_json(paths.settings_json());
+        assert_eq!(saved["snippets"]["showInLauncher"], false);
+        assert!(
+            !backend.manual_items.contains_key("friday:snippets"),
+            "the command goes with it (C#)"
+        );
+        drop(backend);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn windows_settings_follow_the_csharp_catalog() {
+        let pages = catalog::windows_settings_catalog();
+        assert_eq!(pages.len(), 66, "C# WindowsSettingsCatalog.Pages");
+        let root = temp_root("ms-settings");
+        let backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
+        for (query, uri) in [
+            ("画面の明るさ", "ms-settings:display"),
+            ("音量ミキサー", "ms-settings:apps-volume"),
+            ("vpn", "ms-settings:network-vpn"),
+        ] {
+            let page = backend.search_launcher(1, query, false);
+            assert!(
+                page.items.iter().any(|i| i.target_path == uri),
+                "{query} → {uri}: {:?}",
+                page.items.iter().map(|i| &i.title).collect::<Vec<_>>()
+            );
+        }
         drop(backend);
         fs::remove_dir_all(root).ok();
     }

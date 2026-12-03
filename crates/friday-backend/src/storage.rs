@@ -213,6 +213,9 @@ impl LoadedSettings {
         if let Some(b) = nested_bool(&raw, "snippets", "enabled") {
             s.snippets_enabled = b;
         }
+        if let Some(b) = nested_bool(&raw, "snippets", "showInLauncher") {
+            s.snippets_show_in_launcher = b;
+        }
         if let Some(b) = nested_bool(&raw, "notes", "enabled") {
             s.notes_enabled = b;
         }
@@ -658,6 +661,12 @@ impl LoadedSettings {
             );
         }
         set_nested_bool(&mut self.raw, "snippets", "enabled", s.snippets_enabled);
+        set_nested_bool(
+            &mut self.raw,
+            "snippets",
+            "showInLauncher",
+            s.snippets_show_in_launcher,
+        );
         set_nested_bool(
             &mut self.raw,
             "snippets",
