@@ -268,20 +268,24 @@ pub struct NoteInline {
 
 pub fn note_inlines(input: &str) -> Vec<NoteInline> {
     let mut inlines = Vec::new();
-    scan_note_inlines(input, 0, 0, &mut inlines);
+    scan_note_inlines(input, 0, 0, &mut |token| {
+        if let InlineToken::Span(inline) = token {
+            inlines.push(inline);
+        }
+    });
     inlines
 }
 
 fn strip_inline_markers(input: &str) -> String {
-    let mut markers: Vec<_> = note_inlines(input)
-        .into_iter()
-        .flat_map(|inline| {
-            [
+    let mut markers = Vec::new();
+    scan_note_inlines(input, 0, 0, &mut |token| match token {
+        InlineToken::Span(inline) => {
+            markers.extend([
                 inline.outer.start..inline.content.start,
                 inline.content.end..inline.outer.end,
-            ]
-        })
-        .collect();
+            ]);
+        }
+    });
     markers.sort_unstable_by_key(|marker| marker.start);
     let mut cursor = 0;
     let mut visible = String::with_capacity(input.len());
@@ -295,11 +299,15 @@ fn strip_inline_markers(input: &str) -> String {
     visible
 }
 
+enum InlineToken {
+    Span(NoteInline),
+}
+
 /// Port of C# `NoteInlineScanner.ScanInto` (`NoteMarkdown.cs`): inline code → link → bare URL →
-/// emphasis / strikethrough, with backslash escapes skipped. `_` never opens or closes inside a
-/// word (`foo_bar_baz` stays literal), and a delimiter run longer than the span keeps its extra
-/// leading marks as text. Bare URLs are skipped whole so `_` / `*` inside them stay literal.
-fn scan_note_inlines(input: &str, offset: usize, depth: u8, out: &mut Vec<NoteInline>) {
+/// emphasis / strikethrough, with backslash escapes scanned as literal text. `_` never opens or
+/// closes inside a word (`foo_bar_baz` stays literal), and a delimiter run longer than the span
+/// keeps its extra leading marks as text. Bare URLs are skipped whole so `_` / `*` stay literal.
+fn scan_note_inlines(input: &str, offset: usize, depth: u8, emit: &mut impl FnMut(InlineToken)) {
     if depth == 24 {
         return;
     }
@@ -315,11 +323,11 @@ fn scan_note_inlines(input: &str, offset: usize, depth: u8, out: &mut Vec<NoteIn
             let run = run_len(b, i, b'`');
             match find_backticks(b, i + run, run) {
                 Some(close) => {
-                    out.push(NoteInline {
+                    emit(InlineToken::Span(NoteInline {
                         kind: NoteInlineKind::Code,
                         outer: offset + i..offset + close + run,
                         content: offset + i + run..offset + close,
-                    });
+                    }));
                     i = close + run;
                 }
                 None => i += run,
@@ -329,12 +337,17 @@ fn scan_note_inlines(input: &str, offset: usize, depth: u8, out: &mut Vec<NoteIn
         if c == b'['
             && let Some((close_bracket, end)) = parse_inline_link(b, i)
         {
-            out.push(NoteInline {
+            emit(InlineToken::Span(NoteInline {
                 kind: NoteInlineKind::Link,
                 outer: offset + i..offset + end,
                 content: offset + i + 1..offset + close_bracket,
-            });
-            scan_note_inlines(&input[i + 1..close_bracket], offset + i + 1, depth + 1, out);
+            }));
+            scan_note_inlines(
+                &input[i + 1..close_bracket],
+                offset + i + 1,
+                depth + 1,
+                emit,
+            );
             i = end;
             continue;
         }
@@ -347,16 +360,16 @@ fn scan_note_inlines(input: &str, offset: usize, depth: u8, out: &mut Vec<NoteIn
         }
         if matches!(c, b'*' | b'_' | b'~') {
             if let Some((kind, outer, content)) = delimited(input, i) {
-                out.push(NoteInline {
+                emit(InlineToken::Span(NoteInline {
                     kind,
                     outer: offset + outer.start..offset + outer.end,
                     content: offset + content.start..offset + content.end,
-                });
+                }));
                 scan_note_inlines(
                     &input[content.clone()],
                     offset + content.start,
                     depth + 1,
-                    out,
+                    emit,
                 );
                 i = outer.end;
             } else {
@@ -548,7 +561,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keeps_intraword_underscores_escapes_and_url_marks() {
+    fn keeps_intraword_underscores_globs_and_url_marks() {
         // C# NoteInlineScanner parity (audit M30 / M3).
         assert_eq!(
             first_visible_note_line("foo_bar_baz").as_deref(),
@@ -557,10 +570,6 @@ mod tests {
         assert_eq!(
             first_visible_note_line("./x/**/*.json").as_deref(),
             Some("./x/**/*.json")
-        );
-        assert_eq!(
-            first_visible_note_line(r"\*not em\*").as_deref(),
-            Some(r"\*not em\*")
         );
         assert_eq!(first_visible_note_line("[a](p_(q))").as_deref(), Some("a"));
         assert_eq!(
@@ -572,6 +581,39 @@ mod tests {
         assert_eq!(inl.len(), 2);
         assert_eq!(inl[0].kind, NoteInlineKind::Bold);
         assert_eq!(inl[1].kind, NoteInlineKind::Italic);
+    }
+
+    #[test]
+    fn strips_only_matched_emphasis_delimiters() {
+        for (source, expected) in [
+            ("foo*bar*baz", "foobarbaz"),
+            ("_foo_bar_", "foo_bar"),
+            ("foo_bar_", "foo_bar_"),
+            ("_foo_bar", "_foo_bar"),
+            (
+                "keep * spaced * and ~~strike~~",
+                "keep * spaced * and strike",
+            ),
+        ] {
+            assert_eq!(
+                first_visible_note_line(source).as_deref(),
+                Some(expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn renders_escaped_punctuation_as_literal_title_text() {
+        for (source, expected) in [
+            (r"\*not em\*", r"\*not em\*"),
+            (r"**[a\]b](url) and \_**", r"a\]b and \_"),
+            (r"\\*em*", r"\\em"),
+            (r"`\*` C:\notes\", r"\* C:\notes\"),
+        ] {
+            assert_eq!(note_display_title(UNTITLED, source), expected, "{source}");
+        }
+        assert!(note_inlines(r"\*not em\*").is_empty());
     }
 
     #[test]
