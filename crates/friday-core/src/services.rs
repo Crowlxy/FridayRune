@@ -80,6 +80,12 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         false
     }
 
+    /// Applies `settings.json` again when it was edited outside Friday since the last call.
+    /// Returns `true` when the settings changed (the host then refreshes every window).
+    fn take_settings_reloaded(&mut self) -> bool {
+        false
+    }
+
     /// Non-blocking poll hook reporting whether asynchronous icon extraction completed since the
     /// last frame. Unlike [`Self::poll_background`], this only requests a view repaint (it must
     /// not re-run search queries).

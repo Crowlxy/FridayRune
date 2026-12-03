@@ -320,6 +320,22 @@ impl SharedBackendProxy {
 impl FridayBackend for SharedBackendProxy {
     fn poll_background(&mut self) -> bool {
         let mut changed = self.sync_mirrors();
+        // settings.json edited outside Friday (S-01): every window picks up the new values.
+        let reloaded = {
+            let mut guard = self.hub.backend.borrow_mut();
+            let reloaded = guard.take_settings_reloaded();
+            if reloaded {
+                self.settings_cache = guard.settings().clone();
+                self.notes_cache = guard.notes().to_vec();
+            }
+            reloaded
+        };
+        if reloaded {
+            self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            self.hub.wake_all();
+            changed = true;
+        }
         let bg = {
             let mut guard = self.hub.backend.borrow_mut();
             let b = guard.poll_background();

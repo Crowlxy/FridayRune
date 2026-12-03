@@ -28,7 +28,7 @@ const BUFFER_WORDS: usize = 64 * 1024 / size_of::<u32>();
 const MAX_PENDING_PATHS: usize = 4096;
 
 #[repr(C)]
-struct Overlapped {
+pub(crate) struct Overlapped {
     internal: usize,
     internal_high: usize,
     offset: [u32; 2],

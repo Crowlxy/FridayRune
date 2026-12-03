@@ -17,6 +17,8 @@ pub mod preview;
 mod preview_text;
 #[cfg(any(windows, test))]
 mod raw_input;
+#[cfg(windows)]
+mod settings_watch;
 pub mod storage;
 pub mod switcher_thumbnails;
 mod thumbnails;
@@ -158,6 +160,8 @@ pub struct RealBackend {
     index_work: Arc<IndexWork>,
     index_epoch: Arc<AtomicUsize>,
     background_dirty: Arc<AtomicBool>,
+    /// Raised by `settings_watch` when `settings.json` changes on disk (S-01).
+    settings_file_changed: Arc<AtomicBool>,
     preview_dirty: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
     manual_items: HashMap<String, SearchItem>,
@@ -327,6 +331,7 @@ impl RealBackend {
             index_work,
             index_epoch,
             background_dirty,
+            settings_file_changed: Arc::new(AtomicBool::new(false)),
             preview_dirty,
             indexed_count,
             manual_items,
@@ -374,6 +379,19 @@ impl RealBackend {
             window_actions: Default::default(),
         };
         backend.sync_raw_input();
+        // External edits of settings.json apply live (C# `SettingsFileWatcher`): one thread
+        // blocked in `ReadDirectoryChangesW`, only for the real app (it has a wake hook).
+        #[cfg(windows)]
+        if background_index
+            && !cfg!(test)
+            && let Some(wake) = backend.wake.clone()
+        {
+            settings_watch::start(
+                &backend.paths.settings_json(),
+                Arc::clone(&backend.settings_file_changed),
+                wake,
+            );
+        }
         if background_index {
             let guard = backend.index_work.acquire(None).unwrap();
             backend.restart_watcher();
@@ -2730,6 +2748,10 @@ impl FridayBackend for RealBackend {
         changed
     }
 
+    fn take_settings_reloaded(&mut self) -> bool {
+        self.reload_settings_if_changed()
+    }
+
     fn poll_icons_ready(&mut self) -> bool {
         self.icons.take_dirty()
     }
@@ -3259,29 +3281,7 @@ impl FridayBackend for RealBackend {
             self.snippets = load_snippets(&self.paths);
         }
         if parts.settings {
-            let previous =
-                std::mem::replace(&mut self.loaded_settings, LoadedSettings::load(&self.paths));
-            let root = notes_dir(&self.paths, &self.loaded_settings.settings.notes_folder);
-            if root != self.notes_root
-                || previous.settings.notes_enabled != self.loaded_settings.settings.notes_enabled
-            {
-                self.replace_notes_root(root);
-            }
-            self.rebuild_manual_catalog();
-            if self.background_index
-                && previous
-                    .registered_folders
-                    .iter()
-                    .map(|f| (&f.path, f.max_depth))
-                    .ne(self
-                        .loaded_settings
-                        .registered_folders
-                        .iter()
-                        .map(|f| (&f.path, f.max_depth)))
-            {
-                self.registered_folders_changed(None)?;
-            }
-            self.apply_settings()?;
+            self.adopt_settings(LoadedSettings::load(&self.paths))?;
         } else if parts.snippets {
             self.sync_raw_input();
         }
@@ -3586,6 +3586,73 @@ fn compute_match_ranges(title: &str, query: &str) -> Vec<MatchRange> {
         .collect()
 }
 
+impl RealBackend {
+    /// Makes `loaded` the current settings and applies what depends on them (notes folder,
+    /// manual catalog, registered folders). Shared by backup import and the external-edit reload.
+    fn adopt_settings(&mut self, loaded: LoadedSettings) -> Result<(), String> {
+        let previous = std::mem::replace(&mut self.loaded_settings, loaded);
+        let root = notes_dir(&self.paths, &self.loaded_settings.settings.notes_folder);
+        if root != self.notes_root
+            || previous.settings.notes_enabled != self.loaded_settings.settings.notes_enabled
+        {
+            self.replace_notes_root(root);
+        }
+        self.rebuild_manual_catalog();
+        if self.background_index
+            && previous
+                .registered_folders
+                .iter()
+                .map(|f| (&f.path, f.max_depth))
+                .ne(self
+                    .loaded_settings
+                    .registered_folders
+                    .iter()
+                    .map(|f| (&f.path, f.max_depth)))
+        {
+            self.registered_folders_changed(None)?;
+        }
+        self.apply_settings()
+    }
+
+    /// Reads `settings.json` again after `settings_watch` saw it change (S-01, C#
+    /// `OnSettingsFileChanged`). Returns `true` when the settings in memory changed.
+    ///
+    /// - Friday's own atomic save also notifies; the file then parses to the settings already in
+    ///   memory and nothing happens.
+    /// - A file that does not parse (a half-typed edit) keeps the current settings and stops
+    ///   Friday from writing over it until it parses again.
+    pub fn reload_settings_if_changed(&mut self) -> bool {
+        if !self.settings_file_changed.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let Ok(text) = fs::read_to_string(self.paths.settings_json()) else {
+            // Missing or still being written: the next notification looks again.
+            return false;
+        };
+        let raw = match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
+            text.trim_start_matches('\u{FEFF}'),
+        ) {
+            Ok(raw) => raw,
+            Err(error) => {
+                if !self.loaded_settings.parse_failed {
+                    eprintln!(
+                        "Friday: settings.json を読み取れません（{error}）。直るまで上書きしません"
+                    );
+                    self.loaded_settings.parse_failed = true;
+                }
+                return false;
+            }
+        };
+        if raw == self.loaded_settings.raw && !self.loaded_settings.parse_failed {
+            return false;
+        }
+        if let Err(error) = self.adopt_settings(LoadedSettings::load(&self.paths)) {
+            eprintln!("Friday: 外部で変わった設定を反映できません: {error}");
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3853,6 +3920,61 @@ mod tests {
         assert_eq!(commands[2].command, "legacy-path.exe");
         let item = &backend.manual_items["cmd:0:Editor"];
         assert_eq!(item.target_path, canonical.command);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn external_settings_edits_reload_and_own_saves_do_not() {
+        // S-01: C# `OnSettingsFileChanged` applies hand edits live; Friday must not overwrite
+        // them with its in-memory copy on the next save.
+        let root = temp_root("settings-external-edit");
+        let paths = FridayPaths::from_root(&root);
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        assert!(!backend.reload_settings_if_changed(), "no notification yet");
+
+        write_atomic(
+            &paths.settings_json(),
+            br#"{"theme":"light","maxResults":7}"#,
+        )
+        .unwrap();
+        backend.settings_file_changed.store(true, Ordering::Release);
+        assert!(backend.reload_settings_if_changed());
+        assert_eq!(
+            backend.settings().theme,
+            friday_core::settings::ThemeMode::Light
+        );
+
+        // Friday's own save notifies too, but the file matches what is in memory.
+        backend.settings_mut().palette_hotkey = "Alt+Q".into();
+        backend.notify_settings_changed().unwrap();
+        backend.settings_file_changed.store(true, Ordering::Release);
+        assert!(!backend.reload_settings_if_changed());
+        let saved = fs::read_to_string(paths.settings_json()).unwrap();
+        assert!(
+            saved.to_lowercase().contains("\"light\""),
+            "external edit kept: {saved}"
+        );
+        assert!(saved.contains("maxResults"), "unknown keys kept: {saved}");
+
+        // A half-typed edit keeps the settings and blocks overwriting until it parses again.
+        write_atomic(&paths.settings_json(), b"{\"theme\":").unwrap();
+        backend.settings_file_changed.store(true, Ordering::Release);
+        assert!(!backend.reload_settings_if_changed());
+        assert_eq!(
+            backend.settings().theme,
+            friday_core::settings::ThemeMode::Light
+        );
+        assert!(backend.notify_settings_changed().is_err());
+        assert_eq!(fs::read(paths.settings_json()).unwrap(), b"{\"theme\":");
+        write_atomic(&paths.settings_json(), br#"{"theme":"dark"}"#).unwrap();
+        backend.settings_file_changed.store(true, Ordering::Release);
+        assert!(backend.reload_settings_if_changed());
+        assert_eq!(
+            backend.settings().theme,
+            friday_core::settings::ThemeMode::Dark
+        );
+        assert!(backend.notify_settings_changed().is_ok());
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
