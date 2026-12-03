@@ -172,6 +172,8 @@ pub struct RealBackend {
     shortcut_apps: Vec<catalog::DiscoveredApp>,
     /// Raised when `store_apps` was filled, so the next poll adds them to the catalog.
     store_apps_ready: Arc<AtomicBool>,
+    /// `applications.hidden` / `aliases` the catalog was last built with.
+    built_app_prefs: AppPrefs,
     /// Backup file opened in Settings › バックアップ, until imported or closed.
     opened_backup: Option<(PathBuf, backup::BackupContents)>,
     preview_dirty: Arc<AtomicBool>,
@@ -259,6 +261,7 @@ impl RealBackend {
         } else {
             Vec::new()
         };
+        let built_app_prefs = app_prefs(&loaded_settings);
         let ManualCatalog {
             items: manual_items,
             order: manual_order,
@@ -357,6 +360,7 @@ impl RealBackend {
             store_apps: Arc::new(Mutex::new(None)),
             shortcut_apps,
             store_apps_ready: Arc::new(AtomicBool::new(false)),
+            built_app_prefs,
             preview_dirty,
             indexed_count,
             manual_items,
@@ -416,22 +420,7 @@ impl RealBackend {
                 Arc::clone(&backend.settings_file_changed),
                 Arc::clone(&wake),
             );
-            // Store apps take about a second to list (C# `LoadAppsAsync` adds them after the
-            // shortcuts), so a short-lived thread does it and the next poll merges them.
-            let (apps, ready) = (
-                Arc::clone(&backend.store_apps),
-                Arc::clone(&backend.store_apps_ready),
-            );
-            let _ = std::thread::Builder::new()
-                .name("friday-store-apps".into())
-                .spawn(move || {
-                    let listed = store_apps::enumerate();
-                    if let Ok(mut slot) = apps.lock() {
-                        *slot = Some(listed);
-                    }
-                    ready.store(true, Ordering::Release);
-                    wake();
-                });
+            backend.spawn_store_scan(wake);
         }
         if background_index {
             let guard = backend.index_work.acquire(None).unwrap();
@@ -461,7 +450,27 @@ impl RealBackend {
         backend
     }
 
+    /// Store apps take about a second to list (C# `LoadAppsAsync` adds them after the
+    /// shortcuts), so a short-lived thread does it and the next poll merges them.
+    fn spawn_store_scan(&self, wake: Wake) {
+        let (apps, ready) = (
+            Arc::clone(&self.store_apps),
+            Arc::clone(&self.store_apps_ready),
+        );
+        let _ = std::thread::Builder::new()
+            .name("friday-store-apps".into())
+            .spawn(move || {
+                let listed = store_apps::enumerate();
+                if let Ok(mut slot) = apps.lock() {
+                    *slot = Some(listed);
+                }
+                ready.store(true, Ordering::Release);
+                wake();
+            });
+    }
+
     fn rebuild_manual_catalog(&mut self) {
+        self.built_app_prefs = app_prefs(&self.loaded_settings);
         let store = self.store_apps.lock().ok().and_then(|apps| apps.clone());
         let catalog = build_manual_catalog_with(
             &self.loaded_settings,
@@ -1294,6 +1303,34 @@ fn definition_catalog_id(prefix: &str, section: &str, id: &str, name: &str) -> S
 
 /// The launcher's own items: built-in features, Quicklinks, Commands, `shortcuts` and Store apps
 /// whose name no shortcut already has (C# `LoadAppsAsync`: shortcuts win on the same name).
+/// `applications.hidden` and `aliases`: catalog inputs edited in Settings › アプリ.
+type AppPrefs = (Vec<String>, BTreeMap<String, Vec<String>>);
+
+fn app_prefs(loaded: &LoadedSettings) -> AppPrefs {
+    (
+        loaded.settings.applications_hidden.clone(),
+        loaded.settings.applications_aliases.clone(),
+    )
+}
+
+/// Start Menu / Desktop shortcuts, then Store apps whose name no shortcut has (C# order).
+fn listed_apps(
+    shortcuts: &[catalog::DiscoveredApp],
+    store: &[store_apps::StoreApp],
+) -> Vec<catalog::DiscoveredApp> {
+    let mut names: HashSet<String> = shortcuts.iter().map(|a| a.name.to_lowercase()).collect();
+    let packaged = store
+        .iter()
+        .filter(|app| names.insert(app.name.to_lowercase()))
+        .map(|app| catalog::DiscoveredApp {
+            id: format!("store:{}", app.aumid),
+            name: app.name.clone(),
+            path: format!("{}{}", store_apps::APPS_FOLDER_PREFIX, app.aumid),
+            aliases: catalog::app_aliases(&app.name),
+        });
+    shortcuts.iter().cloned().chain(packaged).collect()
+}
+
 fn build_manual_catalog_with(
     loaded: &LoadedSettings,
     _paths: &FridayPaths,
@@ -1434,17 +1471,20 @@ fn build_manual_catalog_with(
     }
 
     {
-        let mut names: HashSet<String> = shortcuts.iter().map(|a| a.name.to_lowercase()).collect();
-        let packaged = store
+        // C# `ApplicationPreferences.Apply`: hidden apps leave the launcher, aliases add names.
+        let hidden: HashSet<&str> = loaded
+            .settings
+            .applications_hidden
             .iter()
-            .filter(|app| names.insert(app.name.to_lowercase()))
-            .map(|app| catalog::DiscoveredApp {
-                id: format!("store:{}", app.aumid),
-                name: app.name.clone(),
-                path: format!("{}{}", store_apps::APPS_FOLDER_PREFIX, app.aumid),
-                aliases: catalog::app_aliases(&app.name),
-            });
-        for app in shortcuts.iter().cloned().chain(packaged) {
+            .map(String::as_str)
+            .collect();
+        for mut app in listed_apps(shortcuts, store) {
+            if hidden.contains(app.id.as_str()) {
+                continue;
+            }
+            if let Some(extra) = loaded.settings.applications_aliases.get(&app.id) {
+                app.aliases.extend(extra.iter().cloned());
+            }
             let item = SearchItem {
                 id: ItemId(app.id),
                 kind: ItemKind::Application,
@@ -2833,7 +2873,9 @@ impl FridayBackend for RealBackend {
         if root != self.notes_root || snapshot.notes_enabled != notes_were_enabled {
             self.replace_notes_root(root);
         }
-        if snapshot.notes_enabled != notes_were_enabled {
+        if snapshot.notes_enabled != notes_were_enabled
+            || app_prefs(&self.loaded_settings) != self.built_app_prefs
+        {
             self.rebuild_manual_catalog();
         }
         self.apply_settings()
@@ -3056,6 +3098,32 @@ impl FridayBackend for RealBackend {
         .into_iter()
         .map(|e| (e.id, e.title))
         .collect()
+    }
+
+    fn application_rows(&self) -> Vec<(String, String)> {
+        let store = self.store_apps.lock().ok().and_then(|apps| apps.clone());
+        let mut rows: Vec<(String, String)> =
+            listed_apps(&self.shortcut_apps, store.as_deref().unwrap_or_default())
+                .into_iter()
+                .map(|app| (app.id, app.name))
+                .collect();
+        rows.sort_by(|a, b| {
+            a.1.to_lowercase()
+                .cmp(&b.1.to_lowercase())
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        rows
+    }
+
+    fn reload_applications(&mut self) {
+        if !self.background_index {
+            return;
+        }
+        self.shortcut_apps = discover_start_menu_apps();
+        if let Some(wake) = self.wake.clone() {
+            self.spawn_store_scan(wake);
+        }
+        self.rebuild_manual_catalog();
     }
 
     fn registered_browsers(&self) -> Vec<(String, String)> {
@@ -4527,6 +4595,67 @@ mod tests {
     }
     use friday_core::models::TileSize;
     use friday_core::settings::{LightPalette, ThemeMode, WindowMode};
+
+    #[test]
+    fn hidden_apps_leave_the_launcher_and_aliases_join_it() {
+        let root = temp_root("app-prefs");
+        let paths = FridayPaths::from_root(&root);
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let app = |id: &str, name: &str| catalog::DiscoveredApp {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            path: format!("C:/x/{name}.lnk"),
+            aliases: Vec::new(),
+        };
+        backend.shortcut_apps = vec![app("app:a", "Alpha"), app("app:b", "Beta")];
+        *backend.store_apps.lock().unwrap() = Some(vec![
+            store_apps::StoreApp {
+                name: "Beta".into(),
+                aumid: "Dup_x!App".into(),
+            },
+            store_apps::StoreApp {
+                name: "Gamma".into(),
+                aumid: "G_x!App".into(),
+            },
+        ]);
+        backend.rebuild_manual_catalog();
+        assert_eq!(
+            backend.application_rows(),
+            [
+                ("app:a".to_owned(), "Alpha".to_owned()),
+                ("app:b".to_owned(), "Beta".to_owned()),
+                ("store:G_x!App".to_owned(), "Gamma".to_owned()),
+            ]
+        );
+        backend.settings_mut().applications_hidden = vec!["app:a".into()];
+        backend
+            .settings_mut()
+            .applications_aliases
+            .insert("app:b".into(), vec!["ベータ".into()]);
+        backend.notify_settings_changed().unwrap();
+        assert!(!backend.manual_items.contains_key("app:a"), "hidden");
+        assert_eq!(
+            backend.application_rows().len(),
+            3,
+            "still listed in Settings"
+        );
+        let page = backend.search_launcher(1, "ベータ", false);
+        assert!(
+            page.items.iter().any(|h| h.id.0 == "app:b"),
+            "alias finds Beta"
+        );
+        let saved = read_json(paths.settings_json());
+        assert_eq!(
+            saved["applications"]["hidden"],
+            serde_json::json!(["app:a"])
+        );
+        assert_eq!(
+            saved["applications"]["aliases"]["app:b"],
+            serde_json::json!(["ベータ"])
+        );
+        drop(backend);
+        fs::remove_dir_all(root).ok();
+    }
 
     pub(super) fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

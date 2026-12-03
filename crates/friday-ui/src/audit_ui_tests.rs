@@ -53,6 +53,8 @@ struct Spy {
     disabled_snippets: Vec<String>,
     /// `folder_exists` reports every folder as missing (deleted / unplugged share).
     missing_folders: bool,
+    /// Settings › アプリ lists this many synthetic apps instead of the mock's two.
+    apps: usize,
 }
 
 impl Spy {
@@ -196,6 +198,17 @@ impl FridayBackend for Spy {
     fn registered_browsers(&self) -> Vec<(String, String)> {
         self.inner.registered_browsers()
     }
+    fn application_rows(&self) -> Vec<(String, String)> {
+        if self.apps == 0 {
+            return self.inner.application_rows();
+        }
+        (0..self.apps)
+            .map(|i| (format!("app:{i}.lnk"), format!("アプリ {i:03}")))
+            .collect()
+    }
+    fn reload_applications(&mut self) {
+        self.push("reload-apps");
+    }
     fn clear_clipboard_history(&mut self) -> Result<String, String> {
         self.push("clear-clipboard");
         Ok("クリップボード履歴をクリアしました".to_owned())
@@ -305,6 +318,7 @@ struct Opts {
     /// Runtime surface size (default 750×475, the palette).
     size: Option<(f32, f32)>,
     missing_folders: bool,
+    apps: usize,
 }
 
 impl Ui {
@@ -330,6 +344,7 @@ impl Ui {
             commands: Vec::new(),
             disabled_snippets: Vec::new(),
             missing_folders: opts.missing_folders,
+            apps: opts.apps,
         };
         let state = FridayUiState::with_backend(Box::new(spy));
         let size = opts.size.unwrap_or((750.0, 475.0));
@@ -1755,6 +1770,62 @@ fn fallbacks_reorder_hide_and_pick_a_browser() {
 }
 
 #[test]
+fn apps_hide_alias_filter_and_reload() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::Applications);
+    assert!(ui.has("app-0"));
+    assert!(ui.has("app-1"));
+    ui.click("app-1-switch");
+    assert_eq!(
+        ui.state().backend.settings().applications_hidden,
+        ["store:Calc_8w!App"]
+    );
+    ui.click("app-0-alias");
+    assert!(ui.has("app-0-alias-input-box"));
+    ui.run(|s| s.app_alias_input = rune::TextEdit::new("code、vs, code"));
+    ui.click("app-0-alias-save");
+    assert_eq!(
+        ui.state().backend.settings().applications_aliases["app:code.lnk"],
+        ["code", "vs"]
+    );
+    assert!(!ui.has("app-0-alias-input-box"));
+    ui.run(|s| s.app_filter = rune::TextEdit::new("VS"));
+    ui.settle();
+    assert!(
+        ui.has("app-0") && !ui.has("app-1"),
+        "alias matches the filter"
+    );
+    ui.run(|s| s.app_filter = rune::TextEdit::new("zzz"));
+    ui.settle();
+    assert!(ui.has("apps-empty"));
+    ui.click("setting-Applications-0-control-run");
+    assert!(ui.logged("reload-apps"));
+}
+
+/// Settings › アプリ with 400 apps (a full Start Menu): a frame after a toggle stays cheap
+/// enough to keep the settings window responsive.
+#[test]
+fn apps_page_with_many_apps_rebuilds_quickly() {
+    let mut ui = Ui::with(Opts {
+        size: Some((
+            crate::tokens::dim::SETTINGS_WIDTH,
+            crate::tokens::dim::SETTINGS_HEIGHT,
+        )),
+        apps: 400,
+        ..Opts::default()
+    });
+    open_settings(&mut ui, SettingsCategory::Applications);
+    ui.settle();
+    let started = std::time::Instant::now();
+    ui.run(|s| s.toggle_app_hidden("app:5.lnk"));
+    ui.frame();
+    let elapsed = started.elapsed();
+    eprintln!("apps page frame after toggle (400 apps): {elapsed:?}");
+    assert!(ui.has("app-399"));
+    assert!(elapsed.as_millis() < 1500, "{elapsed:?}");
+}
+
+#[test]
 fn browser_choices_keep_a_missing_browser() {
     let choices = crate::state::browser_choices(
         Some("Gone"),
@@ -1779,6 +1850,8 @@ fn implemented_settings_rows_have_no_mock_controls() {
         (SettingsCategory::Clipboard, "最大件数"),
         (SettingsCategory::Fallbacks, "検索アクションの一覧"),
         (SettingsCategory::Fallbacks, "ブラウザ"),
+        (SettingsCategory::Applications, "アプリの一覧"),
+        (SettingsCategory::Applications, "アプリを再読み込み"),
     ] {
         let row = catalog::rows(cat)
             .iter()

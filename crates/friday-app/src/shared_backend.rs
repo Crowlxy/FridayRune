@@ -677,6 +677,14 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow().fallback_destinations()
     }
 
+    fn application_rows(&self) -> Vec<(String, String)> {
+        self.hub.backend.borrow().application_rows()
+    }
+
+    fn reload_applications(&mut self) {
+        self.hub.backend.borrow_mut().reload_applications();
+    }
+
     fn registered_browsers(&self) -> Vec<(String, String)> {
         self.hub.backend.borrow().registered_browsers()
     }

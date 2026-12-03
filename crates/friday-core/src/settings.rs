@@ -395,6 +395,13 @@ pub struct FridaySettings {
     /// `SOFTWARE\Clients\StartMenuInternet` (C# `browser`). `None` is Windows' default.
     #[serde(default)]
     pub browser: Option<String>,
+    /// App ids (`app:<shortcut>`, `store:<AUMID>`) left out of the launcher
+    /// (C# `applications.hidden`).
+    #[serde(default)]
+    pub applications_hidden: Vec<String>,
+    /// Extra search names per app id (C# `applications.aliases`).
+    #[serde(default)]
+    pub applications_aliases: std::collections::BTreeMap<String, Vec<String>>,
     pub shared_definitions_enabled: bool,
     /// Check GitHub Releases for a newer version 30 s after start and every 4 h
     /// (C# `update.checkAutomatically`, default true).
@@ -486,6 +493,8 @@ impl Default for FridaySettings {
             fallbacks_order: Vec::new(),
             fallbacks_disabled: Vec::new(),
             browser: None,
+            applications_hidden: Vec::new(),
+            applications_aliases: Default::default(),
             shared_definitions_enabled: true,
             update_check_automatically: true,
         }
@@ -502,8 +511,33 @@ impl FridaySettings {
     }
 }
 
+/// C# `ApplicationPreferences.ParseAliases`: names split at `,` or `、`, trimmed, empty ones and
+/// repeats (ignoring ASCII case) dropped.
+pub fn parse_app_aliases(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in text
+        .split([',', '、'])
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod clipboard_action_tests {
+    #[test]
+    fn app_aliases_split_like_csharp() {
+        assert_eq!(
+            super::parse_app_aliases(" code, VS、vs ,, エディタ "),
+            ["code", "VS", "エディタ"]
+        );
+        assert!(super::parse_app_aliases(" , ").is_empty());
+    }
+
     use super::{ClipboardAction as A, ClipboardChord as C};
 
     #[test]

@@ -1913,6 +1913,15 @@ impl FridayBackend for MockBackend {
             .collect()
     }
 
+    fn application_rows(&self) -> Vec<(String, String)> {
+        [
+            ("app:code.lnk", "Visual Studio Code"),
+            ("store:Calc_8w!App", "電卓"),
+        ]
+        .map(|(id, name)| (id.to_owned(), name.to_owned()))
+        .to_vec()
+    }
+
     fn registered_browsers(&self) -> Vec<(String, String)> {
         vec![
             ("Google Chrome".to_owned(), "Google Chrome".to_owned()),

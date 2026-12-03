@@ -423,6 +423,15 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         Vec::new()
     }
 
+    /// Settings › アプリ: every listed app as (id, name) sorted by name, hidden ones included
+    /// (C# `ApplicationPreferences.Rows`).
+    fn application_rows(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Settings › アプリ 「再読み込み」: scans the Start Menu, Desktop and Store apps again.
+    fn reload_applications(&mut self) {}
+
     /// Browsers registered under `StartMenuInternet` as (key, name), sorted by name
     /// (C# `BrowserCatalog.Enumerate`).
     fn registered_browsers(&self) -> Vec<(String, String)> {

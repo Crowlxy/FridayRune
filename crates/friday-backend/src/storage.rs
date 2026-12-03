@@ -448,6 +448,29 @@ impl LoadedSettings {
             .map(str::trim)
             .filter(|b| !b.is_empty())
             .map(str::to_owned);
+        let mut hidden: Vec<String> = Vec::new();
+        for id in nested_str_list(&raw, "applications", "hidden") {
+            if !hidden.contains(&id) {
+                hidden.push(id);
+            }
+        }
+        s.applications_hidden = hidden;
+        if let Some(aliases) = raw
+            .get("applications")
+            .and_then(|a| a.get("aliases"))
+            .and_then(Value::as_object)
+        {
+            for (id, names) in aliases {
+                let names: Vec<&str> = names
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                s.applications_aliases.insert(
+                    id.clone(),
+                    friday_core::settings::parse_app_aliases(&names.join(",")),
+                );
+            }
+        }
         s.clipboard_excluded_apps = nested_str_list(&raw, "clipboard", "excludedApps");
         s.clipboard_excluded_titles = nested_str_list(&raw, "clipboard", "excludedWindowTitles");
 
@@ -643,6 +666,7 @@ impl LoadedSettings {
             ),
             ("fallbacks", "order", &s.fallbacks_order),
             ("fallbacks", "disabled", &disabled),
+            ("applications", "hidden", &s.applications_hidden),
         ] {
             let present = self.raw.get(section).and_then(|c| c.get(key)).is_some();
             if present || !list.is_empty() {
@@ -839,6 +863,31 @@ impl LoadedSettings {
             i64::from(s.window_gap.clamp(0, 32)),
         );
         set_nested_str(&mut self.raw, "webSearch", "engine", &s.web_search_engine);
+        let aliases_present = self
+            .raw
+            .get("applications")
+            .and_then(|a| a.get("aliases"))
+            .is_some();
+        if aliases_present || !s.applications_aliases.is_empty() {
+            let aliases: Map<String, Value> = s
+                .applications_aliases
+                .iter()
+                .filter(|(_, names)| !names.is_empty())
+                .map(|(id, names)| {
+                    (
+                        id.clone(),
+                        Value::Array(names.iter().cloned().map(Value::String).collect()),
+                    )
+                })
+                .collect();
+            let entry = self
+                .raw
+                .entry("applications".to_owned())
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("aliases".to_owned(), Value::Object(aliases));
+            }
+        }
         // C# writes `"browser": null` for Windows' default; untouched files stay without the key.
         match &s.browser {
             Some(key) => {
@@ -2123,6 +2172,28 @@ mod tests {
         assert_eq!(
             saved.raw["fallbacks"]["disabled"],
             serde_json::json!(["files", "web"])
+        );
+    }
+
+    #[test]
+    fn applications_keep_unknown_keys_and_drop_empty_aliases() {
+        let paths = FridayPaths::from_root(crate::tests::temp_root("applications"));
+        write_atomic(
+            &paths.settings_json(),
+            r#"{"applications":{"hidden":["app:a","app:a"],"aliases":{"app:b":[" b ","B",""],"app:c":"x"},"future":1}}"#.as_bytes(),
+        )
+        .unwrap();
+        let mut loaded = LoadedSettings::load(&paths);
+        assert_eq!(loaded.settings.applications_hidden, ["app:a"]);
+        assert_eq!(loaded.settings.applications_aliases["app:b"], ["b"]);
+        assert!(loaded.settings.applications_aliases["app:c"].is_empty());
+        let settings = loaded.settings.clone();
+        loaded.save(&paths, &settings).unwrap();
+        let saved = LoadedSettings::load(&paths);
+        assert_eq!(saved.raw["applications"]["future"], 1);
+        assert_eq!(
+            saved.raw["applications"]["aliases"],
+            serde_json::json!({"app:b":["b"]})
         );
     }
 

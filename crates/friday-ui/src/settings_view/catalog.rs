@@ -69,6 +69,10 @@ pub enum Custom {
     ClipExclusions,
     /// Fallback destinations with on/off switches and up/down buttons (whole rows).
     FallbackList,
+    /// Settings › アプリ: filter, then each app with a show switch and aliases (whole rows).
+    AppList,
+    /// Settings › アプリ 「再読み込み」.
+    ReloadApps,
     /// `FridaySettings::browser`: Windows' default or a registered browser.
     Browser,
     /// 「履歴をクリア」 (`clear_clipboard_history`).
@@ -374,34 +378,15 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                 &[
                     r(
                         "",
-                        "アプリを検索に表示する",
-                        "インストールされているアプリをランチャーで探せるようにします。",
-                        Mock("apps.enabled", true),
+                        "アプリを再読み込み",
+                        "スタートメニュー、デスクトップ、Microsoft Store のアプリを探し直します。",
+                        Control::Custom(self::Custom::ReloadApps),
                     ),
                     r(
                         "一覧",
-                        "Visual Studio Code",
-                        "別名: code",
-                        Mock("apps.vscode", true),
-                    ),
-                    r(
-                        "一覧",
-                        "Windows Terminal",
-                        "別名: wt",
-                        Mock("apps.terminal", true),
-                    ),
-                    r(
-                        "一覧",
-                        "Microsoft Excel",
-                        "別名: なし",
-                        Mock("apps.excel", true),
-                    ),
-                    r("一覧", "電卓", "別名: calc", Mock("apps.calc", false)),
-                    r(
-                        "一覧",
-                        "アプリを再読み込み…",
+                        "アプリの一覧",
                         "",
-                        Button("アプリ一覧を読み込み直しました（モック）"),
+                        Control::Custom(self::Custom::AppList),
                     ),
                 ]
             }

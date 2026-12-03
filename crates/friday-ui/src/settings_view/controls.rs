@@ -229,6 +229,7 @@ fn setting_row(
         Control::Custom(Custom::ExportBackup) => return backup_export_rows(s, t),
         Control::Custom(Custom::ClipExclusions) => return clip_exclusion_rows(s, t),
         Control::Custom(Custom::FallbackList) => return fallback_rows(s, t),
+        Control::Custom(Custom::AppList) => return app_rows(s, t),
         Control::Custom(Custom::ImportBackup) => return backup_import_rows(s, t),
         Control::Custom(Custom::AddQuicklink) => {
             return add_form_row(s, key, spec.title, SettingsFormKind::Quicklink, t);
@@ -528,6 +529,114 @@ fn fallback_rows(s: &FridayUiState, t: &FridayTheme) -> El {
         if i < last {
             list = list.child(inset_divider(t));
         }
+    }
+    list
+}
+
+/// Settings › アプリ (C# `ApplicationList`): a filter, then every app with its aliases, an
+/// 「別名」 button that opens an inline field, and a switch that shows it in the launcher.
+fn app_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let st = s.backend.settings();
+    let all = s.backend.application_rows();
+    let query = s.app_filter.text.trim().to_lowercase();
+    let mut list = col().key("apps").w_full().child(
+        row()
+            .key("apps-filter")
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .child(form_field(
+                "apps-filter-input",
+                "アプリを絞り込む",
+                "名前または別名で絞り込む",
+                &s.app_filter,
+                t,
+                |s: &mut FridayUiState| &mut s.app_filter,
+                |_: &mut FridayUiState| {},
+            )),
+    );
+    let total = all.len();
+    let mut shown = 0usize;
+    for (id, name) in all {
+        let aliases = st
+            .applications_aliases
+            .get(&id)
+            .map(|names| names.join(", "))
+            .unwrap_or_default();
+        // C# `ApplicationPreferences.Matches`.
+        if !query.is_empty()
+            && !name.to_lowercase().contains(&query)
+            && !aliases.to_lowercase().contains(&query)
+        {
+            continue;
+        }
+        let key = format!("app-{shown}");
+        shown += 1;
+        let visible = !st.applications_hidden.contains(&id);
+        let editing = s.app_alias_id.as_deref() == Some(id.as_str());
+        let subtitle = if aliases.is_empty() {
+            "別名なし".to_owned()
+        } else {
+            format!("別名: {aliases}")
+        };
+        let mut line = entry_row(key.clone(), &name, &subtitle, t);
+        if !editing {
+            let edit_id = id.clone();
+            line = line.child(settings_button(
+                format!("{key}-alias"),
+                "別名…",
+                t,
+                move |s: &mut FridayUiState| s.begin_app_alias_edit(&edit_id),
+            ));
+        }
+        let switch_id = id.clone();
+        line = line.child(toggle_switch(
+            format!("{key}-switch"),
+            &name,
+            visible,
+            t,
+            move |s: &mut FridayUiState| s.toggle_app_hidden(&switch_id),
+        ));
+        list = list.child(inset_divider(t)).child(line);
+        if editing {
+            list = list.child(
+                row()
+                    .key(format!("{key}-alias-edit"))
+                    .w_full()
+                    .px(14.0)
+                    .pb(10.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(form_field(
+                        format!("{key}-alias-input"),
+                        &format!("{name} の別名"),
+                        "code, vs（読点かカンマで区切る）",
+                        &s.app_alias_input,
+                        t,
+                        |s: &mut FridayUiState| &mut s.app_alias_input,
+                        |s: &mut FridayUiState| s.commit_app_alias_edit(),
+                    ))
+                    .child(settings_button(
+                        format!("{key}-alias-save"),
+                        "保存",
+                        t,
+                        |s: &mut FridayUiState| s.commit_app_alias_edit(),
+                    )),
+            );
+        }
+    }
+    if shown == 0 {
+        let message = if total == 0 {
+            "アプリはまだありません".to_owned()
+        } else {
+            format!(
+                "「{}」に一致するアプリはありません",
+                s.app_filter.text.trim()
+            )
+        };
+        list = list
+            .child(inset_divider(t))
+            .child(empty_list_row("apps-empty", &message, t));
     }
     list
 }
@@ -1587,7 +1696,14 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::ExportBackup
         | Custom::ImportBackup
         | Custom::ClipExclusions
-        | Custom::FallbackList => el(),
+        | Custom::FallbackList
+        | Custom::AppList => el(),
+        Custom::ReloadApps => settings_button(
+            format!("{key}-run"),
+            "再読み込み",
+            t,
+            |s: &mut FridayUiState| s.reload_apps(),
+        ),
         Custom::Browser => {
             let current = st.browser.as_deref();
             let label = crate::state::browser_choices(current, s.backend.registered_browsers())

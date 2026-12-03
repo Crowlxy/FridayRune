@@ -301,6 +301,11 @@ pub struct FridayUiState {
     pub settings_form_fields: [TextEdit; 3],
     /// Settings › クリップボード 「除外」 add field (`KeePass.exe` or a title pattern).
     pub clip_exclusion_input: TextEdit,
+    /// Settings › アプリ: filter over names and aliases (C# `ApplicationFilter`).
+    pub app_filter: TextEdit,
+    /// Settings › アプリ: the app whose aliases are being edited in `app_alias_input`.
+    pub app_alias_id: Option<String>,
+    pub app_alias_input: TextEdit,
     /// Settings › バックアップ: categories ticked for 「書き出す…」 (C# `ExportChecks`).
     pub backup_export: Vec<BackupCategory>,
     /// The app shows the 「保存」 (`Some(true)`) or 「開く」 (`Some(false)`) dialog on its next poll.
@@ -581,6 +586,9 @@ impl FridayUiState {
                 .collect(),
             backup_pick_requested: None,
             clip_exclusion_input: TextEdit::new(""),
+            app_filter: TextEdit::new(""),
+            app_alias_id: None,
+            app_alias_input: TextEdit::new(""),
             backup_opened: None,
             backup_import: Vec::new(),
             backup_preview: Vec::new(),
@@ -3257,6 +3265,55 @@ impl FridayUiState {
         self.clip_exclusion_input.clear();
         self.notify_settings_changed();
         true
+    }
+
+    /// Settings › アプリ: shows or hides app `id` in the launcher (C# `SetHidden`).
+    pub fn toggle_app_hidden(&mut self, id: &str) {
+        let hidden = &mut self.backend.settings_mut().applications_hidden;
+        if let Some(i) = hidden.iter().position(|h| h == id) {
+            hidden.remove(i);
+        } else {
+            hidden.push(id.to_owned());
+        }
+        self.notify_settings_changed();
+    }
+
+    /// Settings › アプリ 「別名」: opens the alias field of app `id` with its current names.
+    pub fn begin_app_alias_edit(&mut self, id: &str) {
+        let current = self
+            .backend
+            .settings()
+            .applications_aliases
+            .get(id)
+            .map(|names| names.join(", "))
+            .unwrap_or_default();
+        self.app_alias_id = Some(id.to_owned());
+        self.app_alias_input = TextEdit::new(&current);
+        self.app_alias_input.focused = true;
+    }
+
+    /// Saves the alias field (C# `ApplicationPreferences.Update`); empty removes the aliases.
+    pub fn commit_app_alias_edit(&mut self) {
+        let Some(id) = self.app_alias_id.take() else {
+            return;
+        };
+        let names = friday_core::settings::parse_app_aliases(&self.app_alias_input.text);
+        self.app_alias_input.clear();
+        let aliases = &mut self.backend.settings_mut().applications_aliases;
+        let changed = if names.is_empty() {
+            aliases.remove(&id).is_some()
+        } else {
+            aliases.insert(id, names.clone()).as_ref() != Some(&names)
+        };
+        if changed {
+            self.notify_settings_changed();
+        }
+    }
+
+    /// Settings › アプリ 「再読み込み」.
+    pub fn reload_apps(&mut self) {
+        self.backend.reload_applications();
+        self.set_hud("アプリの一覧を読み込み直しました", false);
     }
 
     /// Settings › 検索アクション: shows or hides fallback `id` in the launcher.
