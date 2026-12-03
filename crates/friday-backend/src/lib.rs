@@ -6,6 +6,7 @@
 //! `clipboard.db`, `snapshot.bin`, `usage.json`, `learning.json`), and invokes Win32 APIs directly.
 
 pub mod ai;
+pub mod backup;
 pub mod catalog;
 pub mod clipboard;
 pub mod culture_order;
@@ -49,7 +50,8 @@ use std::thread;
 #[cfg(feature = "bench")]
 use friday_core::bench::{self, Detail};
 use friday_core::models::{
-    ActionEntry, AiProviderSummary, AiTurn, ArgumentSpec, ClipboardEntry, ClipboardTypeFilter,
+    ActionEntry, AiProviderSummary, AiTurn, ArgumentSpec, BackupCategory, BackupOpened,
+    BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, IconBitmap, IconHint, IndexStatus, ItemId, ItemKind,
     MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData, QuicklinkEntry,
     RegisteredFolderItem, SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem,
@@ -65,8 +67,9 @@ use friday_search::crawler::CrawlOptions;
 use friday_search::incremental::{crawl_directories, fingerprint};
 use friday_search::index::{
     Index, Item as SearchCoreItem, ItemKind as CoreItemKind, NO_PARENT, PreparedCrawl,
-    PreparedItems, SOURCE_MANUAL, Snapshot,
+    PreparedItems, SOURCE_MANUAL, Snapshot, UsageRecord,
 };
+use friday_search::learning::LearningRecord;
 use friday_search::ranking::{RankingParams, search as core_search};
 
 use crate::ai::AiRunner;
@@ -85,7 +88,7 @@ use crate::preview::{
     build_snippet_preview,
 };
 use crate::storage::{
-    LoadedSettings, RegisteredFolder, export_backup_bundle, extract_tasks, import_backup_bundle,
+    LoadedSettings, RegisteredFolder, extract_tasks,
     load_learning, load_notes, load_snippets, load_tiles, load_usage, notes_dir, save_learning,
     save_note, save_snippets, save_tiles, save_usage, tiles_file_unreadable, toggle_task_in_notes,
 };
@@ -162,6 +165,8 @@ pub struct RealBackend {
     background_dirty: Arc<AtomicBool>,
     /// Raised by `settings_watch` when `settings.json` changes on disk (S-01).
     settings_file_changed: Arc<AtomicBool>,
+    /// Backup file opened in Settings › バックアップ, until imported or closed.
+    opened_backup: Option<(PathBuf, backup::BackupContents)>,
     preview_dirty: Arc<AtomicBool>,
     indexed_count: Arc<AtomicUsize>,
     manual_items: HashMap<String, SearchItem>,
@@ -247,6 +252,8 @@ impl RealBackend {
         } = build_manual_catalog(&loaded_settings, &paths, background_index);
 
         let mut initial_index = Index::new();
+        // A backup import staged usage and learning for this start (C# `BackupUsagePending`).
+        backup::apply_staged_usage(&paths);
         let usage_records = load_usage(&paths);
         let learning_records = load_learning(&paths);
         let mut favorites = HashMap::new();
@@ -332,6 +339,7 @@ impl RealBackend {
             index_epoch,
             background_dirty,
             settings_file_changed: Arc::new(AtomicBool::new(false)),
+            opened_backup: None,
             preview_dirty,
             indexed_count,
             manual_items,
@@ -3265,30 +3273,76 @@ impl FridayBackend for RealBackend {
         Ok(format!("ピン留め以外の履歴 {removed} 件を削除しました"))
     }
 
-    fn export_backup(&self) -> Result<String, String> {
-        let dest = export_backup_bundle(&self.paths)?;
-        Ok(format!("バックアップを保存しました: {}", dest.display()))
+    fn backup_suggested_name(&self) -> String {
+        backup::suggested_file_name(chrono::Local::now())
     }
 
-    fn import_backup(&mut self, path: &str) -> Result<String, String> {
-        let source = Path::new(path);
-        let parts = import_backup_bundle(&self.paths, source)?;
-        if parts.tiles {
+    fn export_backup(
+        &mut self,
+        path: &str,
+        categories: &[BackupCategory],
+    ) -> Result<String, String> {
+        if categories.is_empty() {
+            return Err("書き出すものを 1 つ以上選んでください。".into());
+        }
+        let (usage, learning) = self.usage_snapshot();
+        backup::export(&self.paths, Path::new(path), categories, &usage, &learning)
+    }
+
+    fn open_backup(&mut self, path: &str) -> Result<BackupOpened, String> {
+        let path = PathBuf::from(path.trim().trim_matches('"'));
+        let contents = backup::read_file(&path)?;
+        let opened = backup::opened(&path, &contents);
+        if opened.categories.is_empty() {
+            self.opened_backup = None;
+            return Err("このファイルには読み込めるものがありません。".into());
+        }
+        self.opened_backup = Some((path, contents));
+        Ok(opened)
+    }
+
+    fn preview_backup(&self, categories: &[BackupCategory]) -> Vec<BackupPreviewSection> {
+        let Some((_, contents)) = &self.opened_backup else {
+            return Vec::new();
+        };
+        let current = backup::load_current(&self.paths);
+        backup::describe(&backup::plan(contents, categories, &current))
+    }
+
+    fn import_backup(
+        &mut self,
+        categories: &[BackupCategory],
+    ) -> Result<Vec<BackupResultLine>, String> {
+        let Some((_, contents)) = &self.opened_backup else {
+            return Err("読み込むファイルがありません。".into());
+        };
+        if categories.is_empty() {
+            return Err("読み込むものを 1 つ以上選んでください。".into());
+        }
+        let (usage, learning) = self.usage_snapshot();
+        let outcome = backup::import(&self.paths, contents, categories, &usage, &learning)?;
+        self.opened_backup = None;
+        if outcome.tiles_changed {
             self.tile_tabs = load_tiles(&self.paths);
             self.tiles_read_only = tiles_file_unreadable(&self.paths);
         }
-        if parts.snippets {
+        if outcome.snippets_changed {
             self.snippets = load_snippets(&self.paths);
         }
-        if parts.settings {
+        if outcome.settings_written {
+            // The watcher will see this write too; the reload then finds nothing new.
             self.adopt_settings(LoadedSettings::load(&self.paths))?;
-        } else if parts.snippets {
+        } else if outcome.snippets_changed {
             self.sync_raw_input();
         }
-        Ok(format!(
-            "バックアップを読み込みました: {}",
-            source.display()
-        ))
+        if outcome.notes_changed && self.loaded_settings.settings.notes_enabled {
+            let _ = self.refresh_notes();
+        }
+        Ok(outcome.lines)
+    }
+
+    fn close_backup(&mut self) {
+        self.opened_backup = None;
     }
 
     fn quicklinks(&self) -> Vec<QuicklinkEntry> {
@@ -3587,6 +3641,14 @@ fn compute_match_ranges(title: &str, query: &str) -> Vec<MatchRange> {
 }
 
 impl RealBackend {
+    /// Usage and learning as the search engine holds them now (newer than the files on disk).
+    fn usage_snapshot(&self) -> (Vec<UsageRecord>, Vec<LearningRecord>) {
+        self.index.read().map_or_else(
+            |_| (load_usage(&self.paths), load_learning(&self.paths)),
+            |idx| (idx.export_usage(), idx.export_learning().to_vec()),
+        )
+    }
+
     /// Makes `loaded` the current settings and applies what depends on them (notes folder,
     /// manual catalog, registered folders). Shared by backup import and the external-edit reload.
     fn adopt_settings(&mut self, loaded: LoadedSettings) -> Result<(), String> {
@@ -3791,10 +3853,11 @@ mod tests {
     }
 
     #[test]
-    fn imports_both_backup_formats_and_rejects_the_whole_invalid_bundle() {
+    fn imports_backups_adding_only_what_is_missing_and_rejects_bad_files() {
         let root = temp_root("backup-import");
         let paths = FridayPaths::from_root(&root);
         let mut backend = RealBackend::start_in(paths.clone(), false);
+        let all = BackupCategory::ALL.to_vec();
         let native = root.join("source.fridaybackup");
         write_atomic(
             &native,
@@ -3805,7 +3868,11 @@ mod tests {
         }"#,
         )
         .unwrap();
-        backend.import_backup(native.to_str().unwrap()).unwrap();
+        let opened = backend.open_backup(native.to_str().unwrap()).unwrap();
+        assert_eq!(opened.categories.len(), 3);
+        assert!(!backend.preview_backup(&all).is_empty());
+        let lines = backend.import_backup(&all).unwrap();
+        assert!(lines.iter().all(|l| !l.failed), "{lines:?}");
         assert_eq!(
             backend.settings().theme,
             friday_core::settings::ThemeMode::Light
@@ -3817,12 +3884,18 @@ mod tests {
                 .values()
                 .any(|item| item.title == "Local")
         );
+        assert!(
+            backend.import_backup(&all).is_err(),
+            "a file is imported once"
+        );
+
         let bundle = root.join("friday-backup.json");
-        let original = fs::read(paths.settings_json()).unwrap();
-        write_atomic(&bundle, br#"{"format":"friday-backup-v1","settings":{"theme":"Dark"},"tiles":{"Pages":[false]}}"#).unwrap();
-        assert!(backend.import_backup(bundle.to_str().unwrap()).is_err());
-        assert_eq!(fs::read(paths.settings_json()).unwrap(), original);
-        assert_eq!(backend.quicklinks().len(), 1);
+        write_atomic(&bundle, br#"{"format":2}"#).unwrap();
+        assert!(backend.open_backup(bundle.to_str().unwrap()).is_err());
+        write_atomic(&bundle, b"not json").unwrap();
+        assert!(backend.open_backup(bundle.to_str().unwrap()).is_err());
+
+        // Friday (Rust) v0.2.2 bundles still read; their tabs are added, nothing replaced.
         write_atomic(
             &bundle,
             br#"{
@@ -3832,16 +3905,11 @@ mod tests {
         }"#,
         )
         .unwrap();
-        backend.import_backup(bundle.to_str().unwrap()).unwrap();
-        assert_eq!(backend.tile_tabs()[0].name, "Imported");
-        assert!(backend.snippets.is_empty());
-        assert!(backend.quicklinks().is_empty());
-        assert!(
-            !backend
-                .manual_items
-                .values()
-                .any(|item| item.title == "Local")
-        );
+        backend.open_backup(bundle.to_str().unwrap()).unwrap();
+        backend.import_backup(&all).unwrap();
+        assert!(backend.tile_tabs().iter().any(|t| t.name == "Imported"));
+        assert_eq!(backend.snippets.len(), 1, "existing snippet kept");
+        assert_eq!(backend.quicklinks().len(), 1, "existing Quicklink kept");
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
@@ -4633,12 +4701,12 @@ mod tests {
     }
 
     #[test]
-    fn export_backup_includes_settings_tiles_and_snippets() {
+    fn export_backup_writes_the_selected_categories() {
         let root = temp_root("export-backup");
         let paths = FridayPaths::from_root(&root);
-        let settings = serde_json::json!({"customField": "preserved"});
+        let settings = serde_json::json!({"theme": "Light", "customField": "preserved"});
         let tiles = serde_json::json!({"Pages": [{"Name": "Test"}]});
-        let snippets = serde_json::json!([{"name": "Greeting", "content": "Hello"}]);
+        let snippets = serde_json::json!([{"name": "Greeting", "text": "Hello"}]);
         for (path, value) in [
             (paths.settings_json(), &settings),
             (paths.tiles_json(), &tiles),
@@ -4647,14 +4715,25 @@ mod tests {
             write_atomic(&path, &serde_json::to_vec(value).unwrap()).unwrap();
         }
 
-        let backend = RealBackend::start_in(paths.clone(), false);
-        backend.export_backup().unwrap();
-        let backup = read_json(paths.roaming.join("friday-backup.json"));
-        assert_eq!(backup["format"], "friday-backup-v1");
-        assert!(backup["exportedAtUnix"].as_i64().unwrap() > 0);
-        assert_eq!(backup["settings"], settings);
-        assert_eq!(backup["tiles"], tiles);
-        assert_eq!(backup["snippets"], snippets);
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let out = root.join("out.fridaybackup");
+        let selected = [
+            BackupCategory::Settings,
+            BackupCategory::Snippets,
+            BackupCategory::Tiles,
+        ];
+        backend
+            .export_backup(out.to_str().unwrap(), &selected)
+            .unwrap();
+        let backup = read_json(out);
+        assert_eq!(backup["format"], 1);
+        assert_eq!(backup["settings"]["theme"], "Light");
+        assert!(backup["settings"].get("customField").is_none());
+        assert_eq!(backup["tiles"][0]["Name"], "Test");
+        assert_eq!(backup["snippets"][0]["text"], "Hello");
+        assert_eq!(backup["counts"]["snippets"], 1);
+        assert!(backup.get("usage").is_none());
+        assert!(backend.export_backup("x", &[]).is_err());
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }

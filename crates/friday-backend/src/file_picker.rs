@@ -31,6 +31,20 @@ pub fn pick_paths(owner: isize, folder: bool, multiple: bool) -> Result<Vec<Stri
     }
 }
 
+/// Shows the 「保存」 (`save`) or 「開く」 dialog for a `.fridaybackup` owned by `owner`
+/// (C# `BackupFileDialog`). `Ok(None)` when cancelled.
+pub fn pick_backup_file(owner: isize, save: bool, suggested: &str) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        imp::pick_backup_file(owner, save, suggested)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (owner, save, suggested);
+        Err("選択画面はこの OS では使えません".to_owned())
+    }
+}
+
 /// Splits a `GetOpenFileNameW` result buffer: one full path, or (multi-select) the folder followed
 /// by file names, each NUL-terminated and ended by an empty string (C# `FileDialog.PickFiles`).
 pub fn split_open_file_buffer(buffer: &[u16]) -> Vec<String> {
@@ -141,6 +155,7 @@ mod imp {
     #[link(name = "comdlg32")]
     unsafe extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+        fn GetSaveFileNameW(ofn: *mut OpenFileNameW) -> i32;
         fn CommDlgExtendedError() -> u32;
     }
 
@@ -270,6 +285,76 @@ mod imp {
             };
         }
         Ok(super::split_open_file_buffer(&buffer))
+    }
+
+    pub(super) fn pick_backup_file(
+        owner: isize,
+        save: bool,
+        suggested: &str,
+    ) -> Result<Option<String>, String> {
+        const OFN_OVERWRITEPROMPT: u32 = 0x2;
+        let _com = ComGuard::init();
+        let mut buffer = vec![0u16; BUFFER_CHARS];
+        for (slot, unit) in buffer.iter_mut().zip(suggested.encode_utf16()).take(BUFFER_CHARS - 1) {
+            *slot = unit;
+        }
+        let filter: Vec<u16> =
+            "Friday のバックアップ (*.fridaybackup)\0*.fridaybackup\0すべてのファイル (*.*)\0*.*\0\0"
+                .encode_utf16()
+                .collect();
+        let title = wide(if save {
+            "バックアップを書き出す"
+        } else {
+            "バックアップを読み込む"
+        });
+        let extension = wide("fridaybackup");
+        let mut flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY
+            | OFN_ENABLESIZING;
+        flags |= if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+        let mut ofn = OpenFileNameW {
+            struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            owner,
+            instance: 0,
+            filter: filter.as_ptr(),
+            custom_filter: ptr::null_mut(),
+            max_custom_filter: 0,
+            filter_index: 1,
+            file: buffer.as_mut_ptr(),
+            max_file: BUFFER_CHARS as u32,
+            file_title: ptr::null_mut(),
+            max_file_title: 0,
+            initial_dir: ptr::null(),
+            title: title.as_ptr(),
+            flags,
+            file_offset: 0,
+            file_extension: 0,
+            default_extension: extension.as_ptr(),
+            custom_data: 0,
+            hook: ptr::null(),
+            template_name: ptr::null(),
+            reserved: ptr::null_mut(),
+            reserved_dword: 0,
+            flags_ex: 0,
+        };
+        // SAFETY: `ofn` is fully initialised; the filter, title, extension and file buffer
+        // outlive the call and `max_file` is the buffer's length in UTF-16 units.
+        let ok = unsafe {
+            if save {
+                GetSaveFileNameW(&mut ofn)
+            } else {
+                GetOpenFileNameW(&mut ofn)
+            }
+        };
+        if ok == 0 {
+            // SAFETY: Reads the thread's last common-dialog error; no arguments.
+            let code = unsafe { CommDlgExtendedError() };
+            return if code == 0 {
+                Ok(None)
+            } else {
+                Err(format!("選択画面を開けませんでした（0x{code:X}）"))
+            };
+        }
+        Ok(super::split_open_file_buffer(&buffer).into_iter().next())
     }
 
     pub(super) fn pick_folder(owner: isize) -> Result<Vec<String>, String> {

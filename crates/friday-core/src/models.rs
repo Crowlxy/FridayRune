@@ -613,3 +613,88 @@ pub struct AiProviderSummary {
     pub enabled: bool,
     pub is_default: bool,
 }
+
+/// Backup category (C# `BackupCategory`, ADR-0065 §1), in on-screen order. `Tiles` is a Friday
+/// (Rust) addition: C# backups have no tiles and ignore the extra `tiles` key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum BackupCategory {
+    Settings,
+    Quicklinks,
+    Commands,
+    Snippets,
+    Notes,
+    Usage,
+    Tiles,
+}
+
+impl BackupCategory {
+    pub const ALL: [Self; 7] = [
+        Self::Settings,
+        Self::Quicklinks,
+        Self::Commands,
+        Self::Snippets,
+        Self::Notes,
+        Self::Usage,
+        Self::Tiles,
+    ];
+
+    /// On-screen name (C# `BackupCategories.Label`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Settings => "設定",
+            Self::Quicklinks => "Quicklinks",
+            Self::Commands => "Commands",
+            Self::Snippets => "スニペット",
+            Self::Notes => "ノート",
+            Self::Usage => "使用実績・学習",
+            Self::Tiles => "タイル",
+        }
+    }
+
+    /// Name in the file's `counts` (C# `BackupCategories.Key`).
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Settings => "settings",
+            Self::Quicklinks => "quicklinks",
+            Self::Commands => "commands",
+            Self::Snippets => "snippets",
+            Self::Notes => "notes",
+            Self::Usage => "usage",
+            Self::Tiles => "tiles",
+        }
+    }
+
+    /// Selected for export at first: notes and usage are personal (C# `IncludedByDefault`).
+    pub const fn included_by_default(self) -> bool {
+        !matches!(self, Self::Notes | Self::Usage)
+    }
+
+    /// Whether the category shows a count (C# `HasCount`).
+    pub const fn has_count(self) -> bool {
+        !matches!(self, Self::Settings)
+    }
+}
+
+/// A backup file opened for import: what it holds (categories with counts) and when it was made.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupOpened {
+    pub path: String,
+    pub file_name: String,
+    pub created_at: Option<String>,
+    pub app_version: Option<String>,
+    pub categories: Vec<(BackupCategory, usize)>,
+}
+
+/// One category's preview before importing (C# `BackupPreviewSection`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupPreviewSection {
+    pub title: String,
+    pub items: Vec<String>,
+}
+
+/// One result line after importing (C# `BackupResultLine`); `failed` shows in the warning colour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupResultLine {
+    pub text: String,
+    pub failed: bool,
+}

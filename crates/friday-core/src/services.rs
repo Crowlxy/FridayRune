@@ -2,7 +2,8 @@
 //! implementations (Phase 3-5) and deterministic Phase 2 mocks (`crate::mock`).
 
 use crate::models::{
-    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter,
+    ActionEntry, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
+    BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument,
     PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem,
     TaskEntry, TileTab, UpdateStatus,
@@ -380,15 +381,42 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         Ok("クリップボード履歴をクリアしました".to_owned())
     }
 
-    /// Exports settings, tiles, and snippets as an atomic JSON backup file and returns its path.
-    fn export_backup(&self) -> Result<String, String> {
-        Ok("設定を書き出しました".to_owned())
+    /// File name offered by the 「書き出す」 save dialog (C# `BackupService.SuggestedFileName`).
+    fn backup_suggested_name(&self) -> String {
+        "Friday-バックアップ.fridaybackup".to_owned()
     }
 
-    /// Imports settings, tiles, and snippets from a `.fridaybackup` / `friday-backup.json` file.
-    fn import_backup(&mut self, _path: &str) -> Result<String, String> {
-        Ok("バックアップから復元しました".to_owned())
+    /// Writes `categories` to `path` as a `.fridaybackup` (C# `BackupService.Export`) and returns
+    /// the sentence to show.
+    fn export_backup(
+        &mut self,
+        _path: &str,
+        _categories: &[BackupCategory],
+    ) -> Result<String, String> {
+        Ok("書き出しました".to_owned())
     }
+
+    /// Reads a backup file for import and keeps it open until [`Self::close_backup`].
+    fn open_backup(&mut self, path: &str) -> Result<BackupOpened, String> {
+        Err(format!("{path} を読めません"))
+    }
+
+    /// What importing `categories` of the open file would do (C# `BackupText.Describe`).
+    fn preview_backup(&self, _categories: &[BackupCategory]) -> Vec<BackupPreviewSection> {
+        Vec::new()
+    }
+
+    /// Imports `categories` of the open file, adding only what is missing (C#
+    /// `BackupService.Import`). `Err` when nothing was changed.
+    fn import_backup(
+        &mut self,
+        _categories: &[BackupCategory],
+    ) -> Result<Vec<BackupResultLine>, String> {
+        Err("読み込むファイルがありません".to_owned())
+    }
+
+    /// Forgets the file opened by [`Self::open_backup`].
+    fn close_backup(&mut self) {}
 
     /// Configured Quicklinks exposed to Settings › Quicklinks.
     fn quicklinks(&self) -> Vec<QuicklinkEntry> {

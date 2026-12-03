@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use friday_backend::RealBackend;
 use friday_core::models::{
-    ActionEntry, AiProviderSummary, AiTurn, ClipboardEntry, ClipboardTypeFilter,
+    ActionEntry, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
+    BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, FridayWindowKind, IconBitmap, IndexStatus, ItemId,
     ItemKind, NoteDocument, PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry,
     SwitcherWindowItem, TaskEntry, TileSize, TileTab,
@@ -625,22 +626,48 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow_mut().clear_clipboard_history()
     }
 
-    fn export_backup(&self) -> Result<String, String> {
-        self.hub.backend.borrow().export_backup()
+    fn backup_suggested_name(&self) -> String {
+        self.hub.backend.borrow().backup_suggested_name()
     }
 
-    fn import_backup(&mut self, path: &str) -> Result<String, String> {
+    fn export_backup(
+        &mut self,
+        path: &str,
+        categories: &[BackupCategory],
+    ) -> Result<String, String> {
+        self.hub.backend.borrow_mut().export_backup(path, categories)
+    }
+
+    fn open_backup(&mut self, path: &str) -> Result<BackupOpened, String> {
+        self.hub.backend.borrow_mut().open_backup(path)
+    }
+
+    fn preview_backup(&self, categories: &[BackupCategory]) -> Vec<BackupPreviewSection> {
+        self.hub.backend.borrow().preview_backup(categories)
+    }
+
+    fn import_backup(
+        &mut self,
+        categories: &[BackupCategory],
+    ) -> Result<Vec<BackupResultLine>, String> {
         let res = {
             let mut guard = self.hub.backend.borrow_mut();
-            let r = guard.import_backup(path);
+            let r = guard.import_backup(categories);
             self.settings_cache = guard.settings().clone();
             self.tiles_cache = guard.tile_tabs().to_vec();
+            self.notes_cache = guard.notes().to_vec();
             r
         };
+        // Every window shows settings, tiles or notes that the import may have added to.
         self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.tiles_rev = self.hub.tiles_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.hub.wake_all();
         res
+    }
+
+    fn close_backup(&mut self) {
+        self.hub.backend.borrow_mut().close_backup();
     }
 
     fn quicklinks(&self) -> Vec<QuicklinkEntry> {

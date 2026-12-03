@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -470,6 +470,23 @@ impl LoadedSettings {
                 "settings.json を読み取れなかったため、元のファイルを保持しました",
             ));
         }
+        self.apply_to_raw(s);
+        let json = serde_json::to_vec_pretty(&Value::Object(self.raw.clone()))
+            .map_err(std::io::Error::other)?;
+        write_atomic(&paths.settings_json(), &json)
+    }
+
+    /// `raw` as Friday would save it: every typed setting written back in its canonical form.
+    /// Backup import compares settings after this so "Dark" vs a missing theme is no change.
+    pub(crate) fn normalized_raw(raw: Map<String, Value>) -> Map<String, Value> {
+        let mut loaded = Self::from_raw(raw, false);
+        let settings = loaded.settings.clone();
+        loaded.apply_to_raw(&settings);
+        loaded.raw
+    }
+
+    /// Writes `s` into `self.raw`, keeping fields Friday does not model.
+    fn apply_to_raw(&mut self, s: &FridaySettings) {
         self.settings = s.clone();
         self.raw.insert(
             "theme".to_owned(),
@@ -798,10 +815,6 @@ impl LoadedSettings {
             "loadSharedDefinitions".to_owned(),
             Value::Bool(s.shared_definitions_enabled),
         );
-
-        let json = serde_json::to_vec_pretty(&Value::Object(self.raw.clone()))
-            .map_err(std::io::Error::other)?;
-        write_atomic(&paths.settings_json(), &json)
     }
 }
 
@@ -915,143 +928,7 @@ fn set_nested_i64(map: &mut Map<String, Value>, section: &str, key: &str, val: i
     }
 }
 
-/// Exports `settings.json`, `tiles.json`, and `snippets.json` into a single atomic JSON backup
-/// file under `paths.roaming/friday-backup.json`.
-pub fn export_backup_bundle(paths: &FridayPaths) -> Result<PathBuf, String> {
-    let read_json = |p: PathBuf| -> Value {
-        fs::read_to_string(p)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Value>(s.trim_start_matches('\u{FEFF}')).ok())
-            .unwrap_or(Value::Null)
-    };
-    let bundle = serde_json::json!({
-        "format": "friday-backup-v1",
-        "exportedAtUnix": crate::paths::now_unix(),
-        "settings": read_json(paths.settings_json()),
-        "tiles": read_json(paths.tiles_json()),
-        "snippets": read_json(paths.snippets_json()),
-    });
-    let dest = paths.roaming.join("friday-backup.json");
-    let bytes = serde_json::to_vec_pretty(&bundle)
-        .map_err(|e| format!("バックアップの生成に失敗しました: {e}"))?;
-    write_atomic(&dest, &bytes).map_err(|e| format!("バックアップの保存に失敗しました: {e}"))?;
-    Ok(dest)
-}
-
-#[derive(Default)]
-pub(crate) struct ImportedParts {
-    pub settings: bool,
-    pub tiles: bool,
-    pub snippets: bool,
-}
-
-/// Validates the full bundle before replacing any live file.
-pub(crate) fn import_backup_bundle(
-    paths: &FridayPaths,
-    source: &Path,
-) -> Result<ImportedParts, String> {
-    const MAX_BYTES: u64 = 50 * 1024 * 1024;
-    let mut text = String::new();
-    fs::File::open(source)
-        .and_then(|file| file.take(MAX_BYTES + 1).read_to_string(&mut text))
-        .map_err(|error| format!("バックアップを読み込めません: {error}"))?;
-    if text.len() as u64 > MAX_BYTES {
-        return Err("バックアップの上限は 50 MB です".to_owned());
-    }
-    let bundle = serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{FEFF}'))
-        .map_err(|error| format!("バックアップの JSON が不正です: {error}"))?;
-    let native = bundle.get("format").and_then(Value::as_u64) == Some(1);
-    if !native && bundle.get("format").and_then(Value::as_str) != Some("friday-backup-v1") {
-        return Err("対応していないバックアップ形式です".to_owned());
-    }
-    let _import = IMPORT_LOCK.lock().unwrap();
-    rollback_pending_backup(paths)
-        .map_err(|error| format!("前回のバックアップを復元できません: {error}"))?;
-    let mut updates = Vec::new();
-    let mut parts = ImportedParts::default();
-    let section = |key: &str| bundle.get(key).filter(|value| !value.is_null());
-    let definitions = ["quicklinks", "commands"];
-    if section("settings").is_some()
-        || (native && definitions.iter().any(|key| section(key).is_some()))
-    {
-        let setting = section("settings")
-            .map(|value| {
-                value
-                    .as_object()
-                    .ok_or_else(|| "バックアップの settings が不正です".to_owned())
-            })
-            .transpose()?;
-        let mut settings = if native {
-            let old = LoadedSettings::load(paths);
-            if old.parse_failed && setting.is_none() {
-                return Err("既存の settings.json を読み込めません".to_owned());
-            }
-            old.raw
-        } else {
-            Map::new()
-        };
-        if let Some(setting) = setting {
-            merge_settings(&mut settings, setting);
-        }
-        for key in definitions {
-            if native && let Some(items) = section(key) {
-                let items = items
-                    .as_array()
-                    .ok_or_else(|| format!("バックアップの {key} が不正です"))?;
-                settings.insert(
-                    key.to_owned(),
-                    Value::Array(items.iter().filter(|row| !row.is_null()).cloned().collect()),
-                );
-            }
-        }
-        validate_backup_settings(&settings)?;
-        updates.push((paths.settings_json(), Value::Object(settings)));
-        parts.settings = true;
-    }
-    if let Some(value) = section("tiles") {
-        if !value.get("Pages").is_some_and(Value::is_array) {
-            return Err("バックアップの tiles.Pages が不正です".to_owned());
-        }
-        serde_json::from_value::<TilesFile>(value.clone())
-            .map_err(|error| format!("バックアップの tiles が不正です: {error}"))?;
-        updates.push((paths.tiles_json(), value.clone()));
-        parts.tiles = true;
-    }
-    if let Some(value) = section("snippets") {
-        let value = if native {
-            let entries = value
-                .as_array()
-                .ok_or_else(|| "バックアップの snippets が不正です".to_owned())?;
-            serde_json::json!({"snippets": entries.iter().filter(|entry| !entry.is_null()).collect::<Vec<_>>()})
-        } else {
-            value.clone()
-        };
-        serde_json::from_value::<SnippetsFile>(value.clone())
-            .map_err(|error| format!("バックアップの snippets が不正です: {error}"))?;
-        updates.push((paths.snippets_json(), value));
-        parts.snippets = true;
-    }
-    if updates.is_empty() {
-        return Err("読み込める設定、タイル、スニペットがありません".to_owned());
-    }
-    write_backup_updates(paths, updates)?;
-    Ok(parts)
-}
-
-fn merge_settings(target: &mut Map<String, Value>, incoming: &Map<String, Value>) {
-    for (key, value) in incoming {
-        if let (Some(old), Some(new)) = (
-            target.get_mut(key).and_then(Value::as_object_mut),
-            value.as_object(),
-        ) {
-            merge_settings(old, new);
-        } else {
-            target.insert(key.to_owned(), value.clone());
-        }
-    }
-}
-
-fn validate_backup_settings(settings: &Map<String, Value>) -> Result<(), String> {
+pub(crate) fn validate_backup_settings(settings: &Map<String, Value>) -> Result<(), String> {
     for section in [
         "clipboard",
         "snippets",
@@ -1091,6 +968,8 @@ const IMPORT_JOURNAL: &str = ".friday-backup-import";
 const JOURNAL_MAGIC: &[u8] = b"friday-backup-rollback-v1\0";
 const BACKUP_FILES: [&str; 3] = ["settings.json", "tiles.json", "snippets.json"];
 
+/// Old v0.2.2 import journal; kept for tests of the start-up rollback.
+#[cfg(test)]
 fn backup_snapshot(paths: &FridayPaths, updates: &[(PathBuf, Value)]) -> io::Result<Vec<u8>> {
     let mut journal = JOURNAL_MAGIC.to_vec();
     for (index, file) in BACKUP_FILES.iter().enumerate() {
@@ -1172,6 +1051,7 @@ fn rollback_pending_backup(paths: &FridayPaths) -> io::Result<()> {
     fs::remove_file(journal_path)
 }
 
+#[cfg(test)]
 fn write_backup_updates(paths: &FridayPaths, updates: Vec<(PathBuf, Value)>) -> Result<(), String> {
     let journal = backup_snapshot(paths, &updates)
         .map_err(|error| format!("読み込み前のファイルを保存できません: {error}"))?;
@@ -1883,11 +1763,75 @@ pub fn save_snippets(paths: &FridayPaths, entries: &[SnippetEntry]) -> Result<()
 
 // ---------- Usage & Learning (`usage.json`, `learning.json`) ----------
 
+/// Files that could not be read nor moved aside this run: saving them would overwrite the
+/// favourites and counts still inside with empty lists (C# `UsageStore.Protected`).
+static PROTECTED_RECORDS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+fn records_protected(path: &Path) -> bool {
+    PROTECTED_RECORDS
+        .lock()
+        .is_ok_and(|list| list.iter().any(|p| p == path))
+}
+
+/// Reads a usage or learning list (C# `UsageStore.Load`): a missing file is empty; a file held
+/// briefly by antivirus is read again (5 × 100 ms); an unreadable one is moved to
+/// `<name>.unreadable` so the next save does not destroy it, and if that fails saving is
+/// stopped for this run. Rows that are `null` or fail `keep` are dropped instead of failing all.
+fn load_records<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    what: &str,
+    keep: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    let mut attempt = 1;
+    let text = loop {
+        match fs::read_to_string(path) {
+            Ok(text) => break Ok(text),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Vec::new(),
+            Err(error) if attempt < 5 && error.kind() != io::ErrorKind::InvalidData => {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(error) => break Err(error.to_string()),
+        }
+    };
+    let parsed = text.and_then(|text| {
+        serde_json::from_str::<Option<Vec<Value>>>(text.trim_start_matches('\u{FEFF}'))
+            .map_err(|error| error.to_string())
+    });
+    match parsed {
+        Ok(rows) => rows
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|row| serde_json::from_value::<T>(row).ok())
+            .filter(|row| keep(row))
+            .collect(),
+        Err(error) => {
+            let mut aside = path.as_os_str().to_owned();
+            aside.push(".unreadable");
+            let aside = PathBuf::from(aside);
+            let note = match fs::rename(path, &aside) {
+                Ok(()) => format!(
+                    "（元のファイルは {} に残しました）",
+                    aside.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                Err(_) => {
+                    if let Ok(mut list) = PROTECTED_RECORDS.lock() {
+                        list.push(path.to_path_buf());
+                    }
+                    "（元のファイルを退けられないため、この起動では保存しません）".to_owned()
+                }
+            };
+            eprintln!("Friday: {what}を読めないため空から始めます{note}: {error}");
+            Vec::new()
+        }
+    }
+}
+
 pub fn load_usage(paths: &FridayPaths) -> Vec<UsageRecord> {
-    let mut records: Vec<UsageRecord> = fs::read_to_string(paths.usage_json())
-        .ok()
-        .and_then(|txt| serde_json::from_str(&txt).ok())
-        .unwrap_or_default();
+    let mut records: Vec<UsageRecord> =
+        load_records(&paths.usage_json(), "使用実績", |r: &UsageRecord| {
+            !r.id.is_empty()
+        });
     if let Some(old) = records.iter().position(|r| r.id == "friday:switcher") {
         let mut old = records.remove(old);
         let canonical = friday_core::window_switch::COMMAND_ID;
@@ -1904,6 +1848,9 @@ pub fn load_usage(paths: &FridayPaths) -> Vec<UsageRecord> {
 }
 
 pub fn save_usage(paths: &FridayPaths, records: &[UsageRecord]) -> std::io::Result<()> {
+    if records_protected(&paths.usage_json()) {
+        return Ok(());
+    }
     let json = serde_json::to_vec(records).map_err(std::io::Error::other)?;
     write_atomic(&paths.usage_json(), &json)
 }
@@ -1995,13 +1942,15 @@ pub fn clear_palette_positions(paths: &FridayPaths) -> io::Result<()> {
 }
 
 pub fn load_learning(paths: &FridayPaths) -> Vec<LearningRecord> {
-    fs::read_to_string(paths.learning_json())
-        .ok()
-        .and_then(|txt| serde_json::from_str(&txt).ok())
-        .unwrap_or_default()
+    load_records(&paths.learning_json(), "学習", |r: &LearningRecord| {
+        !r.item_key.is_empty()
+    })
 }
 
 pub fn save_learning(paths: &FridayPaths, records: &[LearningRecord]) -> std::io::Result<()> {
+    if records_protected(&paths.learning_json()) {
+        return Ok(());
+    }
     let json = serde_json::to_vec(records).map_err(std::io::Error::other)?;
     write_atomic(&paths.learning_json(), &json)
 }
@@ -2009,6 +1958,28 @@ pub fn save_learning(paths: &FridayPaths, records: &[LearningRecord]) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_usage_is_set_aside_and_bad_rows_dropped() {
+        let paths = FridayPaths::from_root(crate::tests::temp_root("usage-aside"));
+        write_atomic(&paths.usage_json(), b"{broken").unwrap();
+        assert!(load_usage(&paths).is_empty());
+        assert!(!paths.usage_json().exists());
+        let mut aside = paths.usage_json().into_os_string();
+        aside.push(".unreadable");
+        assert_eq!(fs::read(aside).unwrap(), b"{broken");
+        write_atomic(
+            &paths.usage_json(),
+            br#"[null,{"id":"","uses":1,"last_used_unix":null,"pinned":false},
+                {"id":"app:x","uses":2,"last_used_unix":null,"pinned":true}]"#,
+        )
+        .unwrap();
+        let rows = load_usage(&paths);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "app:x");
+        fs::remove_dir_all(&paths.roaming).ok();
+        fs::remove_dir_all(&paths.local).ok();
+    }
 
     #[test]
     fn window_settings_round_trip_the_csharp_profile() {

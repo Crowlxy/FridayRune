@@ -38,7 +38,7 @@ pub enum Custom {
     SnippetList,
     /// 「スニペットを追加…」 inline form (`save_snippet`).
     AddSnippet,
-    /// 「ファイルから読み込む」 path field + button (`import_backup`).
+    /// Import panel: file picker, categories, preview, 「読み込む」, results (whole rows).
     ImportBackup,
     WindowMode,
     InterfaceSize,
@@ -66,7 +66,7 @@ pub enum Custom {
     ClearClipboard,
     /// `FridaySettings::web_search_engine` ([`SEARCH_ENGINES`]).
     SearchEngine,
-    /// 「設定を書き出す…」 (`export_backup`).
+    /// Export category switches and 「書き出す…」 (whole rows).
     ExportBackup,
     /// About 「設定ファイル」 → 開く (`open_data_folder`).
     OpenDataFolder,
@@ -873,14 +873,14 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                 &[
                     r(
                         "書き出し",
-                        "設定を書き出す…",
-                        "設定、Quicklinks、Commands、スニペット、ノートを 1 つのファイルにまとめます。",
+                        "書き出す内容",
+                        "",
                         Control::Custom(self::Custom::ExportBackup),
                     ),
                     r(
                         "読み込み",
                         "ファイルから読み込む",
-                        "書き出したバックアップファイル（.fridaybackup / friday-backup.json）のパス",
+                        "",
                         Control::Custom(self::Custom::ImportBackup),
                     ),
                 ]

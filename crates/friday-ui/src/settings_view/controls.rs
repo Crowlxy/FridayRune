@@ -3,7 +3,7 @@
 //! WindowModePicker, unified segmented tracks (interface size / theme / 背景マテリアル), palette
 //! swatches and the Acrylic slider steppers.
 
-use friday_core::models::{HudNotice, IndexStatus};
+use friday_core::models::{BackupCategory, HudNotice, IndexStatus};
 use friday_core::settings::{
     DarkPalette, EscapeKeyBehavior, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode,
     WindowCycleMode, WindowMode,
@@ -226,6 +226,8 @@ fn setting_row(
         Control::Custom(Custom::QuicklinkList) => return quicklink_rows(s, t),
         Control::Custom(Custom::CommandList) => return command_rows(s, t),
         Control::Custom(Custom::SnippetList) => return snippet_rows(s, t),
+        Control::Custom(Custom::ExportBackup) => return backup_export_rows(s, t),
+        Control::Custom(Custom::ImportBackup) => return backup_import_rows(s, t),
         Control::Custom(Custom::AddQuicklink) => {
             return add_form_row(s, key, spec.title, SettingsFormKind::Quicklink, t);
         }
@@ -409,6 +411,189 @@ fn quicklink_rows(s: &FridayUiState, t: &FridayTheme) -> El {
         );
     }
     list
+}
+
+/// What each backup category holds (C# `BackupPage` check box descriptions).
+fn backup_hint(category: BackupCategory) -> &'static str {
+    match category {
+        BackupCategory::Settings => {
+            "PC ごとの項目（ノートのフォルダ、サインイン時の起動など）は含みません"
+        }
+        BackupCategory::Quicklinks => "登録した Quicklink",
+        BackupCategory::Commands => "登録した Command",
+        BackupCategory::Snippets => "スニペットの本文とキーワード",
+        BackupCategory::Notes => "ノートのフォルダにある Markdown ファイル",
+        BackupCategory::Usage => "よく使う項目、学習、お気に入り",
+        BackupCategory::Tiles => "タイルランチャーのタブ",
+    }
+}
+
+/// Settings › バックアップ › 書き出し: a switch per category and 「書き出す…」 (C# `ExportChecks`).
+fn backup_export_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let mut list = col().key("bk-export").w_full();
+    for category in BackupCategory::ALL {
+        list = list
+            .child(
+                entry_row(
+                    format!("bk-ex-{}", category.key()),
+                    category.label(),
+                    backup_hint(category),
+                    t,
+                )
+                .child(toggle_switch(
+                    format!("bk-ex-{}-switch", category.key()),
+                    category.label(),
+                    s.backup_export.contains(&category),
+                    t,
+                    move |s: &mut FridayUiState| s.toggle_backup_export(category),
+                )),
+            )
+            .child(inset_divider(t));
+    }
+    list.child(
+        entry_row(
+            "bk-ex-run".to_owned(),
+            "ファイルに書き出す",
+            "選んだものを 1 つのファイル（.fridaybackup）にまとめます",
+            t,
+        )
+        .child(settings_button_enabled(
+            "bk-ex-run-button",
+            "書き出す…",
+            !s.backup_export.is_empty(),
+            t,
+            |s: &mut FridayUiState| s.request_backup_export(),
+        )),
+    )
+}
+
+/// Settings › バックアップ › 読み込み (C# `BackupPage` import panel): pick a file, choose what to
+/// take, read the preview, then import. Results of the last import stay listed below.
+fn backup_import_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let mut list = col().key("bk-import").w_full();
+    let Some(opened) = &s.backup_opened else {
+        list = list.child(
+            entry_row(
+                "bk-im-pick".to_owned(),
+                "ファイルから読み込む",
+                "今あるものはそのままで、無いものだけを足します",
+                t,
+            )
+            .child(settings_button(
+                "bk-im-pick-button",
+                "ファイルを選ぶ…",
+                t,
+                |s: &mut FridayUiState| s.request_backup_open(),
+            )),
+        );
+        if !s.backup_result.is_empty() {
+            let mut lines = col().key("bk-im-result").w_full().px(14.0).py(10.0).gap(4.0);
+            for (i, line) in s.backup_result.iter().enumerate() {
+                lines = lines.child(
+                    text(line.text.as_str())
+                        .key(format!("bk-im-result-{i}"))
+                        .w_full()
+                        .wrap()
+                        .font(typo::subtitle())
+                        .color(if line.failed {
+                            fixed::DESTRUCTIVE
+                        } else {
+                            t.text_secondary
+                        }),
+                );
+            }
+            list = list.child(inset_divider(t)).child(lines);
+        }
+        return list;
+    };
+    let made = match (&opened.created_at, &opened.app_version) {
+        (Some(at), Some(v)) => format!("{} に Friday {v} で作成", at.get(..16).unwrap_or(at).replace('T', " ")),
+        (Some(at), None) => format!("{} に作成", at.get(..16).unwrap_or(at).replace('T', " ")),
+        _ => opened.path.clone(),
+    };
+    list = list.child(
+        entry_row("bk-im-file".to_owned(), &opened.file_name, &made, t)
+            .child(settings_button(
+                "bk-im-other",
+                "別のファイル…",
+                t,
+                |s: &mut FridayUiState| s.request_backup_open(),
+            ))
+            .child(settings_button(
+                "bk-im-cancel",
+                "キャンセル",
+                t,
+                |s: &mut FridayUiState| s.close_backup(),
+            )),
+    );
+    for (category, count) in &opened.categories {
+        let category = *category;
+        let subtitle = if category.has_count() {
+            format!("{count} 件")
+        } else {
+            backup_hint(category).to_owned()
+        };
+        list = list.child(inset_divider(t)).child(
+            entry_row(
+                format!("bk-im-{}", category.key()),
+                category.label(),
+                &subtitle,
+                t,
+            )
+            .child(toggle_switch(
+                format!("bk-im-{}-switch", category.key()),
+                category.label(),
+                s.backup_import.contains(&category),
+                t,
+                move |s: &mut FridayUiState| s.toggle_backup_import(category),
+            )),
+        );
+    }
+    if !s.backup_preview.is_empty() {
+        let mut preview = col()
+            .key("bk-im-preview")
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(8.0);
+        for (i, section) in s.backup_preview.iter().enumerate() {
+            let mut block = col().key(format!("bk-im-preview-{i}")).w_full().gap(2.0).child(
+                text(section.title.as_str())
+                    .w_full()
+                    .wrap()
+                    .font(typo::settings_row_title())
+                    .color(t.text_primary),
+            );
+            for item in &section.items {
+                block = block.child(
+                    text(item.as_str())
+                        .w_full()
+                        .wrap()
+                        .font(typo::subtitle())
+                        .color(t.text_secondary),
+                );
+            }
+            preview = preview.child(block);
+        }
+        list = list.child(inset_divider(t)).child(preview);
+    }
+    list.child(inset_divider(t)).child(
+        entry_row(
+            "bk-im-run".to_owned(),
+            "選んだものを読み込む",
+            "読み込む前の状態は自動で残します（最新の 5 つ）",
+            t,
+        )
+        .child(settings_button_enabled(
+            "bk-im-run-button",
+            "読み込む",
+            !s.backup_import.is_empty(),
+            t,
+            |s: &mut FridayUiState| {
+                s.import_backup();
+            },
+        )),
+    )
 }
 
 /// Settings › Commands: every configured Command (command line as subtitle) with delete.
@@ -841,30 +1026,6 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 },
             )
         }
-        Custom::ImportBackup => row()
-            .key(key.to_owned())
-            .w(300.0)
-            .gap(6.0)
-            .center_y()
-            .child(form_field(
-                "backup-import-path",
-                "読み込むファイルのパス",
-                "C:\\Users\\…\\friday-backup.json",
-                &s.backup_import_path,
-                t,
-                |s: &mut FridayUiState| &mut s.backup_import_path,
-                |s: &mut FridayUiState| {
-                    s.import_backup();
-                },
-            ))
-            .child(settings_button(
-                format!("{key}-run"),
-                "読み込む",
-                t,
-                |s: &mut FridayUiState| {
-                    s.import_backup();
-                },
-            )),
         Custom::WindowMode => row()
             .key(key.to_owned())
             .gap(14.0)
@@ -1089,12 +1250,6 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 s.clear_clipboard_history();
             },
         ),
-        Custom::ExportBackup => settings_button(
-            format!("{key}-run"),
-            "書き出す",
-            t,
-            |s: &mut FridayUiState| s.export_backup(),
-        ),
         Custom::ResetPalettePositions => settings_button(
             format!("{key}-run"),
             "リセット",
@@ -1245,7 +1400,9 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::CommandList
         | Custom::AddCommand
         | Custom::SnippetList
-        | Custom::AddSnippet => el(),
+        | Custom::AddSnippet
+        | Custom::ExportBackup
+        | Custom::ImportBackup => el(),
     }
 }
 

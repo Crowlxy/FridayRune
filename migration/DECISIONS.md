@@ -178,3 +178,24 @@
   1. `FridayBackend::notify_tiles_changed` は `Result<(), String>` を返す（`notify_settings_changed` と同じ形）。UI は `FridayUiState::commit_tiles` 1 か所で結果を扱い、成功ならステータスバーを消し（C# `SetStatus("")`）、失敗なら C# の文言を出す。バックエンドは失敗時にディスクの内容へ戻す。
   2. タイルの起動は `run_action` を通さず `backend.execute("open")` を直接呼ぶ。`run_action` はパレット向けの完了通知を出すため。
   3. 「タブは 64 個まで」「最後のタブは削除できません」の通知は UI から届かないので、保護として残す（TILES_PARITY の意図的差分に記載）。
+
+## DEC-0019: パリティ監査（SUMMARY.md）の修正方針と、Acrylic → Liquid Glass の範囲
+
+- **日付**: 2026-12-03
+- **背景**: ユーザー指示「`tmp/parity-audit/reports/SUMMARY.md` を順番に修正。fridayrune の性能を落とすなら保留」「C# 版の Acrylic 部は Rune 版では Liquid Glass に」。DEC-0005 で Liquid Glass は一度不採用になっているため、今回の指示で変える範囲を記録する。
+- **決定**:
+  1. **窓の中の Acrylic（C# `MenuGlassBrush` / `FloatSurfaceBrush` / `DialogSurfaceBrush`）→ Liquid Glass**: GPU 描画の窓（パレット・タイル）では `friday-ui-glass` で描く。メニューと確認ダイアログは新しい `Glass::Menu`（THICK の光学、濃い曇り 0.62/0.58）。C# が「後ろのマスの文字が透けて読みにくい」ためにメニューを濃い Acrylic にした（ADR-0056 / ADR-0175）のと同じ理由。対象: タイルのメニュー・ダイアログ、パレットのポップオーバー（`popover_shell`）、引数の候補、確認ダイアログ。Quick Look は従来の THICK のまま。
+  2. **保留: 窓そのものの背景（パレット・Notes・タイル・切り替え）の Acrylic**: Liquid Glass にするにはデスクトップの取り込み（DEC-0005 で廃止した DXGI Desktop Duplication）が必要で、メモリと CPU が増える。性能を落とすため保留し、Windows 11 ネイティブ Acrylic のまま。
+  3. **保留: Notes の浮いた部品（操作バー・検索・一覧・見出しメニュー・ごみ箱の確認・HUD）の Liquid Glass**: Notes は DEC-0010 で VRAM 0 B の CPU 描画にしている。CPU 描画では glass の effect が何も描かず、編集中の文字が透けていた（スクショの不具合）。GPU に戻すと VRAM を使うため、C# が Acrylic を描けないときの `FloatAcrylicFallbackColor` と同じく不透明な面（`menu_surface`）にした。
+  4. **保留・ブロック**: H11（ChatGPT OAuth / Microsoft 365 Copilot）は利用者の資格情報と外部サービスが要り、ここで検証できない。M14 の OCR は常駐負荷が増えるため保留。M26 は推論だけなので確認できるまで変更しない。
+  5. **性能の確認**: 起動経路・待機中 CPU・常駐スレッド・1 打鍵あたりの検索時間を増やす変更は保留にする。H1 で増えた常駐スレッドは `ReadDirectoryChangesW` で待つだけ（待機中 CPU 0、スタック 64 KB）。
+
+## DEC-0020: バックアップを C# 形式（ADR-0065）に揃える（監査 H2/H3/H4・M28）
+
+- **形式**: C# と同じ `.fridaybackup`（`format: 1`）。C# と Rust の間でそのまま読み書きできる。Friday (Rust) だけの `tiles`（タブ一覧）を足すが、C# は無視する。v0.2.2 の `friday-backup-v1` も読める。
+- **書き出し**: 区分（設定・Quicklinks・Commands・スニペット・ノート・使用実績・タイル）を選び、保存ダイアログで場所を決める。設定は `BackupSettingsCoverage` が運ぶ項目だけ（ノートのフォルダ・サインイン時の起動・CLI のパスなど PC ごとの項目は入れない）。
+- **読み込みは足すだけ**: 今ある Quicklinks・Commands・スニペット・ノート・タブは消さない。同じものは足さず、ID・キーワード・題名がかぶると C# と同じ規則で付け替える。読み込む前の状態を `%LOCALAPPDATA%\Friday\backups\読み込み前-*.fridaybackup` に残す（最新 5 つ）。残せなければ何もしない。
+- **使用実績・学習**は動いている検索エンジンが終了時に上書きするため、`*.pending.json` に置いて次の起動で入れ替える（C# `BackupUsagePending`）。
+- **H4**: 読めない `usage.json` / `learning.json` は `.unreadable` に退けて空から始める。退けられなければこの起動中は保存しない。`null` や ID が空の行は捨てる。読み取りは 100 ms 間隔で 5 回まで試す。
+- **性能**: 常駐する処理・起動時の処理は増えない（起動時は pending ファイルの有無を見るだけ）。ダイアログは作業スレッドで開く。
+- v0.2.2 の置き換え型読み込み（ジャーナル付き）は削除。ただし残ったジャーナルを起動時に巻き戻す処理は残す。

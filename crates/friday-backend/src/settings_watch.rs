@@ -125,7 +125,7 @@ fn watch(handle: isize, changed: &AtomicBool, wake: &(dyn Fn() + Send + Sync)) {
 
 /// Whether a `FILE_NOTIFY_INFORMATION` chain in `buffer` names `settings.json`.
 fn names_target(buffer: &[u32], len: usize) -> bool {
-    let bytes = len.min(buffer.len() * size_of::<u32>());
+    let bytes = len.min(size_of_val(buffer));
     let mut offset = 0usize;
     loop {
         let word = offset / size_of::<u32>();
@@ -142,7 +142,7 @@ fn names_target(buffer: &[u32], len: usize) -> bool {
             .map(|i| {
                 let at = start + i * 2;
                 let w = buffer[at / 4];
-                if at % 4 == 0 {
+                if at.is_multiple_of(4) {
                     (w & 0xFFFF) as u16
                 } else {
                     (w >> 16) as u16

@@ -261,9 +261,13 @@ impl FridayBackend for SpyBackend {
         Ok("クリップボード履歴をクリアしました".to_owned())
     }
 
-    fn export_backup(&self) -> Result<String, String> {
-        self.push("export");
-        Ok("C:\\Users\\me\\Friday-backup.json に書き出しました".to_owned())
+    fn export_backup(
+        &mut self,
+        path: &str,
+        categories: &[friday_core::models::BackupCategory],
+    ) -> Result<String, String> {
+        self.push(format!("export {path} {}", categories.len()));
+        Ok("Friday-backup.fridaybackup に書き出しました".to_owned())
     }
 }
 
@@ -634,9 +638,13 @@ fn clipboard_search_backup_and_about_hooks() {
 
     let cat = SettingsCategory::Backup;
     ui.settings(cat);
-    ui.click(&format!("{}-control-run", row_key(cat, "設定を書き出す…")));
-    assert_eq!(ui.take_log(), ["export"]);
-    assert!(ui.hud().0.contains("Friday-backup.json"));
+    ui.click("bk-ex-run-button");
+    assert_eq!(ui.state().backup_pick_requested, Some(true), "save dialog asked");
+    assert!(ui.take_log().is_empty());
+    ui.click("bk-ex-notes-switch");
+    ui.with(|s| s.export_backup_to("C:\\b.fridaybackup"));
+    assert_eq!(ui.take_log(), ["export C:\\b.fridaybackup 6"]);
+    assert!(ui.hud().0.contains("Friday-backup.fridaybackup"));
 
     let cat = SettingsCategory::About;
     ui.settings(cat);

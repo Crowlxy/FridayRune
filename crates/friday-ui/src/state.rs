@@ -12,7 +12,8 @@ use friday_core::calculator::{
 };
 use friday_core::mock::MockBackend;
 use friday_core::models::{
-    ActionEntry, AiProviderSummary, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter,
+    ActionEntry, AiProviderSummary, AiTurnStatus, BackupCategory, BackupOpened,
+    BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
     ConfirmDialog, FileTypeFilter, FridayWindowKind, HudNotice, IconBitmap, IconHint, ItemId,
     ItemKind, PaletteMode, PreviewContent, PreviewData, SearchItem, SearchPage, SearchStatus,
     SnippetEntry, TaskEntry, TileSize,
@@ -298,8 +299,18 @@ pub struct FridayUiState {
     pub settings_form: Option<SettingsFormKind>,
     /// Field drafts of `settings_form` (meaning per kind, see [`SettingsFormKind::fields`]).
     pub settings_form_fields: [TextEdit; 3],
-    /// Settings › バックアップ 「ファイルから読み込む…」 path.
-    pub backup_import_path: TextEdit,
+    /// Settings › バックアップ: categories ticked for 「書き出す…」 (C# `ExportChecks`).
+    pub backup_export: Vec<BackupCategory>,
+    /// The app shows the 「保存」 (`Some(true)`) or 「開く」 (`Some(false)`) dialog on its next poll.
+    pub backup_pick_requested: Option<bool>,
+    /// Backup file chosen for import (`None` = nothing open).
+    pub backup_opened: Option<BackupOpened>,
+    /// Categories of `backup_opened` ticked for import.
+    pub backup_import: Vec<BackupCategory>,
+    /// What importing `backup_import` would do.
+    pub backup_preview: Vec<BackupPreviewSection>,
+    /// Lines of the last import (C# `ResultLines`).
+    pub backup_result: Vec<BackupResultLine>,
     /// Snippets switched off in Settings this session (see [`Self::settings_snippets`]).
     pub snippets_disabled_here: Vec<SnippetEntry>,
 
@@ -562,7 +573,15 @@ impl FridayUiState {
             folder_input: TextEdit::new(""),
             settings_form: None,
             settings_form_fields: [TextEdit::new(""), TextEdit::new(""), TextEdit::new("")],
-            backup_import_path: TextEdit::new(""),
+            backup_export: BackupCategory::ALL
+                .into_iter()
+                .filter(|c| c.included_by_default())
+                .collect(),
+            backup_pick_requested: None,
+            backup_opened: None,
+            backup_import: Vec::new(),
+            backup_preview: Vec::new(),
+            backup_result: Vec::new(),
             snippets_disabled_here: Vec::new(),
             active_note_idx: 0,
             note_editor: TextEdit::new(initial_note_body.clone()),
@@ -3180,26 +3199,101 @@ impl FridayUiState {
         self.notify_settings_changed()
     }
 
-    /// Settings › バックアップ 「ファイルから読み込む」: imports the typed backup file path.
+    /// Ticks or clears `category` for 「書き出す…」.
+    pub fn toggle_backup_export(&mut self, category: BackupCategory) {
+        toggle_category(&mut self.backup_export, category);
+    }
+
+    /// 「書き出す…」: asks the app for the save dialog ([`Self::export_backup_to`] follows).
+    pub fn request_backup_export(&mut self) {
+        if self.backup_export.is_empty() {
+            self.set_hud("書き出すものを 1 つ以上選んでください。", true);
+        } else {
+            self.backup_pick_requested = Some(true);
+        }
+    }
+
+    /// 「ファイルを選ぶ…」: asks the app for the open dialog ([`Self::open_backup`] follows).
+    pub fn request_backup_open(&mut self) {
+        self.backup_pick_requested = Some(false);
+    }
+
+    /// Writes the ticked categories to `path` (chosen in the save dialog).
+    pub fn export_backup_to(&mut self, path: &str) {
+        let categories = self.backup_export.clone();
+        let r = self.backend.export_backup(path, &categories);
+        self.show_result(r);
+    }
+
+    /// Opens `path` for import: its categories are ticked as for export and previewed.
+    pub fn open_backup(&mut self, path: &str) {
+        match self.backend.open_backup(path) {
+            Ok(opened) => {
+                self.backup_import = opened
+                    .categories
+                    .iter()
+                    .map(|(c, _)| *c)
+                    .filter(|c| c.included_by_default())
+                    .collect();
+                self.backup_opened = Some(opened);
+                self.backup_result.clear();
+                self.refresh_backup_preview();
+            }
+            Err(error) => {
+                self.close_backup();
+                self.set_hud(error, true);
+            }
+        }
+    }
+
+    /// Ticks or clears `category` of the open file and updates the preview.
+    pub fn toggle_backup_import(&mut self, category: BackupCategory) {
+        toggle_category(&mut self.backup_import, category);
+        self.refresh_backup_preview();
+    }
+
+    fn refresh_backup_preview(&mut self) {
+        let categories = self.backup_import.clone();
+        self.backup_preview = self.backend.preview_backup(&categories);
+    }
+
+    /// 「読み込む」: imports the ticked categories of the open file. `true` when it ran.
     pub fn import_backup(&mut self) -> bool {
-        let path = self
-            .backup_import_path
-            .text
-            .trim()
-            .trim_matches('"')
-            .to_owned();
-        if path.is_empty() {
-            self.set_hud("読み込むファイルのパスを入力してください", true);
+        if self.backup_opened.is_none() {
             return false;
         }
-        let r = self.backend.import_backup(&path);
-        let ok = r.is_ok();
-        if ok {
-            self.backup_import_path.clear();
-            self.refresh_results();
+        let categories = self.backup_import.clone();
+        match self.backend.import_backup(&categories) {
+            Ok(lines) => {
+                let failed = lines.iter().any(|l| l.failed);
+                self.backup_opened = None;
+                self.backup_import.clear();
+                self.backup_preview.clear();
+                self.backup_result = lines;
+                self.refresh_results();
+                self.set_hud(
+                    if failed {
+                        "一部を読み込めませんでした"
+                    } else {
+                        "読み込みました"
+                    },
+                    failed,
+                );
+                true
+            }
+            Err(error) => {
+                self.set_hud(error, true);
+                false
+            }
         }
-        self.show_result(r);
-        ok
+    }
+
+    /// 「キャンセル」: forgets the open file.
+    pub fn close_backup(&mut self) {
+        self.backend.close_backup();
+        self.backup_opened = None;
+        self.backup_import.clear();
+        self.backup_preview.clear();
     }
 
     // ── Settings › Quicklinks / Commands / スニペット ───────────────────────────
@@ -3366,11 +3460,6 @@ impl FridayUiState {
             }
             Err(e) => self.set_hud(e, true),
         }
-    }
-
-    pub fn export_backup(&mut self) {
-        let r = self.backend.export_backup();
-        self.show_result(r);
     }
 
     pub fn open_data_folder(&mut self) {
@@ -5196,4 +5285,14 @@ fn fill_legacy_placeholders(text: &str, values: &HashMap<String, String>) -> Str
 fn is_subsequence(needle: &str, hay: &str) -> bool {
     let mut it = hay.chars();
     needle.chars().all(|c| it.any(|h| h == c))
+}
+
+/// Adds `category` when absent, removes it when present; keeps on-screen order.
+fn toggle_category(list: &mut Vec<BackupCategory>, category: BackupCategory) {
+    if let Some(i) = list.iter().position(|c| *c == category) {
+        list.remove(i);
+    } else {
+        list.push(category);
+        list.sort();
+    }
 }

@@ -1225,6 +1225,53 @@ fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) {
     maybe_trim_working_set(false, "secondary_close");
 }
 
+/// Shows the backup save / open dialog Settings asked for (`backup_pick_requested`) on a
+/// worker thread (the dialog blocks its thread), then hands the chosen path back to Settings.
+fn poll_backup_pick(s: &mut FridayUiState) -> bool {
+    let Some(save) = s.backup_pick_requested.take() else {
+        return false;
+    };
+    let handles = UI_WINDOWS.with(|cell| {
+        let reg = cell.borrow();
+        let (settings, window) = reg.settings.as_ref()?;
+        #[cfg(windows)]
+        let owner = activation::raw_hwnd(window).unwrap_or(0);
+        #[cfg(not(windows))]
+        let owner = {
+            let _ = window;
+            0
+        };
+        Some((settings.clone(), owner))
+    });
+    let Some((settings, owner)) = handles else {
+        return false;
+    };
+    let suggested = if save {
+        s.backend.backup_suggested_name()
+    } else {
+        String::new()
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("friday-backup-picker".into())
+        .spawn(move || {
+            match friday_backend::file_picker::pick_backup_file(owner, save, &suggested) {
+                Ok(Some(path)) => settings.update(move |s, _| {
+                    if save {
+                        s.export_backup_to(&path);
+                    } else {
+                        s.open_backup(&path);
+                    }
+                }),
+                Ok(None) => {}
+                Err(error) => settings.update(move |s, _| s.set_hud(error, true)),
+            }
+        })
+    {
+        s.set_hud(error.to_string(), true);
+    }
+    true
+}
+
 fn make_settings_window(
     hub: &Rc<SharedBackendHub>,
     initial_tab: Option<SettingsCategory>,
@@ -1234,7 +1281,9 @@ fn make_settings_window(
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
         poll: Some(|s, _now, _tx| {
-            let dirty = s.poll_backend() | notes_window::poll_folder_settings(s);
+            let dirty = s.poll_backend()
+                | notes_window::poll_folder_settings(s)
+                | poll_backup_pick(s);
             if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
                 s.active_window = FridayWindowKind::Settings;
                 close_secondary_on_ui(FridayWindowKind::Settings);
@@ -2717,6 +2766,38 @@ fn main() {
             ("settings-about", |s| {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::About;
+            }),
+            ("settings-backup", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::Backup;
+            }),
+            ("settings-backup-open", |s| {
+                use friday_core::models::{BackupCategory, BackupOpened, BackupPreviewSection};
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::Backup;
+                s.backup_opened = Some(BackupOpened {
+                    path: "D:\\Friday-バックアップ-20261201.fridaybackup".into(),
+                    file_name: "Friday-バックアップ-20261201.fridaybackup".into(),
+                    created_at: Some("2026-12-01T10:30:00+09:00".into()),
+                    app_version: Some("0.4.2".into()),
+                    categories: vec![
+                        (BackupCategory::Settings, 0),
+                        (BackupCategory::Quicklinks, 3),
+                        (BackupCategory::Notes, 12),
+                    ],
+                });
+                s.backup_import = vec![BackupCategory::Settings, BackupCategory::Quicklinks];
+                s.backup_preview = vec![
+                    BackupPreviewSection {
+                        title: "設定: 次の 2 項目が置き換わります".into(),
+                        items: vec!["テーマ".into(), "ランチャーを開くショートカット".into()],
+                    },
+                    BackupPreviewSection {
+                        title: "Quicklinks: 1 件を足します（同じものがある 2 件は足しません）"
+                            .into(),
+                        items: vec!["Docs — https://docs.example.com/a/very/long/path/that/wraps/onto/the/next/line".into()],
+                    },
+                ];
             }),
             ("notes", |s| {
                 s.open_window(FridayWindowKind::Notes);

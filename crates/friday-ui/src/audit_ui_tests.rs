@@ -194,9 +194,36 @@ impl FridayBackend for Spy {
         self.push("clear-clipboard");
         Ok("クリップボード履歴をクリアしました".to_owned())
     }
-    fn import_backup(&mut self, path: &str) -> Result<String, String> {
-        self.push(format!("import {path}"));
-        Ok("バックアップから復元しました".to_owned())
+    fn open_backup(&mut self, path: &str) -> Result<friday_core::models::BackupOpened, String> {
+        use friday_core::models::{BackupCategory, BackupOpened};
+        self.push(format!("open {path}"));
+        Ok(BackupOpened {
+            path: path.to_owned(),
+            file_name: "b.fridaybackup".to_owned(),
+            created_at: Some("2026-12-01T10:00:00+09:00".to_owned()),
+            app_version: Some("1.0.0".to_owned()),
+            categories: vec![(BackupCategory::Settings, 0), (BackupCategory::Quicklinks, 2)],
+        })
+    }
+    fn preview_backup(
+        &self,
+        categories: &[friday_core::models::BackupCategory],
+    ) -> Vec<friday_core::models::BackupPreviewSection> {
+        self.push(format!("preview {}", categories.len()));
+        vec![friday_core::models::BackupPreviewSection {
+            title: "Quicklinks: 2 件を足します".to_owned(),
+            items: vec!["Docs — https://docs".to_owned()],
+        }]
+    }
+    fn import_backup(
+        &mut self,
+        categories: &[friday_core::models::BackupCategory],
+    ) -> Result<Vec<friday_core::models::BackupResultLine>, String> {
+        self.push(format!("import {}", categories.len()));
+        Ok(vec![friday_core::models::BackupResultLine {
+            text: "設定: 変わる項目はありませんでした。".to_owned(),
+            failed: false,
+        }])
     }
     fn quicklinks(&self) -> Vec<QuicklinkEntry> {
         self.quicklinks.clone()
@@ -1634,25 +1661,24 @@ fn snippet_global_expand_and_window_cycle_mode_are_real_settings() {
 }
 
 #[test]
-fn backup_import_reads_the_typed_path() {
+fn backup_import_picks_a_file_previews_and_adds() {
     let mut ui = settings_ui();
     open_settings(&mut ui, SettingsCategory::Backup);
-    assert!(ui.has("backup-import-path"));
-    ui.run(|s| {
-        assert!(!s.import_backup(), "empty path refused");
-    });
-    assert!(ui.hud().is_some_and(|(_, err)| err));
-    ui.run(|s| {
-        s.backup_import_path
-            .replace_text("\"D:\\backup\\friday-backup.json\"".to_owned())
-    });
-    let idx = catalog::rows(SettingsCategory::Backup)
-        .iter()
-        .position(|r| r.title == "ファイルから読み込む")
-        .unwrap();
-    ui.click(&format!("setting-Backup-{idx}-control-run"));
-    assert!(ui.logged("import D:\\backup\\friday-backup.json"));
-    assert!(ui.state().backup_import_path.text.is_empty());
+    ui.run(|s| assert!(!s.import_backup(), "nothing open"));
+    ui.click("bk-im-pick-button");
+    assert_eq!(ui.state().backup_pick_requested, Some(false), "open dialog asked");
+    ui.run(|s| s.open_backup("D:\\b.fridaybackup"));
+    assert!(ui.logged("open D:\\b.fridaybackup"));
+    assert!(ui.logged("preview 2"), "both categories ticked and previewed");
+    assert!(ui.has("bk-im-quicklinks-switch"));
+    assert!(ui.has("bk-im-preview-0"));
+    ui.click("bk-im-quicklinks-switch");
+    assert!(ui.logged("preview 1"));
+    ui.click("bk-im-run-button");
+    assert!(ui.logged("import 1"));
+    assert!(ui.state().backup_opened.is_none());
+    assert!(ui.has("bk-im-result-0"));
+    assert!(ui.hud().is_some_and(|(_, err)| !err));
 }
 
 #[test]
