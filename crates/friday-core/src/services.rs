@@ -407,6 +407,18 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         self.open_data_folder()
     }
 
+    /// Whether this build can uninstall itself: an installed version only (C#
+    /// `AppUninstaller.IsAvailable`).
+    fn can_uninstall(&self) -> bool {
+        false
+    }
+
+    /// Settings › 情報 「アンインストール」 (C# `AppUninstaller.Begin`). On `Ok` the caller quits;
+    /// on `Err` nothing changed.
+    fn uninstall(&mut self, _remove_data: bool) -> Result<(), String> {
+        Err("このバージョンはアンインストールできません".to_owned())
+    }
+
     /// Opens the Friday configuration/data directory (`%APPDATA%\Friday`) in Explorer.
     fn open_data_folder(&self) -> Result<String, String> {
         Ok("設定フォルダを開きました".to_owned())

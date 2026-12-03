@@ -1343,6 +1343,8 @@ fn make_settings_window(
                 | notes_window::poll_folder_settings(s)
                 | poll_backup_pick(s)
                 | poll_shared_file_pick(s);
+            // 「アンインストール」 began from Settings › 情報: quit like 「Friday を終了」.
+            quit_if_requested(s);
             if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
                 s.active_window = FridayWindowKind::Settings;
                 close_secondary_on_ui(FridayWindowKind::Settings);
@@ -2692,6 +2694,11 @@ fn main() {
     if !headless && !cfg!(debug_assertions) && activation::handle_update_startup() {
         return;
     }
+    // A distribution folder asks to install before anything stays resident (C# Program.Main:
+    // setup skips the single-instance check, the installed version waits for this process).
+    if !headless && !cfg!(debug_assertions) && activation::handle_setup() {
+        return;
+    }
     if !headless && !rune::single_instance(&instance_id()) {
         return;
     }
@@ -3247,6 +3254,10 @@ fn main() {
     rune::set_app_icon_resource(1);
 
     app.window_options(options).run();
+    // 「アンインストール」 chose to delete the data: do it now that the stores are closed (C#
+    // `AppUninstaller.Finish` after `Application.Start`).
+    #[cfg(windows)]
+    friday_backend::setup::finish_uninstall();
     drop(tray);
     #[cfg(feature = "bench")]
     if headless {

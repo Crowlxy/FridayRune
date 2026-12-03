@@ -456,6 +456,10 @@ pub struct FridayUiState {
     pub hide_requested: bool,
     /// Set when the user chooses 「Friday を終了」 from the app menu.
     pub exit_requested: bool,
+    /// Settings › 情報 「アンインストール…」 confirmation is open (C# `Uninstall_Click` dialog).
+    pub uninstall_open: bool,
+    /// 「設定とデータも削除する」 in that confirmation.
+    pub uninstall_remove_data: bool,
     /// Set after a successful Alt+Enter 「開いたまま貼り付け」: the host must not hide the palette when
     /// focus briefly moves to the paste target, and brings the palette back to the front
     /// (C# `MainWindow.Clipboard.PasteInPlaceAsync` / `_pastingInPlace`).
@@ -702,6 +706,8 @@ impl FridayUiState {
             ctrl_held: false,
             hide_requested: false,
             exit_requested: false,
+            uninstall_open: false,
+            uninstall_remove_data: false,
             paste_in_place_requested: false,
             expansion_spring: DampedSpring::palette_expansion(dim::PANEL_HEIGHT),
             last_frame_time: None,
@@ -3997,6 +4003,23 @@ impl FridayUiState {
                 self.refresh_results();
             }
             Err(e) => self.set_hud(e, true),
+        }
+    }
+
+    /// 「アンインストール…」: opens or closes the inline confirmation.
+    pub fn toggle_uninstall_confirm(&mut self) {
+        self.uninstall_open = !self.uninstall_open;
+        self.uninstall_remove_data = false;
+    }
+
+    /// Confirmed 「アンインストール」: starts it and quits Friday, or shows why it cannot.
+    pub fn confirm_uninstall(&mut self) {
+        match self.backend.uninstall(self.uninstall_remove_data) {
+            Ok(()) => {
+                self.uninstall_open = false;
+                self.exit_requested = true;
+            }
+            Err(error) => self.set_hud(error, true),
         }
     }
 

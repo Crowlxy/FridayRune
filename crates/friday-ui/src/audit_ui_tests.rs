@@ -217,6 +217,13 @@ impl FridayBackend for Spy {
     fn refresh_ai_models(&mut self) {
         self.push("refresh-ai-models");
     }
+    fn can_uninstall(&self) -> bool {
+        true
+    }
+    fn uninstall(&mut self, remove_data: bool) -> Result<(), String> {
+        self.push(format!("uninstall {remove_data}"));
+        Ok(())
+    }
     fn ask_ai_with_provider(&mut self, provider: Option<&str>, prompt: &str) {
         self.push(format!(
             "ask-ai {} {}",
@@ -4030,4 +4037,24 @@ fn ai_settings_choose_models_edit_locations_and_hide_models() {
 
     ui.click("ai-model-claude-opus-switch");
     assert!(ui.log.borrow().iter().any(|e| e == "ai-hidden claude opus true"));
+}
+
+// ── M22: 「アンインストール…」 asks inline, then quits ─────────────────────────
+
+#[test]
+fn uninstall_asks_with_the_remove_data_choice_then_quits() {
+    use crate::state::SettingsCategory;
+    let mut ui = Ui::new();
+    ui.run(|s| s.open_settings_tab(SettingsCategory::About));
+    ui.settle();
+    let run = "setting-About-4-run";
+    assert!(ui.has(run));
+    ui.click(run);
+    assert!(ui.has("uninstall-confirm"));
+    assert!(!ui.state().exit_requested, "nothing happens before confirming");
+    ui.click("uninstall-remove-data");
+    ui.click("uninstall-confirm-run");
+    assert!(ui.log.borrow().iter().any(|e| e == "uninstall true"));
+    assert!(ui.state().exit_requested);
+    assert!(!ui.has("uninstall-confirm"));
 }

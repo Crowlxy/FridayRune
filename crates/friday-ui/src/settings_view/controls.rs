@@ -193,6 +193,9 @@ fn setting_row(
             WindowCycleMode::Off => "同じ半分の操作を繰り返しても、同じ位置のままです。",
         }
         .to_owned(),
+        Control::Custom(Custom::Uninstall) if !s.backend.can_uninstall() => {
+            "インストールしていない Friday（開発版など）では使えません。".to_owned()
+        }
         _ => spec.subtitle.to_owned(),
     };
     if let Some(st) = &update {
@@ -228,6 +231,7 @@ fn setting_row(
         Control::Custom(Custom::SnippetList) => return snippet_rows(s, t),
         Control::Custom(Custom::ExportBackup) => return backup_export_rows(s, t),
         Control::Custom(Custom::ClipExclusions) => return clip_exclusion_rows(s, t),
+        Control::Custom(Custom::Uninstall) => return uninstall_rows(s, key, spec.title, labels, t),
         Control::Custom(Custom::FallbackList) => return fallback_rows(s, t),
         Control::Custom(Custom::AppList) => return app_rows(s, t),
         Control::Custom(Custom::SharedFiles) => return shared_file_rows(s, t),
@@ -290,6 +294,111 @@ fn setting_row(
         r = r.opacity(0.5);
     }
     r.child(labels).child(control)
+}
+
+/// Settings › 情報 「アンインストール」 (C# `Uninstall_Click`): the button opens an inline
+/// confirmation with 「設定とデータも削除する」; Cancel is the safe default (nothing on Enter).
+fn uninstall_rows(
+    s: &FridayUiState,
+    key: String,
+    title: &'static str,
+    labels: El,
+    t: &FridayTheme,
+) -> El {
+    let available = s.backend.can_uninstall();
+    let head = row()
+        .key(key.clone())
+        .role("group")
+        .label(title)
+        .w_full()
+        .px(14.0)
+        .py(11.0)
+        .gap(12.0)
+        .center_y()
+        .child(labels)
+        .child(settings_button_enabled(
+            format!("{key}-run"),
+            "アンインストール…",
+            available,
+            t,
+            |s: &mut FridayUiState| s.toggle_uninstall_confirm(),
+        ));
+    if !(available && s.uninstall_open) {
+        return head;
+    }
+    let confirm = col()
+        .key("uninstall-confirm")
+        .role("group")
+        .label("Friday をアンインストールしますか？")
+        .w_full()
+        .px(14.0)
+        .pb(12.0)
+        .gap(10.0)
+        .child(
+            text("Friday をアンインストールしますか？")
+                .font(typo::settings_row_title())
+                .color(t.text_primary),
+        )
+        .child(
+            text("Friday を終了し、インストールしたファイル、ショートカット、サインイン時の起動を削除します。")
+                .w_full()
+                .wrap()
+                .font(typo::subtitle())
+                .color(t.text_secondary),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("設定とデータも削除する")
+                                .font(typo::settings_row_title())
+                                .color(t.text_primary),
+                        )
+                        .child(
+                            text("設定、ノート、スニペット、クリップボードの履歴、バックアップなどを含みます。元に戻せません。")
+                                .w_full()
+                                .wrap()
+                                .font(typo::subtitle())
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(toggle_switch(
+                    "uninstall-remove-data",
+                    "設定とデータも削除する",
+                    s.uninstall_remove_data,
+                    t,
+                    |s: &mut FridayUiState| s.uninstall_remove_data = !s.uninstall_remove_data,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(spacer())
+                .child(settings_button(
+                    "uninstall-cancel",
+                    "キャンセル",
+                    t,
+                    |s: &mut FridayUiState| s.toggle_uninstall_confirm(),
+                ))
+                .child(
+                    settings_button(
+                        "uninstall-confirm-run",
+                        "アンインストール",
+                        t,
+                        |s: &mut FridayUiState| s.confirm_uninstall(),
+                    )
+                    .color(fixed::DESTRUCTIVE),
+                ),
+        );
+    col().w_full().child(head).child(confirm)
 }
 
 /// Left-aligned `+ 〜を追加…` button filling a settings row (`SettingsAddButton`).
@@ -1672,6 +1781,17 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             t,
             |s: &mut FridayUiState| s.reset_palette_positions(),
         ),
+        Custom::OpenLog => settings_button(
+            format!("{key}-run"),
+            "開く",
+            t,
+            // Not `FridayUiState::open_log_file`: that also hides the palette, which here would
+            // close Settings.
+            |s: &mut FridayUiState| {
+                let r = s.backend.open_log_file();
+                s.show_result(r);
+            },
+        ),
         Custom::OpenDataFolder => settings_button(
             format!("{key}-run"),
             "開く",
@@ -1823,7 +1943,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::FallbackList
         | Custom::AppList
         | Custom::SharedFiles
-        | Custom::SharedStatus => el(),
+        | Custom::SharedStatus
+        | Custom::Uninstall => el(),
         Custom::ReloadApps => settings_button(
             format!("{key}-run"),
             "再読み込み",

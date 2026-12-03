@@ -666,6 +666,17 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow().open_log_file()
     }
 
+    fn can_uninstall(&self) -> bool {
+        self.hub.backend.borrow().can_uninstall()
+    }
+
+    fn uninstall(&mut self, remove_data: bool) -> Result<(), String> {
+        let result = self.hub.backend.borrow_mut().uninstall(remove_data);
+        // Poll every window now so the one that asked quits.
+        self.hub.wake_all();
+        result
+    }
+
     fn open_data_folder(&self) -> Result<String, String> {
         self.hub.backend.borrow().open_data_folder()
     }

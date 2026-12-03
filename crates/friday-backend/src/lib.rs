@@ -20,6 +20,8 @@ mod preview_text;
 mod raw_input;
 pub mod selection;
 #[cfg(windows)]
+pub mod setup;
+#[cfg(windows)]
 mod settings_watch;
 pub mod shared_defs;
 pub mod storage;
@@ -41,7 +43,9 @@ pub mod watcher;
 pub mod win32;
 
 #[cfg(windows)]
-pub use update_install::{AFTER_UPDATE_ARG, make_release_manifest, try_handoff_to_newer};
+pub use update_install::{
+    AFTER_UPDATE_ARG, make_release_manifest, needs_setup, try_handoff_to_newer,
+};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -4012,6 +4016,19 @@ impl FridayBackend for RealBackend {
             win32::shell_open(&self.paths.local.to_string_lossy())?;
             Ok("ログフォルダを開きました".to_owned())
         }
+    }
+
+    #[cfg(windows)]
+    fn can_uninstall(&self) -> bool {
+        setup::can_uninstall()
+    }
+
+    #[cfg(windows)]
+    fn uninstall(&mut self, remove_data: bool) -> Result<(), String> {
+        setup::begin_uninstall(
+            remove_data,
+            vec![self.paths.roaming.clone(), self.paths.local.clone()],
+        )
     }
 
     fn open_data_folder(&self) -> Result<String, String> {

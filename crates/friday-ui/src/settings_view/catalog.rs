@@ -87,6 +87,10 @@ pub enum Custom {
     ExportBackup,
     /// About 「設定ファイル」 → 開く (`open_data_folder`).
     OpenDataFolder,
+    /// Settings › 情報 「ログ」 (`open_log_file`).
+    OpenLog,
+    /// Settings › 情報 「アンインストール…」 with its inline confirmation (whole rows).
+    Uninstall,
     NotesFolder,
     NotesInbox,
     /// 「パレット位置をリセット」 (`FridayBackend::reset_palette_positions`).
@@ -949,7 +953,7 @@ static GENERAL: [RowSpec; 15] = [
     ),
 ];
 
-static ABOUT: [RowSpec; 3] = [
+static ABOUT: [RowSpec; 5] = [
     // Title shows 「バージョン {current_version}」 and the subtitle the live update status
     // (C# `VersionText` + `UpdateStatusText`).
     r(
@@ -965,13 +969,24 @@ static ABOUT: [RowSpec; 3] = [
         Control::Custom(Custom::Changelog),
     ),
     // C# SettingsWindow.xaml:1672-1757: one 「Friday」 card — no framework / font rows, and
-    // 設定ファイル shows its path under the label. (はじめての案内 / ログ / アンインストール have no
-    // Rust backend yet.)
+    // 設定ファイル shows its path under the label. (はじめての案内 is held, DEC-0026.)
     r(
         "Friday",
         "設定ファイル",
         "%APPDATA%\\Friday\\settings.json",
         Control::Custom(Custom::OpenDataFolder),
+    ),
+    r(
+        "Friday",
+        "ログ",
+        "%LOCALAPPDATA%\\Friday\\friday.log",
+        Control::Custom(Custom::OpenLog),
+    ),
+    r(
+        "Friday",
+        "アンインストール",
+        "Friday を終了し、この PC から削除します。",
+        Control::Custom(Custom::Uninstall),
     ),
 ];
 

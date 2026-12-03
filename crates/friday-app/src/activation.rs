@@ -76,8 +76,51 @@ pub(super) fn handle_update_startup() -> bool {
     }
 }
 
+/// Started from a distribution folder (C# `AppInstaller.NeedsSetup`, audit M22): asks whether to
+/// install, copies `friday.exe` into the installation root, writes the shortcuts and starts the
+/// installed version. Returns true when this process should exit (always, once asked).
+pub(super) fn handle_setup() -> bool {
+    if !friday_backend::needs_setup() {
+        return false;
+    }
+    const MB_YESNO: u32 = 0x4;
+    const MB_OK: u32 = 0x0;
+    const MB_ICONQUESTION: u32 = 0x20;
+    const MB_ICONERROR: u32 = 0x10;
+    const MB_SETFOREGROUND: u32 = 0x1_0000;
+    const IDYES: i32 = 6;
+    let ask = |text: &str, flags: u32| -> i32 {
+        let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let title: Vec<u16> = "Friday のセットアップ"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Owner-less modal message box with NUL-terminated strings that outlive the call.
+        unsafe { MessageBoxW(0, text.as_ptr(), title.as_ptr(), flags | MB_SETFOREGROUND) }
+    };
+    if ask(
+        "Friday をこの PC にインストールしますか？\n\nスタートメニューに追加し、以後はインストールした Friday が起動します。",
+        MB_YESNO | MB_ICONQUESTION,
+    ) != IDYES
+    {
+        return true;
+    }
+    let desktop = ask(
+        "デスクトップにショートカットを置きますか？",
+        MB_YESNO | MB_ICONQUESTION,
+    ) == IDYES;
+    if let Err(error) = friday_backend::setup::install_and_launch(desktop) {
+        ask(
+            &format!("インストールできませんでした。\n\n{error}"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    true
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
     fn GetForegroundWindow() -> isize;
     fn GetAsyncKeyState(key: i32) -> i16;
     fn SetForegroundWindow(hwnd: isize) -> i32;

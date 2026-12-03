@@ -1668,7 +1668,9 @@ fn about_page_matches_csharp_rows_without_internal_tech_terms() {
         [
             ("Friday", "バージョン"),
             ("Friday", "変更履歴"),
-            ("Friday", "設定ファイル")
+            ("Friday", "設定ファイル"),
+            ("Friday", "ログ"),
+            ("Friday", "アンインストール")
         ]
     );
     assert!(ui.has("about-hint"));

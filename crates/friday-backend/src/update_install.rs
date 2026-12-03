@@ -179,38 +179,91 @@ pub fn try_handoff_to_newer(args: &[OsString]) -> Result<bool, String> {
     failure.map_or(Ok(false), Err)
 }
 
-pub(super) fn maintain_installation(start_with_windows: bool) {
-    let Ok(root) = install_root() else { return };
-    let Ok(exe) = env::current_exe() else { return };
-    let Some(current) = AppVersion::parse(CURRENT_VERSION) else {
-        return;
-    };
-    let Some(directory) = exe.parent() else {
-        return;
-    };
-    if !exe
+/// The installation root and this version's directory, when Friday runs from an installed
+/// version (C# `AppInstaller.IsInstalled`). Development builds and distribution folders: `None`.
+pub(super) fn installed_directory() -> Option<(PathBuf, PathBuf)> {
+    let root = install_root().ok()?;
+    let exe = env::current_exe().ok()?;
+    let current = AppVersion::parse(CURRENT_VERSION)?;
+    let directory = exe.parent()?;
+    let installed = exe
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new(EXE_NAME)))
-        || !directory
+        && directory
             .file_name()
             .and_then(OsStr::to_str)
             .is_some_and(|name| AppVersion::from_directory_name(name) == Some(current))
-        || !directory.parent().is_some_and(|parent| {
+        && directory.parent().is_some_and(|parent| {
             fs::canonicalize(parent)
                 .ok()
                 .zip(fs::canonicalize(&root).ok())
                 .is_some_and(|(parent, root)| parent == root)
         })
-        || !is_ready(directory)
-    {
-        return;
+        && is_ready(directory);
+    installed.then(|| (root, directory.to_path_buf()))
+}
+
+/// Every version directory in the installation root, ready or not (C#
+/// `InstallLayout.AllVersionDirectories`): what an uninstall removes.
+pub(super) fn all_version_directories(root: &Path) -> Vec<PathBuf> {
+    versions(root).into_iter().map(|entry| entry.name).collect()
+}
+
+/// Started from a distribution folder: `release.json` sits next to this `friday.exe` and this is
+/// not an installed version (C# `AppInstaller.NeedsSetup`). A development build has no
+/// `release.json`, so `cargo run` never asks. Only two file checks: no folder scan.
+pub fn needs_setup() -> bool {
+    let Ok(exe) = env::current_exe() else {
+        return false;
+    };
+    exe.file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(OsStr::new(EXE_NAME)))
+        && exe
+            .parent()
+            .is_some_and(|directory| plain_file(&directory.join(MANIFEST_NAME)))
+        && installed_directory().is_none()
+}
+
+/// Copies this distribution's `friday.exe` (checked against its `release.json`) into the
+/// installation root (C# `AppInstaller.InstallAsync`). Returns the version directory.
+pub fn install_current() -> Result<PathBuf, String> {
+    let exe = env::current_exe().map_err(|_| "実行ファイルの場所を特定できません".to_owned())?;
+    let directory = exe
+        .parent()
+        .ok_or("実行ファイルの場所を特定できません")?;
+    let manifest = read_installed_manifest(directory)?;
+    let version =
+        AppVersion::parse(&manifest.version).ok_or("release.json の版番号を読めません")?;
+    let file = executable_entry(&manifest)?;
+    if !matches_file(&exe, file) {
+        return Err(FILE_MISMATCH.to_owned());
     }
+    stage_from(version, &manifest, || File::open(&exe).map_err(install_error), |_| {})
+}
+
+/// Starts the installed version (it shows itself; this process then exits).
+pub fn launch_installed(directory: &Path) -> Result<(), String> {
+    launch_version(directory, &[])
+}
+
+pub(super) fn maintain_installation(start_with_windows: bool) {
+    let Some((root, directory)) = installed_directory() else {
+        return;
+    };
+    let Some(current) = AppVersion::parse(CURRENT_VERSION) else {
+        return;
+    };
     if start_with_windows && let Err(error) = crate::win32::sync_startup_registration(true) {
         eprintln!("{error}");
     }
     let _ = thread::Builder::new()
         .name("friday-update-cleanup".into())
         .spawn(move || {
+            // C# `AppInstaller.AfterLaunch`: a version started by setup or an update points the
+            // Start menu shortcut (and a desktop one) at itself.
+            if env::args_os().any(|arg| arg == AFTER_UPDATE_ARG) {
+                crate::setup::repoint_shortcuts(&directory.join(EXE_NAME));
+            }
             if let Ok(_lock) = lock_installation(&root) {
                 for directory in obsolete_directories(&versions(&root), current) {
                     // Only direct version directories in the installation root are selected.
@@ -237,6 +290,17 @@ pub(super) fn stage(
     manifest: &ReleaseManifest,
     feed: &Feed,
     asset: &Asset,
+    progress: impl Fn(u32),
+) -> Result<PathBuf, String> {
+    stage_from(version, manifest, || feed.asset(asset), progress)
+}
+
+/// Stages `version` into the installation root, copying `friday.exe` from this executable when it
+/// matches the manifest, else from `open_remote`.
+fn stage_from<R: Read>(
+    version: AppVersion,
+    manifest: &ReleaseManifest,
+    open_remote: impl FnOnce() -> Result<R, String>,
     progress: impl Fn(u32),
 ) -> Result<PathBuf, String> {
     let file = executable_entry(manifest)?;
@@ -284,7 +348,7 @@ pub(super) fn stage(
             if let Some(source) = copy_local {
                 copy_verified(source, &mut output, file, &progress)?;
             } else {
-                copy_verified(feed.asset(asset)?, &mut output, file, &progress)?;
+                copy_verified(open_remote()?, &mut output, file, &progress)?;
             }
             output.sync_all().map_err(install_error)?;
             drop(output);
