@@ -52,77 +52,309 @@ const COVERAGE: &[(&str, &str, Kind)] = &[
     ("ai.enabled", "AI を有効にする", Kind::Carried),
     ("ai.defaultProvider", "既定の AI", Kind::Carried),
     ("ai.keepWarmMinutes", "Codex の待機時間", Kind::Carried),
-    ("ai.actionsHotkey", "AI Actions のショートカット", Kind::Carried),
-    ("ai.providers.claude.enabled", "Claude を有効にする", Kind::Carried),
-    ("ai.providers.claude.model", "Claude のモデル", Kind::Carried),
-    ("ai.providers.claude.hiddenModels", "Claude の非表示のモデル", Kind::Carried),
-    ("ai.providers.claude.executable", "Claude のコマンドのパス", Kind::Excluded),
-    ("ai.providers.codex.enabled", "Codex を有効にする", Kind::Carried),
+    (
+        "ai.actionsHotkey",
+        "AI Actions のショートカット",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.claude.enabled",
+        "Claude を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.claude.model",
+        "Claude のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.claude.hiddenModels",
+        "Claude の非表示のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.claude.executable",
+        "Claude のコマンドのパス",
+        Kind::Excluded,
+    ),
+    (
+        "ai.providers.codex.enabled",
+        "Codex を有効にする",
+        Kind::Carried,
+    ),
     ("ai.providers.codex.model", "Codex のモデル", Kind::Carried),
-    ("ai.providers.codex.hiddenModels", "Codex の非表示のモデル", Kind::Carried),
-    ("ai.providers.codex.executable", "Codex のコマンドのパス", Kind::Excluded),
-    ("ai.providers.ollama.enabled", "Ollama を有効にする", Kind::Carried),
-    ("ai.providers.ollama.model", "Ollama のモデル", Kind::Carried),
-    ("ai.providers.ollama.hiddenModels", "Ollama の非表示のモデル", Kind::Carried),
-    ("ai.providers.ollama.endpoint", "Ollama の接続先", Kind::Carried),
-    ("ai.providers.chatgpt.enabled", "ChatGPT を有効にする", Kind::Carried),
-    ("ai.providers.chatgpt.model", "ChatGPT のモデル", Kind::Carried),
-    ("ai.providers.chatgpt.hiddenModels", "ChatGPT の非表示のモデル", Kind::Carried),
-    ("ai.providers.gemini.enabled", "Gemini をブラウザで使う", Kind::Carried),
-    ("ai.providers.copilot.enabled", "Microsoft 365 Copilot を有効にする", Kind::Carried),
-    ("ai.providers.copilot.model", "Microsoft 365 Copilot のモデル", Kind::Carried),
-    ("ai.providers.copilot.hiddenModels", "Microsoft 365 Copilot の非表示のモデル", Kind::Carried),
-    ("ai.providers.copilot.tenantId", "Microsoft 365 Copilot のテナント ID", Kind::Excluded),
-    ("ai.providers.copilot.clientId", "Microsoft 365 Copilot のクライアント ID", Kind::Excluded),
-    ("calculator.unitConversion", "単位換算を有効にする", Kind::Carried),
-    ("calculator.thousandsSeparator", "桁区切りを表示する", Kind::Carried),
-    ("windowsSettings.enabled", "Windows 設定を有効にする", Kind::Carried),
-    ("systemActions.enabled", "システム操作を有効にする", Kind::Carried),
-    ("systemActions.confirm", "システム操作の実行前に確認する", Kind::Carried),
-    ("applications.hidden", "ランチャーに表示しないアプリ", Kind::Carried),
+    (
+        "ai.providers.codex.hiddenModels",
+        "Codex の非表示のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.codex.executable",
+        "Codex のコマンドのパス",
+        Kind::Excluded,
+    ),
+    (
+        "ai.providers.ollama.enabled",
+        "Ollama を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.ollama.model",
+        "Ollama のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.ollama.hiddenModels",
+        "Ollama の非表示のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.ollama.endpoint",
+        "Ollama の接続先",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.chatgpt.enabled",
+        "ChatGPT を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.chatgpt.model",
+        "ChatGPT のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.chatgpt.hiddenModels",
+        "ChatGPT の非表示のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.gemini.enabled",
+        "Gemini をブラウザで使う",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.copilot.enabled",
+        "Microsoft 365 Copilot を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.copilot.model",
+        "Microsoft 365 Copilot のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.copilot.hiddenModels",
+        "Microsoft 365 Copilot の非表示のモデル",
+        Kind::Carried,
+    ),
+    (
+        "ai.providers.copilot.tenantId",
+        "Microsoft 365 Copilot のテナント ID",
+        Kind::Excluded,
+    ),
+    (
+        "ai.providers.copilot.clientId",
+        "Microsoft 365 Copilot のクライアント ID",
+        Kind::Excluded,
+    ),
+    (
+        "calculator.unitConversion",
+        "単位換算を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "calculator.thousandsSeparator",
+        "桁区切りを表示する",
+        Kind::Carried,
+    ),
+    (
+        "windowsSettings.enabled",
+        "Windows 設定を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "systemActions.enabled",
+        "システム操作を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "systemActions.confirm",
+        "システム操作の実行前に確認する",
+        Kind::Carried,
+    ),
+    (
+        "applications.hidden",
+        "ランチャーに表示しないアプリ",
+        Kind::Carried,
+    ),
     ("applications.aliases", "アプリの別名", Kind::Carried),
     ("hotkey", "ランチャーを開くショートカット", Kind::Carried),
-    ("fileSearchHotkey", "ファイル検索のショートカット", Kind::Carried),
-    ("clipboardHotkey", "クリップボード履歴のショートカット", Kind::Carried),
-    ("clipboard.enabled", "クリップボード履歴を有効にする", Kind::Carried),
-    ("clipboard.retentionDays", "クリップボード履歴の保存期間", Kind::Carried),
-    ("clipboard.maxItems", "クリップボード履歴の最大件数", Kind::Carried),
-    ("clipboard.defaultAction", "クリップボード履歴の既定の動作", Kind::Carried),
-    ("clipboard.searchTextInImages", "画像と PDF 内のテキストを検索する", Kind::Carried),
-    ("clipboard.excludedApps", "クリップボード履歴から除外するアプリ", Kind::Carried),
-    ("clipboard.excludedWindowTitles", "クリップボード履歴から除外するウィンドウ", Kind::Carried),
+    (
+        "fileSearchHotkey",
+        "ファイル検索のショートカット",
+        Kind::Carried,
+    ),
+    (
+        "clipboardHotkey",
+        "クリップボード履歴のショートカット",
+        Kind::Carried,
+    ),
+    (
+        "clipboard.enabled",
+        "クリップボード履歴を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "clipboard.retentionDays",
+        "クリップボード履歴の保存期間",
+        Kind::Carried,
+    ),
+    (
+        "clipboard.maxItems",
+        "クリップボード履歴の最大件数",
+        Kind::Carried,
+    ),
+    (
+        "clipboard.defaultAction",
+        "クリップボード履歴の既定の動作",
+        Kind::Carried,
+    ),
+    (
+        "clipboard.searchTextInImages",
+        "画像と PDF 内のテキストを検索する",
+        Kind::Carried,
+    ),
+    (
+        "clipboard.excludedApps",
+        "クリップボード履歴から除外するアプリ",
+        Kind::Carried,
+    ),
+    (
+        "clipboard.excludedWindowTitles",
+        "クリップボード履歴から除外するウィンドウ",
+        Kind::Carried,
+    ),
     ("snippetHotkey", "スニペットのショートカット", Kind::Carried),
     ("snippets.enabled", "スニペットを有効にする", Kind::Carried),
-    ("snippets.showInLauncher", "スニペットをランチャーに表示", Kind::Carried),
-    ("snippets.keywordExpansion", "キーワードで展開する", Kind::Excluded),
-    ("tileLauncher.enabled", "タイルランチャーを有効にする", Kind::Carried),
-    ("tileLauncher.hotkey", "タイルランチャーのショートカット", Kind::Carried),
-    ("tileLauncher.doubleControl", "Ctrl のダブルタップでタイルランチャーを開く", Kind::Carried),
-    ("tileLauncher.desktopDoubleClick", "デスクトップをダブルクリックしてタイルランチャーを開く", Kind::Excluded),
-    ("tileLauncher.openAtCursor", "タイルランチャーをカーソルの位置に開く", Kind::Carried),
-    ("tileLauncher.hideOnMouseLeave", "ウィンドウからカーソルが出たらタイルランチャーを非表示にする", Kind::Carried),
+    (
+        "snippets.showInLauncher",
+        "スニペットをランチャーに表示",
+        Kind::Carried,
+    ),
+    (
+        "snippets.keywordExpansion",
+        "キーワードで展開する",
+        Kind::Excluded,
+    ),
+    (
+        "tileLauncher.enabled",
+        "タイルランチャーを有効にする",
+        Kind::Carried,
+    ),
+    (
+        "tileLauncher.hotkey",
+        "タイルランチャーのショートカット",
+        Kind::Carried,
+    ),
+    (
+        "tileLauncher.doubleControl",
+        "Ctrl のダブルタップでタイルランチャーを開く",
+        Kind::Carried,
+    ),
+    (
+        "tileLauncher.desktopDoubleClick",
+        "デスクトップをダブルクリックしてタイルランチャーを開く",
+        Kind::Excluded,
+    ),
+    (
+        "tileLauncher.openAtCursor",
+        "タイルランチャーをカーソルの位置に開く",
+        Kind::Carried,
+    ),
+    (
+        "tileLauncher.hideOnMouseLeave",
+        "ウィンドウからカーソルが出たらタイルランチャーを非表示にする",
+        Kind::Carried,
+    ),
     ("notes.enabled", "Notes を有効にする", Kind::Carried),
     ("notes.folder", "ノートのフォルダ", Kind::Excluded),
     ("notes.hotkey", "ノートを開くショートカット", Kind::Carried),
-    ("notes.createHotkey", "新しいノートのショートカット", Kind::Carried),
-    ("notes.searchHotkey", "ノートを検索のショートカット", Kind::Carried),
-    ("notes.tasksHotkey", "タスクを見るショートカット", Kind::Carried),
+    (
+        "notes.createHotkey",
+        "新しいノートのショートカット",
+        Kind::Carried,
+    ),
+    (
+        "notes.searchHotkey",
+        "ノートを検索のショートカット",
+        Kind::Carried,
+    ),
+    (
+        "notes.tasksHotkey",
+        "タスクを見るショートカット",
+        Kind::Carried,
+    ),
     ("notes.taskInbox", "タスクの追加先", Kind::Carried),
-    ("notes.renderMarkdown", "Markdown を整形して表示する", Kind::Carried),
-    ("notes.showFormattingBar", "ノートの書式バーを表示する", Kind::Carried),
-    ("navigation.enabled", "ウィンドウ切り替えを有効にする", Kind::Carried),
-    ("navigation.switchWindowsHotkey", "ウィンドウを切り替えるショートカット", Kind::Carried),
-    ("navigation.switchAppWindowsHotkey", "同じアプリのウィンドウを切り替えるショートカット", Kind::Carried),
-    ("windowManagement.enabled", "ウィンドウ管理を有効にする", Kind::Carried),
-    ("windowManagement.showInLauncher", "ウィンドウ管理をランチャーに表示", Kind::Carried),
+    (
+        "notes.renderMarkdown",
+        "Markdown を整形して表示する",
+        Kind::Carried,
+    ),
+    (
+        "notes.showFormattingBar",
+        "ノートの書式バーを表示する",
+        Kind::Carried,
+    ),
+    (
+        "navigation.enabled",
+        "ウィンドウ切り替えを有効にする",
+        Kind::Carried,
+    ),
+    (
+        "navigation.switchWindowsHotkey",
+        "ウィンドウを切り替えるショートカット",
+        Kind::Carried,
+    ),
+    (
+        "navigation.switchAppWindowsHotkey",
+        "同じアプリのウィンドウを切り替えるショートカット",
+        Kind::Carried,
+    ),
+    (
+        "windowManagement.enabled",
+        "ウィンドウ管理を有効にする",
+        Kind::Carried,
+    ),
+    (
+        "windowManagement.showInLauncher",
+        "ウィンドウ管理をランチャーに表示",
+        Kind::Carried,
+    ),
     ("windowManagement.gap", "ウィンドウの間隔", Kind::Carried),
-    ("windowManagement.cycle", "ウィンドウ管理の繰り返し", Kind::Carried),
-    ("windowManagement.hotkeys", "ウィンドウ管理のショートカット", Kind::Carried),
+    (
+        "windowManagement.cycle",
+        "ウィンドウ管理の繰り返し",
+        Kind::Carried,
+    ),
+    (
+        "windowManagement.hotkeys",
+        "ウィンドウ管理のショートカット",
+        Kind::Carried,
+    ),
     ("registeredFolders", "検索するフォルダ", Kind::Carried),
     ("quicklinks", "Quicklinks", Kind::Other),
     ("commands", "Commands", Kind::Other),
-    ("sharedDefinitionFiles", "共有定義の定義ファイル", Kind::Carried),
-    ("loadSharedDefinitions", "共有定義を有効にする", Kind::Carried),
+    (
+        "sharedDefinitionFiles",
+        "共有定義の定義ファイル",
+        Kind::Carried,
+    ),
+    (
+        "loadSharedDefinitions",
+        "共有定義を有効にする",
+        Kind::Carried,
+    ),
     ("theme", "テーマ", Kind::Carried),
     ("lightPalette", "ライトの配色", Kind::Carried),
     ("darkPalette", "ダークの配色", Kind::Carried),
@@ -135,11 +367,19 @@ const COVERAGE: &[(&str, &str, Kind)] = &[
     ("popToRootSeconds", "最初の画面に戻す", Kind::Carried),
     ("paletteDraggable", "ドラッグで移動する", Kind::Carried),
     ("fallbacks.order", "検索アクションの並び順", Kind::Carried),
-    ("fallbacks.disabled", "表示しない検索アクション", Kind::Carried),
+    (
+        "fallbacks.disabled",
+        "表示しない検索アクション",
+        Kind::Carried,
+    ),
     ("webSearch.engine", "検索エンジン", Kind::Carried),
     ("webSearch.customUrl", "検索エンジンの URL", Kind::Carried),
     ("browser", "ブラウザ", Kind::Carried),
-    ("update.checkAutomatically", "更新を自動で確認する", Kind::Carried),
+    (
+        "update.checkAutomatically",
+        "更新を自動で確認する",
+        Kind::Carried,
+    ),
     ("update.feed", "更新の置き場", Kind::Carried),
 ];
 
@@ -382,7 +622,9 @@ pub fn parse(json: &str) -> Result<BackupContents, String> {
     });
     let tiles = match doc.get("tiles") {
         None | Some(Value::Null) => None,
-        Some(Value::Array(pages)) => Some(pages.iter().filter(|p| p.is_object()).cloned().collect()),
+        Some(Value::Array(pages)) => {
+            Some(pages.iter().filter(|p| p.is_object()).cloned().collect())
+        }
         Some(Value::Object(file)) => file
             .get("Pages")
             .and_then(Value::as_array)
@@ -390,8 +632,14 @@ pub fn parse(json: &str) -> Result<BackupContents, String> {
         Some(_) => return Err(NOT_BACKUP.to_owned()),
     };
     Ok(BackupContents {
-        app_version: doc.get("appVersion").and_then(Value::as_str).map(str::to_owned),
-        created_at: doc.get("createdAt").and_then(Value::as_str).map(str::to_owned),
+        app_version: doc
+            .get("appVersion")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        created_at: doc
+            .get("createdAt")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         settings,
         quicklinks,
         commands,
@@ -592,7 +840,10 @@ pub fn suggested_file_name(now: chrono::DateTime<chrono::Local>) -> String {
 
 /// C# `BackupService.PreImportFileName`: name order is time order.
 pub fn pre_import_file_name(now: chrono::DateTime<chrono::Local>) -> String {
-    format!("{PRE_IMPORT_PREFIX}{}{EXTENSION}", now.format("%Y%m%d-%H%M%S"))
+    format!(
+        "{PRE_IMPORT_PREFIX}{}{EXTENSION}",
+        now.format("%Y%m%d-%H%M%S")
+    )
 }
 
 /// C# `BackupService.ExpiredPreImports`: Friday's own pre-import files past the newest `keep`.
@@ -841,7 +1092,10 @@ impl ImportPlan {
     pub fn writes_settings(&self) -> bool {
         self.merged_settings.is_some()
             && (!self.changed_settings.is_empty()
-                || self.quicklinks.as_ref().is_some_and(|p| !p.added.is_empty())
+                || self
+                    .quicklinks
+                    .as_ref()
+                    .is_some_and(|p| !p.added.is_empty())
                 || self.commands.as_ref().is_some_and(|p| !p.added.is_empty()))
     }
 }
@@ -868,7 +1122,11 @@ fn trimmed(item: &Value, key: &str) -> String {
 }
 
 /// C# `BackupPlanner.Plan`.
-pub fn plan(file: &BackupContents, selected: &[BackupCategory], current: &BackupCurrent) -> ImportPlan {
+pub fn plan(
+    file: &BackupContents,
+    selected: &[BackupCategory],
+    current: &BackupCurrent,
+) -> ImportPlan {
     let chosen: Vec<BackupCategory> = BackupCategory::ALL
         .into_iter()
         .filter(|c| selected.contains(c) && file.has(*c))
@@ -878,11 +1136,16 @@ pub fn plan(file: &BackupContents, selected: &[BackupCategory], current: &Backup
         selected: chosen.clone(),
         ..ImportPlan::default()
     };
-    let touches_settings =
-        has(BackupCategory::Settings) || has(BackupCategory::Quicklinks) || has(BackupCategory::Commands);
+    let touches_settings = has(BackupCategory::Settings)
+        || has(BackupCategory::Quicklinks)
+        || has(BackupCategory::Commands);
     if touches_settings && current.settings_broken {
         // Keep a half-fixed settings file (same rule as saving from the settings screen).
-        for c in [BackupCategory::Settings, BackupCategory::Quicklinks, BackupCategory::Commands] {
+        for c in [
+            BackupCategory::Settings,
+            BackupCategory::Quicklinks,
+            BackupCategory::Commands,
+        ] {
             if has(c) {
                 plan.blocked.insert(
                     c,
@@ -952,13 +1215,19 @@ pub fn plan(file: &BackupContents, selected: &[BackupCategory], current: &Backup
                 "今のスニペットのファイルを読めないため読み込みません。".into(),
             );
         } else {
-            let (p, after) = plan_snippets(&current.snippets, file.snippets.as_deref().unwrap_or_default());
+            let (p, after) = plan_snippets(
+                &current.snippets,
+                file.snippets.as_deref().unwrap_or_default(),
+            );
             plan.snippets = Some(p);
             plan.snippets_after = Some(after);
         }
     }
     if has(BackupCategory::Notes) {
-        plan.notes = Some(plan_notes(&current.notes, file.notes.as_deref().unwrap_or_default()));
+        plan.notes = Some(plan_notes(
+            &current.notes,
+            file.notes.as_deref().unwrap_or_default(),
+        ));
     }
     if has(BackupCategory::Tiles) {
         if current.tiles_unreadable {
@@ -967,7 +1236,10 @@ pub fn plan(file: &BackupContents, selected: &[BackupCategory], current: &Backup
                 "今のタイルのファイルを読めないため読み込みません。".into(),
             );
         } else {
-            plan.tiles = Some(plan_tiles(&current.tiles, file.tiles.as_deref().unwrap_or_default()));
+            plan.tiles = Some(plan_tiles(
+                &current.tiles,
+                file.tiles.as_deref().unwrap_or_default(),
+            ));
         }
     }
     if has(BackupCategory::Usage) {
@@ -979,12 +1251,18 @@ pub fn plan(file: &BackupContents, selected: &[BackupCategory], current: &Backup
 
 /// C# `BackupPlanner.PlanSnippets`: same name and text are skipped; a taken id gets a new one;
 /// a keyword already used by an enabled snippet is dropped from the added one.
-fn plan_snippets(existing: &[Value], incoming: &[Value]) -> (ListPlan<SnippetAddition>, Vec<Value>) {
+fn plan_snippets(
+    existing: &[Value],
+    incoming: &[Value],
+) -> (ListPlan<SnippetAddition>, Vec<Value>) {
     let mut contents: HashSet<(String, String)> = existing
         .iter()
         .map(|s| (str_of(s, "name").to_owned(), str_of(s, "text").to_owned()))
         .collect();
-    let mut ids: HashSet<String> = existing.iter().map(|s| str_of(s, "id").to_owned()).collect();
+    let mut ids: HashSet<String> = existing
+        .iter()
+        .map(|s| str_of(s, "id").to_owned())
+        .collect();
     let mut keywords: HashSet<String> = existing
         .iter()
         .filter(|s| snippet_enabled(s))
@@ -993,7 +1271,10 @@ fn plan_snippets(existing: &[Value], incoming: &[Value]) -> (ListPlan<SnippetAdd
         .collect();
     let mut plan = ListPlan::default();
     for snippet in incoming {
-        if !contents.insert((str_of(snippet, "name").to_owned(), str_of(snippet, "text").to_owned())) {
+        if !contents.insert((
+            str_of(snippet, "name").to_owned(),
+            str_of(snippet, "text").to_owned(),
+        )) {
             plan.skipped += 1;
             continue;
         }
@@ -1187,7 +1468,9 @@ pub fn done(label: &str, added: usize, skipped: usize) -> String {
         (0, 0) => format!("{label}: 足すものはありませんでした。"),
         (0, _) => format!("{label}: 同じものがすでにあるため、足しませんでした（{skipped} 件）。"),
         (_, 0) => format!("{label}: {added} 件を足しました。"),
-        _ => format!("{label}: {added} 件を足しました（同じものがある {skipped} 件は足していません）。"),
+        _ => format!(
+            "{label}: {added} 件を足しました（同じものがある {skipped} 件は足していません）。"
+        ),
     }
 }
 
@@ -1319,7 +1602,10 @@ fn settings_result(plan: &ImportPlan) -> Vec<String> {
         lines.push(if plan.changed_settings.is_empty() {
             "設定: 変わる項目はありませんでした。".to_owned()
         } else {
-            format!("設定: {} 項目を置き換えました。", plan.changed_settings.len())
+            format!(
+                "設定: {} 項目を置き換えました。",
+                plan.changed_settings.len()
+            )
         });
     }
     if let Some(p) = &plan.quicklinks {
@@ -1361,8 +1647,9 @@ pub fn import(
     learning: &[LearningRecord],
 ) -> Result<ImportOutcome, String> {
     let current = load_current(paths);
-    write_pre_import(paths, &current, usage, learning)
-        .map_err(|error| format!("読み込む前の状態を残せないため、読み込みませんでした: {error}"))?;
+    write_pre_import(paths, &current, usage, learning).map_err(|error| {
+        format!("読み込む前の状態を残せないため、読み込みませんでした: {error}")
+    })?;
     let plan = plan(file, selected, &current);
     let mut out = ImportOutcome::default();
     for (category, reason) in &plan.blocked {
@@ -1388,7 +1675,8 @@ pub fn import(
     }
     if let Some(p) = &plan.snippets {
         if p.added.is_empty() {
-            out.lines.push(line(done("スニペット", 0, p.skipped), false));
+            out.lines
+                .push(line(done("スニペット", 0, p.skipped), false));
         } else {
             match write_snippets(paths, plan.snippets_after.as_deref().unwrap_or_default()) {
                 Ok(()) => {
@@ -1396,9 +1684,10 @@ pub fn import(
                     out.lines
                         .push(line(done("スニペット", p.added.len(), p.skipped), false));
                 }
-                Err(error) => out
-                    .lines
-                    .push(line(format!("スニペット: 書き込めませんでした（{error}）"), true)),
+                Err(error) => out.lines.push(line(
+                    format!("スニペット: 書き込めませんでした（{error}）"),
+                    true,
+                )),
             }
         }
     }
@@ -1412,7 +1701,8 @@ pub fn import(
             }
         }
         out.notes_changed = written > 0;
-        out.lines.push(line(done("ノート", written, p.skipped), false));
+        out.lines
+            .push(line(done("ノート", written, p.skipped), false));
         out.lines.extend(
             failures
                 .into_iter()
@@ -1630,7 +1920,10 @@ mod tests {
     fn pre_import_names_rotate_newest_five() {
         let names: Vec<String> = (1..=7)
             .map(|d| format!("読み込み前-2026120{d}-101010.fridaybackup"))
-            .chain(["other.fridaybackup".to_owned(), "読み込み前-x.fridaybackup".to_owned()])
+            .chain([
+                "other.fridaybackup".to_owned(),
+                "読み込み前-x.fridaybackup".to_owned(),
+            ])
             .collect();
         let expired = expired_pre_imports(&names, 5);
         assert_eq!(
@@ -1697,7 +1990,10 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(paths.settings_json()).unwrap()).unwrap();
         assert_eq!(settings["theme"], "Light");
         assert_eq!(settings["startWithWindows"], false, "PC-specific stays");
-        assert_eq!(settings["notes"]["folder"], Value::String(notes.to_string_lossy().into_owned()));
+        assert_eq!(
+            settings["notes"]["folder"],
+            Value::String(notes.to_string_lossy().into_owned())
+        );
         let links = settings["quicklinks"].as_array().unwrap();
         assert_eq!(links.len(), 2);
         assert_eq!(links[0]["id"], "a", "this PC's Quicklink kept first");
@@ -1711,7 +2007,10 @@ mod tests {
         assert_eq!(snippets[1]["keyword"], Value::Null, "keyword clash dropped");
 
         assert!(notes.join("Memo 2.md").is_file());
-        assert_eq!(fs::read_to_string(notes.join("Memo 2.md")).unwrap(), "new body");
+        assert_eq!(
+            fs::read_to_string(notes.join("Memo 2.md")).unwrap(),
+            "new body"
+        );
         assert!(usage_pending_path(&paths).is_file());
         assert!(apply_staged_usage(&paths));
         assert!(paths.usage_json().is_file());
@@ -1721,7 +2020,10 @@ mod tests {
         // Importing the same file again adds nothing.
         let again = import(&paths, &file, &all, &[], &[]).unwrap();
         assert!(
-            again.lines.iter().any(|l| l.text.starts_with("Quicklinks: 同じものがすでにある")),
+            again
+                .lines
+                .iter()
+                .any(|l| l.text.starts_with("Quicklinks: 同じものがすでにある")),
             "{:?}",
             again.lines
         );
@@ -1752,8 +2054,15 @@ mod tests {
         assert_eq!(doc["settings"]["theme"], "Light");
         assert!(doc["settings"].get("startWithWindows").is_none());
         assert!(doc["settings"]["notes"].get("folder").is_none());
-        assert!(doc.get("notes").is_none(), "unselected categories are absent");
-        assert!(parse(&fs::read_to_string(&out).unwrap()).unwrap().has(BackupCategory::Quicklinks));
+        assert!(
+            doc.get("notes").is_none(),
+            "unselected categories are absent"
+        );
+        assert!(
+            parse(&fs::read_to_string(&out).unwrap())
+                .unwrap()
+                .has(BackupCategory::Quicklinks)
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

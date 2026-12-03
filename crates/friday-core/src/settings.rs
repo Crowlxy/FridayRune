@@ -3,6 +3,104 @@
 
 use serde::{Deserialize, Serialize};
 
+/// C# `ClipboardSettings.DefaultMaxItems`.
+pub const DEFAULT_CLIPBOARD_MAX_ITEMS: u32 = 1000;
+
+fn default_clipboard_max_items() -> u32 {
+    DEFAULT_CLIPBOARD_MAX_ITEMS
+}
+
+/// C# `ClipboardSettings.EffectiveMaxItems`: the limit clamped to 100 to 10,000.
+pub fn effective_clipboard_max_items(max_items: u32) -> u32 {
+    max_items.clamp(100, 10_000)
+}
+
+/// A clipboard row action (C# `ClipboardAction`), JSON `Paste` / `Copy` / `PastePlainText`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClipboardAction {
+    #[default]
+    Paste,
+    Copy,
+    PastePlainText,
+}
+
+/// The keys of a clipboard row (C# `ClipboardChord`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClipboardChord {
+    Enter,
+    CtrlEnter,
+    CtrlShiftEnter,
+}
+
+impl ClipboardAction {
+    pub const ALL: [Self; 3] = [Self::Paste, Self::Copy, Self::PastePlainText];
+
+    /// `settings.json` value.
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Paste => "Paste",
+            Self::Copy => "Copy",
+            Self::PastePlainText => "PastePlainText",
+        }
+    }
+
+    /// Reads `settings.json` (any case); unknown values are `Paste`.
+    pub fn parse(raw: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|a| a.key().eq_ignore_ascii_case(raw.trim()))
+            .unwrap_or_default()
+    }
+
+    /// Settings label (C# `ClipboardActions.Title`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Paste => "貼り付け",
+            Self::Copy => "クリップボードにコピー",
+            Self::PastePlainText => "プレーンテキストで貼り付け",
+        }
+    }
+
+    /// Backend action id.
+    pub const fn action_id(self) -> &'static str {
+        match self {
+            Self::Paste => "paste",
+            Self::Copy => "copy-text",
+            Self::PastePlainText => "paste_plain",
+        }
+    }
+
+    /// The key that runs this action while Paste is the default.
+    pub const fn own_chord(self) -> ClipboardChord {
+        match self {
+            Self::Copy => ClipboardChord::CtrlEnter,
+            Self::PastePlainText => ClipboardChord::CtrlShiftEnter,
+            Self::Paste => ClipboardChord::Enter,
+        }
+    }
+
+    /// What `chord` does with `default` as the default (C# `ClipboardActions.Resolve`): the default
+    /// takes Enter and Paste takes the key the default left free. For a row without plain text
+    /// (an image) a plain-text default reads as Paste and the plain-text key does nothing.
+    pub fn resolve(default: Self, chord: ClipboardChord, has_plain_text: bool) -> Option<Self> {
+        let resolved = if default == Self::PastePlainText && !has_plain_text {
+            Self::Paste
+        } else {
+            default
+        };
+        let action = if chord == ClipboardChord::Enter {
+            resolved
+        } else if chord == resolved.own_chord() {
+            Self::Paste
+        } else if chord == ClipboardChord::CtrlEnter {
+            Self::Copy
+        } else {
+            Self::PastePlainText
+        };
+        (action != Self::PastePlainText || has_plain_text).then_some(action)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
@@ -241,10 +339,20 @@ pub struct FridaySettings {
     pub clipboard_exclude_passwords: bool,
     #[serde(default = "default_clipboard_retention_days")]
     pub clipboard_retention_days: u32,
-    /// When `true`, Enter / Ctrl+1..0 in Clipboard mode copies only instead of pasting
-    /// (matching Friday's `clipboard.defaultAction == "copy"`).
+    /// What Enter does in Clipboard mode (`clipboard.defaultAction`); paste moves to the key
+    /// the chosen action leaves free ([`ClipboardAction::resolve`]).
     #[serde(default)]
-    pub clipboard_default_copy: bool,
+    pub clipboard_default_action: ClipboardAction,
+    /// Executables whose copies are not recorded (`clipboard.excludedApps`, e.g. `KeePass.exe`).
+    #[serde(default)]
+    pub clipboard_excluded_apps: Vec<String>,
+    /// Window title patterns (`*`, `?`) whose copies are not recorded
+    /// (`clipboard.excludedWindowTitles`).
+    #[serde(default)]
+    pub clipboard_excluded_titles: Vec<String>,
+    /// Most unpinned clips kept (`clipboard.maxItems`, 100 to 10,000).
+    #[serde(default = "default_clipboard_max_items")]
+    pub clipboard_max_items: u32,
     pub snippets_enabled: bool,
     #[serde(default = "default_true")]
     pub snippets_global_expand: bool,
@@ -345,7 +453,10 @@ impl Default for FridaySettings {
             clipboard_enabled: true,
             clipboard_exclude_passwords: true,
             clipboard_retention_days: default_clipboard_retention_days(),
-            clipboard_default_copy: false,
+            clipboard_default_action: ClipboardAction::Paste,
+            clipboard_max_items: DEFAULT_CLIPBOARD_MAX_ITEMS,
+            clipboard_excluded_apps: Vec::new(),
+            clipboard_excluded_titles: Vec::new(),
             snippets_enabled: true,
             snippets_global_expand: true,
             notes_enabled: false,
@@ -383,5 +494,37 @@ impl FridaySettings {
             ThemeMode::Light => false,
             ThemeMode::System => system_dark,
         }
+    }
+}
+
+#[cfg(test)]
+mod clipboard_action_tests {
+    use super::{ClipboardAction as A, ClipboardChord as C};
+
+    #[test]
+    fn resolves_keys_like_csharp_clipboard_actions() {
+        assert_eq!(A::resolve(A::Paste, C::Enter, true), Some(A::Paste));
+        assert_eq!(A::resolve(A::Paste, C::CtrlEnter, true), Some(A::Copy));
+        assert_eq!(
+            A::resolve(A::Paste, C::CtrlShiftEnter, true),
+            Some(A::PastePlainText)
+        );
+        assert_eq!(A::resolve(A::Copy, C::Enter, true), Some(A::Copy));
+        assert_eq!(A::resolve(A::Copy, C::CtrlEnter, true), Some(A::Paste));
+        assert_eq!(
+            A::resolve(A::PastePlainText, C::Enter, true),
+            Some(A::PastePlainText)
+        );
+        assert_eq!(
+            A::resolve(A::PastePlainText, C::CtrlShiftEnter, true),
+            Some(A::Paste)
+        );
+        assert_eq!(
+            A::resolve(A::PastePlainText, C::Enter, false),
+            Some(A::Paste)
+        );
+        assert_eq!(A::resolve(A::Paste, C::CtrlShiftEnter, false), None);
+        assert_eq!(A::parse("pasteplaintext"), A::PastePlainText);
+        assert_eq!(A::parse("nonsense"), A::Paste);
     }
 }

@@ -33,7 +33,11 @@ pub fn pick_paths(owner: isize, folder: bool, multiple: bool) -> Result<Vec<Stri
 
 /// Shows the 「保存」 (`save`) or 「開く」 dialog for a `.fridaybackup` owned by `owner`
 /// (C# `BackupFileDialog`). `Ok(None)` when cancelled.
-pub fn pick_backup_file(owner: isize, save: bool, suggested: &str) -> Result<Option<String>, String> {
+pub fn pick_backup_file(
+    owner: isize,
+    save: bool,
+    suggested: &str,
+) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
         imp::pick_backup_file(owner, save, suggested)
@@ -295,7 +299,11 @@ mod imp {
         const OFN_OVERWRITEPROMPT: u32 = 0x2;
         let _com = ComGuard::init();
         let mut buffer = vec![0u16; BUFFER_CHARS];
-        for (slot, unit) in buffer.iter_mut().zip(suggested.encode_utf16()).take(BUFFER_CHARS - 1) {
+        for (slot, unit) in buffer
+            .iter_mut()
+            .zip(suggested.encode_utf16())
+            .take(BUFFER_CHARS - 1)
+        {
             *slot = unit;
         }
         let filter: Vec<u16> =
@@ -308,9 +316,16 @@ mod imp {
             "バックアップを読み込む"
         });
         let extension = wide("fridaybackup");
-        let mut flags = OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_HIDEREADONLY
+        let mut flags = OFN_EXPLORER
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY
             | OFN_ENABLESIZING;
-        flags |= if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+        flags |= if save {
+            OFN_OVERWRITEPROMPT
+        } else {
+            OFN_FILEMUSTEXIST
+        };
         let mut ofn = OpenFileNameW {
             struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
             owner,

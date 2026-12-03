@@ -62,7 +62,7 @@ use friday_core::placement::PalettePosition;
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
 };
-use friday_core::settings::FridaySettings;
+use friday_core::settings::{ClipboardAction, ClipboardChord, FridaySettings};
 use friday_search::content::{ContentCache, search_cached as content_search_cached};
 use friday_search::crawler::CrawlOptions;
 use friday_search::incremental::{crawl_directories, fingerprint};
@@ -89,9 +89,9 @@ use crate::preview::{
     build_snippet_preview,
 };
 use crate::storage::{
-    LoadedSettings, RegisteredFolder, extract_tasks,
-    load_learning, load_notes, load_snippets, load_tiles, load_usage, notes_dir, save_learning,
-    save_note, save_snippets, save_tiles, save_usage, tiles_file_unreadable, toggle_task_in_notes,
+    LoadedSettings, RegisteredFolder, extract_tasks, load_learning, load_notes, load_snippets,
+    load_tiles, load_usage, notes_dir, save_learning, save_note, save_snippets, save_tiles,
+    save_usage, tiles_file_unreadable, toggle_task_in_notes,
 };
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
@@ -250,6 +250,7 @@ impl RealBackend {
         let snippets = load_snippets(&paths);
         let mut clipboard = ClipboardStore::open(paths.clipboard_db());
         let _ = clipboard.prune_expired(loaded_settings.settings.clipboard_retention_days);
+        let _ = clipboard.prune_excess(loaded_settings.settings.clipboard_max_items);
         clipboard.observe(loaded_settings.settings.clipboard_enabled, wake.as_ref());
 
         // Start Menu and Desktop shortcuts, read once; catalog rebuilds reuse them.
@@ -491,7 +492,11 @@ impl RealBackend {
             } else {
                 Vec::new()
             };
-            let mut exclusions = self.loaded_settings.clipboard_excluded_apps.clone();
+            let mut exclusions = self
+                .loaded_settings
+                .settings
+                .clipboard_excluded_apps
+                .clone();
             if let Some(apps) = self
                 .loaded_settings
                 .raw
@@ -568,6 +573,7 @@ impl RealBackend {
             .set_automatic(self.background_index && settings.update_check_automatically);
         self.clipboard
             .prune_expired(settings.clipboard_retention_days);
+        self.clipboard.prune_excess(settings.clipboard_max_items);
         self.clipboard
             .observe(settings.clipboard_enabled, self.wake.as_ref());
         if settings.start_with_windows != self.last_start_with_windows {
@@ -1872,72 +1878,49 @@ impl ActionService for RealBackend {
 
         match mode {
             PaletteMode::Clipboard => {
-                let default_copy = self.loaded_settings.settings.clipboard_default_copy;
-                let pinned = self
-                    .clipboard
-                    .entries()
-                    .iter()
-                    .find(|c| &c.id == id)
-                    .is_some_and(|c| c.pinned);
-                let paste_label = match self.paste_target_name() {
-                    Some(app) => format!("{app} に貼り付け"),
-                    None => "貼り付け".to_owned(),
-                };
-                let (first, second) = if default_copy {
+                let default_action = self.loaded_settings.settings.clipboard_default_action;
+                let clip = self.clipboard.entries().iter().find(|c| &c.id == id);
+                let pinned = clip.is_some_and(|c| c.pinned);
+                let has_plain = clip.is_none_or(|c| c.kind != ClipboardTypeFilter::Image);
+                let target = self.paste_target_name();
+                // C# `ClipboardActions`: the default takes Enter, Paste the key it left free.
+                let chords = [
+                    (ClipboardChord::Enter, vec!["↵".to_owned()]),
                     (
-                        ActionEntry {
-                            id: "copy-text".to_owned(),
-                            label: "コピー".to_owned(),
-                            glyph: '\u{F32C}',
-                            shortcut: vec!["↵".to_owned()],
-                            destructive: false,
-                            requires_confirm: false,
-                            separator_before: false,
-                        },
-                        ActionEntry {
-                            id: "paste".to_owned(),
-                            label: "貼り付け".to_owned(),
-                            glyph: '\u{F2D6}',
-                            shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
-                            destructive: false,
-                            requires_confirm: false,
-                            separator_before: false,
-                        },
-                    )
-                } else {
+                        ClipboardChord::CtrlEnter,
+                        vec!["Ctrl".to_owned(), "↵".to_owned()],
+                    ),
                     (
-                        ActionEntry {
-                            id: "paste".to_owned(),
-                            label: paste_label,
-                            glyph: '\u{F2D6}',
-                            shortcut: vec!["↵".to_owned()],
+                        ClipboardChord::CtrlShiftEnter,
+                        vec!["Ctrl".to_owned(), "Shift".to_owned(), "↵".to_owned()],
+                    ),
+                ];
+                let mut entries: Vec<ActionEntry> = chords
+                    .into_iter()
+                    .filter_map(|(chord, shortcut)| {
+                        let action = ClipboardAction::resolve(default_action, chord, has_plain)?;
+                        let (label, glyph) = match (action, &target) {
+                            (ClipboardAction::Copy, _) => ("コピー".to_owned(), '\u{F32C}'),
+                            (ClipboardAction::Paste, Some(app)) => {
+                                (format!("{app} に貼り付け"), '\u{F2D6}')
+                            }
+                            (ClipboardAction::Paste, None) => ("貼り付け".to_owned(), '\u{F2D6}'),
+                            (ClipboardAction::PastePlainText, _) => {
+                                ("プレーンテキストで貼り付け".to_owned(), '\u{E36A}')
+                            }
+                        };
+                        Some(ActionEntry {
+                            id: action.action_id().to_owned(),
+                            label,
+                            glyph,
+                            shortcut,
                             destructive: false,
                             requires_confirm: false,
                             separator_before: false,
-                        },
-                        ActionEntry {
-                            id: "copy-text".to_owned(),
-                            label: "コピー".to_owned(),
-                            glyph: '\u{F32C}',
-                            shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
-                            destructive: false,
-                            requires_confirm: false,
-                            separator_before: false,
-                        },
-                    )
-                };
-                vec![
-                    first,
-                    second,
-                    ActionEntry {
-                        id: "paste_plain".to_owned(),
-                        label: "プレーンテキストで貼り付け".to_owned(),
-                        glyph: '\u{E36A}',
-                        shortcut: vec!["Ctrl".to_owned(), "Shift".to_owned(), "↵".to_owned()],
-                        destructive: false,
-                        requires_confirm: false,
-                        separator_before: false,
-                    },
+                        })
+                    })
+                    .collect();
+                entries.extend(vec![
                     ActionEntry {
                         id: "paste-keep-open".to_owned(),
                         label: "開いたまま貼り付け".to_owned(),
@@ -1979,7 +1962,8 @@ impl ActionService for RealBackend {
                         requires_confirm: true,
                         separator_before: false,
                     },
-                ]
+                ]);
+                entries
             }
             PaletteMode::Snippets => vec![
                 ActionEntry {
@@ -2811,9 +2795,11 @@ impl FridayBackend for RealBackend {
         if self.clipboard.poll_system_clipboard(
             self.loaded_settings.settings.clipboard_enabled,
             self.loaded_settings.settings.clipboard_exclude_passwords,
-            &self.loaded_settings.clipboard_excluded_apps,
-            &self.loaded_settings.clipboard_excluded_titles,
+            &self.loaded_settings.settings.clipboard_excluded_apps,
+            &self.loaded_settings.settings.clipboard_excluded_titles,
         ) {
+            self.clipboard
+                .prune_excess(self.loaded_settings.settings.clipboard_max_items);
             changed = true;
         }
         if self.ai_runner.poll_updates(&mut self.ai_turns) {
@@ -3878,7 +3864,7 @@ mod tests {
         settings.ai_hotkey = "Ctrl+F10".to_owned();
         settings.window_cycle_mode = WindowCycleMode::Displays;
         settings.snippets_global_expand = true;
-        settings.clipboard_default_copy = true;
+        settings.clipboard_default_action = ClipboardAction::PastePlainText;
         backend.notify_settings_changed().unwrap();
         let reloaded = LoadedSettings::load(&paths);
         assert_eq!(reloaded.settings.tasks_hotkey, "Ctrl+F9");
@@ -3888,7 +3874,11 @@ mod tests {
             WindowCycleMode::Displays
         );
         assert!(reloaded.settings.snippets_global_expand);
-        assert!(reloaded.settings.clipboard_default_copy);
+        assert_eq!(
+            reloaded.settings.clipboard_default_action,
+            ClipboardAction::PastePlainText
+        );
+        assert_eq!(reloaded.raw["clipboard"]["defaultAction"], "PastePlainText");
         assert_eq!(reloaded.raw["windowManagement"]["cycleMode"], "displays");
         assert_eq!(reloaded.raw["windowManagement"]["extra"], true);
         assert_eq!(reloaded.raw["notes"]["keep"], 17);
@@ -4134,13 +4124,21 @@ mod tests {
     fn password_manager_exclusion_defaults_to_enabled_and_honors_explicit_setting() {
         let root = temp_root("clipboard-password-settings");
         let paths = FridayPaths::from_root(&root);
-        assert!(LoadedSettings::load(&paths).settings.clipboard_exclude_passwords);
+        assert!(
+            LoadedSettings::load(&paths)
+                .settings
+                .clipboard_exclude_passwords
+        );
         write_atomic(
             &paths.settings_json(),
             br#"{"clipboard":{"excludePasswords":false}}"#,
         )
         .unwrap();
-        assert!(!LoadedSettings::load(&paths).settings.clipboard_exclude_passwords);
+        assert!(
+            !LoadedSettings::load(&paths)
+                .settings
+                .clipboard_exclude_passwords
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

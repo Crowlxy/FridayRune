@@ -61,6 +61,12 @@ pub enum Custom {
     WindowGap,
     /// `FridaySettings::clipboard_retention_days` ([`CLIP_RETENTION`]).
     ClipRetention,
+    /// `FridaySettings::clipboard_default_action` (C# 「既定の動作」).
+    ClipDefaultAction,
+    /// `FridaySettings::clipboard_max_items` ([`CLIP_MAX_ITEMS`]).
+    ClipMaxItems,
+    /// Excluded apps and window titles with delete buttons and an add field (whole rows).
+    ClipExclusions,
     /// 「履歴をクリア」 (`clear_clipboard_history`).
     ClearClipboard,
     /// `FridaySettings::web_search_engine` ([`SEARCH_ENGINES`]).
@@ -398,14 +404,12 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
         }
         C::WindowsSettings => {
             const {
-                &[
-                    r(
-                        "",
-                        "Windows 設定を有効にする",
-                        "Bluetooth やディスプレイなどの設定ページを検索に出します。",
-                        Bool(field!(windows_settings_enabled)),
-                    ),
-                ]
+                &[r(
+                    "",
+                    "Windows 設定を有効にする",
+                    "Bluetooth やディスプレイなどの設定ページを検索に出します。",
+                    Bool(field!(windows_settings_enabled)),
+                )]
             }
         }
         C::SystemActions => {
@@ -550,9 +554,9 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r(
                         "",
-                        "Enter でコピーのみ行う（貼り付けない）",
-                        "オフのときは Enter や Ctrl+数字で元のアプリへ直接貼り付けます。",
-                        Bool(field!(clipboard_default_copy)),
+                        "既定の動作",
+                        "Enter で行う動作です。貼り付けは、この動作が空けたキーへ移ります。",
+                        Control::Custom(self::Custom::ClipDefaultAction),
                     ),
                     r(
                         "ショートカット",
@@ -568,6 +572,12 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r(
                         "保存",
+                        "最大件数",
+                        "ピン留め以外が超えた分は、古いものから消します。",
+                        Control::Custom(self::Custom::ClipMaxItems),
+                    ),
+                    r(
+                        "保存",
                         "履歴をクリア",
                         "ピン留めした項目は残ります。",
                         Control::Custom(self::Custom::ClearClipboard),
@@ -580,9 +590,9 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     ),
                     r(
                         "除外",
-                        "除外するアプリを追加…",
+                        "除外するアプリとウィンドウ",
                         "",
-                        Button("除外アプリの選択（Phase 3）"),
+                        Control::Custom(self::Custom::ClipExclusions),
                     ),
                 ]
             }
@@ -989,6 +999,9 @@ pub const POP_TO_ROOT: [(&str, u32); 6] = [
 ];
 
 /// 「保存期間」 options and their `clipboard_retention_days` (0 = 無期限).
+/// 「最大件数」 choices (C# accepts 100 to 10,000; 1,000 by default).
+pub const CLIP_MAX_ITEMS: [u32; 5] = [100, 500, 1000, 5000, 10_000];
+
 pub const CLIP_RETENTION: [(&str, u32); 5] = [
     ("1 日", 1),
     ("7 日", 7),

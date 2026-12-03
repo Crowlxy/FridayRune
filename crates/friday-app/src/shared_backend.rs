@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use friday_backend::RealBackend;
 use friday_core::models::{
     ActionEntry, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
-    BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
-    CustomCommandEntry, FileTypeFilter, FridayWindowKind, IconBitmap, IndexStatus, ItemId,
-    ItemKind, NoteDocument, PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry,
-    SwitcherWindowItem, TaskEntry, TileSize, TileTab,
+    BackupResultLine, ClipboardEntry, ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter,
+    FridayWindowKind, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode,
+    PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileSize,
+    TileTab,
 };
 use friday_core::placement::PalettePosition;
 use friday_core::services::{
@@ -635,7 +635,10 @@ impl FridayBackend for SharedBackendProxy {
         path: &str,
         categories: &[BackupCategory],
     ) -> Result<String, String> {
-        self.hub.backend.borrow_mut().export_backup(path, categories)
+        self.hub
+            .backend
+            .borrow_mut()
+            .export_backup(path, categories)
     }
 
     fn open_backup(&mut self, path: &str) -> Result<BackupOpened, String> {

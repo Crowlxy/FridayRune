@@ -17,8 +17,8 @@ use friday_core::models::{
 };
 use friday_core::placement::PalettePosition;
 use friday_core::settings::{
-    DarkPalette, EscapeKeyBehavior, FridaySettings, InterfaceSize, LightPalette, SurfaceMaterial,
-    ThemeMode, WindowCycleMode, WindowMode,
+    ClipboardAction, DarkPalette, EscapeKeyBehavior, FridaySettings, InterfaceSize, LightPalette,
+    SurfaceMaterial, ThemeMode, WindowCycleMode, WindowMode,
 };
 use friday_search::index::UsageRecord;
 use friday_search::learning::LearningRecord;
@@ -69,8 +69,6 @@ pub struct LoadedSettings {
     pub commands: Vec<CommandConfig>,
     pub web_search_engine: String,
     pub web_search_custom_url: Option<String>,
-    pub clipboard_excluded_apps: Vec<String>,
-    pub clipboard_excluded_titles: Vec<String>,
     pub window_gap: i32,
     pub ai: AiConfig,
 }
@@ -434,16 +432,22 @@ impl LoadedSettings {
 
         let ai = AiConfig::from_raw(&raw);
         s.ai_default_provider = ai.default_provider.clone();
-        s.clipboard_default_copy = nested_str(&raw, "clipboard", "defaultAction")
-            .is_some_and(|v| v.eq_ignore_ascii_case("copy"));
-        let clipboard_excluded_apps = nested_str_list(&raw, "clipboard", "excludedApps");
-        let clipboard_excluded_titles = nested_str_list(&raw, "clipboard", "excludedWindowTitles");
+        if let Some(action) = nested_str(&raw, "clipboard", "defaultAction") {
+            s.clipboard_default_action = ClipboardAction::parse(&action);
+        }
+        if let Some(max) = raw
+            .get("clipboard")
+            .and_then(|c| c.get("maxItems"))
+            .and_then(Value::as_i64)
+        {
+            s.clipboard_max_items = max.clamp(0, i64::from(u32::MAX)) as u32;
+        }
+        s.clipboard_excluded_apps = nested_str_list(&raw, "clipboard", "excludedApps");
+        s.clipboard_excluded_titles = nested_str_list(&raw, "clipboard", "excludedWindowTitles");
 
         Self {
             settings: s,
             web_search_custom_url: nested_str(&raw, "webSearch", "customUrl"),
-            clipboard_excluded_apps,
-            clipboard_excluded_titles,
             raw,
             parse_failed,
             registered_folders,
@@ -621,21 +625,47 @@ impl LoadedSettings {
         );
         set_nested_str(&mut self.raw, "notes", "tasksHotkey", &s.tasks_hotkey);
         set_nested_str(&mut self.raw, "ai", "actionsHotkey", &s.ai_hotkey);
-        let default_action = nested_str(&self.raw, "clipboard", "defaultAction");
-        if s.clipboard_default_copy
-            || default_action
-                .as_deref()
-                .is_some_and(|action| action.eq_ignore_ascii_case("copy"))
+        for (key, list) in [
+            ("excludedApps", &s.clipboard_excluded_apps),
+            ("excludedWindowTitles", &s.clipboard_excluded_titles),
+        ] {
+            let present = self.raw.get("clipboard").and_then(|c| c.get(key)).is_some();
+            if present || !list.is_empty() {
+                let entry = self
+                    .raw
+                    .entry("clipboard".to_owned())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        key.to_owned(),
+                        Value::Array(list.iter().cloned().map(Value::String).collect()),
+                    );
+                }
+            }
+        }
+        // Written once set or changed from the default, so untouched C# files stay as they are.
+        if s.clipboard_default_action != ClipboardAction::Paste
+            || nested_str(&self.raw, "clipboard", "defaultAction").is_some()
         {
             set_nested_str(
                 &mut self.raw,
                 "clipboard",
                 "defaultAction",
-                if s.clipboard_default_copy {
-                    "Copy"
-                } else {
-                    "Paste"
-                },
+                s.clipboard_default_action.key(),
+            );
+        }
+        if s.clipboard_max_items != friday_core::settings::DEFAULT_CLIPBOARD_MAX_ITEMS
+            || self
+                .raw
+                .get("clipboard")
+                .and_then(|c| c.get("maxItems"))
+                .is_some()
+        {
+            set_nested_i64(
+                &mut self.raw,
+                "clipboard",
+                "maxItems",
+                i64::from(s.clipboard_max_items),
             );
         }
         let cycle = match s.window_cycle_mode {

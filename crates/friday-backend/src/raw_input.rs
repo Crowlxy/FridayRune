@@ -1241,7 +1241,8 @@ mod platform {
                 registered
             }
 
-            let binding = |keyboard, mouse| Binding::new(keyboard, mouse, Vec::new(), Vec::new(), true);
+            let binding =
+                |keyboard, mouse| Binding::new(keyboard, mouse, Vec::new(), Vec::new(), true);
             assert!(binding(false, false).is_none());
             let mut service =
                 RawInput::start(binding(false, true).unwrap(), PathBuf::new(), None).unwrap();

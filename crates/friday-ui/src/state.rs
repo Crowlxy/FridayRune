@@ -13,10 +13,10 @@ use friday_core::calculator::{
 use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, AiProviderSummary, AiTurnStatus, BackupCategory, BackupOpened,
-    BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
-    ConfirmDialog, FileTypeFilter, FridayWindowKind, HudNotice, IconBitmap, IconHint, ItemId,
-    ItemKind, PaletteMode, PreviewContent, PreviewData, SearchItem, SearchPage, SearchStatus,
-    SnippetEntry, TaskEntry, TileSize,
+    BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter, ConfirmDialog,
+    FileTypeFilter, FridayWindowKind, HudNotice, IconBitmap, IconHint, ItemId, ItemKind,
+    PaletteMode, PreviewContent, PreviewData, SearchItem, SearchPage, SearchStatus, SnippetEntry,
+    TaskEntry, TileSize,
 };
 use friday_core::navigation::{PaletteNavigation, is_compact_collapsed};
 use friday_core::palette::{
@@ -24,7 +24,7 @@ use friday_core::palette::{
     parse_ai_query,
 };
 use friday_core::services::{ActionResult, FridayBackend};
-use friday_core::settings::{SurfaceMaterial, ThemeMode};
+use friday_core::settings::{ClipboardAction, ClipboardChord, SurfaceMaterial, ThemeMode};
 use friday_core::template::{quicklink_arguments, quicklink_try_fill};
 use rune::{KeyEvent, TextEdit, Tx};
 
@@ -299,6 +299,8 @@ pub struct FridayUiState {
     pub settings_form: Option<SettingsFormKind>,
     /// Field drafts of `settings_form` (meaning per kind, see [`SettingsFormKind::fields`]).
     pub settings_form_fields: [TextEdit; 3],
+    /// Settings › クリップボード 「除外」 add field (`KeePass.exe` or a title pattern).
+    pub clip_exclusion_input: TextEdit,
     /// Settings › バックアップ: categories ticked for 「書き出す…」 (C# `ExportChecks`).
     pub backup_export: Vec<BackupCategory>,
     /// The app shows the 「保存」 (`Some(true)`) or 「開く」 (`Some(false)`) dialog on its next poll.
@@ -578,6 +580,7 @@ impl FridayUiState {
                 .filter(|c| c.included_by_default())
                 .collect(),
             backup_pick_requested: None,
+            clip_exclusion_input: TextEdit::new(""),
             backup_opened: None,
             backup_import: Vec::new(),
             backup_preview: Vec::new(),
@@ -1311,10 +1314,24 @@ impl FridayUiState {
                 .selected_search_item()
                 .map(|i| i.primary_action_label.clone()),
             PaletteMode::Clipboard => (!self.clipboard_items.is_empty()).then(|| {
-                if self.backend.settings().clipboard_default_copy {
-                    "コピー".to_owned()
-                } else {
-                    self.paste_action_label()
+                let has_plain = self
+                    .clipboard_items
+                    .get(self.selected)
+                    .is_none_or(|c| c.kind != ClipboardTypeFilter::Image);
+                match ClipboardAction::resolve(
+                    self.backend.settings().clipboard_default_action,
+                    ClipboardChord::Enter,
+                    has_plain,
+                ) {
+                    Some(ClipboardAction::Copy) => "コピー".to_owned(),
+                    Some(ClipboardAction::PastePlainText) => match self.backend.paste_target_name()
+                    {
+                        Some(app) if !app.trim().is_empty() => {
+                            format!("{app} にプレーンテキストで貼り付け")
+                        }
+                        _ => "プレーンテキストで貼り付け".to_owned(),
+                    },
+                    _ => self.paste_action_label(),
                 }
             }),
             PaletteMode::Snippets => {
@@ -1343,6 +1360,26 @@ impl FridayUiState {
     }
 
     /// 「<app> に貼り付け」 for the app that was in front before Friday opened, else 「貼り付け」.
+    /// Backend action for `chord` on clip `id` (C# `ClipboardActions.Resolve`); `None` when the
+    /// key does nothing for that row (plain text of an image).
+    pub fn clipboard_chord_action(
+        &self,
+        id: &ItemId,
+        chord: ClipboardChord,
+    ) -> Option<&'static str> {
+        let has_plain = self
+            .clipboard_items
+            .iter()
+            .find(|c| &c.id == id)
+            .is_none_or(|c| c.kind != ClipboardTypeFilter::Image);
+        ClipboardAction::resolve(
+            self.backend.settings().clipboard_default_action,
+            chord,
+            has_plain,
+        )
+        .map(ClipboardAction::action_id)
+    }
+
     pub fn paste_action_label(&self) -> String {
         match self.backend.paste_target_name() {
             Some(app) if !app.trim().is_empty() => format!("{app} に貼り付け"),
@@ -2338,10 +2375,8 @@ impl FridayUiState {
             return false;
         };
         self.selected = idx;
-        let action = if self.backend.settings().clipboard_default_copy {
-            "copy-text"
-        } else {
-            "paste"
+        let Some(action) = self.clipboard_chord_action(&id, ClipboardChord::Enter) else {
+            return false;
         };
         self.run_action(action, &id, false)
     }
@@ -2504,21 +2539,17 @@ impl FridayUiState {
             return;
         }
         if let Some(id) = self.selected_item_id() {
-            let clip_copy = self.backend.settings().clipboard_default_copy;
             let action = match (self.mode, alternate) {
-                (PaletteMode::Clipboard, false) => {
-                    if clip_copy {
-                        "copy-text"
+                (PaletteMode::Clipboard, alternate) => {
+                    let chord = if alternate {
+                        ClipboardChord::CtrlEnter
                     } else {
-                        "paste"
-                    }
-                }
-                (PaletteMode::Clipboard, true) => {
-                    if clip_copy {
-                        "paste"
-                    } else {
-                        "copy-text"
-                    }
+                        ClipboardChord::Enter
+                    };
+                    let Some(action) = self.clipboard_chord_action(&id, chord) else {
+                        return;
+                    };
+                    action
                 }
                 (PaletteMode::Snippets, true) => "copy-text",
                 (PaletteMode::Snippets, false) => "paste_snippet",
@@ -3197,6 +3228,49 @@ impl FridayUiState {
         }
         *target.get_mut(self.backend.settings_mut()) = chord.to_owned();
         self.notify_settings_changed()
+    }
+
+    /// Settings › クリップボード 「追加」: a name ending in `.exe` is an app, anything else a
+    /// window title pattern (C# keeps the two lists apart; `*` and `?` are wildcards).
+    pub fn add_clip_exclusion(&mut self) -> bool {
+        let entry = self
+            .clip_exclusion_input
+            .text
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        if entry.is_empty() {
+            return false;
+        }
+        let is_app = entry.to_ascii_lowercase().ends_with(".exe");
+        let settings = self.backend.settings_mut();
+        let list = if is_app {
+            &mut settings.clipboard_excluded_apps
+        } else {
+            &mut settings.clipboard_excluded_titles
+        };
+        if list.iter().any(|e| e.eq_ignore_ascii_case(&entry)) {
+            self.set_hud("すでに除外しています", true);
+            return false;
+        }
+        list.push(entry);
+        self.clip_exclusion_input.clear();
+        self.notify_settings_changed();
+        true
+    }
+
+    /// Removes entry `index` of the excluded apps (`app`) or window titles.
+    pub fn remove_clip_exclusion(&mut self, app: bool, index: usize) {
+        let settings = self.backend.settings_mut();
+        let list = if app {
+            &mut settings.clipboard_excluded_apps
+        } else {
+            &mut settings.clipboard_excluded_titles
+        };
+        if index < list.len() {
+            list.remove(index);
+            self.notify_settings_changed();
+        }
     }
 
     /// Ticks or clears `category` for 「書き出す…」.

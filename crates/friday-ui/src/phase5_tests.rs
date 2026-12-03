@@ -639,7 +639,11 @@ fn clipboard_search_backup_and_about_hooks() {
     let cat = SettingsCategory::Backup;
     ui.settings(cat);
     ui.click("bk-ex-run-button");
-    assert_eq!(ui.state().backup_pick_requested, Some(true), "save dialog asked");
+    assert_eq!(
+        ui.state().backup_pick_requested,
+        Some(true),
+        "save dialog asked"
+    );
     assert!(ui.take_log().is_empty());
     ui.click("bk-ex-notes-switch");
     ui.with(|s| s.export_backup_to("C:\\b.fridaybackup"));

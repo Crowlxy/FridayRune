@@ -74,7 +74,9 @@ mod tests {
     #[test]
     #[ignore]
     fn writes_image_clips_as_dib_to_the_real_clipboard() {
-        let rgba: Vec<u8> = (0..6).flat_map(|i| [i * 40, 0, 255 - i * 40, 255]).collect();
+        let rgba: Vec<u8> = (0..6)
+            .flat_map(|i| [i * 40, 0, 255 - i * 40, 255])
+            .collect();
         assert!(super::write_clipboard_image(None, 3, 2, &rgba).is_ok());
         assert!(super::write_clipboard_image(None, 3, 3, &rgba).is_err());
     }
@@ -1540,7 +1542,11 @@ mod imp {
         unsafe {
             for (_, bytes) in parts {
                 let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
-                let dst = if h == 0 { ptr::null_mut() } else { GlobalLock(h) };
+                let dst = if h == 0 {
+                    ptr::null_mut()
+                } else {
+                    GlobalLock(h)
+                };
                 if dst.is_null() {
                     if h != 0 {
                         let _ = GlobalFree(h);
@@ -1882,8 +1888,12 @@ mod imp {
         );
         #[link(name = "shell32")]
         unsafe extern "system" {
-            fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: isize, out: *mut *mut u16)
-            -> i32;
+            fn SHGetKnownFolderPath(
+                id: *const Guid,
+                flags: u32,
+                token: isize,
+                out: *mut *mut u16,
+            ) -> i32;
         }
         #[link(name = "ole32")]
         unsafe extern "system" {

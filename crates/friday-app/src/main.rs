@@ -1281,9 +1281,8 @@ fn make_settings_window(
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
         poll: Some(|s, _now, _tx| {
-            let dirty = s.poll_backend()
-                | notes_window::poll_folder_settings(s)
-                | poll_backup_pick(s);
+            let dirty =
+                s.poll_backend() | notes_window::poll_folder_settings(s) | poll_backup_pick(s);
             if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
                 s.active_window = FridayWindowKind::Settings;
                 close_secondary_on_ui(FridayWindowKind::Settings);
@@ -2766,6 +2765,13 @@ fn main() {
             ("settings-about", |s| {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::About;
+            }),
+            ("settings-clipboard", |s| {
+                let st = s.backend.settings_mut();
+                st.clipboard_excluded_apps = vec!["KeePass.exe".into()];
+                st.clipboard_excluded_titles = vec!["*パスワード*".into()];
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::Clipboard;
             }),
             ("settings-backup", |s| {
                 s.open_window(FridayWindowKind::Settings);

@@ -153,7 +153,12 @@ mod imp {
         let mut raw = ptr::null_mut();
         // SAFETY: NUL-terminated parsing name and a valid out pointer.
         if unsafe {
-            SHCreateItemFromParsingName(folder.as_ptr(), ptr::null_mut(), &IID_ISHELL_ITEM, &mut raw)
+            SHCreateItemFromParsingName(
+                folder.as_ptr(),
+                ptr::null_mut(),
+                &IID_ISHELL_ITEM,
+                &mut raw,
+            )
         } < 0
             || raw.is_null()
         {
@@ -185,8 +190,12 @@ mod imp {
         }
         let items = Com(raw);
         // SAFETY: IEnumShellItems slot 3 is Next(ULONG, IShellItem**, ULONG*).
-        let next: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void, *mut u32) -> HResult =
-            unsafe { std::mem::transmute(items.slot(3)) };
+        let next: unsafe extern "system" fn(
+            *mut c_void,
+            u32,
+            *mut *mut c_void,
+            *mut u32,
+        ) -> HResult = unsafe { std::mem::transmute(items.slot(3)) };
         let mut seen = HashSet::new();
         let mut apps = Vec::new();
         for _ in 0..MAX_ITEMS {
@@ -227,7 +236,9 @@ mod tests {
         assert!(is_packaged_aumid(
             "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"
         ));
-        assert!(!is_packaged_aumid("{6D809377-6AF0-444B-8957-A3773F02200E}\\app.exe"));
+        assert!(!is_packaged_aumid(
+            "{6D809377-6AF0-444B-8957-A3773F02200E}\\app.exe"
+        ));
         assert!(!is_packaged_aumid("Microsoft.Windows.Explorer"));
         assert!(!is_packaged_aumid("C:\\tools\\a!b.exe"));
         assert!(!is_packaged_aumid("Family_hash!"));

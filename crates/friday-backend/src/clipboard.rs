@@ -142,6 +142,37 @@ impl ClipboardStore {
     }
 
     /// Prunes non-pinned entries older than `retention_days` (if > 0).
+    /// Drops the oldest unpinned clips beyond `max_items` (C# `ClipboardStore.Prune` with
+    /// `EffectiveMaxItems`). Counts first, so the usual case is one indexed count.
+    pub fn prune_excess(&mut self, max_items: u32) -> usize {
+        let max = friday_core::settings::effective_clipboard_max_items(max_items);
+        let deleted = if let Some(conn) = &self.conn {
+            let unpinned: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM items WHERE pinned_at IS NULL",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0);
+            if unpinned > i64::from(max) {
+                conn.execute(
+                    "DELETE FROM items WHERE rowid IN (SELECT rowid FROM items WHERE pinned_at IS NULL
+                     ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?1)",
+                    params![max],
+                )
+                .unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if deleted > 0 {
+            self.reload_from_db();
+        }
+        deleted
+    }
+
     pub fn prune_expired(&mut self, retention_days: u32) -> usize {
         if retention_days == 0 {
             return 0;
@@ -189,7 +220,9 @@ impl ClipboardStore {
             .ok_or_else(|| "画像を読めないため、コピーできません".to_owned())?;
         let bitmap = crate::icons::decode_image_bytes_full(&bytes)
             .ok_or_else(|| "画像を読めないため、コピーできません".to_owned())?;
-        let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes.as_slice());
+        let png = bytes
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+            .then_some(bytes.as_slice());
         self.last_seq =
             win32::write_clipboard_image(png, bitmap.width, bitmap.height, &bitmap.rgba)?;
         Ok(())
@@ -402,15 +435,18 @@ pub(crate) fn image_bytes(db: &Path, id: &ItemId) -> Option<Vec<u8>> {
         conn.query_row(sql, params![id.0, limit], |row| row.get::<_, Vec<u8>>(0))
             .ok()
     };
-    if let Some(bytes) = blob("SELECT png FROM item_images WHERE item_id = ?1 AND length(png) <= ?2")
-        .or_else(|| blob("SELECT blob FROM items WHERE id = ?1 AND length(blob) <= ?2"))
+    if let Some(bytes) =
+        blob("SELECT png FROM item_images WHERE item_id = ?1 AND length(png) <= ?2")
+            .or_else(|| blob("SELECT blob FROM items WHERE id = ?1 AND length(blob) <= ?2"))
     {
         return Some(bytes);
     }
     let path: String = conn
-        .query_row("SELECT image_path FROM items WHERE id = ?1", [&id.0], |row| {
-            row.get::<_, Option<String>>(0)
-        })
+        .query_row(
+            "SELECT image_path FROM items WHERE id = ?1",
+            [&id.0],
+            |row| row.get::<_, Option<String>>(0),
+        )
         .ok()
         .flatten()
         .filter(|path| !path.is_empty())?;
@@ -574,6 +610,31 @@ mod tests {
             [],
         ).unwrap();
         assert!(preview_image(&db, &ItemId::from("legacy"), "").is_some());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prunes_oldest_unpinned_clips_beyond_the_limit() {
+        let root = crate::tests::temp_root("clipboard-max-items");
+        let db = root.join("clipboard.db");
+        let mut store = ClipboardStore::open(db.clone());
+        store.record_text("pinned".into(), "test".into());
+        let pinned = store.entries()[0].id.clone();
+        assert!(store.toggle_pin(&pinned));
+        for i in 0..105 {
+            store.record_text(format!("clip {i}"), "test".into());
+        }
+        assert_eq!(store.prune_excess(50), 5, "limit clamps to 100");
+        assert_eq!(store.prune_excess(100), 0);
+        let texts: Vec<&str> = store
+            .entries()
+            .iter()
+            .map(|c| c.full_text.as_str())
+            .collect();
+        assert!(texts.contains(&"pinned"));
+        assert!(texts.contains(&"clip 104") && !texts.contains(&"clip 4"));
+        assert!(texts.contains(&"clip 5"));
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

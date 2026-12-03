@@ -202,7 +202,10 @@ impl FridayBackend for Spy {
             file_name: "b.fridaybackup".to_owned(),
             created_at: Some("2026-12-01T10:00:00+09:00".to_owned()),
             app_version: Some("1.0.0".to_owned()),
-            categories: vec![(BackupCategory::Settings, 0), (BackupCategory::Quicklinks, 2)],
+            categories: vec![
+                (BackupCategory::Settings, 0),
+                (BackupCategory::Quicklinks, 2),
+            ],
         })
     }
     fn preview_backup(
@@ -1666,10 +1669,17 @@ fn backup_import_picks_a_file_previews_and_adds() {
     open_settings(&mut ui, SettingsCategory::Backup);
     ui.run(|s| assert!(!s.import_backup(), "nothing open"));
     ui.click("bk-im-pick-button");
-    assert_eq!(ui.state().backup_pick_requested, Some(false), "open dialog asked");
+    assert_eq!(
+        ui.state().backup_pick_requested,
+        Some(false),
+        "open dialog asked"
+    );
     ui.run(|s| s.open_backup("D:\\b.fridaybackup"));
     assert!(ui.logged("open D:\\b.fridaybackup"));
-    assert!(ui.logged("preview 2"), "both categories ticked and previewed");
+    assert!(
+        ui.logged("preview 2"),
+        "both categories ticked and previewed"
+    );
     assert!(ui.has("bk-im-quicklinks-switch"));
     assert!(ui.has("bk-im-preview-0"));
     ui.click("bk-im-quicklinks-switch");
@@ -1682,12 +1692,41 @@ fn backup_import_picks_a_file_previews_and_adds() {
 }
 
 #[test]
+fn clipboard_exclusions_add_by_kind_and_delete() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::Clipboard);
+    ui.run(|s| {
+        s.clip_exclusion_input = rune::TextEdit::new(" KeePass.exe ");
+        assert!(s.add_clip_exclusion());
+        s.clip_exclusion_input = rune::TextEdit::new("*パスワード*");
+        assert!(s.add_clip_exclusion());
+        s.clip_exclusion_input = rune::TextEdit::new("keepass.EXE");
+        assert!(!s.add_clip_exclusion(), "duplicate ignoring case");
+    });
+    let st = ui.state().backend.settings();
+    assert_eq!(st.clipboard_excluded_apps, ["KeePass.exe"]);
+    assert_eq!(st.clipboard_excluded_titles, ["*パスワード*"]);
+    assert!(ui.has("clip-excl-app-0"));
+    ui.click("clip-excl-app-0-delete");
+    assert!(
+        ui.state()
+            .backend
+            .settings()
+            .clipboard_excluded_apps
+            .is_empty()
+    );
+    assert!(ui.has("clip-excl-title-0"));
+}
+
+#[test]
 fn implemented_settings_rows_have_no_mock_controls() {
     use catalog::Control;
     for (cat, title) in [
         (SettingsCategory::Snippets, "キーワードで展開する"),
         (SettingsCategory::WindowManagement, "順次切り替え"),
         (SettingsCategory::Backup, "ファイルから読み込む"),
+        (SettingsCategory::Clipboard, "除外するアプリとウィンドウ"),
+        (SettingsCategory::Clipboard, "最大件数"),
     ] {
         let row = catalog::rows(cat)
             .iter()

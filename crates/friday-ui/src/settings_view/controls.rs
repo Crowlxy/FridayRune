@@ -5,8 +5,8 @@
 
 use friday_core::models::{BackupCategory, HudNotice, IndexStatus};
 use friday_core::settings::{
-    DarkPalette, EscapeKeyBehavior, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode,
-    WindowCycleMode, WindowMode,
+    ClipboardAction, DarkPalette, EscapeKeyBehavior, InterfaceSize, LightPalette, SurfaceMaterial,
+    ThemeMode, WindowCycleMode, WindowMode,
 };
 use rune::{
     Color, Cursor, Drag, El, KeyEvent, LineCap, LoopSpec, Path, Phase, Shape, Span, TextStyle, Tx,
@@ -227,6 +227,7 @@ fn setting_row(
         Control::Custom(Custom::CommandList) => return command_rows(s, t),
         Control::Custom(Custom::SnippetList) => return snippet_rows(s, t),
         Control::Custom(Custom::ExportBackup) => return backup_export_rows(s, t),
+        Control::Custom(Custom::ClipExclusions) => return clip_exclusion_rows(s, t),
         Control::Custom(Custom::ImportBackup) => return backup_import_rows(s, t),
         Control::Custom(Custom::AddQuicklink) => {
             return add_form_row(s, key, spec.title, SettingsFormKind::Quicklink, t);
@@ -413,6 +414,63 @@ fn quicklink_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     list
 }
 
+/// Settings › クリップボード › 除外 (C# 「除外するアプリ」「除外するウィンドウ」): each entry with a
+/// delete button, then one field that adds an app (`*.exe`) or a window title pattern.
+fn clip_exclusion_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let st = s.backend.settings();
+    let mut list = col().key("clip-excl").w_full();
+    let entries = st
+        .clipboard_excluded_apps
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (true, i, e, "アプリ"))
+        .chain(
+            st.clipboard_excluded_titles
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (false, i, e, "ウィンドウの題名")),
+        );
+    for (app, i, entry, kind) in entries {
+        let key = format!("clip-excl-{}-{i}", if app { "app" } else { "title" });
+        list = list
+            .child(entry_row(key.clone(), entry, kind, t).child(trash_button(
+                format!("{key}-delete"),
+                format!("{entry} を除外から外す"),
+                t,
+                move |s: &mut FridayUiState| s.remove_clip_exclusion(app, i),
+            )))
+            .child(inset_divider(t));
+    }
+    list.child(
+        row()
+            .key("clip-excl-add")
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(8.0)
+            .center_y()
+            .child(form_field(
+                "clip-excl-input",
+                "除外するアプリまたはウィンドウの題名",
+                "KeePass.exe または *パスワード*",
+                &s.clip_exclusion_input,
+                t,
+                |s: &mut FridayUiState| &mut s.clip_exclusion_input,
+                |s: &mut FridayUiState| {
+                    s.add_clip_exclusion();
+                },
+            ))
+            .child(settings_button(
+                "clip-excl-add-button",
+                "追加",
+                t,
+                |s: &mut FridayUiState| {
+                    s.add_clip_exclusion();
+                },
+            )),
+    )
+}
+
 /// What each backup category holds (C# `BackupPage` check box descriptions).
 fn backup_hint(category: BackupCategory) -> &'static str {
     match category {
@@ -487,7 +545,12 @@ fn backup_import_rows(s: &FridayUiState, t: &FridayTheme) -> El {
             )),
         );
         if !s.backup_result.is_empty() {
-            let mut lines = col().key("bk-im-result").w_full().px(14.0).py(10.0).gap(4.0);
+            let mut lines = col()
+                .key("bk-im-result")
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .gap(4.0);
             for (i, line) in s.backup_result.iter().enumerate() {
                 lines = lines.child(
                     text(line.text.as_str())
@@ -507,7 +570,10 @@ fn backup_import_rows(s: &FridayUiState, t: &FridayTheme) -> El {
         return list;
     };
     let made = match (&opened.created_at, &opened.app_version) {
-        (Some(at), Some(v)) => format!("{} に Friday {v} で作成", at.get(..16).unwrap_or(at).replace('T', " ")),
+        (Some(at), Some(v)) => format!(
+            "{} に Friday {v} で作成",
+            at.get(..16).unwrap_or(at).replace('T', " ")
+        ),
         (Some(at), None) => format!("{} に作成", at.get(..16).unwrap_or(at).replace('T', " ")),
         _ => opened.path.clone(),
     };
@@ -557,13 +623,17 @@ fn backup_import_rows(s: &FridayUiState, t: &FridayTheme) -> El {
             .py(10.0)
             .gap(8.0);
         for (i, section) in s.backup_preview.iter().enumerate() {
-            let mut block = col().key(format!("bk-im-preview-{i}")).w_full().gap(2.0).child(
-                text(section.title.as_str())
-                    .w_full()
-                    .wrap()
-                    .font(typo::settings_row_title())
-                    .color(t.text_primary),
-            );
+            let mut block = col()
+                .key(format!("bk-im-preview-{i}"))
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(section.title.as_str())
+                        .w_full()
+                        .wrap()
+                        .font(typo::settings_row_title())
+                        .color(t.text_primary),
+                );
             for item in &section.items {
                 block = block.child(
                     text(item.as_str())
@@ -1216,6 +1286,41 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 s.notify_settings_changed();
             })
         }
+        Custom::ClipDefaultAction => {
+            let action = st.clipboard_default_action;
+            combo(
+                key.to_owned(),
+                action.label(),
+                t,
+                move |s: &mut FridayUiState| {
+                    let all = ClipboardAction::ALL;
+                    let i = all
+                        .iter()
+                        .position(|a| *a == action)
+                        .map_or(0, |i| (i + 1) % all.len());
+                    s.backend.settings_mut().clipboard_default_action = all[i];
+                    s.notify_settings_changed();
+                },
+            )
+        }
+        Custom::ClipMaxItems => {
+            let max = st.clipboard_max_items;
+            combo(
+                key.to_owned(),
+                &format!("{} 件", fmt_thousands(max)),
+                t,
+                |s: &mut FridayUiState| {
+                    let opts = &catalog::CLIP_MAX_ITEMS;
+                    let cur = s.backend.settings().clipboard_max_items;
+                    let i = opts
+                        .iter()
+                        .position(|v| *v == cur)
+                        .map_or(2, |i| (i + 1) % opts.len());
+                    s.backend.settings_mut().clipboard_max_items = opts[i];
+                    s.notify_settings_changed();
+                },
+            )
+        }
         Custom::SearchEngine => {
             let label = catalog::SEARCH_ENGINES
                 .iter()
@@ -1392,8 +1497,22 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::SnippetList
         | Custom::AddSnippet
         | Custom::ExportBackup
-        | Custom::ImportBackup => el(),
+        | Custom::ImportBackup
+        | Custom::ClipExclusions => el(),
     }
+}
+
+/// `1000` → `1,000`.
+fn fmt_thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Update status under 「バージョン x.y.z」: the brand loader (three blocks stepping, C#

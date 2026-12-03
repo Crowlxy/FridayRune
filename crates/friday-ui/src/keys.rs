@@ -355,8 +355,11 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         && !ev.mods.alt
         && s.mode == PaletteMode::Clipboard
     {
-        if let Some(id) = s.selected_item_id() {
-            s.run_action("paste_plain", &id, false);
+        if let Some(id) = s.selected_item_id()
+            && let Some(action) =
+                s.clipboard_chord_action(&id, friday_core::settings::ClipboardChord::CtrlShiftEnter)
+        {
+            s.run_action(action, &id, false);
         }
         return true;
     }

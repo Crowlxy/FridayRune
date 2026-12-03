@@ -3,10 +3,9 @@
 
 use crate::models::{
     ActionEntry, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
-    BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
-    CustomCommandEntry, FileTypeFilter, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument,
-    PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem,
-    TaskEntry, TileTab, UpdateStatus,
+    BackupResultLine, ClipboardEntry, ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter,
+    IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewData,
+    QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab, UpdateStatus,
 };
 use crate::settings::FridaySettings;
 
