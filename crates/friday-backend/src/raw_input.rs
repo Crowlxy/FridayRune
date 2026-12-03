@@ -253,6 +253,8 @@ mod platform {
         library: Vec<SnippetRef>,
         keywords: Vec<Keyword>,
         excluded_apps: Vec<String>,
+        /// Clipboard history is on: `{clipboard offset=N}` may read it.
+        clipboard_history: bool,
     }
 
     impl Binding {
@@ -261,6 +263,7 @@ mod platform {
             desktop_double_click: bool,
             library: Vec<SnippetRef>,
             excluded_apps: Vec<String>,
+            clipboard_history: bool,
         ) -> Option<Self> {
             let mut keywords: Vec<_> = library
                 .iter()
@@ -280,6 +283,7 @@ mod platform {
                 library,
                 keywords,
                 excluded_apps,
+                clipboard_history,
             })
         }
 
@@ -958,7 +962,7 @@ mod platform {
         let snippet = &binding.library[index];
         let context = SnippetContext {
             clipboard_history: if snippet_uses_clipboard(snippet, &binding.library) {
-                clipboard::snippet_clipboard_history(db)
+                clipboard::snippet_clipboard_texts(db, binding.clipboard_history)
             } else {
                 Vec::new()
             },
@@ -1237,7 +1241,7 @@ mod platform {
                 registered
             }
 
-            let binding = |keyboard, mouse| Binding::new(keyboard, mouse, Vec::new(), Vec::new());
+            let binding = |keyboard, mouse| Binding::new(keyboard, mouse, Vec::new(), Vec::new(), true);
             assert!(binding(false, false).is_none());
             let mut service =
                 RawInput::start(binding(false, true).unwrap(), PathBuf::new(), None).unwrap();

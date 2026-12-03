@@ -463,20 +463,42 @@ pub(crate) fn preview_image(db: &Path, id: &ItemId, fallback_path: &str) -> Opti
         .flatten()
 }
 
-#[cfg(windows)]
-pub(crate) fn snippet_clipboard_history(db: &Path) -> Vec<String> {
+/// How far `{clipboard offset=N}` reaches back (C# `SnippetHistoryDepth`).
+const SNIPPET_HISTORY_DEPTH: u32 = 50;
+
+/// Texts for `{clipboard}` / `{clipboard offset=N}` (C# `CaptureSnippetContextAsync`): offset 0
+/// is what is on the Windows clipboard now; then, when history is on, recent text clips newest
+/// first (pinned ones are not moved ahead), skipping one equal to the text before it.
+pub(crate) fn snippet_clipboard_texts(db: &Path, history_enabled: bool) -> Vec<String> {
+    let mut texts: Vec<String> = win32::read_clipboard_text(false, &[], &[])
+        .ok()
+        .flatten()
+        .map(|(text, _)| text)
+        .into_iter()
+        .collect();
+    if history_enabled {
+        for text in recent_texts(db) {
+            if texts.last() != Some(&text) {
+                texts.push(text);
+            }
+        }
+    }
+    texts
+}
+
+/// C# `ClipboardStore.RecentTexts`: text clips by insertion order, newest first.
+fn recent_texts(db: &Path) -> Vec<String> {
     let Ok(conn) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
     else {
         return Vec::new();
     };
     let Ok(mut statement) = conn.prepare(
-        "SELECT text FROM items WHERE text IS NOT NULL ORDER BY (pinned_at IS NOT NULL) DESC,
-            COALESCE(pinned_at, created_at) DESC, created_at DESC LIMIT 500",
+        "SELECT text FROM items WHERE kind = 'text' AND text IS NOT NULL ORDER BY rowid DESC LIMIT ?1",
     ) else {
         return Vec::new();
     };
     statement
-        .query_map([], |row| row.get(0))
+        .query_map([SNIPPET_HISTORY_DEPTH], |row| row.get(0))
         .map_or_else(|_| Vec::new(), |rows| rows.flatten().collect())
 }
 
@@ -552,6 +574,24 @@ mod tests {
             [],
         ).unwrap();
         assert!(preview_image(&db, &ItemId::from("legacy"), "").is_some());
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snippet_history_is_newest_text_first_without_pins_ahead() {
+        let root = crate::tests::temp_root("clipboard-snippet-history");
+        let db = root.join("clipboard.db");
+        let mut store = ClipboardStore::open(db.clone());
+        store.record_text("old pinned".into(), "test".into());
+        let pinned = store.entries()[0].id.clone();
+        assert!(store.toggle_pin(&pinned));
+        store.record_text("middle".into(), "test".into());
+        store
+            .record_image(&crate::icons::test_bmp(1, 1), "test")
+            .unwrap();
+        store.record_text("newest".into(), "test".into());
+        assert_eq!(recent_texts(&db), ["newest", "middle", "old pinned"]);
         drop(store);
         fs::remove_dir_all(root).unwrap();
     }

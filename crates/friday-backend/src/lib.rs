@@ -475,6 +475,7 @@ impl RealBackend {
                     settings.tile_launcher_enabled && settings.tile_desktop_double_click,
                     library,
                     exclusions,
+                    settings.clipboard_enabled,
                 ),
                 &mut self.raw_input,
             ) {
@@ -3489,12 +3490,14 @@ impl FridayBackend for RealBackend {
         let lib: Vec<_> = self.snippets.iter().map(snippet_ref).collect();
         let target = snippet_ref(snip);
         let ctx = friday_core::template::SnippetContext {
-            clipboard_history: self
-                .clipboard
-                .entries()
-                .iter()
-                .map(|c| c.full_text.clone())
-                .collect(),
+            clipboard_history: if friday_core::template::snippet_uses_clipboard(&target, &lib) {
+                clipboard::snippet_clipboard_texts(
+                    self.clipboard.db_path(),
+                    self.loaded_settings.settings.clipboard_enabled,
+                )
+            } else {
+                Vec::new()
+            },
             selection: String::new(),
             now: win32::local_date_time(),
             locale: "ja-JP".to_owned(),
