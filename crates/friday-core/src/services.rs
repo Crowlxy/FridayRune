@@ -2,7 +2,7 @@
 //! implementations (Phase 3-5) and deterministic Phase 2 mocks (`crate::mock`).
 
 use crate::models::{
-    ActionEntry, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
+    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
     BackupResultLine, ClipboardEntry, ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter,
     IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewData,
     QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab, UpdateStatus,
@@ -353,6 +353,36 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
 
     /// Sets the default AI provider id (e.g. `"claude"`, `"codex"`, `"ollama"`) and persists.
     fn set_ai_default_provider(&mut self, _provider_id: &str) {}
+
+    /// 「既定のモデル」 choices (C# `AiModelChoices.For`); the first one is 自動.
+    fn ai_model_choices(&self) -> Vec<AiModelChoice> {
+        Vec::new()
+    }
+
+    /// Chooses the default provider and its model (empty = 自動 / the provider's default) and
+    /// persists.
+    fn set_ai_model_choice(&mut self, _provider_id: &str, _model: &str) {}
+
+    /// Settings › AI detail rows (editable location, listed models) of one provider.
+    fn ai_provider_detail(&self, _provider_id: &str) -> Option<AiProviderDetail> {
+        None
+    }
+
+    /// Sets a provider's executable path or the Ollama endpoint and persists.
+    fn set_ai_provider_location(&mut self, _provider_id: &str, _value: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// Hides or shows one model in 「既定のモデル」 and persists.
+    fn set_ai_model_hidden(&mut self, _provider_id: &str, _model: &str, _hidden: bool) {}
+
+    /// Re-reads the providers' model lists in the background (Ollama `/api/tags`).
+    fn refresh_ai_models(&mut self) {}
+
+    /// Bumps each time a background model list refresh finishes (repaint Settings › AI).
+    fn ai_models_revision(&self) -> u64 {
+        0
+    }
 
     /// Stops any in-flight AI generation cleanly.
     fn stop_ai(&mut self) {}

@@ -1484,6 +1484,18 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             })
         }
         Custom::AiModel => {
+            let choices = s.backend.ai_model_choices();
+            if !choices.is_empty() {
+                let label = choices
+                    .iter()
+                    .find(|c| c.selected)
+                    .map(|c| c.title.clone())
+                    .or_else(|| s.default_ai_provider().map(|p| p.name))
+                    .unwrap_or_else(|| "自動".to_owned());
+                return combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
+                    s.cycle_ai_model_choice()
+                });
+            }
             let providers = s.backend.ai_providers();
             if !providers.is_empty() {
                 let label = s

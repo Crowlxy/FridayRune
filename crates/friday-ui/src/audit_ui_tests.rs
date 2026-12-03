@@ -55,6 +55,10 @@ struct Spy {
     missing_folders: bool,
     /// Settings › アプリ lists this many synthetic apps instead of the mock's two.
     apps: usize,
+    /// M20: the chosen `(provider, model)`, hidden models and Claude's executable.
+    ai_choice: (String, String),
+    ai_hidden: Vec<String>,
+    ai_location: String,
 }
 
 impl Spy {
@@ -169,6 +173,49 @@ impl FridayBackend for Spy {
             enabled: true,
             is_default: true,
         }]
+    }
+    fn ai_model_choices(&self) -> Vec<friday_core::models::AiModelChoice> {
+        let choice = |provider: &str, model: &str, title: &str| friday_core::models::AiModelChoice {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            title: title.to_owned(),
+            selected: self.ai_choice == (provider.to_owned(), model.to_owned()),
+        };
+        let mut out = vec![choice("", "", "自動"), choice("claude", "", "Claude · 既定")];
+        if !self.ai_hidden.iter().any(|m| m == "opus") {
+            out.push(choice("claude", "opus", "Claude · opus"));
+        }
+        out
+    }
+    fn set_ai_model_choice(&mut self, provider_id: &str, model: &str) {
+        self.push(format!("ai-model {provider_id} {model}"));
+        self.ai_choice = (provider_id.to_owned(), model.to_owned());
+    }
+    fn ai_provider_detail(&self, provider_id: &str) -> Option<friday_core::models::AiProviderDetail> {
+        (provider_id == "claude").then(|| friday_core::models::AiProviderDetail {
+            id: "claude".to_owned(),
+            location_label: Some("実行ファイル".to_owned()),
+            location: self.ai_location.clone(),
+            models: vec![("opus".to_owned(), !self.ai_hidden.iter().any(|m| m == "opus"))],
+        })
+    }
+    fn set_ai_provider_location(&mut self, provider_id: &str, value: &str) -> Result<(), String> {
+        if value.contains("bad") {
+            return Err("接続先が正しくありません".to_owned());
+        }
+        self.push(format!("ai-location {provider_id} {value}"));
+        self.ai_location = value.trim().to_owned();
+        Ok(())
+    }
+    fn set_ai_model_hidden(&mut self, provider_id: &str, model: &str, hidden: bool) {
+        self.push(format!("ai-hidden {provider_id} {model} {hidden}"));
+        self.ai_hidden.retain(|m| m != model);
+        if hidden {
+            self.ai_hidden.push(model.to_owned());
+        }
+    }
+    fn refresh_ai_models(&mut self) {
+        self.push("refresh-ai-models");
     }
     fn ask_ai_with_provider(&mut self, provider: Option<&str>, prompt: &str) {
         self.push(format!(
@@ -377,6 +424,9 @@ impl Ui {
             disabled_snippets: Vec::new(),
             missing_folders: opts.missing_folders,
             apps: opts.apps,
+            ai_choice: (String::new(), String::new()),
+            ai_hidden: Vec::new(),
+            ai_location: String::new(),
         };
         let state = FridayUiState::with_backend(Box::new(spy));
         let size = opts.size.unwrap_or((750.0, 475.0));
@@ -3939,4 +3989,45 @@ fn ai_screen_hands_browser_questions_off_through_the_confirmation() {
     assert_eq!(dialog.pending_action_id, crate::state::AI_BROWSER_OPEN);
     assert_eq!(dialog.pending_target_id.0, "chatgpt\n秘密の質問");
     assert_eq!(ui.state().backend.ai_turns().len(), before, "nothing was sent");
+}
+
+// ── M20: 既定のモデル, the executable path and hidden models ────────────────
+
+#[test]
+fn ai_settings_choose_models_edit_locations_and_hide_models() {
+    use crate::state::SettingsCategory;
+    let mut ui = Ui::new();
+    ui.run(|s| s.open_settings_tab(SettingsCategory::Ai));
+    ui.settle();
+    assert!(ui.log.borrow().iter().any(|e| e == "refresh-ai-models"));
+    assert!(ui.has("ai-provider-claude-location-input-box"));
+    assert!(ui.has("ai-model-claude-opus-switch"));
+
+    // 自動 → Claude · 既定 → Claude · opus → 自動.
+    ui.run(|s| s.cycle_ai_model_choice());
+    ui.run(|s| s.cycle_ai_model_choice());
+    assert!(ui.log.borrow().iter().any(|e| e == "ai-model claude opus"));
+    ui.run(|s| s.cycle_ai_model_choice());
+    assert_eq!(ui.log.borrow().last().map(String::as_str), Some("ai-model  "));
+
+    ui.run(|s| {
+        s.ai_location_edits
+            .get_mut("claude")
+            .unwrap()
+            .replace_text(r"C:/tools\claude.exe".to_owned());
+        s.save_ai_location("claude");
+    });
+    assert!(ui.log.borrow().iter().any(|e| e.starts_with("ai-location claude C:")));
+    ui.run(|s| {
+        s.ai_location_edits
+            .get_mut("claude")
+            .unwrap()
+            .replace_text("bad".to_owned());
+        s.save_ai_location("claude");
+    });
+    let (msg, err) = ui.hud().expect("hud");
+    assert!(err, "{msg}");
+
+    ui.click("ai-model-claude-opus-switch");
+    assert!(ui.log.borrow().iter().any(|e| e == "ai-hidden claude opus true"));
 }

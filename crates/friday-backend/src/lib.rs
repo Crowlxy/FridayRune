@@ -53,7 +53,7 @@ use std::thread;
 #[cfg(feature = "bench")]
 use friday_core::bench::{self, Detail};
 use friday_core::models::{
-    ActionEntry, AiProviderSummary, AiTurn, ArgumentSpec, BackupCategory, BackupOpened,
+    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, ArgumentSpec, BackupCategory, BackupOpened,
     BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, IconBitmap, IconHint, IndexStatus, ItemId, ItemKind,
     MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData, QuicklinkEntry,
@@ -76,6 +76,14 @@ use friday_search::learning::LearningRecord;
 use friday_search::ranking::{RankingParams, search as core_search};
 
 use crate::ai::AiRunner;
+
+/// Models each AI provider lists (Ollama `/api/tags`), read in the background.
+#[derive(Default)]
+struct AiModelCache {
+    listed: Mutex<BTreeMap<String, Vec<String>>>,
+    fetching: AtomicBool,
+    revision: std::sync::atomic::AtomicU64,
+}
 use crate::catalog::{
     builtin_features, discover_start_menu_apps, icon_for_app, icon_for_path, parse_placeholders,
     system_actions_catalog, window_commands_catalog, windows_settings_catalog,
@@ -192,6 +200,7 @@ pub struct RealBackend {
     #[cfg(windows)]
     raw_input_warning: Option<String>,
     ai_runner: AiRunner,
+    ai_models: Arc<AiModelCache>,
     #[cfg(windows)]
     updates: update::UpdateService,
     last_start_with_windows: bool,
@@ -417,6 +426,7 @@ impl RealBackend {
             #[cfg(windows)]
             raw_input_warning: None,
             ai_runner: AiRunner::new(wake.clone()),
+            ai_models: Arc::default(),
             #[cfg(windows)]
             updates,
             last_start_with_windows,
@@ -3855,6 +3865,111 @@ impl FridayBackend for RealBackend {
         let mut settings = self.loaded_settings.clone();
         settings.settings.ai_default_provider = provider_id.trim().to_ascii_lowercase();
         self.persist_ai_settings(settings);
+    }
+
+    fn ai_model_choices(&self) -> Vec<AiModelChoice> {
+        let listed = self.ai_models.listed.lock().map(|m| m.clone()).unwrap_or_default();
+        self.loaded_settings
+            .ai
+            .model_choices(&self.loaded_settings.settings.ai_default_provider, &listed)
+    }
+
+    fn set_ai_model_choice(&mut self, provider_id: &str, model: &str) {
+        let provider = provider_id.trim().to_ascii_lowercase();
+        let mut settings = self.loaded_settings.clone();
+        settings.settings.ai_default_provider = provider.clone();
+        if !provider.is_empty() {
+            settings.ai.set_model(&provider, model);
+            // C# `AiModelChoices.SetHidden`: the chosen model is never hidden.
+            settings.ai.set_model_hidden(&provider, model, false);
+        }
+        self.persist_ai_settings(settings);
+    }
+
+    fn ai_provider_detail(&self, provider_id: &str) -> Option<AiProviderDetail> {
+        let ai = &self.loaded_settings.ai;
+        let location = ai.location(provider_id)?;
+        let models = if ai::MODEL_PROVIDERS.contains(&provider_id) {
+            self.ai_models
+                .listed
+                .lock()
+                .ok()
+                .and_then(|m| m.get(provider_id).cloned())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|m| {
+                    let visible = ai.model_visible(provider_id, &m);
+                    (m, visible)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Some(AiProviderDetail {
+            id: provider_id.to_owned(),
+            location_label: Some(
+                if provider_id == "ollama" {
+                    "接続先"
+                } else {
+                    "実行ファイル"
+                }
+                .to_owned(),
+            ),
+            location: location.to_owned(),
+            models,
+        })
+    }
+
+    fn set_ai_provider_location(&mut self, provider_id: &str, value: &str) -> Result<(), String> {
+        let mut settings = self.loaded_settings.clone();
+        settings.ai.set_location(provider_id, value)?;
+        let endpoint_changed = settings.ai.ollama_endpoint != self.loaded_settings.ai.ollama_endpoint;
+        self.persist_ai_settings(settings);
+        if endpoint_changed {
+            self.refresh_ai_models();
+        }
+        Ok(())
+    }
+
+    fn set_ai_model_hidden(&mut self, provider_id: &str, model: &str, hidden: bool) {
+        let mut settings = self.loaded_settings.clone();
+        settings.ai.set_model_hidden(provider_id, model, hidden);
+        self.persist_ai_settings(settings);
+    }
+
+    fn refresh_ai_models(&mut self) {
+        let ai = &self.loaded_settings.ai;
+        if !ai.ollama_enabled {
+            return;
+        }
+        if self.ai_models.fetching.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let cache = Arc::clone(&self.ai_models);
+        let endpoint = ai.ollama_endpoint.clone();
+        let wake = self.wake.clone();
+        let spawned = thread::Builder::new()
+            .name("friday-ai-models".to_owned())
+            .spawn(move || {
+                // A failed read keeps the last list (C# keeps the previous status on failure).
+                if let Ok(models) = ai::fetch_ollama_models(&endpoint)
+                    && let Ok(mut listed) = cache.listed.lock()
+                {
+                    listed.insert("ollama".to_owned(), models);
+                }
+                cache.fetching.store(false, Ordering::Release);
+                cache.revision.fetch_add(1, Ordering::AcqRel);
+                if let Some(wake) = wake {
+                    wake();
+                }
+            });
+        if spawned.is_err() {
+            self.ai_models.fetching.store(false, Ordering::Release);
+        }
+    }
+
+    fn ai_models_revision(&self) -> u64 {
+        self.ai_models.revision.load(Ordering::Acquire)
     }
 
     fn stop_ai(&mut self) {

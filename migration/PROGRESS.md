@@ -245,3 +245,8 @@
 - M13（ファイルのコピー、メールアドレスの種類）、M14（500 件より古い履歴の検索）、M15（リンク・メールの判定）、M16（使った項目を先頭へ、Friday のコピーを履歴へ）、M17（暦日の見出し）、M19（会話の文脈）、M21（ブラウザへの引き渡しを確認経由に、URL に質問を入れない）。M18 は H8 で済み。方針は DEC-0024。
 - M6 の追加修正: 引数があれば常に尋ねる、前面に出られなければ閉じる。
 - 検証: M1〜M12 の時点で `friday-app` 8、`friday-backend` 131 + 3 ignored、`friday-core` 60、`friday-ui` 219 件 PASS。M13〜M17 の時点で backend 137 + 3 ignored、ui 219 PASS。M19・M21 のテストを追加して該当分 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。
+
+## 2026-12-03 — パリティ監査 M20
+
+- AI の設定: 既定のモデルの選択（自動・AI ごとの既定・モデル）、Ollama のモデル一覧（開いたときだけ別スレッドで読む）、モデルを隠すスイッチ、実行ファイル・接続先の編集、C# と同じキーの書き込み。方針は DEC-0025。
+- 検証: `friday-core` 60、`friday-backend` 142 + 3 ignored、`friday-ui` 221、`friday-app` 8 件 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。Ollama の実機接続は確認していない（ローカルの疑似サーバーで `/api/tags` の読み取りを確認）。

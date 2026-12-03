@@ -618,6 +618,28 @@ pub struct AiProviderSummary {
     pub is_default: bool,
 }
 
+/// One 「既定のモデル」 choice (C# `AiModelChoice`). An empty `provider` is 自動; an empty
+/// `model` is that provider's own default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiModelChoice {
+    pub provider: String,
+    pub model: String,
+    pub title: String,
+    /// The current 「既定のモデル」.
+    pub selected: bool,
+}
+
+/// Settings › AI detail of one provider: its editable location and its listed models.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiProviderDetail {
+    pub id: String,
+    /// 「実行ファイル」 or 「接続先」; `None` when nothing can be set.
+    pub location_label: Option<String>,
+    pub location: String,
+    /// `(model, visible)` for each model the provider lists.
+    pub models: Vec<(String, bool)>,
+}
+
 /// Backup category (C# `BackupCategory`, ADR-0065 §1), in on-screen order. `Tiles` is a Friday
 /// (Rust) addition: C# backups have no tiles and ignore the extra `tiles` key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

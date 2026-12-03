@@ -1,7 +1,7 @@
 //! Settings right pane: page shell plus bespoke blocks — 「準備中」 banners (権限 / Extension),
 //! `WindowCommandIcon` vector grid (ウィンドウ管理), AI provider list, and the About lockup.
 
-use friday_core::models::{AiProviderSummary, TileTone};
+use friday_core::models::{AiProviderDetail, AiProviderSummary, TileTone};
 use rune::{Color, El, ScrollSpec, TextStyle, Transition, col, el, row, text};
 
 use super::catalog::info;
@@ -10,7 +10,7 @@ use super::sidebar_tile;
 use crate::state::{FridayUiState, HotkeyTarget, SettingsCategory};
 use crate::tokens::{FridayTheme, fixed, tile_tone_color, typo};
 use crate::widgets::{
-    badge, caption, settings_button, tinted_badge, toggle_switch, window_command_icon,
+    badge, caption, form_field, settings_button, tinted_badge, toggle_switch, window_command_icon,
 };
 
 pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -332,6 +332,97 @@ fn live_providers(s: &FridayUiState, providers: &[AiProviderSummary], t: &Friday
                     p.enabled,
                     t,
                     move |s: &mut FridayUiState| s.toggle_ai_provider(&id),
+                )),
+        );
+        if let Some(detail) = s.backend.ai_provider_detail(&p.id) {
+            list = provider_detail_rows(s, list, &detail, t);
+        }
+    }
+    list
+}
+
+/// C# `AiSettingsPage` provider detail: the 「実行ファイル」/「接続先」 field and one switch per
+/// listed model (off = hidden from 「既定のモデル」).
+fn provider_detail_rows(
+    s: &FridayUiState,
+    mut list: El,
+    detail: &AiProviderDetail,
+    t: &FridayTheme,
+) -> El {
+    let id = detail.id.clone();
+    if let (Some(label), Some(edit)) = (&detail.location_label, s.ai_location_edits.get(&id)) {
+        let placeholder = if id == "ollama" {
+            "http://localhost:11434"
+        } else {
+            "PATH から探す"
+        };
+        let edit_id = id.clone();
+        let submit_id = id.clone();
+        list = list.child(
+            row()
+                .key(format!("ai-provider-{id}-location"))
+                .w_full()
+                .pl(50.0)
+                .pr(14.0)
+                .pb(8.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(label.as_str())
+                        .font(typo::subtitle())
+                        .color(t.text_secondary),
+                )
+                .child(form_field(
+                    format!("ai-provider-{id}-location-input"),
+                    label,
+                    placeholder,
+                    edit,
+                    t,
+                    move |s: &mut FridayUiState| {
+                        s.ai_location_edits
+                            .entry(edit_id.clone())
+                            .or_insert_with(|| rune::TextEdit::new(""))
+                    },
+                    move |s: &mut FridayUiState| s.save_ai_location(&submit_id),
+                ))
+                .child({
+                    let id = id.clone();
+                    settings_button(
+                        format!("ai-provider-{id}-location-save"),
+                        "保存",
+                        t,
+                        move |s: &mut FridayUiState| s.save_ai_location(&id),
+                    )
+                }),
+        );
+    }
+    for (model, visible) in &detail.models {
+        let id = id.clone();
+        let m = model.clone();
+        let visible = *visible;
+        list = list.child(
+            row()
+                .key(format!("ai-model-{}-{model}", detail.id))
+                .w_full()
+                .pl(50.0)
+                .pr(14.0)
+                .pb(6.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text(model.as_str())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(typo::subtitle())
+                        .color(t.text_primary),
+                )
+                .child(toggle_switch(
+                    format!("ai-model-{}-{model}-switch", detail.id),
+                    &format!("{model} を「既定のモデル」に表示する"),
+                    visible,
+                    t,
+                    move |s: &mut FridayUiState| s.backend.set_ai_model_hidden(&id, &m, visible),
                 )),
         );
     }

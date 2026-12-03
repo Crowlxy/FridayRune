@@ -43,14 +43,23 @@ pub struct AiConfig {
     pub gemini_executable: String,
     pub chatgpt_enabled: bool,
     pub copilot_enabled: bool,
+    /// `providers.<id>.hiddenModels`: models left out of 「既定のモデル」 (C# `HiddenModels`).
+    pub hidden_models: std::collections::BTreeMap<String, Vec<String>>,
 }
+
+/// Providers whose model can be chosen, in C# `AiPolicy.ProviderOrder` (ChatGPT and Copilot
+/// answer only in the browser here, audit H11).
+pub const MODEL_PROVIDERS: [&str; 3] = ["claude", "codex", "ollama"];
+
+/// The model Ollama uses when none is set.
+const OLLAMA_FALLBACK_MODEL: &str = "llama3.1";
 
 impl Default for AiConfig {
     fn default() -> Self {
         Self {
             default_provider: String::new(),
             ollama_enabled: false,
-            ollama_model: "llama3.1".to_owned(),
+            ollama_model: String::new(),
             ollama_endpoint: "http://127.0.0.1:11434".to_owned(),
             claude_enabled: false,
             claude_model: String::new(),
@@ -62,6 +71,7 @@ impl Default for AiConfig {
             gemini_executable: String::new(),
             chatgpt_enabled: false,
             copilot_enabled: false,
+            hidden_models: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -129,7 +139,150 @@ impl AiConfig {
         if let Some(b) = get_bool("copilot", "enabled") {
             cfg.copilot_enabled = b;
         }
+        for id in MODEL_PROVIDERS {
+            let hidden: Vec<String> = providers
+                .get(id)
+                .and_then(Value::as_object)
+                .and_then(|p| p.get("hiddenModels"))
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !hidden.is_empty() {
+                cfg.hidden_models.insert(id.to_owned(), hidden);
+            }
+        }
         cfg
+    }
+
+    /// `providers.<id>.model` (empty = the provider's own default).
+    pub fn model(&self, id: &str) -> &str {
+        match id {
+            "ollama" => &self.ollama_model,
+            "claude" => &self.claude_model,
+            "codex" => &self.codex_model,
+            _ => "",
+        }
+    }
+
+    pub fn set_model(&mut self, id: &str, model: &str) {
+        let model = model.trim().to_owned();
+        match id {
+            "ollama" => self.ollama_model = model,
+            "claude" => self.claude_model = model,
+            "codex" => self.codex_model = model,
+            _ => {}
+        }
+    }
+
+    /// The editable location of `id`: the CLI executable, or the Ollama endpoint.
+    pub fn location(&self, id: &str) -> Option<&str> {
+        match id {
+            "ollama" => Some(&self.ollama_endpoint),
+            "claude" => Some(&self.claude_executable),
+            "codex" => Some(&self.codex_executable),
+            "gemini" => Some(&self.gemini_executable),
+            _ => None,
+        }
+    }
+
+    /// Sets the location of `id`. An Ollama endpoint must be HTTP on this PC.
+    pub fn set_location(&mut self, id: &str, value: &str) -> Result<(), String> {
+        let value = value.trim().to_owned();
+        match id {
+            "ollama" => {
+                let value = if value.is_empty() {
+                    AiConfig::default().ollama_endpoint
+                } else {
+                    value
+                };
+                if parse_http_endpoint(&value).is_none() {
+                    return Err("Ollama の接続先には、この PC の HTTP アドレス (localhost、127.0.0.1、[::1]) を指定してください".to_owned());
+                }
+                self.ollama_endpoint = value;
+            }
+            "claude" => self.claude_executable = value,
+            "codex" => self.codex_executable = value,
+            "gemini" => self.gemini_executable = value,
+            _ => return Err("この AI には設定する場所がありません".to_owned()),
+        }
+        Ok(())
+    }
+
+    /// Whether `model` shows in 「既定のモデル」: the chosen model is never hidden (C#
+    /// `AiModelChoices.IsVisible`).
+    pub fn model_visible(&self, id: &str, model: &str) -> bool {
+        model == self.model(id)
+            || !self
+                .hidden_models
+                .get(id)
+                .is_some_and(|hidden| hidden.iter().any(|m| m == model))
+    }
+
+    /// C# `AiModelChoices.SetHidden`: the chosen model is not hidden.
+    pub fn set_model_hidden(&mut self, id: &str, model: &str, hidden: bool) {
+        let chosen = self.model(id) == model;
+        let list = self.hidden_models.entry(id.to_owned()).or_default();
+        list.retain(|m| m != model);
+        if hidden && !chosen {
+            list.push(model.to_owned());
+        }
+        if list.is_empty() {
+            self.hidden_models.remove(id);
+        }
+    }
+
+    /// 「既定のモデル」 choices (C# `AiModelChoices.For`): 自動, then for each enabled provider its
+    /// default, the listed models that are not hidden, and the chosen model when not listed.
+    /// `listed` holds the models read from each provider (Ollama's `/api/tags`).
+    pub fn model_choices(
+        &self,
+        default_provider: &str,
+        listed: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Vec<friday_core::models::AiModelChoice> {
+        use friday_core::models::AiModelChoice;
+        let mut out = vec![AiModelChoice {
+            provider: String::new(),
+            model: String::new(),
+            title: "自動".to_owned(),
+            selected: default_provider.is_empty(),
+        }];
+        for id in MODEL_PROVIDERS {
+            if !self.provider_enabled(id) {
+                continue;
+            }
+            let name = provider_name(id);
+            let chosen = self.model(id);
+            let is_default = default_provider.eq_ignore_ascii_case(id);
+            out.push(AiModelChoice {
+                provider: id.to_owned(),
+                model: String::new(),
+                title: format!("{name} · 既定"),
+                selected: is_default && chosen.is_empty(),
+            });
+            let models = listed.get(id).map(Vec::as_slice).unwrap_or_default();
+            for model in models.iter().filter(|m| self.model_visible(id, m)) {
+                out.push(AiModelChoice {
+                    provider: id.to_owned(),
+                    model: model.clone(),
+                    title: format!("{name} · {model}"),
+                    selected: is_default && model == chosen,
+                });
+            }
+            if !chosen.is_empty() && !models.iter().any(|m| m == chosen) {
+                out.push(AiModelChoice {
+                    provider: id.to_owned(),
+                    model: chosen.to_owned(),
+                    title: format!("{name} · {chosen}"),
+                    selected: is_default,
+                });
+            }
+        }
+        out
     }
 
     pub fn write_to_raw(&self, raw: &mut Map<String, Value>) {
@@ -171,7 +324,33 @@ impl AiConfig {
             }
             if let Some(obj) = entry.as_object_mut() {
                 obj.insert("enabled".to_owned(), Value::Bool(enabled));
+                // C# `AiSettingsConverter.Write`: model and hiddenModels, the endpoint or the
+                // executable.
+                if MODEL_PROVIDERS.contains(&id) {
+                    obj.insert("model".to_owned(), Value::String(self.model(id).to_owned()));
+                    let hidden = self.hidden_models.get(id).cloned().unwrap_or_default();
+                    obj.insert(
+                        "hiddenModels".to_owned(),
+                        Value::Array(hidden.into_iter().map(Value::String).collect()),
+                    );
+                }
+                let location_key = if id == "ollama" {
+                    "endpoint"
+                } else {
+                    "executable"
+                };
+                if let Some(location) = self.location(id) {
+                    obj.insert(location_key.to_owned(), Value::String(location.to_owned()));
+                }
             }
+        }
+    }
+
+    fn ollama_model_or_default(&self) -> &str {
+        if self.ollama_model.is_empty() {
+            OLLAMA_FALLBACK_MODEL
+        } else {
+            &self.ollama_model
         }
     }
 
@@ -187,7 +366,7 @@ impl AiConfig {
         }
     }
 
-    fn provider_enabled(&self, id: &str) -> bool {
+    pub(crate) fn provider_enabled(&self, id: &str) -> bool {
         match id {
             "ollama" => self.ollama_enabled,
             "claude" => self.claude_enabled,
@@ -282,7 +461,7 @@ impl AiConfig {
                 name: "Ollama".to_owned(),
                 monogram: "O".to_owned(),
                 tone: TileTone::Slate,
-                subtitle: format!("@ollama · {} ({})", self.ollama_model, self.ollama_endpoint),
+                subtitle: format!("@ollama · {} ({})", self.ollama_model_or_default(), self.ollama_endpoint),
                 status: "ローカル HTTP".to_owned(),
                 available: true,
                 enabled: self.ollama_enabled,
@@ -541,9 +720,22 @@ pub(crate) fn split_provider_mention(input: &str) -> (Option<&'static str>, &str
     }
 }
 
+/// The short provider name used in 「既定のモデル」 (C# `AiProviderInfo.DisplayName`).
+fn provider_name(id: &str) -> &'static str {
+    match id {
+        "ollama" => "Ollama",
+        "claude" => "Claude",
+        "codex" => "Codex",
+        "gemini" => "Gemini",
+        "chatgpt" => "ChatGPT",
+        "copilot" => "Copilot",
+        _ => "AI",
+    }
+}
+
 fn provider_display_name(id: &str, cfg: &AiConfig) -> String {
     match id {
-        "ollama" => format!("Ollama ({})", cfg.ollama_model),
+        "ollama" => format!("Ollama ({})", cfg.ollama_model_or_default()),
         "claude" => "Claude CLI".to_owned(),
         "codex" => "Codex CLI".to_owned(),
         "gemini" => "Gemini".to_owned(),
@@ -652,11 +844,7 @@ fn run_ollama(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let model = if cfg.ollama_model.is_empty() {
-        "llama3.1"
-    } else {
-        cfg.ollama_model.as_str()
-    };
+    let model = cfg.ollama_model_or_default();
     let body = serde_json::json!({
         "model": model,
         "prompt": prompt,
@@ -866,6 +1054,96 @@ impl<R: BufRead> Read for ChunkedBody<R> {
         self.remaining -= read;
         Ok(read)
     }
+}
+
+/// C# `OllamaProtocol.Models`: the local model names of an `/api/tags` body, without remote or
+/// cloud models, deduplicated. `None` when the body is not a model list.
+pub(crate) fn parse_ollama_tags(body: &str) -> Option<Vec<String>> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    let mut out: Vec<String> = Vec::new();
+    for model in value.get("models")?.as_array()? {
+        let name = model.get("name")?.as_str()?;
+        if name.trim().is_empty() {
+            return None;
+        }
+        let remote = ["remote_host", "remote_model"].iter().any(|key| {
+            model.get(*key).is_some_and(|v| match v {
+                Value::Null => false,
+                Value::String(s) => !s.is_empty(),
+                _ => true,
+            })
+        });
+        if remote || name.to_ascii_lowercase().contains("cloud") {
+            continue;
+        }
+        if !out.iter().any(|m| m == name) {
+            out.push(name.to_owned());
+        }
+    }
+    Some(out)
+}
+
+/// The local models Ollama at `endpoint` lists (`GET /api/tags`, body up to 1 MiB like C#).
+/// Blocking; call it off the UI thread.
+pub(crate) fn fetch_ollama_models(endpoint: &str) -> Result<Vec<String>, String> {
+    let addr = parse_http_endpoint(endpoint).ok_or("Ollama の接続先が正しくありません")?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|_| "Ollama に接続できませんでした".to_owned())?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = format!("GET /api/tags HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("Ollama 送信エラー: {e}"))?;
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("Ollama 受信エラー: {e}"))?;
+    if status_line.split_ascii_whitespace().nth(1) != Some("200") {
+        return Err(format!("Ollama エラー ({})", status_line.trim()));
+    }
+    let mut chunked = false;
+    let mut content_length = None;
+    loop {
+        let mut hdr = String::new();
+        if reader.read_line(&mut hdr).map_err(|e| e.to_string())? == 0 {
+            return Err("Ollama の応答が途中で途切れました".to_owned());
+        }
+        if hdr == "\r\n" || hdr == "\n" {
+            break;
+        }
+        if let Some((name, value)) = hdr.split_once(':') {
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked |= value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("chunked"));
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.trim().parse::<u64>().ok();
+            }
+        }
+    }
+    const LIMIT: u64 = 1_048_576;
+    let mut body = String::new();
+    let read = if chunked {
+        ChunkedBody {
+            reader,
+            remaining: 0,
+            needs_crlf: false,
+            finished: false,
+        }
+        .take(LIMIT + 1)
+        .read_to_string(&mut body)
+    } else {
+        reader
+            .take(content_length.unwrap_or(LIMIT + 1).min(LIMIT + 1))
+            .read_to_string(&mut body)
+    };
+    read.map_err(|e| format!("Ollama 受信エラー: {e}"))?;
+    if body.len() as u64 > LIMIT {
+        return Err("Ollama の応答が大きすぎます".to_owned());
+    }
+    parse_ollama_tags(&body).ok_or_else(|| "Ollama の応答を読めませんでした".to_owned())
 }
 
 fn parse_http_endpoint(endpoint: &str) -> Option<SocketAddr> {
@@ -1817,6 +2095,101 @@ mod tests {
         assert_eq!(raw["ai"]["defaultProvider"], "claude");
         assert_eq!(raw["ai"]["providers"]["claude"]["enabled"], true);
         assert_eq!(raw["ai"]["providers"]["ollama"]["model"], "qwen2.5");
+    }
+
+    #[test]
+    fn audit_m20_model_choices_hidden_models_and_locations_roundtrip() {
+        let mut raw: Map<String, Value> = serde_json::from_str(
+            r#"{ "ai": { "providers": {
+                "ollama": { "enabled": true, "model": "qwen2.5", "hiddenModels": ["phi3"] },
+                "claude": { "enabled": true }
+            } } }"#,
+        )
+        .unwrap();
+        let mut cfg = AiConfig::from_raw(&raw);
+        assert_eq!(cfg.hidden_models["ollama"], vec!["phi3".to_owned()]);
+
+        let mut listed = std::collections::BTreeMap::new();
+        listed.insert(
+            "ollama".to_owned(),
+            vec!["llama3.1".to_owned(), "phi3".to_owned()],
+        );
+        let choices = cfg.model_choices("ollama", &listed);
+        let titles: Vec<&str> = choices.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "自動",
+                "Claude · 既定",
+                "Ollama · 既定",
+                "Ollama · llama3.1",
+                "Ollama · qwen2.5",
+            ]
+        );
+        // The chosen (unlisted) model is the selected one.
+        assert!(choices[4].selected);
+        assert_eq!(choices.iter().filter(|c| c.selected).count(), 1);
+        assert!(cfg.model_choices("", &listed)[0].selected);
+
+        // The chosen model can never be hidden.
+        cfg.set_model_hidden("ollama", "qwen2.5", true);
+        assert!(cfg.model_visible("ollama", "qwen2.5"));
+        cfg.set_model_hidden("ollama", "phi3", false);
+        cfg.set_model_hidden("ollama", "llama3.1", true);
+        assert!(!cfg.model_visible("ollama", "llama3.1"));
+
+        assert!(cfg.set_location("ollama", "http://example.com:11434").is_err());
+        cfg.set_location("ollama", " http://localhost:11500 ").unwrap();
+        cfg.set_location("claude", r"C:\tools\claude.exe").unwrap();
+        cfg.write_to_raw(&mut raw);
+        let ollama = &raw["ai"]["providers"]["ollama"];
+        assert_eq!(ollama["endpoint"], "http://localhost:11500");
+        assert_eq!(ollama["model"], "qwen2.5");
+        assert_eq!(ollama["hiddenModels"], serde_json::json!(["llama3.1"]));
+        assert_eq!(raw["ai"]["providers"]["claude"]["executable"], r"C:\tools\claude.exe");
+        assert_eq!(raw["ai"]["providers"]["claude"]["model"], "");
+        // An empty endpoint goes back to the default.
+        cfg.set_location("ollama", "").unwrap();
+        assert_eq!(cfg.ollama_endpoint, AiConfig::default().ollama_endpoint);
+    }
+
+    #[test]
+    fn audit_m20_ollama_tags_skip_remote_and_cloud_models() {
+        let body = r#"{"models":[
+            {"name":"llama3.1:latest"},
+            {"name":"gpt-oss:120b-cloud"},
+            {"name":"remote","remote_host":"https://ollama.com"},
+            {"name":"llama3.1:latest"},
+            {"name":"qwen2.5","remote_model":null}
+        ]}"#;
+        assert_eq!(
+            parse_ollama_tags(body).unwrap(),
+            vec!["llama3.1:latest".to_owned(), "qwen2.5".to_owned()]
+        );
+        assert!(parse_ollama_tags(r#"{"error":"x"}"#).is_none());
+        assert!(parse_ollama_tags(r#"{"models":[{"name":""}]}"#).is_none());
+    }
+
+    #[test]
+    fn audit_m20_fetches_ollama_tags_over_local_http() {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let n = socket.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..n]).starts_with("GET /api/tags "));
+            let body = r#"{"models":[{"name":"mistral"}]}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).unwrap();
+        });
+        let models = fetch_ollama_models(&format!("http://127.0.0.1:{port}")).unwrap();
+        server.join().unwrap();
+        assert_eq!(models, vec!["mistral".to_owned()]);
     }
 
     #[test]

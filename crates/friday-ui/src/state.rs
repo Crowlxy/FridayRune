@@ -368,6 +368,10 @@ pub struct FridayUiState {
     pub note_empty_eyes: u8,
     pub note_open_action: Option<NoteOpenAction>,
     pub notes_inbox_edit: TextEdit,
+    /// Settings › AI 「実行ファイル」/「接続先」 fields by provider id (C# `AiProviderLocation`).
+    pub ai_location_edits: HashMap<String, TextEdit>,
+    /// Last `ai_models_revision` painted (a finished model list read repaints Settings › AI).
+    ai_models_seen: u64,
     pub notes_folder_pick_requested: bool,
     pub notes_folder_pending: Option<String>,
 
@@ -645,6 +649,8 @@ impl FridayUiState {
             note_empty_eyes: 0,
             note_open_action: None,
             notes_inbox_edit,
+            ai_location_edits: HashMap::new(),
+            ai_models_seen: 0,
             notes_folder_pick_requested: false,
             notes_folder_pending: None,
             active_tile_tab: 0,
@@ -741,6 +747,11 @@ impl FridayUiState {
         }
         // Update check / staging progressed (Settings › 情報 status line): repaint only.
         if self.backend.poll_update() {
+            dirty = true;
+        }
+        let ai_models = self.backend.ai_models_revision();
+        if ai_models != self.ai_models_seen {
+            self.ai_models_seen = ai_models;
             dirty = true;
         }
         // Newly extracted icons only need a repaint: never re-run the search for them.
@@ -1746,6 +1757,12 @@ impl FridayUiState {
         self.recording_hotkey = false;
         if window == FridayWindowKind::Notes {
             self.load_note_index(self.active_note_idx);
+        }
+        if window == FridayWindowKind::Settings
+            && self.settings_tab == SettingsCategory::Ai
+            && self.ai_location_edits.is_empty()
+        {
+            self.show_ai_settings();
         }
         // C# `ShowBoard`: `SetStatus(_readOnly ? ReadOnlyMessage : "")` on every show.
         if window == FridayWindowKind::TileLauncher && self.tiles_read_only() {
@@ -3201,6 +3218,9 @@ impl FridayUiState {
         if tab == SettingsCategory::WindowManagement {
             self.window_gap_input = TextEdit::new(self.backend.settings().window_gap.to_string());
         }
+        if tab == SettingsCategory::Ai {
+            self.show_ai_settings();
+        }
         self.recording_hotkey = false;
         if self.settings_tab == tab {
             return;
@@ -3218,6 +3238,9 @@ impl FridayUiState {
             self.settings_history_pos -= 1;
             self.settings_tab = self.settings_history[self.settings_history_pos];
             self.settings_pulse = None;
+            if self.settings_tab == SettingsCategory::Ai {
+                self.show_ai_settings();
+            }
         }
     }
 
@@ -3226,7 +3249,61 @@ impl FridayUiState {
             self.settings_history_pos += 1;
             self.settings_tab = self.settings_history[self.settings_history_pos];
             self.settings_pulse = None;
+            if self.settings_tab == SettingsCategory::Ai {
+                self.show_ai_settings();
+            }
         }
+    }
+
+    /// Settings › AI shown: reload the location fields and re-read the model lists (C#
+    /// `AiSettingsPage.Loaded` refreshes the provider status).
+    pub fn show_ai_settings(&mut self) {
+        self.ai_location_edits.clear();
+        for p in self.backend.ai_providers() {
+            if let Some(detail) = self.backend.ai_provider_detail(&p.id)
+                && detail.location_label.is_some()
+            {
+                self.ai_location_edits
+                    .insert(p.id.clone(), TextEdit::new(detail.location));
+            }
+        }
+        self.backend.refresh_ai_models();
+    }
+
+    /// Saves the 「実行ファイル」/「接続先」 field of `id`; a bad endpoint shows an error HUD.
+    pub fn save_ai_location(&mut self, id: &str) {
+        let Some(value) = self.ai_location_edits.get(id).map(|e| e.text.clone()) else {
+            return;
+        };
+        match self.backend.set_ai_provider_location(id, &value) {
+            Ok(()) => {
+                if let Some(detail) = self.backend.ai_provider_detail(id)
+                    && let Some(edit) = self.ai_location_edits.get_mut(id)
+                    && edit.text != detail.location
+                {
+                    let focused = edit.focused;
+                    *edit = TextEdit::new(detail.location);
+                    edit.focused = focused;
+                }
+            }
+            Err(error) => self.set_hud(error, true),
+        }
+    }
+
+    /// 「既定のモデル」 combo: steps through the model choices (C# `AiModelChoices`).
+    pub fn cycle_ai_model_choice(&mut self) {
+        let choices = self.backend.ai_model_choices();
+        if choices.is_empty() {
+            return;
+        }
+        let next = choices
+            .iter()
+            .position(|c| c.selected)
+            .map_or(0, |i| (i + 1) % choices.len());
+        let choice = &choices[next];
+        self.backend
+            .set_ai_model_choice(&choice.provider, &choice.model);
+        self.set_hud(format!("既定のモデルを {} にしました", choice.title), false);
     }
 
     pub fn mock_toggle(&self, id: &'static str, default: bool) -> bool {

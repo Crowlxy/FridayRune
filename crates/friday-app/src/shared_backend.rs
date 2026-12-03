@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use friday_backend::RealBackend;
 use friday_core::models::{
-    ActionEntry, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
+    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
     BackupResultLine, ClipboardEntry, ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter,
     FridayWindowKind, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode,
     PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileSize,
@@ -590,6 +590,50 @@ impl FridayBackend for SharedBackendProxy {
         }
         self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.hub.wake_all();
+    }
+
+    fn ai_model_choices(&self) -> Vec<AiModelChoice> {
+        self.hub.backend.borrow().ai_model_choices()
+    }
+
+    fn set_ai_model_choice(&mut self, provider_id: &str, model: &str) {
+        {
+            let mut guard = self.hub.backend.borrow_mut();
+            guard.set_ai_model_choice(provider_id, model);
+            self.settings_cache = guard.settings().clone();
+        }
+        self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        self.hub.wake_all();
+    }
+
+    fn ai_provider_detail(&self, provider_id: &str) -> Option<AiProviderDetail> {
+        self.hub.backend.borrow().ai_provider_detail(provider_id)
+    }
+
+    fn set_ai_provider_location(&mut self, provider_id: &str, value: &str) -> Result<(), String> {
+        let result = self
+            .hub
+            .backend
+            .borrow_mut()
+            .set_ai_provider_location(provider_id, value);
+        self.hub.wake_all();
+        result
+    }
+
+    fn set_ai_model_hidden(&mut self, provider_id: &str, model: &str, hidden: bool) {
+        self.hub
+            .backend
+            .borrow_mut()
+            .set_ai_model_hidden(provider_id, model, hidden);
+        self.hub.wake_all();
+    }
+
+    fn refresh_ai_models(&mut self) {
+        self.hub.backend.borrow_mut().refresh_ai_models();
+    }
+
+    fn ai_models_revision(&self) -> u64 {
+        self.hub.backend.borrow().ai_models_revision()
     }
 
     fn stop_ai(&mut self) {
