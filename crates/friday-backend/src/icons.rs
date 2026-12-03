@@ -423,7 +423,13 @@ fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> O
 #[cfg(windows)]
 pub(crate) use platform::{
     capture_window_thumbnail, decode_image_bytes, decode_image_bytes_full, decode_image_file,
+    shell_type_name,
 };
+
+#[cfg(not(windows))]
+pub(crate) fn shell_type_name(_extension: &str, _folder: bool) -> Option<String> {
+    None
+}
 
 #[cfg(not(windows))]
 pub(crate) fn decode_image_file(_path: &str) -> Option<IconBitmap> {
@@ -631,6 +637,7 @@ mod platform {
     const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
     const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
 
+    const SHGFI_TYPENAME: u32 = 0x0000_0400;
     const SHGFI_ICON: u32 = 0x0000_0100;
     const SHGFI_LARGEICON: u32 = 0x0000_0000;
     const SHGFI_USEFILEATTRIBUTES: u32 = 0x0000_0010;
@@ -1040,6 +1047,58 @@ mod platform {
         }
         let _hbm_guard = BitmapGuard(hbm);
         hbitmap_to_premul_bgra(hbm)
+    }
+
+    pub(crate) fn shell_type_name(extension: &str, folder: bool) -> Option<String> {
+        use std::collections::HashMap;
+        use std::sync::{LazyLock, Mutex};
+
+        type TypeNames = HashMap<(String, bool), Option<String>>;
+        static CACHE: LazyLock<Mutex<TypeNames>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+        let key = (extension.to_owned(), folder);
+        let mut cache = CACHE.lock().ok()?;
+        if let Some(name) = cache.get(&key) {
+            return name.clone();
+        }
+
+        let path: Vec<u16> = if folder || extension.is_empty() {
+            "item".encode_utf16().chain(Some(0)).collect()
+        } else {
+            format!("item.{extension}")
+                .encode_utf16()
+                .chain(Some(0))
+                .collect()
+        };
+        let _com = ComStaGuard::init();
+        let mut info = ShFileInfoW::default();
+        // SAFETY: The synthetic path is NUL-terminated and info is writable for the given size.
+        // These flags return text only and do not open the named file or allocate an icon.
+        let ok = unsafe {
+            SHGetFileInfoW(
+                path.as_ptr(),
+                if folder {
+                    FILE_ATTRIBUTE_DIRECTORY
+                } else {
+                    FILE_ATTRIBUTE_NORMAL
+                },
+                &mut info,
+                std::mem::size_of::<ShFileInfoW>() as u32,
+                SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES,
+            )
+        };
+        let end = info
+            .sz_type_name
+            .iter()
+            .position(|&ch| ch == 0)
+            .unwrap_or(info.sz_type_name.len());
+        let name =
+            (ok != 0 && end != 0).then(|| String::from_utf16_lossy(&info.sz_type_name[..end]));
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, name.clone());
+        name
     }
 
     pub(crate) fn decode_image_file(path: &str) -> Option<IconBitmap> {

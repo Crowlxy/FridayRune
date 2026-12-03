@@ -117,12 +117,19 @@ fn empty_state(s: &FridayUiState, t: &FridayTheme) -> El {
         let msg = friday_core::file_search::empty_message(s.file_filter);
         return empty_row(":?", &msg, t);
     }
-    let what = match s.mode {
-        PaletteMode::Clipboard => "クリップボードの履歴",
-        _ => "スニペット",
-    };
+    if s.mode == PaletteMode::Clipboard {
+        if !q.is_empty() {
+            return empty_row(":?", "一致する履歴はありません", t);
+        }
+        let kind = if s.clipboard_filter == ClipboardTypeFilter::All {
+            "クリップボード"
+        } else {
+            s.clipboard_filter.label()
+        };
+        return empty_row(":/", &format!("{kind}の履歴はありません"), t);
+    }
     if q.is_empty() {
-        return empty_row(":/", &format!("{what}はありません"), t);
+        return empty_row(":/", "スニペットはありません", t);
     }
     empty_row(":?", &format!("「{q}」に一致する項目はありません"), t)
 }

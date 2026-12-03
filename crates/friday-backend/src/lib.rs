@@ -1511,17 +1511,6 @@ struct ManualCatalog {
     core_items: Vec<(SearchCoreItem, Vec<String>)>,
 }
 
-fn definition_catalog_id(prefix: &str, section: &str, id: &str, name: &str) -> String {
-    if let Some(index) = id
-        .strip_prefix(section)
-        .and_then(|id| id.strip_prefix("-legacy-"))
-    {
-        format!("{prefix}:{index}:{name}")
-    } else {
-        format!("{prefix}:{id}")
-    }
-}
-
 /// The launcher's own items: built-in features, Quicklinks, Commands, `shortcuts` and Store apps
 /// whose name no shortcut already has (C# `LoadAppsAsync`: shortcuts win on the same name).
 /// `applications.hidden` and `aliases`: catalog inputs edited in Settings › アプリ.
@@ -1650,6 +1639,7 @@ fn build_manual_catalog_with(
                 placeholder: "内容".into(),
                 required: true,
                 choices: Vec::new(),
+                initial_value: String::new(),
             }];
             insert(command, CoreItemKind::Command, Vec::new());
         }
@@ -1664,7 +1654,7 @@ fn build_manual_catalog_with(
         }
         let is_web = ql.path.starts_with("http://") || ql.path.starts_with("https://");
         let item = SearchItem {
-            id: ItemId(definition_catalog_id(
+            id: ItemId(friday_core::palette::definition_catalog_id(
                 "quicklink",
                 "quicklinks",
                 &ql.id,
@@ -1699,7 +1689,9 @@ fn build_manual_catalog_with(
             aliases.push(cmd.alias.clone());
         }
         let item = SearchItem {
-            id: ItemId(definition_catalog_id("cmd", "commands", &cmd.id, &cmd.name)),
+            id: ItemId(friday_core::palette::definition_catalog_id(
+                "cmd", "commands", &cmd.id, &cmd.name,
+            )),
             kind: ItemKind::Command,
             title: cmd.name.clone(),
             location: None,
@@ -2285,7 +2277,9 @@ impl ActionService for RealBackend {
                     .filter_map(|(chord, shortcut)| {
                         let action = ClipboardAction::resolve(default_action, chord, has_plain)?;
                         let (label, glyph) = match (action, &target) {
-                            (ClipboardAction::Copy, _) => ("コピー".to_owned(), '\u{F32C}'),
+                            (ClipboardAction::Copy, _) => {
+                                ("クリップボードにコピー".to_owned(), '\u{F32C}')
+                            }
                             (ClipboardAction::Paste, Some(app)) => {
                                 (format!("{app} に貼り付け"), '\u{F2D6}')
                             }
@@ -3215,8 +3209,9 @@ impl ActionService for RealBackend {
                     && self.manual_items.contains_key(&target.0)
                     && let Some(command) = self.loaded_settings.commands.iter().find(|cmd| {
                         cmd.enabled
-                            && definition_catalog_id("cmd", "commands", &cmd.id, &cmd.name)
-                                == target.0
+                            && friday_core::palette::definition_catalog_id(
+                                "cmd", "commands", &cmd.id, &cmd.name,
+                            ) == target.0
                     })
                 {
                     return match win32::launch_custom_command(
@@ -6480,6 +6475,9 @@ mod tests {
             fs::write(folder.join(format!("file{n}.txt")), "").unwrap();
         }
         let preview = build_file_preview(&paths, folder.to_str().unwrap(), None);
+        assert_eq!(preview.info[0].value, "docs");
+        assert_eq!(preview.info.last().unwrap().label, "項目数");
+        assert_eq!(preview.info.last().unwrap().value, "11 件");
         let PreviewContent::Folder {
             items,
             remaining_count,
@@ -6542,6 +6540,72 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert_eq!(&content[matches[0].start..matches[0].end], "納品 予定日");
         assert_eq!(content, text);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn file_info_uses_shell_type_and_metadata_order() {
+        let root = temp_root("file-info");
+        let paths = FridayPaths::from_root(root.join("profile"));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("note.txt");
+        fs::write(&path, "test").unwrap();
+        let preview = build_file_preview(&paths, path.to_str().unwrap(), None);
+        let mut labels = vec!["名前", "場所", "種類", "サイズ"];
+        if fs::metadata(&path).unwrap().created().is_ok() {
+            labels.push("作成日時");
+        }
+        labels.push("更新日時");
+        assert_eq!(
+            preview
+                .info
+                .iter()
+                .map(|row| row.label.as_str())
+                .collect::<Vec<_>>(),
+            labels
+        );
+        assert_eq!(preview.info[0].value, "note.txt");
+        assert_eq!(preview.info[1].value, root.to_string_lossy());
+        #[cfg(windows)]
+        assert_eq!(
+            Some(preview.info[2].value.clone()),
+            crate::icons::shell_type_name("txt", false)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clipboard_info_and_copy_action_use_existing_history_data() {
+        let root = temp_root("clip-info");
+        let paths = FridayPaths::from_root(root.join("profile"));
+        let mut backend = RealBackend::start_in(paths, false);
+        backend
+            .clipboard
+            .record_text("first\tsecond\n三番目".to_owned(), "notepad.exe".to_owned());
+        let entries = backend.search_clipboard("first", ClipboardTypeFilter::Text);
+        let id = &entries[0].id;
+        let preview = backend.preview_clipboard(id);
+        let info = |label| {
+            preview
+                .info
+                .iter()
+                .find(|row| row.label == label)
+                .unwrap()
+                .value
+                .as_str()
+        };
+        assert_eq!(info("コピー元"), "notepad.exe");
+        assert_eq!(info("単語数"), "3");
+        assert!(info("コピーした日時").starts_with("今日 "));
+        assert!(
+            backend
+                .actions_for(PaletteMode::Clipboard, id)
+                .iter()
+                .any(|action| {
+                    action.id == "copy-text" && action.label == "クリップボードにコピー"
+                })
+        );
+        drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
 

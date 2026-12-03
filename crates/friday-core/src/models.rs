@@ -169,6 +169,8 @@ pub struct ArgumentSpec {
     pub placeholder: String,
     pub required: bool,
     pub choices: Vec<String>,
+    #[serde(default)]
+    pub initial_value: String,
 }
 
 /// A single result entry in Launcher or File Search.
@@ -277,6 +279,8 @@ pub struct ClipboardEntry {
     pub full_text: String,
     pub source_app: String,
     pub timestamp_label: String,
+    #[serde(default)]
+    pub created_unix: Option<i64>,
     pub date_group: String,
     pub size_label: String,
     pub dimensions: Option<String>,

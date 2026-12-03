@@ -576,6 +576,7 @@ fn entry_from_row(row: ItemRow, (now, offset, first_day): Clock) -> ClipboardEnt
                 source_app
             },
             timestamp_label,
+            created_unix: Some(created_unix),
             date_group,
             size_label,
             dimensions: None,

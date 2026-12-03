@@ -786,6 +786,7 @@ pub fn parse_placeholders(template: &str) -> Vec<ArgumentSpec> {
             .map(|a| {
                 let display = a.display_name().to_owned();
                 ArgumentSpec {
+                    initial_value: a.initial_value(),
                     placeholder: format!("{display} を入力"),
                     name: a.name,
                     required: a.default.is_none(),
@@ -805,6 +806,7 @@ pub fn parse_placeholders(template: &str) -> Vec<ArgumentSpec> {
                     name: a.name,
                     required: a.default.is_none(),
                     choices: Vec::new(),
+                    initial_value: String::new(),
                 }
             })
             .collect();
@@ -856,5 +858,19 @@ pub fn icon_for_app(name: &str) -> IconHint {
             mono
         },
         tone: TONES[hash % TONES.len()],
+    }
+}
+
+#[cfg(test)]
+mod argument_tests {
+    use super::parse_placeholders;
+
+    #[test]
+    fn choice_initial_value_prefers_a_valid_default_and_falls_back_to_the_first_choice() {
+        let args = parse_placeholders(
+            r#"{argument name="place" options="A,B" default="B"} {argument name="time" options="AM,PM"}"#,
+        );
+        assert_eq!(args[0].initial_value, "B");
+        assert_eq!(args[1].initial_value, "AM");
     }
 }

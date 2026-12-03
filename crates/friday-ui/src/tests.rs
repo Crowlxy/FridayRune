@@ -910,7 +910,7 @@ fn conditional_palette_surfaces_render() {
     assert!(ui.has("share-warning"));
     ui.with(|s| s.backend.set_simulate_share_disconnected(false));
 
-    // Inline arguments on an item that takes them, then the required-argument error on submit.
+    // An argument chip becomes focused when a required value is missing on submit.
     ui.with(|s| {
         s.set_query("ポータル");
         s.refresh_results();
@@ -930,7 +930,8 @@ fn conditional_palette_surfaces_render() {
         "argument chip"
     );
     ui.key(Key::Enter);
-    assert!(ui.state().args_attempted);
+    assert_eq!(ui.state().focused_arg, Some(0));
+    assert!(ui.state().hud.is_none());
 
     // Confirm dialog swallows keys; Esc closes it.
     ui.with(|s| {

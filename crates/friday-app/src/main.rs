@@ -46,7 +46,7 @@ use friday_core::tile_sizing::{
 };
 #[cfg(windows)]
 use friday_core::tile_sizing::{compact_tile_slots, tile_grid_for_extent};
-use friday_ui::state::{SettingsCategory, window_shortcut};
+use friday_ui::state::{SettingsCategory, SettingsEditor, window_shortcut};
 use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, notes_view, palette_view, root_view, settings_view, tiles_view};
 use friday_ui_glass::UiGlassCompositor;
@@ -728,7 +728,11 @@ fn sync_secondary_count(reg: &OpenSecondaryWindows) {
 }
 
 /// Lazily spawns or focuses an independent native secondary window on the UI thread.
-fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<SettingsCategory>) {
+fn open_independent_window_on_ui(
+    kind: FridayWindowKind,
+    settings_tab: Option<SettingsCategory>,
+    editor: Option<SettingsEditor>,
+) {
     if kind == FridayWindowKind::Notes {
         notes_window::open(None, false);
         return;
@@ -747,15 +751,20 @@ fn open_independent_window_on_ui(kind: FridayWindowKind, settings_tab: Option<Se
                 if let Some((app_h, win_h)) = reg.settings.as_ref()
                     && app_h.is_visible()
                 {
-                    if let Some(tab) = settings_tab {
+                    if settings_tab.is_some() || editor.is_some() {
                         app_h.update(move |s, _| {
-                            s.navigate_settings(tab);
+                            if let Some(tab) = settings_tab {
+                                s.navigate_settings(tab);
+                            }
+                            if let Some(editor) = editor {
+                                s.apply_settings_editor(editor);
+                            }
                         });
                     }
                     win_h.focus();
                     return;
                 }
-                let (spec, app_h) = make_settings_window(&hub, settings_tab);
+                let (spec, app_h) = make_settings_window(&hub, settings_tab, editor);
                 let win_h = rune::open_window(spec);
                 let w = app_h.clone();
                 hub.set_waker(FridayWindowKind::Settings, move || {
@@ -882,7 +891,7 @@ fn open_independent_window_from_any_thread(
     kind: FridayWindowKind,
 ) {
     handle.update_urgent(move |_, _| {
-        open_independent_window_on_ui(kind, None);
+        open_independent_window_on_ui(kind, None, None);
     });
 }
 
@@ -897,6 +906,10 @@ fn route_palette_window_switch(s: &mut FridayUiState) -> bool {
     }
     let target = s.active_window;
     let tab = (target == FridayWindowKind::Settings).then_some(s.settings_tab);
+    let editor = s.take_settings_editor();
+    if editor.is_some() {
+        s.take_hide_request();
+    }
     s.active_window = FridayWindowKind::Palette;
     s.close_transients();
     s.window_visible = false;
@@ -916,7 +929,7 @@ fn route_palette_window_switch(s: &mut FridayUiState) -> bool {
         let action = s.note_open_action.take();
         notes_window::open(action, true);
     } else {
-        open_independent_window_on_ui(target, tab);
+        open_independent_window_on_ui(target, tab, editor);
     }
     true
 }
@@ -1340,12 +1353,14 @@ fn poll_shared_file_pick(s: &mut FridayUiState) -> bool {
 fn make_settings_window(
     hub: &Rc<SharedBackendHub>,
     initial_tab: Option<SettingsCategory>,
+    editor: Option<SettingsEditor>,
 ) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
     let hub_init = Rc::clone(hub);
     let spec = AppSpec::<FridayUiState> {
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
-        poll: Some(|s, _now, _tx| {
+        poll: Some(|s, _now, tx| {
+            s.apply_pending_focus(tx);
             let dirty = s.poll_backend()
                 | notes_window::poll_folder_settings(s)
                 | poll_backup_pick(s)
@@ -1397,6 +1412,9 @@ fn make_settings_window(
             if let Some(tab) = initial_tab {
                 state.navigate_settings(tab);
             }
+            if let Some(editor) = editor {
+                state.apply_settings_editor(editor);
+            }
             state.window_visible = true;
             state
         })
@@ -1421,7 +1439,7 @@ fn tiles_on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.active_window = FridayWindowKind::TileLauncher;
         s.window_visible = false;
         close_secondary_on_ui(FridayWindowKind::TileLauncher);
-        open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
+        open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab), None);
     } else if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
         s.active_window = FridayWindowKind::TileLauncher;
         s.window_visible = false;
@@ -1501,7 +1519,7 @@ fn tiles_poll(s: &mut FridayUiState, _now: f64, tx: &mut Tx) -> bool {
         s.active_window = FridayWindowKind::TileLauncher;
         s.window_visible = false;
         close_secondary_on_ui(FridayWindowKind::TileLauncher);
-        open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab));
+        open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab), None);
         return dirty;
     }
     if !s.backend.settings().tile_launcher_enabled
@@ -2625,7 +2643,7 @@ fn register_shortcuts(
                     toggle_independent_tiles_on_ui(s.backend.settings().tile_open_at_cursor)
                 }
                 FridayWindowKind::Notes => toggle_independent_notes_on_ui(),
-                other => open_independent_window_on_ui(other, None),
+                other => open_independent_window_on_ui(other, None, None),
             })
         }) {
             Ok(id) => {

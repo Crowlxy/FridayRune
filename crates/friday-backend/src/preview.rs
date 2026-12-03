@@ -5,15 +5,15 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
 
+use chrono::{DateTime, Local};
 use friday_core::calculator::try_parse_color;
 use friday_core::models::{
     ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, FolderChildPreview, IconBitmap, InfoRow,
     MatchRange, PreviewContent, PreviewData, SnippetEntry,
 };
 
-use crate::paths::{FridayPaths, format_bytes, format_relative_time, now_unix};
+use crate::paths::{FridayPaths, format_bytes};
 
 const MAX_TEXT_PREVIEW_BYTES: usize = 256 * 1024;
 const MAX_FOLDER_PREVIEW_ITEMS: usize = 8;
@@ -52,6 +52,29 @@ pub(super) fn build_file_preview_cancellable(
     } else {
         fs::metadata(path)
     };
+    let folder = folder_expected || metadata.as_ref().is_ok_and(fs::Metadata::is_dir);
+    let ext = if folder {
+        String::new()
+    } else {
+        file_extension(path)
+    };
+    let kind = crate::icons::shell_type_name(&ext, folder).unwrap_or_else(|| {
+        if folder {
+            "フォルダー"
+        } else {
+            "ファイル"
+        }
+        .to_owned()
+    });
+    let mut info = vec![
+        info_row("名前", title.clone()),
+        info_row(
+            "場所",
+            path.parent()
+                .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+        ),
+        info_row("種類", kind),
+    ];
     let Ok(meta) = metadata else {
         return PreviewData {
             title,
@@ -67,24 +90,21 @@ pub(super) fn build_file_preview_cancellable(
                     )
                 },
             },
-            info: vec![InfoRow {
-                label: "場所".to_owned(),
-                value: paths.shorten_display(path_str),
-            }],
+            info,
         };
     };
 
-    let now = now_unix();
-    let modified_label = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| format_relative_time(d.as_secs() as i64, now).0)
-        .unwrap_or_else(|| "—".to_owned());
+    if !folder {
+        info.push(info_row("サイズ", format_bytes(meta.len())));
+    }
+    let today = Local::now().date_naive();
+    for (label, stamp) in [("作成日時", meta.created()), ("更新日時", meta.modified())] {
+        if let Ok(stamp) = stamp {
+            info.push(info_row(label, format_stamp(DateTime::from(stamp), today)));
+        }
+    }
 
-    let parent_display = paths.parent_display(path_str).unwrap_or_default();
-
-    if meta.is_dir() || folder_expected {
+    if folder {
         let Ok((entries, total_count)) = crate::direct_path::folder_listing(
             path,
             "",
@@ -97,7 +117,7 @@ pub(super) fn build_file_preview_cancellable(
                 content: PreviewContent::MissingFile {
                     message: friday_core::file_search::FOLDER_UNREADABLE_MESSAGE.to_owned(),
                 },
-                info: Vec::new(),
+                info,
             };
         };
         let children: Vec<_> = entries
@@ -117,57 +137,16 @@ pub(super) fn build_file_preview_cancellable(
             })
             .collect();
         let remaining_count = total_count.saturating_sub(children.len());
+        info.push(info_row("項目数", format!("{total_count} 件")));
         return PreviewData {
             title,
             content: PreviewContent::Folder {
                 items: children,
                 remaining_count,
             },
-            info: vec![
-                InfoRow {
-                    label: "種類".to_owned(),
-                    value: "フォルダ".to_owned(),
-                },
-                InfoRow {
-                    label: "項目数".to_owned(),
-                    value: format!("{total_count} 件"),
-                },
-                InfoRow {
-                    label: "更新日時".to_owned(),
-                    value: modified_label,
-                },
-                InfoRow {
-                    label: "場所".to_owned(),
-                    value: parent_display,
-                },
-            ],
+            info,
         };
     }
-
-    let ext = file_extension(path);
-
-    let mut info = vec![
-        InfoRow {
-            label: "種類".to_owned(),
-            value: if ext.is_empty() {
-                "ファイル".to_owned()
-            } else {
-                format!(".{ext} ファイル")
-            },
-        },
-        InfoRow {
-            label: "サイズ".to_owned(),
-            value: format_bytes(meta.len()),
-        },
-        InfoRow {
-            label: "更新日時".to_owned(),
-            value: modified_label,
-        },
-        InfoRow {
-            label: "場所".to_owned(),
-            value: parent_display,
-        },
-    ];
 
     if content_query.is_none() && is_image_ext(&ext) {
         let content = image_content(
@@ -245,24 +224,35 @@ pub(crate) fn build_clipboard_preview_with_image(
     entry: &ClipboardEntry,
     bitmap: Option<IconBitmap>,
 ) -> PreviewData {
-    let info = vec![
-        InfoRow {
-            label: "種類".to_owned(),
-            value: entry.kind.label().to_owned(),
-        },
-        InfoRow {
-            label: "コピー元".to_owned(),
-            value: entry.source_app.clone(),
-        },
-        InfoRow {
-            label: "日時".to_owned(),
-            value: entry.timestamp_label.clone(),
-        },
-        InfoRow {
-            label: "サイズ".to_owned(),
-            value: entry.size_label.clone(),
-        },
-    ];
+    let mut info = Vec::new();
+    if !entry.source_app.trim().is_empty() {
+        info.push(info_row("コピー元", entry.source_app.clone()));
+    }
+    info.push(info_row("種類", entry.kind.label().to_owned()));
+    match entry.kind {
+        ClipboardTypeFilter::Text | ClipboardTypeFilter::Link | ClipboardTypeFilter::Email => {
+            info.push(info_row("サイズ", entry.size_label.clone()));
+            info.push(info_row(
+                "単語数",
+                entry.full_text.split_whitespace().count().to_string(),
+            ));
+        }
+        ClipboardTypeFilter::Image | ClipboardTypeFilter::File => {
+            info.push(info_row("サイズ", entry.size_label.clone()));
+        }
+        _ => {}
+    }
+    if let Some(stamp) = entry
+        .created_unix
+        .and_then(|unix| DateTime::from_timestamp(unix, 0))
+    {
+        info.push(info_row(
+            "コピーした日時",
+            format_stamp(stamp.with_timezone(&Local), Local::now().date_naive()),
+        ));
+    } else if !entry.timestamp_label.is_empty() {
+        info.push(info_row("コピーした日時", entry.timestamp_label.clone()));
+    }
 
     let content = match entry.kind {
         ClipboardTypeFilter::Color => {
@@ -327,6 +317,22 @@ pub fn build_snippet_preview(entry: &SnippetEntry) -> PreviewData {
             matches_truncated: false,
         },
         info,
+    }
+}
+
+fn format_stamp(stamp: DateTime<Local>, today: chrono::NaiveDate) -> String {
+    let day = match (today - stamp.date_naive()).num_days() {
+        0 => "今日".to_owned(),
+        1 => "昨日".to_owned(),
+        _ => stamp.format("%Y/%m/%d").to_string(),
+    };
+    format!("{day} {}", stamp.format("%-H:%M"))
+}
+
+fn info_row(label: &str, value: String) -> InfoRow {
+    InfoRow {
+        label: label.to_owned(),
+        value,
     }
 }
 

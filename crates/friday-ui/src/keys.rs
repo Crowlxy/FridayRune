@@ -220,10 +220,14 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             run_shortcut_action(s, &["Ctrl", "Shift", "F"], &["favorite"]);
             return true;
         }
-        // Ctrl+E: edit selected Quicklink or Command in Settings (C# `MainWindow.LauncherActions.cs`).
-        Some('e') if !ev.mods.shift && s.mode == PaletteMode::Launcher => {
-            if run_shortcut_action(s, &["Ctrl", "E"], &["edit-launcher-item"]) {
-                s.popover_open = false;
+        Some('e')
+            if !ev.mods.shift
+                && !ev.mods.alt
+                && matches!(s.mode, PaletteMode::Launcher | PaletteMode::Snippets) =>
+        {
+            if let Some(id) = s.selected_item_id()
+                && s.run_action("edit-launcher-item", &id, false)
+            {
                 return true;
             }
         }
@@ -408,9 +412,24 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     // Inline arguments: Tab / Shift+Tab cycle search → arg0 → … → search.
-    if ev.key == Key::Tab && !s.active_args.is_empty() {
+    let edge = s
+        .focused_arg
+        .and_then(|i| s.active_args.get(i))
+        .filter(|(_, edit)| {
+            !ctrl
+                && !ev.mods.alt
+                && !ev.mods.shift
+                && !edit.is_composing()
+                && edit.anchor == edit.focus
+        })
+        .and_then(|(_, edit)| match ev.key {
+            Key::Left if edit.focus == 0 => Some(true),
+            Key::Right if edit.focus == edit.text.len() => Some(false),
+            _ => None,
+        });
+    if (ev.key == Key::Tab || edge.is_some()) && !s.active_args.is_empty() {
         let n = s.active_args.len();
-        let next = match (s.focused_arg, ev.mods.shift) {
+        let next = match (s.focused_arg, edge.unwrap_or(ev.mods.shift)) {
             (None, false) => Some(0),
             (None, true) => Some(n - 1),
             (Some(i), false) => (i + 1 < n).then_some(i + 1),

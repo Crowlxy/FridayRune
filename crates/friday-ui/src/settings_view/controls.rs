@@ -1249,7 +1249,11 @@ fn add_form_row(
             ))
             .child(settings_button_enabled(
                 "settings-form-submit",
-                "追加",
+                if s.settings_form_edit.is_some() {
+                    "保存"
+                } else {
+                    "追加"
+                },
                 kind.fields()
                     .iter()
                     .enumerate()

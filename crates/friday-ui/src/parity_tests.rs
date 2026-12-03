@@ -598,12 +598,8 @@ fn snippet_arguments_expand_and_paste_the_filled_text() {
     assert!(pasted.contains("場所: 第2会議室"), "{pasted}");
     assert!(!pasted.contains("{date}"), "dates expand: {pasted}");
     assert!(ui.state().hide_requested);
-    assert!(
-        ui.state()
-            .active_args
-            .iter()
-            .all(|(_, e)| e.text.is_empty())
-    );
+    assert!(ui.state().active_args[0].1.text.is_empty());
+    assert_eq!(ui.state().active_args[1].1.text, "第1会議室");
 }
 
 #[test]
@@ -636,7 +632,8 @@ fn quicklink_arguments_fill_the_template_and_open_it() {
         !ui.executed("execute "),
         "a required argument blocks the launch"
     );
-    assert!(ui.state().args_attempted);
+    assert_eq!(ui.state().focused_arg, Some(0));
+    assert!(ui.state().hud.is_none());
 
     ui.with(|s| s.active_args[0].1.replace_text("rust book".to_owned()));
     ui.key(Key::Enter);

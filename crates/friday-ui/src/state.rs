@@ -251,6 +251,7 @@ pub struct FridayUiState {
     pub show_completed_tasks: bool,
 
     // Inline Quicklink/Snippet arguments
+    inline_argument_item: Option<ItemId>,
     pub active_args: Vec<(String, TextEdit)>,
     pub active_arg_choices: Vec<Vec<String>>,
     /// Choice picked from the list of argument `.0` (C# `ArgumentFields.OpensChoicesOnEdit`): the
@@ -309,7 +310,8 @@ pub struct FridayUiState {
     pub folder_input: TextEdit,
     /// Settings › Quicklinks / Commands / スニペット inline 「〜を追加…」 form (`None` = closed).
     pub settings_form: Option<SettingsFormKind>,
-    /// The snippet the open form edits (`None`: the form adds a new one).
+    pending_settings_editor: Option<SettingsEditor>,
+    /// The definition the open form edits (`None`: the form adds a new one).
     pub settings_form_edit: Option<ItemId>,
     pub snippet_form_show_confirmation: bool,
     /// Field drafts of `settings_form` (meaning per kind, see [`SettingsFormKind::fields`]).
@@ -574,6 +576,7 @@ impl FridayUiState {
             launcher_return_state: None,
             quick_look_open: false,
             show_completed_tasks: false,
+            inline_argument_item: None,
             active_args: Vec::new(),
             active_arg_choices: Vec::new(),
             arg_choice_committed: None,
@@ -610,6 +613,7 @@ impl FridayUiState {
             folder_input_open: false,
             folder_input: TextEdit::new(""),
             settings_form: None,
+            pending_settings_editor: None,
             settings_form_edit: None,
             snippet_form_show_confirmation: false,
             settings_form_fields: [TextEdit::new(""), TextEdit::new(""), TextEdit::new("")],
@@ -1379,7 +1383,7 @@ impl FridayUiState {
                     ClipboardChord::Enter,
                     has_plain,
                 ) {
-                    Some(ClipboardAction::Copy) => "コピー".to_owned(),
+                    Some(ClipboardAction::Copy) => "クリップボードにコピー".to_owned(),
                     Some(ClipboardAction::PastePlainText) => match self.backend.paste_target_name()
                     {
                         Some(app) if !app.trim().is_empty() => {
@@ -1615,6 +1619,7 @@ impl FridayUiState {
             _ => Vec::new(),
         };
         if specs.is_empty() {
+            self.inline_argument_item = None;
             self.active_args.clear();
             self.active_arg_choices.clear();
             self.arg_choice_committed = None;
@@ -1622,16 +1627,19 @@ impl FridayUiState {
             self.args_attempted = false;
             return;
         }
-        let same = self.active_args.len() == specs.len()
+        let item = self.selected_item_id();
+        let same = self.inline_argument_item == item
+            && self.active_args.len() == specs.len()
             && self
                 .active_args
                 .iter()
                 .zip(&specs)
                 .all(|((p, _), spec)| p == &spec.name);
         if !same {
+            self.inline_argument_item = item;
             self.active_args = specs
                 .iter()
-                .map(|a| (a.name.clone(), TextEdit::new("")))
+                .map(|a| (a.name.clone(), TextEdit::new(&a.initial_value)))
                 .collect();
             self.active_arg_choices = specs.iter().map(|a| a.choices.clone()).collect();
             self.arg_choice_committed = None;
@@ -2476,6 +2484,9 @@ impl FridayUiState {
     /// Moves keyboard focus to the element a state change asked for (`pending_focus`).
     pub fn apply_pending_focus(&mut self, tx: &mut Tx) {
         if let Some(key) = self.pending_focus.take() {
+            if key == "settings-form-field-0" && let Some(kind) = self.settings_form {
+                tx.scroll_into_view(format!("settings-form-{kind:?}"));
+            }
             tx.focus(key, false);
         }
     }
@@ -2782,27 +2793,15 @@ impl FridayUiState {
             .collect()
     }
 
-    /// Marks the named arguments as missing: focus goes to the first one, with an error HUD.
+    /// Focuses the first missing argument so the user can continue typing.
     fn flag_missing_arguments(&mut self, missing: &[String]) {
-        let at = self
+        self.focused_arg = self
             .active_args
             .iter()
             .position(|(k, e)| missing.contains(k) && e.text.trim().is_empty());
-        self.flag_argument(at, "引数を入力してください".to_owned());
-    }
-
-    /// Focuses argument `at` (else the first empty one) and shows `message` as an error.
-    fn flag_argument(&mut self, at: Option<usize>, message: String) {
-        self.args_attempted = true;
-        self.focused_arg = at.or_else(|| {
-            self.active_args
-                .iter()
-                .position(|(_, e)| e.text.trim().is_empty())
-        });
         if let Some(i) = self.focused_arg {
             self.pending_focus = Some(format!("arg-input-{i}"));
         }
-        self.set_hud(message, true);
     }
 
     /// Whether argument `i` has choices and a typed value that is not exactly one of them.
@@ -2850,19 +2849,16 @@ impl FridayUiState {
         };
         let name = self.active_args[i].0.clone();
         let choices = self.active_arg_choices[i].join(" / ");
-        self.flag_argument(
-            Some(i),
-            format!("「{name}」は {choices} から選んでください"),
-        );
+        self.args_attempted = true;
+        self.focused_arg = Some(i);
+        self.pending_focus = Some(format!("arg-input-{i}"));
+        self.set_hud(format!("「{name}」は {choices} から選んでください"), true);
         true
     }
 
     fn clear_arguments(&mut self) {
-        for (_, e) in &mut self.active_args {
-            e.clear();
-        }
-        self.focused_arg = None;
-        self.args_attempted = false;
+        self.inline_argument_item = None;
+        self.sync_inline_arguments();
         self.pending_focus = None;
     }
 
@@ -2895,14 +2891,14 @@ impl FridayUiState {
             .filter(|a| a.required && values.get(&a.name).is_none_or(|v| v.is_empty()))
             .map(|a| a.name.clone())
             .collect();
-        if required.is_empty() && self.flag_invalid_choice() {
+        if !required.is_empty() {
+            self.flag_missing_arguments(&required);
+            return;
+        }
+        if self.flag_invalid_choice() {
             return;
         }
         if item.id.0 == "friday:note-task-add" {
-            if !required.is_empty() {
-                self.flag_missing_arguments(&required);
-                return;
-            }
             match self.backend.add_note_task(&values["内容"]) {
                 Ok(title) => {
                     self.backend.record_launch(&item.id, &self.query.text);
@@ -2915,10 +2911,6 @@ impl FridayUiState {
         }
         let template_args = quicklink_arguments(&item.target_path);
         let resolved = if template_args.is_empty() {
-            if !required.is_empty() {
-                self.flag_missing_arguments(&required);
-                return;
-            }
             fill_legacy_placeholders(&item.target_path, &values)
         } else {
             // Template names first; a field whose name differs is matched by position.
@@ -3106,16 +3098,7 @@ impl FridayUiState {
                 self.show_clipboard_ai_actions(target);
                 return true;
             }
-            "edit-launcher-item" => {
-                self.popover_open = false;
-                let tab = if target.0.starts_with("cmd:") {
-                    SettingsCategory::Commands
-                } else {
-                    SettingsCategory::Quicklinks
-                };
-                self.open_settings_tab(tab);
-                return true;
-            }
+            "edit-launcher-item" => return self.edit_launcher_item(target),
             "enter-folder" => {
                 self.popover_open = false;
                 return self.enter_selected_folder();
@@ -3844,36 +3827,49 @@ impl FridayUiState {
         }
         let r = match kind {
             SettingsFormKind::Quicklink => {
-                let taken: Vec<String> = self
-                    .backend
-                    .quicklinks()
-                    .into_iter()
-                    .map(|q| q.id)
-                    .collect();
-                self.backend
-                    .save_quicklink(friday_core::models::QuicklinkEntry {
+                let entries = self.backend.quicklinks();
+                let mut entry = if let Some(id) = &self.settings_form_edit {
+                    let Some(entry) = entries.into_iter().find(|entry| entry.id == id.0) else {
+                        self.set_hud("Quicklink が見つかりません", true);
+                        return false;
+                    };
+                    entry
+                } else {
+                    let taken: Vec<_> = entries.into_iter().map(|entry| entry.id).collect();
+                    friday_core::models::QuicklinkEntry {
                         id: unique_id("ql:user-", &taken),
-                        name: v[0].clone(),
-                        link: v[1].clone(),
+                        name: String::new(),
+                        link: String::new(),
                         enabled: true,
-                    })
+                    }
+                };
+                entry.name.clone_from(&v[0]);
+                entry.link.clone_from(&v[1]);
+                self.backend.save_quicklink(entry)
             }
             SettingsFormKind::Command => {
-                let taken: Vec<String> = self
-                    .backend
-                    .custom_commands()
-                    .into_iter()
-                    .map(|c| c.id)
-                    .collect();
-                self.backend
-                    .save_custom_command(friday_core::models::CustomCommandEntry {
+                let entries = self.backend.custom_commands();
+                let mut entry = if let Some(id) = &self.settings_form_edit {
+                    let Some(entry) = entries.into_iter().find(|entry| entry.id == id.0) else {
+                        self.set_hud("Command が見つかりません", true);
+                        return false;
+                    };
+                    entry
+                } else {
+                    let taken: Vec<_> = entries.into_iter().map(|entry| entry.id).collect();
+                    friday_core::models::CustomCommandEntry {
                         id: unique_id("cmd:user-", &taken),
-                        name: v[0].clone(),
-                        file: v[1].clone(),
-                        args: v[2].clone(),
+                        name: String::new(),
+                        file: String::new(),
+                        args: String::new(),
                         working_directory: String::new(),
                         enabled: true,
-                    })
+                    }
+                };
+                entry.name.clone_from(&v[0]);
+                entry.file.clone_from(&v[1]);
+                entry.args.clone_from(&v[2]);
+                self.backend.save_custom_command(entry)
             }
             SettingsFormKind::Snippet => {
                 let snippets = self.backend.search_snippets("");
@@ -3917,10 +3913,115 @@ impl FridayUiState {
         }
     }
 
+    fn edit_launcher_item(&mut self, id: &ItemId) -> bool {
+        use friday_core::palette::definition_catalog_id;
+
+        if self.mode == PaletteMode::Snippets {
+            return self.open_snippet_editor(Some(id), false);
+        }
+        if let Some(id) = id.0.strip_prefix("snippet:") {
+            return self.open_snippet_editor(Some(&ItemId::from(id)), false);
+        }
+        let form = match self.selected_search_item().filter(|item| &item.id == id) {
+            Some(item) if item.kind == ItemKind::Application => {
+                let Some((_, name)) = self
+                    .backend
+                    .application_rows()
+                    .into_iter()
+                    .find(|(key, _)| key == &id.0)
+                else {
+                    return false;
+                };
+                return self.show_settings_editor(
+                    SettingsCategory::Applications,
+                    SettingsEditor::Application(name),
+                );
+            }
+            Some(item) if item.kind == ItemKind::Quicklink => {
+                let mut matches = self.backend.quicklinks().into_iter().filter(|q| {
+                    q.enabled
+                        && definition_catalog_id("quicklink", "quicklinks", &q.id, &q.name) == id.0
+                });
+                let Some(q) = matches.next().filter(|_| matches.next().is_none()) else {
+                    return false;
+                };
+                (
+                    SettingsCategory::Quicklinks,
+                    SettingsFormKind::Quicklink,
+                    q.id,
+                    [q.name, q.link, String::new()],
+                )
+            }
+            Some(item) if item.kind == ItemKind::Command => {
+                let mut matches = self.backend.custom_commands().into_iter().filter(|c| {
+                    c.enabled && definition_catalog_id("cmd", "commands", &c.id, &c.name) == id.0
+                });
+                let Some(c) = matches.next().filter(|_| matches.next().is_none()) else {
+                    return false;
+                };
+                (
+                    SettingsCategory::Commands,
+                    SettingsFormKind::Command,
+                    c.id,
+                    [c.name, c.file, c.args],
+                )
+            }
+            _ => return false,
+        };
+        let (tab, kind, id, values) = form;
+        self.show_settings_editor(
+            tab,
+            SettingsEditor::Form {
+                kind,
+                id: Some(ItemId(id)),
+                values,
+                show_confirmation: false,
+            },
+        )
+    }
+
+    fn show_settings_editor(&mut self, tab: SettingsCategory, editor: SettingsEditor) -> bool {
+        if self.active_window == FridayWindowKind::Palette {
+            self.hide_requested = true;
+            self.pending_settings_editor = Some(editor.clone());
+        }
+        self.open_settings_tab(tab);
+        self.apply_settings_editor(editor);
+        true
+    }
+
+    pub fn take_settings_editor(&mut self) -> Option<SettingsEditor> {
+        self.pending_settings_editor.take()
+    }
+
+    pub fn apply_settings_editor(&mut self, editor: SettingsEditor) {
+        match editor {
+            SettingsEditor::Application(name) => {
+                self.app_filter = TextEdit::new(name);
+                self.app_alias_id = None;
+            }
+            SettingsEditor::Form {
+                kind,
+                id,
+                values,
+                show_confirmation,
+            } => {
+                self.settings_form = Some(kind);
+                self.settings_form_edit = id;
+                self.snippet_form_show_confirmation = show_confirmation;
+                for (field, value) in self.settings_form_fields.iter_mut().zip(values) {
+                    *field = TextEdit::new(value);
+                }
+                self.settings_form_fields[0].focused = true;
+                self.pending_focus = Some("settings-form-field-0".to_owned());
+            }
+        }
+    }
+
     /// Opens Settings › スニペット with the form filled from snippet `id` (C# `EditSnippet` /
     /// `DuplicateSnippet`): editing keeps its ID; a duplicate of a shared one becomes a new
     /// personal snippet 「名前（コピー）」; `None` starts an empty one. The palette hides.
-    pub fn open_snippet_editor(&mut self, id: Option<&ItemId>, duplicate: bool) {
+    pub fn open_snippet_editor(&mut self, id: Option<&ItemId>, duplicate: bool) -> bool {
         let snippet = id.and_then(|id| {
             self.backend
                 .search_snippets("")
@@ -3928,17 +4029,12 @@ impl FridayUiState {
                 .find(|s| &s.id == id)
         });
         match (&snippet, duplicate) {
-            (None, _) if id.is_some() => return,
-            (Some(s), false) if s.shared => return,
-            (Some(s), true) if !s.shared => return,
+            (None, _) if id.is_some() => return false,
+            (Some(s), false) if s.shared => return false,
+            (Some(s), true) if !s.shared => return false,
             _ => {}
         }
-        if self.active_window == FridayWindowKind::Palette {
-            self.hide_requested = true;
-        }
-        self.open_settings_tab(SettingsCategory::Snippets);
-        self.settings_form = Some(SettingsFormKind::Snippet);
-        self.snippet_form_show_confirmation = snippet.as_ref().is_some_and(|s| s.show_confirmation);
+        let show_confirmation = snippet.as_ref().is_some_and(|s| s.show_confirmation);
         let values = snippet.as_ref().map_or_else(
             || [String::new(), String::new(), String::new()],
             |s| {
@@ -3953,17 +4049,20 @@ impl FridayUiState {
                 ]
             },
         );
-        for (field, value) in self.settings_form_fields.iter_mut().zip(values) {
-            *field = TextEdit::new(&value);
-        }
-        if let Some(first) = self.settings_form_fields.first_mut() {
-            first.focused = true;
-        }
-        self.settings_form_edit = if duplicate {
+        let id = if duplicate {
             None
         } else {
             snippet.map(|s| s.id)
         };
+        self.show_settings_editor(
+            SettingsCategory::Snippets,
+            SettingsEditor::Form {
+                kind: SettingsFormKind::Snippet,
+                id,
+                values,
+                show_confirmation,
+            },
+        )
     }
 
     /// Settings › Quicklinks: enables / disables a Quicklink (persisted with `save_quicklink`).
@@ -5540,6 +5639,18 @@ pub enum SettingsFormKind {
     Quicklink,
     Command,
     Snippet,
+}
+
+/// A palette edit request carried to the independent Settings window.
+#[derive(Clone)]
+pub enum SettingsEditor {
+    Application(String),
+    Form {
+        kind: SettingsFormKind,
+        id: Option<ItemId>,
+        values: [String; 3],
+        show_confirmation: bool,
+    },
 }
 
 impl SettingsFormKind {

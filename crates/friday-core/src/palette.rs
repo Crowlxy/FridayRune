@@ -337,6 +337,18 @@ pub fn without_shortcut_duplicates<T: ShortcutDedupHit>(hits: Vec<T>) -> Vec<T> 
         .collect()
 }
 
+/// Stable launcher result ID for a personal definition, including definitions migrated without IDs.
+pub fn definition_catalog_id(prefix: &str, section: &str, id: &str, name: &str) -> String {
+    if let Some(index) = id
+        .strip_prefix(section)
+        .and_then(|id| id.strip_prefix("-legacy-"))
+    {
+        format!("{prefix}:{index}:{name}")
+    } else {
+        format!("{prefix}:{id}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -437,6 +449,7 @@ mod tests {
             full_text: id.into(),
             source_app: "App".into(),
             timestamp_label: "1分前".into(),
+            created_unix: None,
             date_group: "今日".into(),
             size_label: "1 B".into(),
             pinned,

@@ -360,7 +360,11 @@ impl FridayBackend for Spy {
             "save-command {} {} {} {}",
             entry.id, entry.name, entry.file, entry.args
         ));
-        self.commands.push(entry);
+        if let Some(command) = self.commands.iter_mut().find(|c| c.id == entry.id) {
+            *command = entry;
+        } else {
+            self.commands.push(entry);
+        }
         Ok(())
     }
     fn delete_custom_command(&mut self, id: &str) -> Result<(), String> {
@@ -764,7 +768,7 @@ fn enter_with_missing_argument_focuses_its_field_and_typing_goes_there() {
     ui.settle();
     assert_eq!(ui.state().focused_arg, Some(0));
     assert_eq!(ui.rt.presented_focus_key(), Some("arg-input-0"));
-    assert!(ui.hud().is_some_and(|(_, err)| err));
+    assert!(ui.hud().is_none());
 
     // A typed key now lands in the argument, not the search field.
     ui.rt.key(KeyEvent {
@@ -774,6 +778,169 @@ fn enter_with_missing_argument_focuses_its_field_and_typing_goes_there() {
     ui.frame();
     assert_eq!(ui.state().active_args[0].1.text, "定例");
     assert!(ui.state().query.text.is_empty());
+}
+
+#[test]
+fn argument_arrows_switch_fields_only_at_unselected_edges() {
+    let mut ui = Ui::new();
+    select_meeting_snippet(&mut ui);
+    assert_eq!(ui.state().active_args[1].1.text, "第1会議室");
+    ui.key(Key::Tab);
+    ui.run(|s| {
+        let text = &mut s.active_args[0].1;
+        text.replace_text("定例".to_owned());
+        text.anchor = 0;
+    });
+    assert!(
+        !ui.key(Key::Right),
+        "leave a selected range to the text editor"
+    );
+    assert_eq!(ui.state().focused_arg, Some(0));
+    ui.run(|s| {
+        let text = &mut s.active_args[0].1;
+        text.anchor = text.focus;
+    });
+    assert!(ui.key(Key::Right));
+    ui.settle();
+    assert_eq!(ui.rt.presented_focus_key(), Some("arg-input-1"));
+    ui.run(|s| {
+        let text = &mut s.active_args[1].1;
+        text.anchor = 0;
+        text.focus = 0;
+    });
+    assert!(ui.key(Key::Left));
+    ui.settle();
+    assert_eq!(ui.rt.presented_focus_key(), Some("arg-input-0"));
+}
+
+#[test]
+fn clipboard_empty_state_uses_filter_or_no_match_message() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.push_mode(PaletteMode::Clipboard);
+        s.clipboard_items.clear();
+    });
+    ui.settle();
+    assert!(ui.shows_text("クリップボードの履歴はありません"));
+    for filter in ClipboardTypeFilter::ALL
+        .into_iter()
+        .filter(|f| *f != ClipboardTypeFilter::All)
+    {
+        ui.run(|s| s.clipboard_filter = filter);
+        assert!(ui.shows_text(&format!("{}の履歴はありません", filter.label())));
+    }
+    ui.run(|s| s.set_query("no matches"));
+    ui.settle();
+    assert!(ui.shows_text("一致する履歴はありません"));
+}
+
+#[test]
+fn ctrl_e_opens_the_selected_launcher_editor() {
+    let mut ui = Ui::new();
+    let ctrl = Mods {
+        ctrl: true,
+        ..Mods::default()
+    };
+    ui.run(|s| {
+        s.set_query("社内ポータル");
+        s.refresh_results();
+        let i = s
+            .search_page
+            .items
+            .iter()
+            .position(|item| item.id.0 == "ql:portal")
+            .unwrap();
+        s.search_page.items[i].id = ItemId::from("quicklink:ql:portal");
+        s.select(i);
+    });
+    assert!(ui.press(Key::Command('e'), ctrl));
+    ui.settle();
+    assert_eq!(ui.state().settings_tab, SettingsCategory::Quicklinks);
+    assert_eq!(ui.state().settings_form, Some(SettingsFormKind::Quicklink));
+    assert_eq!(ui.state().settings_form_fields[0].text, "社内ポータル");
+    let mut editor = None;
+    ui.run(|s| editor = s.take_settings_editor());
+    let mut settings = settings_ui();
+    open_settings(&mut settings, SettingsCategory::Quicklinks);
+    settings.run(|s| s.apply_settings_editor(editor.unwrap()));
+    assert_eq!(
+        settings.state().settings_form,
+        Some(SettingsFormKind::Quicklink)
+    );
+    assert_eq!(
+        settings.state().settings_form_fields[0].text,
+        "社内ポータル"
+    );
+    ui.run(|s| {
+        s.settings_form_fields[0].replace_text("新しいポータル名".to_owned());
+        assert!(s.submit_settings_form());
+    });
+    let links = ui.state().backend.quicklinks();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].name, "新しいポータル名");
+    assert_eq!(links[0].id, "ql:portal");
+
+    ui.run(|s| {
+        assert!(
+            s.backend
+                .save_custom_command(CustomCommandEntry {
+                    id: "commands-legacy-0".to_owned(),
+                    name: "ログ".to_owned(),
+                    file: "notepad.exe".to_owned(),
+                    args: "app.log".to_owned(),
+                    working_directory: "logs".to_owned(),
+                    enabled: true,
+                })
+                .is_ok()
+        );
+        s.open_window(FridayWindowKind::Palette);
+        s.set_query("Visual Studio Code");
+        s.refresh_results();
+        let i = s
+            .search_page
+            .items
+            .iter()
+            .position(|item| item.id.0 == "app:vscode")
+            .unwrap();
+        s.select(i);
+        s.search_page.items[i].id = ItemId::from("app:code.lnk");
+    });
+    assert!(ui.press(Key::Command('e'), ctrl));
+    ui.settle();
+    assert_eq!(ui.state().settings_tab, SettingsCategory::Applications);
+    assert_eq!(ui.state().app_filter.text, "Visual Studio Code");
+    assert!(ui.has("app-0"));
+    assert!(!ui.has("app-1"));
+
+    ui.run(|s| {
+        s.open_window(FridayWindowKind::Palette);
+        let mut item = s.selected_search_item().unwrap().clone();
+        item.id = ItemId::from("cmd:0:ログ");
+        item.kind = friday_core::models::ItemKind::Command;
+        s.search_page.items = vec![item];
+        s.select(0);
+    });
+    assert!(ui.press(Key::Command('e'), ctrl));
+    assert_eq!(ui.state().settings_tab, SettingsCategory::Commands);
+    assert_eq!(ui.state().settings_form_fields[2].text, "app.log");
+    ui.run(|s| {
+        s.settings_form_fields[2].replace_text("next.log".to_owned());
+        assert!(s.submit_settings_form());
+    });
+    let commands = ui.state().backend.custom_commands();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].id, "commands-legacy-0");
+    assert_eq!(commands[0].args, "next.log");
+    assert_eq!(commands[0].working_directory, "logs");
+
+    ui.run(|s| s.open_window(FridayWindowKind::Palette));
+    select_meeting_snippet(&mut ui);
+    assert!(ui.press(Key::Command('e'), ctrl));
+    assert_eq!(ui.state().settings_tab, SettingsCategory::Snippets);
+    assert_eq!(
+        ui.state().settings_form_edit.as_ref().unwrap().0,
+        "snip:mtg"
+    );
 }
 
 #[test]

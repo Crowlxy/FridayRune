@@ -288,3 +288,8 @@
 
 - L-03、L-05、A-06、B2-13。保留と理由は DEC-0033。
 - 検証: `friday-core` 63、`friday-backend` 159 + 3 ignored、`friday-ui` 224、`friday-app` 8 件 PASS（全体実行で既知の不安定なテスト `stages_private_release_with_cross_host_redirect` が 1 回失敗、単独の再実行 2 回は PASS）。`cargo clippy --workspace --lib --tests --bins` 警告なし。トレイの実機表示は確認していない。
+
+## 2026-12-03 — 低優先度のランチャー監査 L23・L26・L27・L28
+
+- ファイルとクリップボードのプレビュー、Ctrl+E の個別編集、インライン引数の初期値とフォーカス移動、クリップボードの空表示とコピー操作名を修正した。対応範囲は DEC-0034。
+- 検証は `friday-core` 63、`friday-backend` 162、`friday-ui` 227、`friday-app` 8 件成功。既存の除外は 3 件。tooling 付きのワークスペース Clippy は警告 0 件。
