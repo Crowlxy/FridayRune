@@ -261,3 +261,8 @@
 
 - `friday.log`（1 MB で回す）、警告のログ化、panic の記録、起動の 1 行。方針は DEC-0027。
 - 検証: `friday-backend` 147 + 3 ignored PASS（日時の書式、1 MB での回転のテストを追加）。`cargo clippy -p friday-backend --lib --tests` 警告なし。
+
+## 2026-12-03 — パリティ監査 M31
+
+- OS のアニメーション効果オフで、ウィンドウの動き・パレットのばね・ノートの空表示の瞬きを止める。方針は DEC-0028。
+- 検証: `friday-ui` 223 件 PASS（4 通りの組み合わせのテストを追加）、`cargo clippy -p friday-ui --lib --tests` 警告なし。Windows の設定を実際に切り替えての確認はしていない。

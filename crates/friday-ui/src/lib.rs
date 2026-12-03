@@ -40,8 +40,9 @@ use rune::{Cx, El, WindowBackdrop};
 /// Friday theme for the current settings and system appearance; also applies Reduce Motion to
 /// the window (`cx.reduced_motion`). Every per-window view resolves it the same way.
 pub fn window_theme(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> tokens::FridayTheme {
+    state.system_reduced_motion.set(cx.system_reduced_motion());
+    cx.reduced_motion(state.reduced_motion());
     let st = state.backend.settings();
-    cx.reduced_motion(st.reduced_motion);
     let dark = st.is_dark(cx.system_dark());
     let mut theme = tokens::FridayTheme::resolve(dark, st.dark_palette, st.light_palette);
     // Live Acrylic needs an eligible Windows 11 surface with Transparency effects on.

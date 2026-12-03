@@ -483,7 +483,7 @@ impl FridayUiState {
     }
 
     fn poll_note_empty_motion(&mut self, now: f64, tx: &mut Tx) -> bool {
-        if self.has_active_note() || self.backend.settings().reduced_motion {
+        if self.has_active_note() || self.reduced_motion() {
             self.note_empty_since = None;
             return std::mem::take(&mut self.note_empty_eyes) != 0;
         }

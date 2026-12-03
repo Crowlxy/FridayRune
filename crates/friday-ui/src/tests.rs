@@ -1119,6 +1119,26 @@ fn compact_expansion_springs_open_on_typing_and_collapses_at_once_on_clear() {
 }
 
 #[test]
+fn either_motion_preference_enables_reduction() {
+    let mut ui = Ui::new();
+    for (system, app, expected) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, true),
+        (false, true, true),
+        (false, false, false),
+    ] {
+        ui.rt.set_system_reduced_motion(system);
+        ui.with(|s| s.backend.settings_mut().reduced_motion = app);
+        assert_eq!(
+            ui.state().reduced_motion(),
+            expected,
+            "OS={system}, app={app}"
+        );
+    }
+}
+
+#[test]
 fn reduced_motion_lands_the_palette_height_at_once() {
     use crate::tokens::dim;
     let mut ui = Ui::new();

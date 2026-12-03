@@ -219,6 +219,8 @@ impl IconTextureCache {
 /// Complete UI state driven by Rune `App<FridayUiState>`.
 pub struct FridayUiState {
     pub backend: Box<dyn FridayBackend>,
+    /// Rune's OS preference from the last view, shared with the window's animation polls.
+    pub(crate) system_reduced_motion: Cell<bool>,
     pub active_window: FridayWindowKind,
     pub mode: PaletteMode,
     /// True Palette navigation stack matching `Friday.Core.Palette.PaletteNavigation`.
@@ -552,6 +554,7 @@ impl FridayUiState {
         let notes_inbox_edit = TextEdit::new(backend.settings().notes_task_inbox.clone());
         Self {
             backend,
+            system_reduced_motion: Cell::new(false),
             active_window: FridayWindowKind::Palette,
             mode: PaletteMode::Launcher,
             nav: PaletteNavigation::new(),
@@ -942,6 +945,10 @@ impl FridayUiState {
             )
     }
 
+    pub(crate) fn reduced_motion(&self) -> bool {
+        self.system_reduced_motion.get() || self.backend.settings().reduced_motion
+    }
+
     /// Height the palette is heading to: 64 when collapsed to the Compact bar, 475 otherwise.
     pub fn target_palette_height(&self) -> f32 {
         if self.is_compact() {
@@ -990,7 +997,7 @@ impl FridayUiState {
         // Switcher) lands at once while the native window resizes.
         let switched = self.spring_window != self.active_window;
         self.spring_window = self.active_window;
-        if self.backend.settings().reduced_motion
+        if self.reduced_motion()
             || switched
             || self.active_window != FridayWindowKind::Palette
             || !self.window_visible
