@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use friday_core::models::{AiProviderSummary, AiTurn, AiTurnStatus, TileTone};
 use serde_json::{Map, Value};
@@ -799,6 +799,33 @@ pub(crate) fn prompt_for(history: &[AiTurn], question: &str) -> String {
 
 /// Searches `PATH` (or an explicit configured path) for a CLI tool on Windows/Unix.
 pub(crate) fn resolve_cli(default_name: &str, configured: &str) -> Option<String> {
+    // Settings › AI renders call this for every provider on each frame; a PATH scan is many
+    // file checks, so a result is reused for a few seconds (a newly installed CLI still shows up).
+    type CliCache = Mutex<Vec<(String, String, Option<String>, Instant)>>;
+    static CACHE: CliCache = Mutex::new(Vec::new());
+    const FRESH: Duration = Duration::from_secs(3);
+    if let Ok(cache) = CACHE.lock()
+        && let Some((.., found, at)) = cache
+            .iter()
+            .find(|(name, cfg, ..)| name == default_name && cfg == configured)
+        && at.elapsed() < FRESH
+    {
+        return found.clone();
+    }
+    let found = resolve_cli_uncached(default_name, configured);
+    if let Ok(mut cache) = CACHE.lock() {
+        cache.retain(|(name, cfg, ..)| !(name == default_name && cfg == configured));
+        cache.push((
+            default_name.to_owned(),
+            configured.to_owned(),
+            found.clone(),
+            Instant::now(),
+        ));
+    }
+    found
+}
+
+fn resolve_cli_uncached(default_name: &str, configured: &str) -> Option<String> {
     let configured = configured.trim();
     if !configured.is_empty() && Path::new(configured).is_file() {
         return Some(configured.to_owned());
