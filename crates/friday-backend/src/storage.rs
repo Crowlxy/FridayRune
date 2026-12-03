@@ -1969,7 +1969,7 @@ fn load_records<T: serde::de::DeserializeOwned>(
                     "（元のファイルを退けられないため、この起動では保存しません）".to_owned()
                 }
             };
-            eprintln!("Friday: {what}を読めないため空から始めます{note}: {error}");
+            crate::log_warn!("Friday: {what}を読めないため空から始めます{note}: {error}");
             Vec::new()
         }
     }
@@ -2009,7 +2009,7 @@ pub fn load_palette_positions(paths: &FridayPaths) -> BTreeMap<String, PalettePo
         Ok(text) => text,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return BTreeMap::new(),
         Err(error) => {
-            eprintln!("Friday palette positions: {error}");
+            crate::log_warn!("Friday palette positions: {error}");
             return BTreeMap::new();
         }
     };
@@ -2018,7 +2018,7 @@ pub fn load_palette_positions(paths: &FridayPaths) -> BTreeMap<String, PalettePo
     ) {
         Ok(positions) => positions.map_or_else(BTreeMap::new, |positions| positions.0),
         Err(error) => {
-            eprintln!("Friday palette positions: {error}");
+            crate::log_warn!("Friday palette positions: {error}");
             BTreeMap::new()
         }
     }

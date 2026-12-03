@@ -468,7 +468,7 @@ mod platform {
             }
             self.update_devices(false, false);
             if let Some(error) = self.registration_error() {
-                eprintln!("Friday Raw Input cleanup: {error}");
+                crate::log_warn!("Friday Raw Input cleanup: {error}");
             }
             // SAFETY: The worker created a message queue, and WM_QUIT carries no pointers.
             unsafe {
@@ -866,7 +866,7 @@ mod platform {
             let error = io::Error::last_os_error();
             // SAFETY: Failed submission means the callback has not taken ownership.
             unsafe { drop(Box::from_raw(context)) };
-            eprintln!("Friday desktop click: {error}");
+            crate::log_warn!("Friday desktop click: {error}");
         }
     }
 

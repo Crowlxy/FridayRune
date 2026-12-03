@@ -5,7 +5,19 @@
 //! reads/writes Old Friday's data formats atomically (`settings.json`, `tiles.json`, `notes/*.md`,
 //! `clipboard.db`, `snapshot.bin`, `usage.json`, `learning.json`), and invokes Win32 APIs directly.
 
+/// Writes a warning to `friday.log` (and to stderr in debug builds), like `eprintln!`.
+#[macro_export]
+macro_rules! log_warn {
+    ($($arg:tt)*) => {{
+        let message = format!($($arg)*);
+        #[cfg(debug_assertions)]
+        eprintln!("{message}");
+        $crate::app_log::warn(&message);
+    }};
+}
+
 pub mod ai;
+pub mod app_log;
 pub mod backup;
 pub mod catalog;
 pub mod clipboard;
@@ -282,7 +294,7 @@ impl RealBackend {
         let mut loaded_settings = LoadedSettings::load(&paths);
         if let Err(error) = recovery {
             loaded_settings.parse_failed = true;
-            eprintln!("Friday backup recovery: {error}");
+            crate::log_warn!("Friday backup recovery: {error}");
         }
         let notes_root = notes_dir(&paths, &loaded_settings.settings.notes_folder);
         let notes = if loaded_settings.settings.notes_enabled {
@@ -712,7 +724,7 @@ impl RealBackend {
                 self.raw_input_warning = Some(raw_input_warning(error));
             }
             if let Some(warning) = &self.raw_input_warning {
-                eprintln!("{warning}");
+                crate::log_warn!("{warning}");
             }
         }
     }
@@ -721,7 +733,7 @@ impl RealBackend {
         let snapshot = settings.settings.clone();
         match settings.save(&self.paths, &snapshot) {
             Ok(()) => self.loaded_settings = settings,
-            Err(error) => eprintln!("Friday AI settings: {error}"),
+            Err(error) => crate::log_warn!("Friday AI settings: {error}"),
         }
     }
 
@@ -1551,7 +1563,7 @@ fn load_shared(key: &(bool, Vec<String>)) -> shared_defs::SharedDefinitions {
     }
     let defs = shared_defs::load(&key.1);
     for warning in &defs.warnings {
-        eprintln!("Friday: {warning}");
+        crate::log_warn!("Friday: {warning}");
     }
     defs
 }
@@ -2749,7 +2761,7 @@ impl ActionService for RealBackend {
                 &mut self.window_actions,
             );
             if let Err(message) = result {
-                eprintln!("ウィンドウ管理に失敗: {layout}: {message}");
+                crate::log_warn!("ウィンドウ管理に失敗: {layout}: {message}");
                 if !from_palette {
                     return ActionResult::Error { message };
                 }
@@ -3554,7 +3566,7 @@ impl FridayBackend for RealBackend {
 
     fn notify_tiles_changed(&mut self) -> Result<(), String> {
         save_tiles(&self.paths, &self.tile_tabs).map_err(|error| {
-            eprintln!("タイルの登録データを保存できません: {error}");
+            crate::log_warn!("タイルの登録データを保存できません: {error}");
             self.tile_tabs = load_tiles(&self.paths);
             self.tiles_read_only = tiles_file_unreadable(&self.paths);
             // The OS message alone, like .NET's `IOException.Message` (no ` (os error N)`).
@@ -4597,7 +4609,7 @@ impl RealBackend {
             Ok(raw) => raw,
             Err(error) => {
                 if !self.loaded_settings.parse_failed {
-                    eprintln!(
+                    crate::log_warn!(
                         "Friday: settings.json を読み取れません（{error}）。直るまで上書きしません"
                     );
                     self.loaded_settings.parse_failed = true;
@@ -4609,7 +4621,7 @@ impl RealBackend {
             return false;
         }
         if let Err(error) = self.adopt_settings(LoadedSettings::load(&self.paths)) {
-            eprintln!("Friday: 外部で変わった設定を反映できません: {error}");
+            crate::log_warn!("Friday: 外部で変わった設定を反映できません: {error}");
         }
         true
     }

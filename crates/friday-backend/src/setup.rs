@@ -257,7 +257,7 @@ pub fn install_and_launch(desktop: bool) -> Result<(), String> {
         .flatten()
     {
         if let Err(error) = write_shortcut(&link, &exe) {
-            eprintln!("Friday セットアップ: {error}");
+            crate::log_warn!("Friday セットアップ: {error}");
         }
     }
     update_install::launch_installed(&directory)
@@ -274,7 +274,7 @@ pub(crate) fn repoint_shortcuts(exe: &Path) {
         .map(|(_, link)| link)
     {
         if let Err(error) = write_shortcut(&link, exe) {
-            eprintln!("Friday ショートカット: {error}");
+            crate::log_warn!("Friday ショートカット: {error}");
         }
     }
 }
@@ -385,7 +385,7 @@ pub fn begin_uninstall(remove_data: bool, data_roots: Vec<PathBuf>) -> Result<()
         .spawn()
         .map_err(|_| "アンインストールを開始できませんでした".to_owned())?;
     if let Err(error) = crate::win32::sync_startup_registration(false) {
-        eprintln!("アンインストール: {error}");
+        crate::log_warn!("アンインストール: {error}");
     }
     for link in [start_menu_shortcut(), desktop_shortcut()]
         .into_iter()
@@ -394,7 +394,7 @@ pub fn begin_uninstall(remove_data: bool, data_roots: Vec<PathBuf>) -> Result<()
         if let Err(error) = fs::remove_file(&link)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("アンインストール: ショートカットを消せません: {error}");
+            crate::log_warn!("アンインストール: ショートカットを消せません: {error}");
         }
     }
     if let Ok(mut state) = UNINSTALL.lock() {
@@ -409,6 +409,8 @@ pub fn finish_uninstall() {
     let Some((true, roots)) = UNINSTALL.lock().ok().and_then(|mut s| s.take()) else {
         return;
     };
+    // The log lives in the data folder: stop it so it does not recreate the folder.
+    crate::app_log::stop();
     if delete_data(&roots) == 0 {
         return;
     }

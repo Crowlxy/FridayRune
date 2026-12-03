@@ -2459,7 +2459,7 @@ fn register_shortcuts(
                 }
             }
             Err(err) => {
-                eprintln!("Friday shortcut {chord}: {err}");
+                friday_backend::log_warn!("Friday shortcut {chord}: {err}");
                 log_lines.push(format!("{mode:?} {chord} -> ERR: {err}"));
                 // C# `RegisterHotkey`: any failure (conflict or an unreadable chord) falls back
                 // to Alt+Space, then Ctrl+Alt+Space (the Launcher registers first, as in C#).
@@ -2479,7 +2479,7 @@ fn register_shortcuts(
                                 break;
                             }
                             Err(err) => {
-                                eprintln!("Friday shortcut {name}: {err}");
+                                friday_backend::log_warn!("Friday shortcut {name}: {err}");
                                 log_lines.push(format!("{mode:?} fallback {name} -> ERR: {err}"));
                             }
                         }
@@ -2520,7 +2520,7 @@ fn register_shortcuts(
                 log_lines.push(format!("{window_kind:?} {chord} -> OK"));
             }
             Err(err) => {
-                eprintln!("Friday shortcut {chord}: {err}");
+                friday_backend::log_warn!("Friday shortcut {chord}: {err}");
                 log_lines.push(format!("{window_kind:?} {chord} -> ERR: {err}"));
                 failed.push(chord);
             }
@@ -2679,6 +2679,30 @@ fn scene_first_empty_tile(s: &FridayUiState) -> usize {
     })
 }
 
+/// C# `App` unhandled-exception handlers: a panic on any thread is written to `friday.log`
+/// (message and location only), then the default hook runs.
+fn install_panic_log() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "（内容不明）".to_owned());
+        let at = info
+            .location()
+            .map(|l| format!(" ({}:{})", l.file(), l.line()))
+            .unwrap_or_default();
+        let thread = std::thread::current();
+        friday_backend::app_log::error(&format!(
+            "異常終了 [{}]: {message}{at}",
+            thread.name().unwrap_or("?")
+        ));
+        previous(info);
+    }));
+}
+
 fn main() {
     // Child started by the Store app scan: print the list and exit (no window, no lock).
     if friday_backend::store_apps::run_child_if_requested()
@@ -2701,6 +2725,11 @@ fn main() {
     }
     if !headless && !rune::single_instance(&instance_id()) {
         return;
+    }
+    if !headless {
+        friday_backend::app_log::enable();
+        install_panic_log();
+        friday_backend::app_log::info(&format!("起動 {}", env!("CARGO_PKG_VERSION")));
     }
 
     let _ = WINDOW_BRIDGE.set(LiveWindowBridge {

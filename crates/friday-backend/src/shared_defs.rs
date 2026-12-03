@@ -272,7 +272,7 @@ impl ApprovalStore {
         let text = serde_json::to_string_pretty(&serde_json::json!({ "approved": self.approved }))
             .unwrap_or_default();
         if let Err(error) = crate::paths::write_atomic(&self.path, text.as_bytes()) {
-            eprintln!("Command 承認情報を保存できませんでした: {error}");
+            crate::log_warn!("Command 承認情報を保存できませんでした: {error}");
         }
     }
 }

@@ -186,7 +186,7 @@ fn save(s: &FridayUiState, capture_bounds: bool) {
             life.saved.active_note = s.active_note_filename();
             life.saved.formatting_bar_expanded = s.note_toolbar_open;
             if let Err(error) = FridayPaths::resolve().save_notes_window_state(&life.saved) {
-                eprintln!("ノートの窓の状態を保存できません: {error}");
+                friday_backend::log_warn!("ノートの窓の状態を保存できません: {error}");
             }
         });
     });

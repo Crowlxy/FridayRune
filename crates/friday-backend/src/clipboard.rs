@@ -75,7 +75,7 @@ impl ClipboardStore {
                 self.last_seq = win32::clipboard_sequence_number();
                 match listener::Listener::new(wake.clone()) {
                     Ok(listener) => self.listener = Some(listener),
-                    Err(err) => eprintln!("Friday clipboard listener: {err}"),
+                    Err(err) => crate::log_warn!("Friday clipboard listener: {err}"),
                 }
             }
         } else if !enabled {

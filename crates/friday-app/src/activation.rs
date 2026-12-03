@@ -70,7 +70,7 @@ pub(super) fn handle_update_startup() -> bool {
     match friday_backend::try_handoff_to_newer(&args) {
         Ok(launched) => launched,
         Err(error) => {
-            eprintln!("更新の引き継ぎに失敗しました: {error}");
+            friday_backend::log_warn!("更新の引き継ぎに失敗しました: {error}");
             false
         }
     }

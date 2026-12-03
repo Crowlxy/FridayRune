@@ -254,7 +254,7 @@ pub(super) fn maintain_installation(start_with_windows: bool) {
         return;
     };
     if start_with_windows && let Err(error) = crate::win32::sync_startup_registration(true) {
-        eprintln!("{error}");
+        crate::log_warn!("{error}");
     }
     let _ = thread::Builder::new()
         .name("friday-update-cleanup".into())

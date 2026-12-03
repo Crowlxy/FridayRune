@@ -1832,7 +1832,7 @@ pub fn apply_staged_usage(paths: &FridayPaths) -> bool {
         }
         match fs::rename(&pending, &target) {
             Ok(()) => applied = true,
-            Err(error) => eprintln!(
+            Err(error) => crate::log_warn!(
                 "Friday: 読み込んだ使用実績を反映できません（次の起動でまた試します）: {error}"
             ),
         }
@@ -1872,7 +1872,7 @@ fn write_pre_import(
         .collect();
     for expired in expired_pre_imports(&names, PRE_IMPORT_KEEP) {
         if let Err(error) = fs::remove_file(dir.join(&expired)) {
-            eprintln!("Friday: 古い読み込み前のバックアップを消せません: {expired}: {error}");
+            crate::log_warn!("Friday: 古い読み込み前のバックアップを消せません: {expired}: {error}");
         }
     }
     Ok(path)
