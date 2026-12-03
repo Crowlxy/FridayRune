@@ -21,6 +21,7 @@ mod raw_input;
 #[cfg(windows)]
 mod settings_watch;
 pub mod storage;
+pub mod store_apps;
 pub mod switcher_thumbnails;
 mod thumbnails;
 #[cfg(windows)]
@@ -165,6 +166,10 @@ pub struct RealBackend {
     background_dirty: Arc<AtomicBool>,
     /// Raised by `settings_watch` when `settings.json` changes on disk (S-01).
     settings_file_changed: Arc<AtomicBool>,
+    /// Store apps listed by the background thread (`None` until it finishes; H7).
+    store_apps: Arc<Mutex<Option<Vec<store_apps::StoreApp>>>>,
+    /// Raised when `store_apps` was filled, so the next poll adds them to the catalog.
+    store_apps_ready: Arc<AtomicBool>,
     /// Backup file opened in Settings › バックアップ, until imported or closed.
     opened_backup: Option<(PathBuf, backup::BackupContents)>,
     preview_dirty: Arc<AtomicBool>,
@@ -340,6 +345,8 @@ impl RealBackend {
             background_dirty,
             settings_file_changed: Arc::new(AtomicBool::new(false)),
             opened_backup: None,
+            store_apps: Arc::new(Mutex::new(None)),
+            store_apps_ready: Arc::new(AtomicBool::new(false)),
             preview_dirty,
             indexed_count,
             manual_items,
@@ -397,8 +404,24 @@ impl RealBackend {
             settings_watch::start(
                 &backend.paths.settings_json(),
                 Arc::clone(&backend.settings_file_changed),
-                wake,
+                Arc::clone(&wake),
             );
+            // Store apps take about a second to list (C# `LoadAppsAsync` adds them after the
+            // shortcuts), so a short-lived thread does it and the next poll merges them.
+            let (apps, ready) = (
+                Arc::clone(&backend.store_apps),
+                Arc::clone(&backend.store_apps_ready),
+            );
+            let _ = std::thread::Builder::new()
+                .name("friday-store-apps".into())
+                .spawn(move || {
+                    let listed = store_apps::enumerate();
+                    if let Ok(mut slot) = apps.lock() {
+                        *slot = Some(listed);
+                    }
+                    ready.store(true, Ordering::Release);
+                    wake();
+                });
         }
         if background_index {
             let guard = backend.index_work.acquire(None).unwrap();
@@ -429,8 +452,13 @@ impl RealBackend {
     }
 
     fn rebuild_manual_catalog(&mut self) {
-        let catalog =
-            build_manual_catalog(&self.loaded_settings, &self.paths, self.background_index);
+        let store = self.store_apps.lock().ok().and_then(|apps| apps.clone());
+        let catalog = build_manual_catalog_with(
+            &self.loaded_settings,
+            &self.paths,
+            self.background_index,
+            store.as_deref().unwrap_or_default(),
+        );
         let mut index = self.index.write().unwrap();
         index.replace_source_prepared(
             SOURCE_MANUAL,
@@ -1247,8 +1275,19 @@ fn definition_catalog_id(prefix: &str, section: &str, id: &str, name: &str) -> S
 
 fn build_manual_catalog(
     loaded: &LoadedSettings,
+    paths: &FridayPaths,
+    discover_apps: bool,
+) -> ManualCatalog {
+    build_manual_catalog_with(loaded, paths, discover_apps, &[])
+}
+
+/// [`build_manual_catalog`] plus Store apps whose name no shortcut already has (C#
+/// `LoadAppsAsync`: shortcuts win over a Store app of the same name).
+fn build_manual_catalog_with(
+    loaded: &LoadedSettings,
     _paths: &FridayPaths,
     discover_apps: bool,
+    store: &[store_apps::StoreApp],
 ) -> ManualCatalog {
     let mut map = HashMap::new();
     let mut order = Vec::new();
@@ -1384,7 +1423,18 @@ fn build_manual_catalog(
     }
 
     if discover_apps {
-        for app in discover_start_menu_apps() {
+        let shortcuts = discover_start_menu_apps();
+        let mut names: HashSet<String> = shortcuts.iter().map(|a| a.name.to_lowercase()).collect();
+        let packaged = store
+            .iter()
+            .filter(|app| names.insert(app.name.to_lowercase()))
+            .map(|app| catalog::DiscoveredApp {
+                id: format!("store:{}", app.aumid),
+                name: app.name.clone(),
+                path: format!("{}{}", store_apps::APPS_FOLDER_PREFIX, app.aumid),
+                aliases: catalog::app_aliases(&app.name),
+            });
+        for app in shortcuts.into_iter().chain(packaged) {
             let item = SearchItem {
                 id: ItemId(app.id),
                 kind: ItemKind::Application,
@@ -2754,6 +2804,10 @@ impl FridayBackend for RealBackend {
 
     fn poll_background(&mut self) -> bool {
         let mut changed = self.background_dirty.swap(false, Ordering::AcqRel);
+        if self.store_apps_ready.swap(false, Ordering::AcqRel) {
+            self.rebuild_manual_catalog();
+            changed = true;
+        }
         if self.clipboard.poll_system_clipboard(
             self.loaded_settings.settings.clipboard_enabled,
             self.loaded_settings.clipboard_exclude_passwords,

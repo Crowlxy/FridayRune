@@ -18,37 +18,37 @@ pub struct DiscoveredApp {
     pub aliases: Vec<String>,
 }
 
-/// Scans standard Windows Start Menu Programs folders (All Users + Current User) for `.lnk`/`.appref-ms` apps.
+/// Scans the Start Menu Programs folders (Current User first, then All Users, like C#
+/// `StartMenuAppProvider.DefaultRoots`) and the user's Desktop for `.lnk` / `.url` /
+/// `.appref-ms` shortcuts. The Desktop is read one level deep only: it often holds large folders
+/// that would slow every catalog rebuild.
 pub fn discover_start_menu_apps() -> Vec<DiscoveredApp> {
-    let mut roots = Vec::new();
-    if let Some(pd) = env::var_os("ProgramData") {
-        roots.push(
-            PathBuf::from(pd)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
+    let mut roots: Vec<(PathBuf, usize)> = Vec::new();
+    for base in ["APPDATA", "ProgramData"] {
+        if let Some(dir) = env::var_os(base) {
+            roots.push((
+                PathBuf::from(dir)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+                5,
+            ));
+        }
     }
-    if let Some(ad) = env::var_os("APPDATA") {
-        roots.push(
-            PathBuf::from(ad)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Start Menu")
-                .join("Programs"),
-        );
+    if let Some(desktop) = crate::win32::desktop_directory() {
+        roots.push((desktop, 1));
     }
 
     let mut seen_names = HashSet::new();
     let mut apps = Vec::new();
 
-    for root in roots {
+    for (root, depth) in roots {
         if !root.exists() {
             continue;
         }
         for entry in jwalk::WalkDir::new(&root)
-            .max_depth(5)
+            .max_depth(depth)
             .skip_hidden(true)
             .into_iter()
             .flatten()
@@ -60,7 +60,10 @@ pub fn discover_start_menu_apps() -> Vec<DiscoveredApp> {
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if !ext.eq_ignore_ascii_case("lnk") && !ext.eq_ignore_ascii_case("appref-ms") {
+            if !["lnk", "url", "appref-ms"]
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+            {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -100,7 +103,7 @@ fn is_noise_shortcut(name: &str) -> bool {
         || lower.starts_with("visit ")
 }
 
-fn app_aliases(name: &str) -> Vec<String> {
+pub(crate) fn app_aliases(name: &str) -> Vec<String> {
     let lower = name.to_ascii_lowercase();
     let mut out = Vec::new();
     if lower.contains("visual studio code") {

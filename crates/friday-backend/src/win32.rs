@@ -1870,6 +1870,43 @@ mod imp {
         ctx.out
     }
 
+    /// The user's Desktop folder (`FOLDERID_Desktop`, follows OneDrive redirection).
+    pub fn desktop_directory() -> Option<std::path::PathBuf> {
+        #[repr(C)]
+        struct Guid(u32, u16, u16, [u8; 8]);
+        const FOLDERID_DESKTOP: Guid = Guid(
+            0xB4BF_CC3A,
+            0xDB2C,
+            0x424C,
+            [0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41],
+        );
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: isize, out: *mut *mut u16)
+            -> i32;
+        }
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn CoTaskMemFree(pv: *mut std::ffi::c_void);
+        }
+        let mut raw = ptr::null_mut();
+        // SAFETY: Valid known-folder GUID and out pointer; no token (current user).
+        let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_DESKTOP, 0, 0, &mut raw) };
+        if raw.is_null() {
+            return None;
+        }
+        let path = (hr >= 0).then(|| {
+            // SAFETY: `raw` is a NUL-terminated UTF-16 string from the shell.
+            let len = unsafe { (0..).take_while(|&i| *raw.add(i) != 0).count() };
+            // SAFETY: `len` UTF-16 units before the NUL are readable.
+            let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+            std::path::PathBuf::from(String::from_utf16_lossy(wide))
+        });
+        // SAFETY: The shell allocated `raw` with CoTaskMemAlloc (also on failure).
+        unsafe { CoTaskMemFree(raw.cast()) };
+        path
+    }
+
     pub fn local_date_time() -> friday_core::template::LocalDateTime {
         let mut st = SystemTime::default();
         // SAFETY: `st` is a valid mutable `SYSTEMTIME` struct.
@@ -2821,6 +2858,10 @@ mod imp {
     pub fn close_switcher_window(_hwnd: isize) -> Result<(), String> {
         Ok(())
     }
+    pub fn desktop_directory() -> Option<std::path::PathBuf> {
+        None
+    }
+
     pub fn local_date_time() -> friday_core::template::LocalDateTime {
         friday_core::template::LocalDateTime::from_unix_with_offset(crate::paths::now_unix(), 0)
     }
