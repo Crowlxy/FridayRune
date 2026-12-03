@@ -182,6 +182,19 @@ impl ClipboardStore {
         Ok(())
     }
 
+    /// Writes an image clip back as PNG (when stored as PNG) and `CF_DIB` (C#
+    /// `ClipboardAccess.WriteImage`), so both modern apps and old ones paste the picture.
+    pub fn write_image_to_system_clipboard(&mut self, id: &ItemId) -> Result<(), String> {
+        let bytes = image_bytes(&self.db_path, id)
+            .ok_or_else(|| "画像を読めないため、コピーできません".to_owned())?;
+        let bitmap = crate::icons::decode_image_bytes_full(&bytes)
+            .ok_or_else(|| "画像を読めないため、コピーできません".to_owned())?;
+        let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n").then_some(bytes.as_slice());
+        self.last_seq =
+            win32::write_clipboard_image(png, bitmap.width, bitmap.height, &bitmap.rgba)?;
+        Ok(())
+    }
+
     pub(crate) fn last_write_sequence(&self) -> u32 {
         self.last_seq
     }
@@ -379,6 +392,37 @@ fn has_items_blob(conn: &Connection) -> bool {
         |row| row.get(0),
     )
     .unwrap_or(false)
+}
+
+/// Stored bytes of an image clip (PNG, or BMP from old rows), else its legacy image file.
+pub(crate) fn image_bytes(db: &Path, id: &ItemId) -> Option<Vec<u8>> {
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let limit = win32::MAX_CLIPBOARD_IMAGE_BYTES as u64;
+    let blob = |sql: &str| {
+        conn.query_row(sql, params![id.0, limit], |row| row.get::<_, Vec<u8>>(0))
+            .ok()
+    };
+    if let Some(bytes) = blob("SELECT png FROM item_images WHERE item_id = ?1 AND length(png) <= ?2")
+        .or_else(|| blob("SELECT blob FROM items WHERE id = ?1 AND length(blob) <= ?2"))
+    {
+        return Some(bytes);
+    }
+    let path: String = conn
+        .query_row("SELECT image_path FROM items WHERE id = ?1", [&id.0], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .ok()
+        .flatten()
+        .filter(|path| !path.is_empty())?;
+    let path = Path::new(&path);
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        db.parent()?.join(path)
+    };
+    std::fs::read(path)
+        .ok()
+        .filter(|bytes| bytes.len() <= win32::MAX_CLIPBOARD_IMAGE_BYTES)
 }
 
 pub(crate) fn preview_image(db: &Path, id: &ItemId, fallback_path: &str) -> Option<IconBitmap> {

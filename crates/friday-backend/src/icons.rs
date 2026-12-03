@@ -421,7 +421,9 @@ fn fit_dimensions(width: u32, height: u32, max_width: u32, max_height: u32) -> O
 }
 
 #[cfg(windows)]
-pub(crate) use platform::{capture_window_thumbnail, decode_image_bytes, decode_image_file};
+pub(crate) use platform::{
+    capture_window_thumbnail, decode_image_bytes, decode_image_bytes_full, decode_image_file,
+};
 
 #[cfg(not(windows))]
 pub(crate) fn decode_image_file(_path: &str) -> Option<IconBitmap> {
@@ -430,6 +432,11 @@ pub(crate) fn decode_image_file(_path: &str) -> Option<IconBitmap> {
 
 #[cfg(not(windows))]
 pub(crate) fn decode_image_bytes(_bytes: &[u8]) -> Option<IconBitmap> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn decode_image_bytes_full(_bytes: &[u8]) -> Option<IconBitmap> {
     None
 }
 
@@ -1038,7 +1045,7 @@ mod platform {
     pub(crate) fn decode_image_file(path: &str) -> Option<IconBitmap> {
         let _com = ComStaGuard::init();
         let wide = to_wide(path);
-        if let Some(bitmap) = wic_decode(Some(&wide), None) {
+        if let Some(bitmap) = wic_decode(Some(&wide), None, PREVIEW_MAX) {
             return Some(bitmap);
         }
         let raw = shell_item_image_factory_bgra(path, 512, SIIGBF_THUMBNAILONLY)?;
@@ -1055,7 +1062,19 @@ mod platform {
         ))
     }
 
+    /// Longest side of decoded previews.
+    const PREVIEW_MAX: u32 = 512;
+
     pub(crate) fn decode_image_bytes(bytes: &[u8]) -> Option<IconBitmap> {
+        decode_stream(bytes, PREVIEW_MAX)
+    }
+
+    /// Decodes at full size (clipboard images written back to the clipboard).
+    pub(crate) fn decode_image_bytes_full(bytes: &[u8]) -> Option<IconBitmap> {
+        decode_stream(bytes, u32::MAX)
+    }
+
+    fn decode_stream(bytes: &[u8], max: u32) -> Option<IconBitmap> {
         if bytes.len() > 32 * 1024 * 1024
             || !(bytes.starts_with(b"BM") || bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
         {
@@ -1067,10 +1086,14 @@ mod platform {
         if stream.0.is_null() {
             return None;
         }
-        wic_decode(None, Some(&stream))
+        wic_decode(None, Some(&stream), max)
     }
 
-    fn wic_decode(filename: Option<&[u16]>, stream: Option<&ComObject>) -> Option<IconBitmap> {
+    fn wic_decode(
+        filename: Option<&[u16]>,
+        stream: Option<&ComObject>,
+        max: u32,
+    ) -> Option<IconBitmap> {
         // SAFETY: Requests the named in-process WIC factory, writing to a valid pointer.
         let factory = ComObject::obtain(|out| unsafe {
             CoCreateInstance(
@@ -1128,7 +1151,7 @@ mod platform {
         if unsafe { get_size(frame.0, &mut width, &mut height) } < 0 {
             return None;
         }
-        let (out_width, out_height) = fit_dimensions(width, height, 512, 512)?;
+        let (out_width, out_height) = fit_dimensions(width, height, max, max)?;
         if u64::from(width) * u64::from(height) > 100_000_000 {
             return None;
         }

@@ -2403,8 +2403,19 @@ impl ActionService for RealBackend {
                 let paste_app = self.last_foreground.as_ref().map(|(_, n)| n.clone());
 
                 if let Some(clip) = self.clipboard.entries().iter().find(|c| &c.id == target) {
-                    let txt = clip.full_text.clone();
-                    if let Err(message) = self.clipboard.write_to_system_clipboard(&txt) {
+                    let written = if clip.kind == ClipboardTypeFilter::Image {
+                        if action_id == "paste_plain" {
+                            // C# `ClipboardRules.Resolve`: an image has no plain-text form.
+                            return ActionResult::Error {
+                                message: "画像は書式なしでは貼り付けられません".to_owned(),
+                            };
+                        }
+                        self.clipboard.write_image_to_system_clipboard(target)
+                    } else {
+                        let txt = clip.full_text.clone();
+                        self.clipboard.write_to_system_clipboard(&txt)
+                    };
+                    if let Err(message) = written {
                         return ActionResult::Error { message };
                     }
                     if should_paste && paste_hwnd.is_some() {

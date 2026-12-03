@@ -69,6 +69,16 @@ fn matches_excluded_title(title: &str, excluded_titles: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Writes a 3×2 picture to the real clipboard (run by hand: it replaces the clipboard).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn writes_image_clips_as_dib_to_the_real_clipboard() {
+        let rgba: Vec<u8> = (0..6).flat_map(|i| [i * 40, 0, 255 - i * 40, 255]).collect();
+        assert!(super::write_clipboard_image(None, 3, 2, &rgba).is_ok());
+        assert!(super::write_clipboard_image(None, 3, 3, &rgba).is_err());
+    }
+
     use super::*;
 
     #[test]
@@ -1481,6 +1491,108 @@ mod imp {
         }
     }
 
+    /// Writes an image as the registered `PNG` format (when `png` is given) and `CF_DIB`
+    /// (32-bit bottom-up BGRA from straight `rgba`), like C# `ClipboardAccess.WriteImage`.
+    pub fn write_clipboard_image(
+        png: Option<&[u8]>,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<u32, String> {
+        const CF_DIB: u32 = 8;
+        let row = width as usize * 4;
+        if width == 0 || height == 0 || rgba.len() != row * height as usize {
+            return Err("画像を読めないため、コピーできません".to_owned());
+        }
+        let mut dib = Vec::with_capacity(40 + rgba.len());
+        for field in [40u32, width, height] {
+            dib.extend_from_slice(&field.to_le_bytes());
+        }
+        dib.extend_from_slice(&1u16.to_le_bytes()); // planes
+        dib.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&(rgba.len() as u32).to_le_bytes());
+        dib.extend_from_slice(&[0u8; 16]); // resolution and palette counts
+        for line in rgba.chunks_exact(row).rev() {
+            for px in line.as_chunks::<4>().0 {
+                dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+        }
+        let png_format = {
+            let name = to_wide_null("PNG");
+            // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+        };
+        let mut parts: Vec<(u32, &[u8])> = vec![(CF_DIB, &dib)];
+        if let Some(png) = png.filter(|_| png_format != 0) {
+            parts.insert(0, (png_format, png));
+        }
+        write_clipboard_bytes(&parts)
+    }
+
+    /// Replaces the clipboard with `parts` (format, bytes). The first format must be set for
+    /// success; later ones are best effort. Returns the new clipboard sequence number.
+    fn write_clipboard_bytes(parts: &[(u32, &[u8])]) -> Result<u32, String> {
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+        let mut handles = Vec::with_capacity(parts.len());
+        // SAFETY: Each block is a fresh moveable global sized for its bytes; ownership moves to
+        // the clipboard only when `SetClipboardData` succeeds, and every other block is freed.
+        unsafe {
+            for (_, bytes) in parts {
+                let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1));
+                let dst = if h == 0 { ptr::null_mut() } else { GlobalLock(h) };
+                if dst.is_null() {
+                    if h != 0 {
+                        let _ = GlobalFree(h);
+                    }
+                    for (h, _) in handles {
+                        let _ = GlobalFree(h);
+                    }
+                    return Err("クリップボードメモリを確保できませんでした".to_owned());
+                }
+                ptr::copy_nonoverlapping(bytes.as_ptr(), dst.cast::<u8>(), bytes.len());
+                let _ = GlobalUnlock(h);
+                handles.push((h, false));
+            }
+            let owner = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                ptr::null(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                0,
+                0,
+                ptr::null(),
+            );
+            let sequence = if owner != 0 && OpenClipboard(owner) != 0 {
+                if EmptyClipboard() != 0 {
+                    for ((format, _), (h, given)) in parts.iter().zip(handles.iter_mut()) {
+                        *given = SetClipboardData(*format, *h) != 0;
+                    }
+                }
+                let ok = handles.first().is_some_and(|(_, given)| *given);
+                let seq = ok.then(|| GetClipboardSequenceNumber());
+                let _ = CloseClipboard();
+                seq
+            } else {
+                None
+            };
+            if owner != 0 {
+                let _ = DestroyWindow(owner);
+            }
+            for (h, given) in handles {
+                if !given {
+                    let _ = GlobalFree(h);
+                }
+            }
+            sequence.ok_or_else(|| "クリップボードへ書き込めませんでした".to_owned())
+        }
+    }
+
     fn process_info_for_hwnd(hwnd: Hwnd) -> (String, Option<String>) {
         let mut pid: u32 = 0;
         // SAFETY: pid points to a writable process ID. Win32 validates the window.
@@ -2677,6 +2789,14 @@ mod imp {
     }
     pub fn write_clipboard_text_private(_text: &str) -> Result<u32, String> {
         Ok(0)
+    }
+    pub fn write_clipboard_image(
+        _png: Option<&[u8]>,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> Result<u32, String> {
+        Err("クリップボードはこの OS では使えません".to_owned())
     }
     pub fn write_clipboard_file(_path: &str) -> Result<u32, String> {
         Ok(0)
