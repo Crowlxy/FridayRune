@@ -256,3 +256,72 @@ pub fn format_relative_time(unix_secs: i64, now_secs: i64) -> (String, String) {
     };
     (label, group)
 }
+
+/// Clipboard date heading by calendar day (C# `ClipboardRows.BucketOf`): 今日 / 昨日 / 今週 /
+/// 今月 / それ以前. `offset_secs` is the local UTC offset; `first_day_sun0` the first day of the
+/// week (0 = Sunday).
+pub fn clipboard_date_group(
+    unix_secs: i64,
+    now_secs: i64,
+    offset_secs: i64,
+    first_day_sun0: u8,
+) -> &'static str {
+    use friday_core::template::LocalDateTime;
+    let day = (unix_secs + offset_secs).div_euclid(86_400);
+    let today = (now_secs + offset_secs).div_euclid(86_400);
+    if day == today {
+        return "今日";
+    }
+    if day == today - 1 {
+        return "昨日";
+    }
+    let weekday = (today + 4).rem_euclid(7);
+    let week_start = today - (weekday - i64::from(first_day_sun0) + 7) % 7;
+    if day >= week_start && day <= today {
+        return "今週";
+    }
+    let at = LocalDateTime::from_unix_with_offset(unix_secs, offset_secs);
+    let now = LocalDateTime::from_unix_with_offset(now_secs, offset_secs);
+    if at.year == now.year && at.month == now.month {
+        return "今月";
+    }
+    "それ以前"
+}
+
+/// Seconds the local clock is ahead of UTC now.
+pub fn local_utc_offset_secs() -> i64 {
+    let local = crate::win32::local_date_time();
+    let local_secs = friday_core::template::days_from_civil(local.year, local.month, local.day)
+        * 86_400
+        + i64::from(local.hour) * 3600
+        + i64::from(local.minute) * 60
+        + i64::from(local.second);
+    // Rounded to the quarter hour: the two clocks are read a moment apart.
+    ((local_secs - now_unix()) as f64 / 900.0).round() as i64 * 900
+}
+
+#[cfg(test)]
+mod date_group_tests {
+    use super::clipboard_date_group;
+
+    #[test]
+    fn groups_by_calendar_day_week_and_month() {
+        // 2026-12-17 (Thursday) 09:00 JST.
+        let offset = 9 * 3600;
+        let day = 86_400;
+        let now = 1_796_256_000 + 14 * day;
+        let group = |secs: i64| clipboard_date_group(secs, now, offset, 0);
+        assert_eq!(group(now - 60), "今日");
+        // 23:00 yesterday is ten hours ago but still yesterday.
+        assert_eq!(group(now - 10 * 3600), "昨日");
+        assert_eq!(
+            group(now - 3 * day),
+            "今週",
+            "Monday of the week starting Sunday"
+        );
+        assert_eq!(group(now - 5 * day), "今月", "last Saturday");
+        assert_eq!(group(now - 4 * day), "今週", "Sunday starts the week");
+        assert_eq!(clipboard_date_group(now - 4 * day, now, offset, 1), "今月");
+        assert_eq!(group(now - 20 * day), "それ以前", "November");
+    }
+}

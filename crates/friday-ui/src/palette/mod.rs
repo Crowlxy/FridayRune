@@ -302,6 +302,7 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                     ClipboardTypeFilter::Image => glyphs::IMAGE,
                     ClipboardTypeFilter::Color => glyphs::COLOR,
                     ClipboardTypeFilter::File => glyphs::FILE,
+                    ClipboardTypeFilter::Email => glyphs::EMAIL,
                 };
                 (g, s.clipboard_filter.label())
             };

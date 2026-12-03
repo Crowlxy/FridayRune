@@ -69,6 +69,24 @@ fn matches_excluded_title(title: &str, excluded_titles: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reads_wide_drop_file_lists() {
+        let mut bytes = vec![0u8; 20];
+        bytes[0] = 20; // pFiles
+        bytes[16] = 1; // fWide
+        for path in [r"C:\a.txt", r"D:\資料"] {
+            bytes.extend(path.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        }
+        bytes.extend([0, 0]);
+        assert_eq!(super::drop_files_paths(&bytes), [r"C:\a.txt", r"D:\資料"]);
+        bytes[16] = 0;
+        assert!(
+            super::drop_files_paths(&bytes).is_empty(),
+            "ANSI lists are not read"
+        );
+        assert!(super::drop_files_paths(&bytes[..10]).is_empty());
+    }
+
     /// Writes a 3×2 picture to the real clipboard (run by hand: it replaces the clipboard).
     #[cfg(windows)]
     #[test]
@@ -212,6 +230,59 @@ fn outer_for_visible(
 pub(crate) enum ClipboardCapture {
     Text(String),
     Image(Vec<u8>),
+    /// Files copied in Explorer (`CF_HDROP`), at most [`MAX_CLIPBOARD_FILES`].
+    Files(Vec<String>),
+}
+
+/// Files kept from one copy (C# `ClipboardCapturePolicy.MaxFiles`).
+pub(crate) const MAX_CLIPBOARD_FILES: usize = 32;
+
+/// Paths of a `DROPFILES` block (`CF_HDROP`): the header's `pFiles` offset, then NUL-separated
+/// UTF-16 paths ending with an empty one. ANSI lists (`fWide` = 0) are not read.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn drop_files_paths(bytes: &[u8]) -> Vec<String> {
+    let dword = |at: usize| {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let (Some(offset), Some(wide)) = (dword(0), dword(16)) else {
+        return Vec::new();
+    };
+    let Some(list) = bytes.get(offset as usize..).filter(|_| wide != 0) else {
+        return Vec::new();
+    };
+    let units: Vec<u16> = list
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
+    units
+        .split(|&u| u == 0)
+        .take_while(|path| !path.is_empty())
+        .filter_map(|path| String::from_utf16(path).ok())
+        .collect()
+}
+
+/// Whether `path` is under a temporary folder whose files vanish soon (C#
+/// `ClipboardCapturePolicy.IsVolatile`): `%TEMP%`, `%LOCALAPPDATA%\Temp`, the browser cache,
+/// `%WINDIR%\Temp`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_volatile_path(path: &str) -> bool {
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    let local = env("LOCALAPPDATA");
+    let roots = [
+        std::env::temp_dir().display().to_string(),
+        format!(r"{local}\Temp"),
+        format!(r"{local}\Microsoft\Windows\INetCache"),
+        format!(r"{}\Temp", env("WINDIR")),
+    ];
+    let lower = path.to_lowercase();
+    roots.iter().any(|root| {
+        let root = root.trim_end_matches('\\').to_lowercase();
+        root.len() > 3 && lower.starts_with(&format!("{root}\\"))
+    })
 }
 
 pub(crate) const MAX_CLIPBOARD_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -614,6 +685,7 @@ mod imp {
         fn LoadLibraryExW(name: *const u16, file: Handle, flags: u32) -> Handle;
         fn GetProcAddress(module: Handle, name: *const u8) -> *const std::ffi::c_void;
         fn GetLocalTime(lp_system_time: *mut SystemTime);
+        fn GetLocaleInfoEx(locale: *const u16, lc_type: u32, data: *mut u16, len: i32) -> i32;
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> Handle;
         fn GlobalLock(h_mem: Handle) -> *mut u8;
         fn GlobalUnlock(h_mem: Handle) -> Bool;
@@ -1316,6 +1388,20 @@ mod imp {
         } else {
             "Windows".to_owned()
         };
+        // C# `ClipboardMonitor.StoreAsync`: copied files that still exist and are not in a
+        // temporary folder come first; with none left, the text (or image) is kept instead.
+        let files: Vec<String> = with_clipboard_data(CF_HDROP, |data, bytes| {
+            // SAFETY: Clipboard holds the locked global memory for exactly these bytes.
+            super::drop_files_paths(unsafe { std::slice::from_raw_parts(data, bytes) })
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|path| !super::is_volatile_path(path) && Path::new(path).exists())
+        .take(super::MAX_CLIPBOARD_FILES)
+        .collect();
+        if !files.is_empty() {
+            return Ok(Some((super::ClipboardCapture::Files(files), source)));
+        }
         let text = with_clipboard_data(CF_UNICODETEXT, |data, bytes| {
             let units = (bytes / size_of::<u16>()).min(super::MAX_CLIPBOARD_TEXT_UNITS + 1);
             // SAFETY: Win32 returns aligned global memory and units are bounded by its size.
@@ -2022,6 +2108,27 @@ mod imp {
         // SAFETY: The shell allocated `raw` with CoTaskMemAlloc (also on failure).
         unsafe { CoTaskMemFree(raw.cast()) };
         path
+    }
+
+    /// First day of the week of the user's region (0 = Sunday), as .NET `FirstDayOfWeek` with
+    /// user overrides reads it. Sunday when unknown.
+    pub fn first_day_of_week_sun0() -> u8 {
+        const LOCALE_IFIRSTDAYOFWEEK: u32 = 0x100C;
+        let mut data = [0u16; 4];
+        // SAFETY: A null locale name is the user default; the buffer length matches `data`.
+        let len = unsafe {
+            GetLocaleInfoEx(
+                std::ptr::null(),
+                LOCALE_IFIRSTDAYOFWEEK,
+                data.as_mut_ptr(),
+                data.len() as i32,
+            )
+        };
+        // "0" = Monday … "6" = Sunday.
+        match (len >= 2).then(|| data[0].wrapping_sub(u16::from(b'0'))) {
+            Some(day @ 0..=6) => ((day + 1) % 7) as u8,
+            _ => 0,
+        }
     }
 
     pub fn local_date_time() -> friday_core::template::LocalDateTime {
@@ -2997,6 +3104,9 @@ mod imp {
         None
     }
 
+    pub fn first_day_of_week_sun0() -> u8 {
+        0
+    }
     pub fn local_date_time() -> friday_core::template::LocalDateTime {
         friday_core::template::LocalDateTime::from_unix_with_offset(crate::paths::now_unix(), 0)
     }

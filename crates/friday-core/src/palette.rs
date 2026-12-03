@@ -78,8 +78,13 @@ fn rest_after_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 }
 
 /// Whether `provider` hands the question off to a web browser (copy + open browser).
+/// ChatGPT and Microsoft 365 Copilot answer in Friday only with their sign-in (audit H11, not
+/// ported), so they hand off too.
 pub fn is_browser_ai_provider(provider: Option<&str>) -> bool {
-    matches!(provider, Some("gemini" | "chatgpt-web" | "copilot-web"))
+    matches!(
+        provider,
+        Some("gemini" | "chatgpt" | "chatgpt-web" | "copilot" | "copilot-web")
+    )
 }
 
 /// Display name for an AI provider id (`None` or unknown -> `"AI"`).

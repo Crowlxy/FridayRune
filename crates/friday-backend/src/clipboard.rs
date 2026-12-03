@@ -20,6 +20,9 @@ pub struct ClipboardStore {
     db_path: PathBuf,
     conn: Option<Connection>,
     entries: Vec<ClipboardEntry>,
+    /// Items older than the loaded [`LOADED_ITEMS`] that the last search found in the database.
+    /// Kept so the found rows can be previewed, pasted, pinned, or deleted.
+    older: std::sync::Mutex<Vec<ClipboardEntry>>,
     last_seq: u32,
     #[cfg(windows)]
     listener: Option<listener::Listener>,
@@ -32,6 +35,7 @@ impl ClipboardStore {
             db_path,
             conn,
             entries: Vec::new(),
+            older: std::sync::Mutex::new(Vec::new()),
             last_seq: win32::clipboard_sequence_number(),
             #[cfg(windows)]
             listener: None,
@@ -42,6 +46,22 @@ impl ClipboardStore {
 
     pub fn entries(&self) -> &[ClipboardEntry] {
         &self.entries
+    }
+
+    /// The item `id`, loaded or found by the last search in the older history.
+    pub fn entry(&self, id: &ItemId) -> Option<ClipboardEntry> {
+        self.entries
+            .iter()
+            .find(|e| &e.id == id)
+            .cloned()
+            .or_else(|| {
+                self.older
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .find(|e| &e.id == id)
+                    .cloned()
+            })
     }
 
     pub fn db_path(&self) -> &Path {
@@ -105,6 +125,10 @@ impl ClipboardStore {
             Some((win32::ClipboardCapture::Image(bytes), source_app)) => {
                 self.record_image(&bytes, &source_app).unwrap_or(false)
             }
+            Some((win32::ClipboardCapture::Files(paths), source_app)) => {
+                self.record_files(&paths, &source_app);
+                true
+            }
             None => false,
         }
     }
@@ -113,7 +137,7 @@ impl ClipboardStore {
         let Some(conn) = &mut self.conn else {
             return Ok(false);
         };
-        let now = now_unix() as f64;
+        let now = next_stamp(conn);
         let id = format!("clip-image-{:016x}", simple_hash(bytes));
         let png = bytes.starts_with(b"\x89PNG\r\n\x1a\n");
         if !png && !has_items_blob(conn) {
@@ -206,6 +230,47 @@ impl ClipboardStore {
         Ok(())
     }
 
+    /// Moves a used item to the top of the history (C# `ClipboardStore.Promote`). Pinned items
+    /// keep their place.
+    pub fn promote(&mut self, id: &ItemId) {
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        let now = next_stamp(conn);
+        let changed = conn
+            .execute(
+                "UPDATE items SET created_at = ?1 WHERE id = ?2 AND pinned_at IS NULL",
+                params![now, &id.0],
+            )
+            .unwrap_or(0);
+        if changed > 0 {
+            self.older
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|e| &e.id != id);
+            self.reload_from_db();
+        }
+    }
+
+    /// Copies text Friday made (a path, a result, an answer) and, with the history on, keeps it
+    /// there: the monitor skips Friday's own writes (C# `RecordOwnCopy`).
+    pub fn write_own_copy(&mut self, text: &str, record: bool) -> Result<(), String> {
+        self.write_to_system_clipboard(text)?;
+        if record && !text.trim().is_empty() {
+            self.record_text(text.to_owned(), OWN_SOURCE.to_owned());
+        }
+        Ok(())
+    }
+
+    /// [`Self::write_own_copy`] for a file or folder (C# `RecordOwnFileCopy`).
+    pub fn write_own_file_copy(&mut self, path: &str, record: bool) -> Result<(), String> {
+        self.write_file_to_system_clipboard(path)?;
+        if record {
+            self.record_files(&[path.to_owned()], OWN_SOURCE);
+        }
+        Ok(())
+    }
+
     /// Copies a file/folder path as both `CF_HDROP` and text to the Windows clipboard
     /// without duplicating it on the next clipboard poll.
     pub fn write_file_to_system_clipboard(&mut self, path: &str) -> Result<(), String> {
@@ -234,7 +299,7 @@ impl ClipboardStore {
 
     /// Inserts or promotes a clipboard text item into SQLite and in-memory cache.
     pub fn record_text(&mut self, text: String, source_app: String) {
-        let now = now_unix() as f64;
+        let now = self.conn.as_ref().map_or(now_unix() as f64, next_stamp);
         let id = format!(
             "clip-{}-{}",
             now as i64,
@@ -269,13 +334,51 @@ impl ClipboardStore {
         self.reload_from_db();
     }
 
+    /// Adds copied files, one item per path (C# `ClipboardStore.AddFiles`). A path already in the
+    /// history moves to the top instead of being added again.
+    pub(crate) fn record_files(&mut self, paths: &[String], source_app: &str) {
+        let Some(conn) = &mut self.conn else {
+            return;
+        };
+        let now = next_stamp(conn);
+        let Ok(tx) = conn.transaction() else {
+            return;
+        };
+        // Earlier paths get slightly newer times, so the first copied file lists first.
+        for (i, path) in paths.iter().enumerate().rev() {
+            let at = now + (paths.len() - i) as f64 * 1e-3;
+            let updated = tx
+                .execute(
+                    "UPDATE items SET created_at = ?1, source_app = ?2 WHERE text = ?3 AND lower(kind) IN ('file', 'files')",
+                    params![at, source_app, path],
+                )
+                .unwrap_or(0);
+            if updated == 0 {
+                let id = format!(
+                    "clip-file-{}-{:08x}",
+                    now as i64,
+                    simple_hash(path.as_bytes()) & 0xFFFF_FFFF
+                );
+                let _ = tx.execute(
+                    "INSERT INTO items(id, kind, text, created_at, source_app) VALUES(?1, 'file', ?2, ?3, ?4)",
+                    params![&id, path, at, source_app],
+                );
+            }
+        }
+        let _ = tx.commit();
+        self.reload_from_db();
+    }
+
     /// Toggles pin state in SQLite and returns the new pinned status.
     pub fn toggle_pin(&mut self, id: &ItemId) -> bool {
-        let Some(entry) = self.entries.iter_mut().find(|e| &e.id == id) else {
+        let Some(entry) = self.entry(id) else {
             return false;
         };
-        entry.pinned = !entry.pinned;
-        let pinned = entry.pinned;
+        let pinned = !entry.pinned;
+        self.older
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| &e.id != id);
         if let Some(conn) = &self.conn {
             let pinned_val: Option<f64> = pinned.then_some(now_unix() as f64);
             let _ = conn.execute(
@@ -294,7 +397,10 @@ impl ClipboardStore {
         }
         let before = self.entries.len();
         self.entries.retain(|e| &e.id != id);
-        self.entries.len() != before
+        let mut older = self.older.lock().unwrap_or_else(|e| e.into_inner());
+        let older_before = older.len();
+        older.retain(|e| &e.id != id);
+        self.entries.len() != before || older.len() != older_before
     }
 
     /// Removes all non-pinned clipboard items from SQLite and returns the number removed.
@@ -324,71 +430,159 @@ impl ClipboardStore {
             })
             .cloned()
             .collect();
+        // C# searches the whole database: with more items than are loaded, older matches
+        // follow (up to C# `SearchLimit`, 200, in all).
+        if !q.is_empty() && self.entries.len() >= LOADED_ITEMS && out.len() < SEARCH_LIMIT {
+            let older = self.search_older(&q, filter, SEARCH_LIMIT - out.len());
+            out.extend(older.iter().cloned());
+            *self.older.lock().unwrap_or_else(|e| e.into_inner()) = older;
+        }
         out.sort_by_key(|a| std::cmp::Reverse(a.pinned));
         out
+    }
+
+    /// Items past the loaded ones whose text or source app contains `q` (lowercase), newest first.
+    fn search_older(
+        &self,
+        q: &str,
+        filter: ClipboardTypeFilter,
+        limit: usize,
+    ) -> Vec<ClipboardEntry> {
+        let Some(conn) = &self.conn else {
+            return Vec::new();
+        };
+        let pattern = format!(
+            "%{}%",
+            q.replace('\\', r"\\")
+                .replace('%', r"\%")
+                .replace('_', r"\_")
+        );
+        let Ok(mut stmt) = conn.prepare(
+            r"SELECT id, kind, COALESCE(text, ''), created_at, COALESCE(source_app, ''), pinned_at
+              FROM items
+              WHERE pinned_at IS NULL
+                AND (lower(COALESCE(text, '')) LIKE ?1 ESCAPE '\'
+                     OR lower(COALESCE(source_app, '')) LIKE ?1 ESCAPE '\')
+              ORDER BY created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        let loaded: std::collections::HashSet<&str> =
+            self.entries.iter().map(|e| e.id.0.as_str()).collect();
+        let now = clock();
+        let Ok(rows) = stmt.query_map(params![pattern], read_row) else {
+            return Vec::new();
+        };
+        rows.flatten()
+            .filter(|row| !loaded.contains(row.0.as_str()))
+            .map(|row| entry_from_row(row, now))
+            .filter(|e| filter == ClipboardTypeFilter::All || e.kind == filter)
+            .take(limit)
+            .collect()
     }
 
     fn reload_from_db(&mut self) {
         let Some(conn) = &self.conn else {
             return;
         };
-        let now = now_unix();
+        let now = clock();
         let Ok(mut stmt) = conn.prepare(
             "SELECT id, kind, COALESCE(text, ''), created_at, COALESCE(source_app, ''), pinned_at \
              FROM items \
              ORDER BY (pinned_at IS NOT NULL) DESC, COALESCE(pinned_at, created_at) DESC, created_at DESC \
-             LIMIT 500",
+             LIMIT ?1",
         ) else {
             return;
         };
-        let Ok(rows) = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let kind_raw: String = row.get(1)?;
-            let text: String = row.get(2)?;
-            let created_at: f64 = row.get(3)?;
-            let source_app: String = row.get(4)?;
-            let pinned_at: Option<f64> = row.get(5)?;
-            Ok((id, kind_raw, text, created_at, source_app, pinned_at))
-        }) else {
+        let Ok(rows) = stmt.query_map([LOADED_ITEMS], read_row) else {
             return;
         };
+        self.entries = rows.flatten().map(|row| entry_from_row(row, now)).collect();
+    }
+}
 
-        let mut list = Vec::new();
-        for row in rows.flatten() {
-            let (id, kind_raw, text, created_at, source_app, pinned_at) = row;
-            let (kind, color_rgba) = map_kind(&kind_raw, &text);
-            let title = first_nonempty_line(&text, kind);
-            let created_unix = created_at.round() as i64;
-            let (timestamp_label, date_group) = format_relative_time(created_unix, now);
-            let size_label = if kind == ClipboardTypeFilter::Image {
-                "画像".to_owned()
+/// A `created_at` above every item, also one stored earlier within the same second, so the
+/// newest copy (or the item just used) lists first.
+fn next_stamp(conn: &Connection) -> f64 {
+    let latest: f64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(created_at), 0) FROM items",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(0.0);
+    (now_unix() as f64).max(latest + 1e-3)
+}
+
+/// Source app shown for what Friday itself copied.
+const OWN_SOURCE: &str = "Friday";
+
+/// Items kept in memory, newest (and pinned) first.
+const LOADED_ITEMS: usize = 500;
+/// Most rows one search lists (C# `ClipboardStore.SearchLimit`).
+const SEARCH_LIMIT: usize = 200;
+
+/// `id, kind, text, created_at, source_app, pinned_at` of one `items` row.
+type ItemRow = (String, String, String, f64, String, Option<f64>);
+
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+/// `(now, local UTC offset, first day of the week with 0 = Sunday)` for the date headings.
+type Clock = (i64, i64, u8);
+
+fn clock() -> Clock {
+    (
+        now_unix(),
+        crate::paths::local_utc_offset_secs(),
+        win32::first_day_of_week_sun0(),
+    )
+}
+
+fn entry_from_row(row: ItemRow, (now, offset, first_day): Clock) -> ClipboardEntry {
+    {
+        let (id, kind_raw, text, created_at, source_app, pinned_at) = row;
+        let (kind, color_rgba) = map_kind(&kind_raw, &text);
+        let title = first_nonempty_line(&text, kind);
+        let created_unix = created_at.round() as i64;
+        let timestamp_label = format_relative_time(created_unix, now).0;
+        let date_group =
+            crate::paths::clipboard_date_group(created_unix, now, offset, first_day).to_owned();
+        let size_label = if kind == ClipboardTypeFilter::Image {
+            "画像".to_owned()
+        } else {
+            let chars = text.chars().count();
+            format!("{chars} 文字 ({})", format_bytes(text.len() as u64))
+        };
+        let file_missing = kind == ClipboardTypeFilter::File
+            && !text.trim().is_empty()
+            && !Path::new(text.trim()).exists();
+        ClipboardEntry {
+            id: ItemId::from(id.as_str()),
+            kind,
+            title,
+            full_text: text,
+            source_app: if source_app.is_empty() {
+                "Windows".to_owned()
             } else {
-                let chars = text.chars().count();
-                format!("{chars} 文字 ({})", format_bytes(text.len() as u64))
-            };
-            let file_missing = kind == ClipboardTypeFilter::File
-                && !text.trim().is_empty()
-                && !Path::new(text.trim()).exists();
-            list.push(ClipboardEntry {
-                id: ItemId::from(id.as_str()),
-                kind,
-                title,
-                full_text: text,
-                source_app: if source_app.is_empty() {
-                    "Windows".to_owned()
-                } else {
-                    source_app
-                },
-                timestamp_label,
-                date_group,
-                size_label,
-                dimensions: None,
-                color_rgba,
-                pinned: pinned_at.is_some(),
-                file_missing,
-            });
+                source_app
+            },
+            timestamp_label,
+            date_group,
+            size_label,
+            dimensions: None,
+            color_rgba,
+            pinned: pinned_at.is_some(),
+            file_missing,
         }
-        self.entries = list;
     }
 }
 
@@ -545,16 +739,7 @@ fn map_kind(raw: &str, text: &str) -> (ClipboardTypeFilter, Option<[u8; 4]>) {
         "image" => ClipboardTypeFilter::Image,
         "color" => ClipboardTypeFilter::Color,
         "file" | "files" => ClipboardTypeFilter::File,
-        _ => {
-            let t = text.trim();
-            if t.starts_with("http://") || t.starts_with("https://") {
-                ClipboardTypeFilter::Link
-            } else if try_parse_color(t).is_some() {
-                ClipboardTypeFilter::Color
-            } else {
-                ClipboardTypeFilter::Text
-            }
-        }
+        _ => classify_text(text),
     };
     let color_rgba = if kind == ClipboardTypeFilter::Color {
         try_parse_color(text.trim()).map(|c| c.rgba)
@@ -564,9 +749,92 @@ fn map_kind(raw: &str, text: &str) -> (ClipboardTypeFilter, Option<[u8; 4]>) {
     (kind, color_rgba)
 }
 
+/// Longest text still checked for a link, address, or color (C# `TextClassifier.DetectionLimit`).
+const DETECTION_LIMIT: usize = 2048;
+
+/// Bare domains ending in one of these are links (C# `CommonTopLevelDomains`): `report.pdf` and
+/// `index.html` also look like domains.
+const COMMON_TOP_LEVEL_DOMAINS: &[&str] = &[
+    "com", "org", "net", "edu", "gov", "io", "co", "ai", "app", "dev", "me", "info", "biz", "xyz",
+    "tv", "ly", "gg", "to", "uk", "us", "eu", "de", "fr", "es", "it", "nl", "se", "no", "fi", "dk",
+    "ch", "at", "be", "ie", "cz", "ru", "ua", "tr", "cn", "jp", "kr", "hk", "sg", "tw", "au", "nz",
+    "ca", "mx", "br", "ar", "za", "in",
+];
+
+/// Link, e-mail address, color, or plain text (C# `TextClassifier.Classify`, ADR-0026): long
+/// text is prose, then a color, then anything with whitespace is prose, then `scheme://` and
+/// `mailto:`, an address, and a bare domain with a common top-level domain.
+pub(crate) fn classify_text(text: &str) -> ClipboardTypeFilter {
+    if text.encode_utf16().count() > DETECTION_LIMIT {
+        return ClipboardTypeFilter::Text;
+    }
+    let token = text.trim();
+    if token.is_empty() {
+        return ClipboardTypeFilter::Text;
+    }
+    if try_parse_color(token).is_some() {
+        return ClipboardTypeFilter::Color;
+    }
+    if token.chars().any(char::is_whitespace) {
+        return ClipboardTypeFilter::Text;
+    }
+    if token
+        .get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("mailto:"))
+    {
+        return ClipboardTypeFilter::Email;
+    }
+    if let Some(separator) = token.find("://")
+        && separator > 0
+        && token[..separator]
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || matches!(c, '+' | '-' | '.'))
+    {
+        return ClipboardTypeFilter::Link;
+    }
+    if let [local, domain] = token.split('@').collect::<Vec<_>>()[..]
+        && !local.is_empty()
+        && top_level_label(domain).is_some()
+    {
+        return ClipboardTypeFilter::Email;
+    }
+    let host = token
+        .find(['/', '?', '#', ':'])
+        .map_or(token, |end| &token[..end]);
+    let bare_domain = host
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case("www."))
+        || (!host.chars().any(char::is_uppercase)
+            && top_level_label(host).is_some_and(|tld| COMMON_TOP_LEVEL_DOMAINS.contains(&tld)));
+    if bare_domain {
+        ClipboardTypeFilter::Link
+    } else {
+        ClipboardTypeFilter::Text
+    }
+}
+
+/// The last label when every label is a host label (C# `TopLevelLabel`).
+fn top_level_label(host: &str) -> Option<&str> {
+    let labels: Vec<&str> = host.split('.').collect();
+    let host_label =
+        |l: &&str| !l.is_empty() && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    if labels.len() < 2 || !labels.iter().all(host_label) {
+        return None;
+    }
+    let tld = labels[labels.len() - 1];
+    (tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())).then_some(tld)
+}
+
 fn first_nonempty_line(text: &str, kind: ClipboardTypeFilter) -> String {
     if kind == ClipboardTypeFilter::Image && text.trim().is_empty() {
         return "クリップボード画像".to_owned();
+    }
+    // C# `RowVm`: a file row shows its name (the path is in the preview).
+    if kind == ClipboardTypeFilter::File {
+        let path = text.trim().trim_end_matches(['\\', '/']);
+        if let Some(name) = Path::new(path).file_name() {
+            return name.to_string_lossy().into_owned();
+        }
     }
     let line = text
         .lines()
@@ -592,6 +860,126 @@ fn simple_hash(bytes: &[u8]) -> u64 {
 #[cfg(all(windows, test))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn classifies_links_addresses_and_colors_like_csharp() {
+        use ClipboardTypeFilter::{Color, Email, Link, Text};
+        for (text, kind) in [
+            ("https://example.com/a?b", Link),
+            ("HTTPS://EXAMPLE.COM", Link),
+            ("vscode://file/c", Link),
+            ("example.com", Link),
+            ("www.Example.org/x", Link),
+            ("docs.example.jp#top", Link),
+            ("report.pdf", Text),
+            ("Setup.Exe", Text),
+            ("index.html", Text),
+            ("taro@example.co.jp", Email),
+            ("MAILTO:taro@example.com", Email),
+            ("a@b@example.com", Text),
+            ("@example.com", Text),
+            ("#ff8800", Color),
+            ("見積 example.com", Text),
+            ("", Text),
+        ] {
+            assert_eq!(classify_text(text), kind, "{text}");
+        }
+        assert_eq!(classify_text(&"a".repeat(2049)), Text);
+    }
+
+    #[test]
+    fn search_reaches_items_older_than_the_loaded_ones() {
+        let root = crate::tests::temp_root("clipboard-older");
+        let mut store = ClipboardStore::open(root.join("clipboard.db"));
+        {
+            let conn = store.conn.as_mut().unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO items(id, kind, text, created_at) VALUES ('old', 'text', '古い見積 100%', 1)",
+                [],
+            )
+            .unwrap();
+            for i in 0..LOADED_ITEMS {
+                tx.execute(
+                    "INSERT INTO items(id, kind, text, created_at) VALUES (?1, 'text', ?2, ?3)",
+                    params![format!("n{i}"), format!("新しい {i}"), 10 + i as i64],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        store.reload_from_db();
+        assert!(store.entries().iter().all(|e| e.id.0 != "old"));
+        let hits = store.search("古い見積", ClipboardTypeFilter::All);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.0, "old");
+        assert_eq!(
+            store.search("0%", ClipboardTypeFilter::All).len(),
+            1,
+            "% is literal"
+        );
+        assert!(store.search("古い", ClipboardTypeFilter::Image).is_empty());
+        // The found item can be used and pinned like a loaded one.
+        let old = ItemId::from("old");
+        store.search("古い", ClipboardTypeFilter::All);
+        assert_eq!(store.entry(&old).unwrap().full_text, "古い見積 100%");
+        assert!(store.toggle_pin(&old));
+        assert!(store.entries().iter().any(|e| e.id == old && e.pinned));
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_used_item_moves_to_the_top_and_pins_stay() {
+        let root = crate::tests::temp_root("clipboard-promote");
+        let mut store = ClipboardStore::open(root.join("clipboard.db"));
+        store.record_text("一".to_owned(), "a".to_owned());
+        store.record_text("二".to_owned(), "a".to_owned());
+        store.record_text("三".to_owned(), "a".to_owned());
+        let id_of = |store: &ClipboardStore, text: &str| {
+            store
+                .entries()
+                .iter()
+                .find(|e| e.full_text == text)
+                .unwrap()
+                .id
+                .clone()
+        };
+        let first = id_of(&store, "一");
+        store.promote(&first);
+        assert_eq!(store.entries()[0].full_text, "一");
+        let second = id_of(&store, "二");
+        assert!(store.toggle_pin(&second));
+        let before: Vec<_> = store.entries().iter().map(|e| e.id.clone()).collect();
+        store.promote(&second);
+        let after: Vec<_> = store.entries().iter().map(|e| e.id.clone()).collect();
+        assert_eq!(before, after, "a pinned item keeps its place");
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn copied_files_are_one_item_each_and_move_up_when_copied_again() {
+        let root = crate::tests::temp_root("clipboard-files");
+        let mut store = ClipboardStore::open(root.join("clipboard.db"));
+        let a = r"C:\Work\見積.xlsx".to_owned();
+        let b = r"C:\Work\資料".to_owned();
+        store.record_files(&[a.clone(), b.clone()], "explorer");
+        let titles: Vec<_> = store.entries().iter().map(|e| e.title.clone()).collect();
+        assert_eq!(titles, ["見積.xlsx", "資料"], "first copied lists first");
+        assert!(
+            store
+                .entries()
+                .iter()
+                .all(|e| e.kind == ClipboardTypeFilter::File)
+        );
+        store.record_files(std::slice::from_ref(&b), "explorer");
+        assert_eq!(store.entries().len(), 2, "no duplicate");
+        assert_eq!(store.entries()[0].full_text, b);
+        assert_eq!(store.search("", ClipboardTypeFilter::File).len(), 2);
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
 
     #[test]
     fn previews_stored_blob_and_legacy_file_path() {

@@ -909,7 +909,7 @@ impl RealBackend {
         if let Some(item) = self.manual_items.get(&id.0) {
             return Some(item.target_path.clone());
         }
-        if let Some(clip) = self.clipboard.entries().iter().find(|c| &c.id == id) {
+        if let Some(clip) = self.clipboard.entry(id) {
             return Some(clip.full_text.clone());
         }
         if let Some(snip) = self.snippet_library.iter().find(|s| &s.id == id) {
@@ -2137,7 +2137,7 @@ impl PreviewService for RealBackend {
     }
 
     fn preview_clipboard(&self, id: &ItemId) -> PreviewData {
-        if let Some(entry) = self.clipboard.entries().iter().find(|e| &e.id == id) {
+        if let Some(entry) = &self.clipboard.entry(id) {
             if entry.kind == ClipboardTypeFilter::Image {
                 if let Some(wake) = &self.wake_preview {
                     let key = (id.clone(), entry.full_text.clone());
@@ -2218,7 +2218,8 @@ impl ActionService for RealBackend {
         match mode {
             PaletteMode::Clipboard => {
                 let default_action = self.loaded_settings.settings.clipboard_default_action;
-                let clip = self.clipboard.entries().iter().find(|c| &c.id == id);
+                let clip = self.clipboard.entry(id);
+                let clip = clip.as_ref();
                 let pinned = clip.is_some_and(|c| c.pinned);
                 let has_plain = clip.is_none_or(|c| c.kind != ClipboardTypeFilter::Image);
                 // C# `OpenClipActions`: 「AI で…」 for text clips while AI is on.
@@ -2286,6 +2287,27 @@ impl ActionService for RealBackend {
                         requires_confirm: false,
                         separator_before: true,
                     });
+                }
+                // C# `OpenClipActions`: a copied file can be shown, opened, or its path copied.
+                if clip.is_some_and(|c| c.kind == ClipboardTypeFilter::File) {
+                    for (i, (action, label, glyph)) in [
+                        ("reveal", "エクスプローラーで表示", '\u{F419}'),
+                        ("open", "開く", '\u{F583}'),
+                        ("copy-path", "パスをコピー", '\u{F32C}'),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        entries.push(ActionEntry {
+                            id: action.to_owned(),
+                            label: label.to_owned(),
+                            glyph,
+                            shortcut: vec![],
+                            destructive: false,
+                            requires_confirm: false,
+                            separator_before: i == 0,
+                        });
+                    }
                 }
                 entries.extend(vec![
                     ActionEntry {
@@ -2810,7 +2832,8 @@ impl ActionService for RealBackend {
         }
 
         match action_id {
-            "copy-text" | "paste" | "paste_plain" | "paste_snippet" | "paste-keep-open" => {
+            "copy-text" | "copy-snippet" | "paste" | "paste_plain" | "paste_snippet"
+            | "paste-keep-open" => {
                 let should_paste = matches!(
                     action_id,
                     "paste" | "paste_plain" | "paste_snippet" | "paste-keep-open"
@@ -2824,7 +2847,7 @@ impl ActionService for RealBackend {
                     _ => 0,
                 };
 
-                if let Some(clip) = self.clipboard.entries().iter().find(|c| &c.id == target) {
+                if let Some(clip) = self.clipboard.entry(target) {
                     let written = if clip.kind == ClipboardTypeFilter::Image {
                         if action_id == "paste_plain" {
                             // C# `ClipboardRules.Resolve`: an image has no plain-text form.
@@ -2833,6 +2856,15 @@ impl ActionService for RealBackend {
                             };
                         }
                         self.clipboard.write_image_to_system_clipboard(target)
+                    } else if clip.kind == ClipboardTypeFilter::File && action_id != "paste_plain" {
+                        // C# `WriteClipAsync`: the file itself (plain text pastes the path).
+                        let path = clip.full_text.trim().to_owned();
+                        if !Path::new(&path).exists() {
+                            return ActionResult::Error {
+                                message: "ファイルが移動または削除されています".to_owned(),
+                            };
+                        }
+                        self.clipboard.write_file_to_system_clipboard(&path)
                     } else {
                         let txt = clip.full_text.clone();
                         self.clipboard.write_to_system_clipboard(&txt)
@@ -2840,6 +2872,8 @@ impl ActionService for RealBackend {
                     if let Err(message) = written {
                         return ActionResult::Error { message };
                     }
+                    // C# `PerformClipAsync`: a used item moves to the top.
+                    self.clipboard.promote(target);
                     if should_paste && paste_hwnd.is_some() {
                         if let Err(message) = win32::paste_into_window_checked(
                             paste_hwnd,
@@ -2889,8 +2923,13 @@ impl ActionService for RealBackend {
                 }
                 // Also support copying/pasting raw text (e.g. expanded snippet with arguments,
                 // calculator/color result, or AI answer passed via ItemId).
-                let write_res = if action_id == "paste_snippet" {
+                let write_res = if matches!(action_id, "paste_snippet" | "copy-snippet") {
                     self.clipboard.write_private_to_system_clipboard(&target.0)
+                } else if action_id == "copy-text" {
+                    // A result or an answer copied from Friday stays in the history (C#
+                    // `RecordOwnCopy`).
+                    let record = self.loaded_settings.settings.clipboard_enabled;
+                    self.clipboard.write_own_copy(&target.0, record)
                 } else {
                     self.clipboard.write_to_system_clipboard(&target.0)
                 };
@@ -2925,7 +2964,8 @@ impl ActionService for RealBackend {
                     };
                 };
                 let is_uri = path.starts_with("ms-settings:");
-                match self.clipboard.write_to_system_clipboard(&path) {
+                let record = self.loaded_settings.settings.clipboard_enabled;
+                match self.clipboard.write_own_copy(&path, record) {
                     Ok(()) => ActionResult::Success {
                         notice: if is_uri {
                             "URI をコピーしました"
@@ -2943,7 +2983,8 @@ impl ActionService for RealBackend {
                         message: "コピーする名前が見つかりません".to_owned(),
                     };
                 };
-                match self.clipboard.write_to_system_clipboard(&name) {
+                let record = self.loaded_settings.settings.clipboard_enabled;
+                match self.clipboard.write_own_copy(&name, record) {
                     Ok(()) => ActionResult::Success {
                         notice: "名前をコピーしました".to_owned(),
                     },
@@ -2957,7 +2998,8 @@ impl ActionService for RealBackend {
                     };
                 };
                 let is_dir = Path::new(&path).is_dir();
-                match self.clipboard.write_file_to_system_clipboard(&path) {
+                let record = self.loaded_settings.settings.clipboard_enabled;
+                match self.clipboard.write_own_file_copy(&path, record) {
                     Ok(()) => ActionResult::Success {
                         notice: if is_dir {
                             "フォルダをコピーしました"

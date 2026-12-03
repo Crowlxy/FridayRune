@@ -45,6 +45,7 @@ pub const PIN: &str = "\u{F602}";
 pub const PASTE: &str = "\u{F2D6}";
 pub const TEXT: &str = "\u{F7E5}";
 pub const COLOR: &str = "\u{E5FE}";
+pub const EMAIL: &str = "\u{F507}";
 pub const BACK: &str = "\u{F2AA}";
 pub const FORWARD: &str = "\u{F2B0}";
 pub const NOTES_BROWSE: &str = "\u{F77B}";

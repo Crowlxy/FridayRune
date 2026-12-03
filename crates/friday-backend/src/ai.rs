@@ -389,10 +389,10 @@ impl AiRunner {
 
         // Browser-backed providers open immediately in the system browser (matching Friday `AiBrowserHandoff`).
         if matches!(provider.as_str(), "chatgpt" | "copilot" | "gemini") {
-            let url = browser_ai_url(&provider, prompt);
-            let (answer, status) = match win32::shell_open(&url) {
+            let url = browser_ai_url(&provider);
+            let (answer, status) = match win32::shell_open(url) {
                 Ok(()) => (
-                    format!("ブラウザで {display_provider} を開きました。\n\nURL: `{url}`"),
+                    format!("ブラウザで {display_provider} を開きました。質問は送っていません。"),
                     AiTurnStatus::Done,
                 ),
                 Err(err) => (
@@ -421,7 +421,8 @@ impl AiRunner {
         let updates = Arc::clone(&self.pending_updates);
         let wake = self.wake.clone();
         let cfg_clone = cfg.clone();
-        let prompt_owned = prompt.to_owned();
+        // C# `PromptFor`: a follow-up carries the conversation so far.
+        let prompt_owned = prompt_for(&turns[..turn_index], prompt);
 
         let _ = thread::Builder::new()
             .name("friday-ai-worker".to_owned())
@@ -552,27 +553,47 @@ fn provider_display_name(id: &str, cfg: &AiConfig) -> String {
     }
 }
 
-fn browser_ai_url(provider: &str, prompt: &str) -> String {
-    let encoded = percent_encode(prompt);
+/// The provider's official entry page. The question never goes into the URL (C#
+/// `AiBrowserHandoff`): it would stay in the browser history and the site's logs.
+fn browser_ai_url(provider: &str) -> &'static str {
     match provider {
-        "chatgpt" => format!("https://chatgpt.com/?q={encoded}"),
-        "copilot" => format!("https://m365.cloud.microsoft/chat/?q={encoded}"),
-        _ => format!("https://gemini.google.com/app?q={encoded}"),
+        "chatgpt" | "chatgpt-web" => "https://chatgpt.com/",
+        "copilot" | "copilot-web" => "https://m365.cloud.microsoft/chat",
+        _ => "https://gemini.google.com/app",
     }
 }
 
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 2);
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push('+');
-        } else {
-            out.push_str(&format!("%{b:02X}"));
+/// C# `AiPolicy.MaximumPromptCharacters` (UTF-16 units).
+const MAX_PROMPT_UNITS: usize = 32_000;
+
+/// What `question` sends after `history` (C# `AiConversation.PromptFor`): the earlier finished
+/// questions and answers first, dropping the oldest while the whole is over 32,000 UTF-16
+/// units; the question alone when even one exchange does not fit.
+pub(crate) fn prompt_for(history: &[AiTurn], question: &str) -> String {
+    let mut kept: Vec<&AiTurn> = history
+        .iter()
+        .filter(|t| {
+            matches!(t.status, AiTurnStatus::Done | AiTurnStatus::Stopped)
+                && !t.answer_markdown.is_empty()
+        })
+        .collect();
+    while !kept.is_empty() {
+        let mut text = "これまでの会話です。続けて、最後の質問に答えてください。\n".to_owned();
+        for turn in &kept {
+            text.push_str("\n[質問]\n");
+            text.push_str(turn.question.trim());
+            text.push_str("\n\n[回答]\n");
+            text.push_str(turn.answer_markdown.trim());
+            text.push('\n');
         }
+        text.push_str("\n[最後の質問]\n");
+        text.push_str(question.trim());
+        if text.encode_utf16().count() <= MAX_PROMPT_UNITS {
+            return text;
+        }
+        kept.remove(0);
     }
-    out
+    question.to_owned()
 }
 
 /// Searches `PATH` (or an explicit configured path) for a CLI tool on Windows/Unix.
@@ -1412,6 +1433,58 @@ fn drive_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turn(question: &str, answer: &str, status: AiTurnStatus) -> AiTurn {
+        AiTurn {
+            question: question.to_owned(),
+            answer_markdown: answer.to_owned(),
+            provider: "Claude".to_owned(),
+            status,
+        }
+    }
+
+    #[test]
+    fn a_follow_up_carries_the_finished_exchanges() {
+        assert_eq!(prompt_for(&[], " 最初 "), " 最初 ");
+        let history = [
+            turn("一つ目", "答え1", AiTurnStatus::Done),
+            turn("失敗", "エラー", AiTurnStatus::Error),
+            turn("止めた", "途中", AiTurnStatus::Stopped),
+        ];
+        assert_eq!(
+            prompt_for(&history, "次は？"),
+            "これまでの会話です。続けて、最後の質問に答えてください。\n\
+             \n[質問]\n一つ目\n\n[回答]\n答え1\n\
+             \n[質問]\n止めた\n\n[回答]\n途中\n\
+             \n[最後の質問]\n次は？"
+        );
+        // The oldest exchange goes first when the whole is too long.
+        let long = "あ".repeat(31_990);
+        let history = [
+            turn("古い", &long, AiTurnStatus::Done),
+            turn("新しい", "短い", AiTurnStatus::Done),
+        ];
+        let prompt = prompt_for(&history, "質問");
+        assert!(
+            !prompt.contains("古い") && prompt.contains("新しい"),
+            "{}",
+            prompt.chars().take(60).collect::<String>()
+        );
+        assert_eq!(
+            prompt_for(
+                &[turn("q", &"あ".repeat(32_000), AiTurnStatus::Done)],
+                "質問"
+            ),
+            "質問"
+        );
+    }
+
+    #[test]
+    fn browser_hand_off_never_puts_the_question_in_the_url() {
+        for provider in ["chatgpt", "copilot", "gemini", "chatgpt-web", "copilot-web"] {
+            assert!(!browser_ai_url(provider).contains('?'), "{provider}");
+        }
+    }
 
     #[test]
     fn parses_provider_mentions_and_keeps_regular_prompts() {

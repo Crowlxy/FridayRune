@@ -985,6 +985,13 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     {
         show_palette(s, tx, &handle, PaletteMode::Snippets, false);
         s.select_keyword_snippet(&id, tx);
+        // C# `ShowPromptPalette`: a palette that did not get the foreground closes (and forgets
+        // the keyword), or the argument typed next would go to the app and the paste would delete
+        // the wrong characters. Same check as after a paste in place.
+        if let Ok(mut at) = bridge.paste_in_place_verify_at.lock() {
+            *at = Some(Instant::now() + Duration::from_millis(300));
+        }
+        tx.wake_after(Duration::from_millis(300));
         dirty = true;
     }
 

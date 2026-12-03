@@ -84,7 +84,7 @@ mod platform {
     use crate::{Wake, clipboard, win32};
     use friday_core::placement::DesktopDoubleClick;
     use friday_core::template::{
-        SnippetContext, SnippetRef, snippet_expand, snippet_uses_clipboard,
+        SnippetContext, SnippetRef, snippet_arguments, snippet_expand, snippet_uses_clipboard,
     };
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -1032,19 +1032,8 @@ mod platform {
             return;
         }
         let snippet = &binding.library[index];
-        let context = SnippetContext {
-            clipboard_history: if snippet_uses_clipboard(snippet, &binding.library) {
-                clipboard::snippet_clipboard_texts(db, binding.clipboard_history)
-            } else {
-                Vec::new()
-            },
-            selection: String::new(),
-            now: win32::local_date_time(),
-            locale: "ja-JP".to_owned(),
-            fixed_uuid: None,
-        };
-        let expanded = snippet_expand(snippet, &binding.library, &context, &HashMap::new());
-        if !expanded.missing_arguments.is_empty() {
+        // C# `PromptKeywordArguments`: a snippet with any argument asks for it in the palette.
+        if !snippet_arguments(snippet, &binding.library).is_empty() {
             let mut state = shared.state.lock().unwrap();
             if !Arc::ptr_eq(&state.binding, binding) || !still_focused() {
                 return;
@@ -1060,6 +1049,18 @@ mod platform {
             }
             return;
         }
+        let context = SnippetContext {
+            clipboard_history: if snippet_uses_clipboard(snippet, &binding.library) {
+                clipboard::snippet_clipboard_texts(db, binding.clipboard_history)
+            } else {
+                Vec::new()
+            },
+            selection: String::new(),
+            now: win32::local_date_time(),
+            locale: "ja-JP".to_owned(),
+            fixed_uuid: None,
+        };
+        let expanded = snippet_expand(snippet, &binding.library, &context, &HashMap::new());
         if expanded.text.is_empty() || !still_focused() {
             return;
         }

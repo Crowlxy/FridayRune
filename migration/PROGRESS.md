@@ -239,3 +239,9 @@
 - M6（引数付きスニペットのキーワード展開、IME 変換中は展開しない）、M7（Alt+Enter で開いたまま貼り付け）、M8（タスクの切替の失敗を表示）、M9（ゴミ箱へ移したファイルを隠す）、M10（候補を選んだら一覧を閉じる）、M11（設定の区画名で検索）、M12（`\?\` のパス）。
 - 保留: M6 の展開通知（別の通知窓が要る）と UI Automation のパスワード判定（常駐の UI Automation を避ける）。理由は DEC-0023。
 - 検証: 各項目に UI テスト・バックエンドテストを追加。`friday-core` 60、`friday-backend` 133、`friday-ui` 219 件 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。キーワード展開の実機確認はしていない（Raw Input の経路はテストで動かせない）。
+
+## 2026-12-03 — パリティ監査 M13〜M21
+
+- M13（ファイルのコピー、メールアドレスの種類）、M14（500 件より古い履歴の検索）、M15（リンク・メールの判定）、M16（使った項目を先頭へ、Friday のコピーを履歴へ）、M17（暦日の見出し）、M19（会話の文脈）、M21（ブラウザへの引き渡しを確認経由に、URL に質問を入れない）。M18 は H8 で済み。方針は DEC-0024。
+- M6 の追加修正: 引数があれば常に尋ねる、前面に出られなければ閉じる。
+- 検証: M1〜M12 の時点で `friday-app` 8、`friday-backend` 131 + 3 ignored、`friday-core` 60、`friday-ui` 219 件 PASS。M13〜M17 の時点で backend 137 + 3 ignored、ui 219 PASS。M19・M21 のテストを追加して該当分 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。

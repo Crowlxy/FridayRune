@@ -407,7 +407,8 @@ fn civil_from_days(z: i64) -> (i32, u8, u8) {
     (year as i32, m as u8, d as u8)
 }
 
-fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
+/// Days since 1970-01-01 of the civil date `y-m-d` (proleptic Gregorian).
+pub fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
     let y = i64::from(y) - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;

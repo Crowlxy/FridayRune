@@ -3923,3 +3923,20 @@ fn settings_search_by_group_name_lists_its_categories() {
     assert!(cats.contains(&SettingsCategory::Extensions), "{cats:?}");
     assert!(cats.contains(&SettingsCategory::Ai), "{cats:?}");
 }
+
+// ── M21: a browser AI question is confirmed and copied, never sent in a URL ─
+
+#[test]
+fn ai_screen_hands_browser_questions_off_through_the_confirmation() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.push_mode(PaletteMode::Ai);
+        s.set_query("@chatgpt 秘密の質問");
+    });
+    let before = ui.state().backend.ai_turns().len();
+    ui.key(Key::Enter);
+    let dialog = ui.state().confirm_dialog.clone().expect("confirmation");
+    assert_eq!(dialog.pending_action_id, crate::state::AI_BROWSER_OPEN);
+    assert_eq!(dialog.pending_target_id.0, "chatgpt\n秘密の質問");
+    assert_eq!(ui.state().backend.ai_turns().len(), before, "nothing was sent");
+}

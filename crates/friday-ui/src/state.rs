@@ -2374,7 +2374,7 @@ impl FridayUiState {
         if !carry.is_empty() {
             // A new question from the Launcher starts a fresh conversation (C# `AskAi`).
             self.backend.clear_ai_conversation();
-            self.backend.ask_ai(&carry);
+            self.ask_ai_text(&carry);
         }
     }
 
@@ -2471,7 +2471,7 @@ impl FridayUiState {
             }
             let prompt = self.query.text.trim().to_owned();
             if !prompt.is_empty() {
-                self.backend.ask_ai(&prompt);
+                self.ask_ai_text(&prompt);
                 self.query.clear();
             } else {
                 self.copy_last_ai_answer();
@@ -2543,7 +2543,7 @@ impl FridayUiState {
                     let prompt = prompt.to_owned();
                     self.push_mode(target_mode);
                     self.backend.clear_ai_conversation();
-                    self.backend.ask_ai(&prompt);
+                    self.ask_ai_text(&prompt);
                     return;
                 }
                 self.push_mode(target_mode);
@@ -2605,6 +2605,36 @@ impl FridayUiState {
         }
     }
 
+    /// Sends `text` typed in AI (or carried from the Launcher). A question for a browser provider
+    /// (an `@` mention or the default) goes through the confirmed copy-and-open hand-off instead,
+    /// never into a URL (C# `AiBrowserHandoff`). Returns `true` when it was sent to the backend.
+    fn ask_ai_text(&mut self, text: &str) -> bool {
+        let ask = parse_ai_query(text, true)
+            .filter(|ask| ask.provider.is_some())
+            .unwrap_or_else(|| AiAsk {
+                provider: None,
+                prompt: text.trim().to_owned(),
+            });
+        let provider = ask.provider.clone().or_else(|| {
+            let default = self
+                .backend
+                .settings()
+                .ai_default_provider
+                .trim()
+                .to_ascii_lowercase();
+            (!default.is_empty()).then_some(default)
+        });
+        if is_browser_ai_provider(provider.as_deref()) {
+            self.submit_ai_ask(&AiAsk {
+                provider,
+                prompt: ask.prompt,
+            });
+            return false;
+        }
+        self.backend.ask_ai(text);
+        true
+    }
+
     /// Submits a Launcher AI prefix query (`ai ...`, `@claude ...`, `@gemini ...`, etc.).
     pub fn submit_ai_ask(&mut self, ask: &AiAsk) {
         // C# `MainWindow.AskAi`: an empty question does nothing (no HUD).
@@ -2645,7 +2675,7 @@ impl FridayUiState {
         };
         let url = match provider {
             "gemini" => "https://gemini.google.com/app",
-            "copilot-web" => "https://m365.cloud.microsoft/chat",
+            "copilot" | "copilot-web" => "https://m365.cloud.microsoft/chat",
             _ => "https://chatgpt.com/",
         };
         self.confirm_dialog = None;
@@ -2958,8 +2988,9 @@ impl FridayUiState {
         }
         let text = expansion.map_or_else(|| snip.template.clone(), |e| e.text);
         let text = fill_legacy_placeholders(&text, values);
+        // An expanded snippet is copied like it is pasted: kept out of the history.
         let action = if copy_only {
-            "copy-text"
+            "copy-snippet"
         } else {
             "paste_snippet"
         };
@@ -3119,7 +3150,7 @@ impl FridayUiState {
                         action_id,
                         "open" | "reveal" | "paste" | "paste_plain" | "paste_snippet"
                     )
-                    || (action_id == "copy-text"
+                    || (matches!(action_id, "copy-text" | "copy-snippet")
                         && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
                 if hides && self.active_window == FridayWindowKind::Palette {
                     self.hide_requested = true;
@@ -5619,6 +5650,10 @@ pub fn clipboard_icon(c: &ClipboardEntry) -> IconHint {
             },
             ClipboardTypeFilter::File => IconHint::Glyph {
                 codepoint: '\u{F379}',
+                tone: None,
+            },
+            ClipboardTypeFilter::Email => IconHint::Glyph {
+                codepoint: '\u{F507}',
                 tone: None,
             },
             _ => IconHint::Glyph {

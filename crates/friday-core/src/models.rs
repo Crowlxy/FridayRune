@@ -240,16 +240,19 @@ pub enum ClipboardTypeFilter {
     Image,
     Color,
     File,
+    /// An e-mail address or `mailto:` (C# `TextForm.Email`).
+    Email,
 }
 
 impl ClipboardTypeFilter {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::All,
         Self::Text,
         Self::Link,
         Self::Image,
         Self::Color,
         Self::File,
+        Self::Email,
     ];
 
     pub fn label(self) -> &'static str {
@@ -260,6 +263,7 @@ impl ClipboardTypeFilter {
             Self::Image => "画像",
             Self::Color => "色",
             Self::File => "ファイル",
+            Self::Email => "メールアドレス",
         }
     }
 }
