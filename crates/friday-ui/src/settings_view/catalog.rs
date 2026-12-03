@@ -49,7 +49,6 @@ pub enum Custom {
     PopToRoot,
     EscapeKeyBehavior,
     AiModel,
-    ApiKey,
     /// Live index summary (`FridayBackend::index_status`): count subtitle + 走査中…/最新 badge.
     IndexStatus,
     /// 「今すぐ再走査する」 (`trigger_index_rescan`).
@@ -406,12 +405,6 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "Bluetooth やディスプレイなどの設定ページを検索に出します。",
                         Bool(field!(windows_settings_enabled)),
                     ),
-                    r(
-                        "表示",
-                        "空の検索で「Windows 設定」の区画を表示する",
-                        "",
-                        Mock("ws.section", true),
-                    ),
                 ]
             }
         }
@@ -543,12 +536,6 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "",
                         Control::Custom(self::Custom::Hotkey(HotkeyTarget::Tiles)),
                     ),
-                    r(
-                        "マス",
-                        "新しいタブのマスの大きさ",
-                        "",
-                        Choice("tile.size", &["小", "標準", "大"], 1),
-                    ),
                 ]
             }
         }
@@ -567,7 +554,6 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "オフのときは Enter や Ctrl+数字で元のアプリへ直接貼り付けます。",
                         Bool(field!(clipboard_default_copy)),
                     ),
-                    r("", "ランチャーに表示", "", Mock("clip.launcher", true)),
                     r(
                         "ショートカット",
                         "クリップボード履歴を開く",
@@ -580,7 +566,6 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "",
                         Control::Custom(self::Custom::ClipRetention),
                     ),
-                    r("保存", "画像を保存する", "", Mock("clip.images", true)),
                     r(
                         "保存",
                         "履歴をクリア",
@@ -591,7 +576,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "除外",
                         "パスワード管理アプリを除外する",
                         "KeePass・1Password などのコピーを記録しません。",
-                        Mock("clip.exclude_pw", true),
+                        Bool(field!(clipboard_exclude_passwords)),
                     ),
                     r(
                         "除外",
@@ -671,12 +656,6 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "フォルダを追加…",
                         "",
                         Control::Custom(self::Custom::AddFolder),
-                    ),
-                    r(
-                        "本文検索",
-                        "本文を検索する（content:）",
-                        "Office 文書・PDF・テキストの本文を検索します。",
-                        Mock("fs.content", true),
                     ),
                 ]
             }
@@ -822,18 +801,11 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "ランチャーから AI に質問します。",
                         Bool(field!(ai_enabled)),
                     ),
-                    r("", "ランチャーに表示", "", Mock("ai.launcher", true)),
                     r(
                         "モデル",
                         "既定のモデル",
                         "",
                         Control::Custom(self::Custom::AiModel),
-                    ),
-                    r(
-                        "モデル",
-                        "API キー",
-                        "",
-                        Control::Custom(self::Custom::ApiKey),
                     ),
                     r(
                         "AI Actions",

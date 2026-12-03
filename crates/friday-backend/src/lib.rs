@@ -2810,7 +2810,7 @@ impl FridayBackend for RealBackend {
         }
         if self.clipboard.poll_system_clipboard(
             self.loaded_settings.settings.clipboard_enabled,
-            self.loaded_settings.clipboard_exclude_passwords,
+            self.loaded_settings.settings.clipboard_exclude_passwords,
             &self.loaded_settings.clipboard_excluded_apps,
             &self.loaded_settings.clipboard_excluded_titles,
         ) {
@@ -4134,13 +4134,13 @@ mod tests {
     fn password_manager_exclusion_defaults_to_enabled_and_honors_explicit_setting() {
         let root = temp_root("clipboard-password-settings");
         let paths = FridayPaths::from_root(&root);
-        assert!(LoadedSettings::load(&paths).clipboard_exclude_passwords);
+        assert!(LoadedSettings::load(&paths).settings.clipboard_exclude_passwords);
         write_atomic(
             &paths.settings_json(),
             br#"{"clipboard":{"excludePasswords":false}}"#,
         )
         .unwrap();
-        assert!(!LoadedSettings::load(&paths).clipboard_exclude_passwords);
+        assert!(!LoadedSettings::load(&paths).settings.clipboard_exclude_passwords);
         fs::remove_dir_all(root).unwrap();
     }
 

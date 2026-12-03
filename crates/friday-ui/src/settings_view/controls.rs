@@ -1124,16 +1124,6 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 s.mock_choices.insert("ai.model", next);
             })
         }
-        Custom::ApiKey => row()
-            .key(key.to_owned())
-            .gap(8.0)
-            .center_y()
-            .child(
-                text("••••••••")
-                    .font(typo::row_subtitle())
-                    .color(t.text_secondary),
-            )
-            .child(badge("準備中", t)),
         Custom::IndexStatus => {
             if s.backend.index_status().scanning {
                 badge("走査中…", t)

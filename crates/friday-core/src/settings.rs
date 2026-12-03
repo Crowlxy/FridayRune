@@ -236,6 +236,9 @@ pub struct FridaySettings {
     pub escape_key_behavior: EscapeKeyBehavior,
     pub reduced_motion: bool,
     pub clipboard_enabled: bool,
+    /// Skip copies from password managers (`clipboard.excludePasswords`, Friday (Rust) only).
+    #[serde(default = "default_true")]
+    pub clipboard_exclude_passwords: bool,
     #[serde(default = "default_clipboard_retention_days")]
     pub clipboard_retention_days: u32,
     /// When `true`, Enter / Ctrl+1..0 in Clipboard mode copies only instead of pasting
@@ -340,6 +343,7 @@ impl Default for FridaySettings {
             escape_key_behavior: EscapeKeyBehavior::Ladder,
             reduced_motion: false,
             clipboard_enabled: true,
+            clipboard_exclude_passwords: true,
             clipboard_retention_days: default_clipboard_retention_days(),
             clipboard_default_copy: false,
             snippets_enabled: true,

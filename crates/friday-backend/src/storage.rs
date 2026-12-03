@@ -69,7 +69,6 @@ pub struct LoadedSettings {
     pub commands: Vec<CommandConfig>,
     pub web_search_engine: String,
     pub web_search_custom_url: Option<String>,
-    pub clipboard_exclude_passwords: bool,
     pub clipboard_excluded_apps: Vec<String>,
     pub clipboard_excluded_titles: Vec<String>,
     pub window_gap: i32,
@@ -209,6 +208,9 @@ impl LoadedSettings {
         }
         if let Some(b) = nested_bool(&raw, "clipboard", "enabled") {
             s.clipboard_enabled = b;
+        }
+        if let Some(b) = nested_bool(&raw, "clipboard", "excludePasswords") {
+            s.clipboard_exclude_passwords = b;
         }
         if let Some(b) = nested_bool(&raw, "snippets", "enabled") {
             s.snippets_enabled = b;
@@ -440,8 +442,6 @@ impl LoadedSettings {
         Self {
             settings: s,
             web_search_custom_url: nested_str(&raw, "webSearch", "customUrl"),
-            clipboard_exclude_passwords: nested_bool(&raw, "clipboard", "excludePasswords")
-                .unwrap_or(true),
             clipboard_excluded_apps,
             clipboard_excluded_titles,
             raw,
@@ -601,6 +601,17 @@ impl LoadedSettings {
         self.raw
             .insert("reducedMotion".to_owned(), Value::Bool(s.reduced_motion));
         set_nested_bool(&mut self.raw, "clipboard", "enabled", s.clipboard_enabled);
+        // Rust-only key: written once it differs from the default, so C# files stay as they are.
+        if !s.clipboard_exclude_passwords
+            || nested_bool(&self.raw, "clipboard", "excludePasswords").is_some()
+        {
+            set_nested_bool(
+                &mut self.raw,
+                "clipboard",
+                "excludePasswords",
+                s.clipboard_exclude_passwords,
+            );
+        }
         set_nested_bool(&mut self.raw, "snippets", "enabled", s.snippets_enabled);
         set_nested_bool(
             &mut self.raw,
