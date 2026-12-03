@@ -18,6 +18,7 @@ pub mod preview;
 mod preview_text;
 #[cfg(any(windows, test))]
 mod raw_input;
+pub mod selection;
 #[cfg(windows)]
 mod settings_watch;
 pub mod shared_defs;
@@ -2088,6 +2089,14 @@ impl ActionService for RealBackend {
                 let clip = self.clipboard.entries().iter().find(|c| &c.id == id);
                 let pinned = clip.is_some_and(|c| c.pinned);
                 let has_plain = clip.is_none_or(|c| c.kind != ClipboardTypeFilter::Image);
+                // C# `OpenClipActions`: 「AI で…」 for text clips while AI is on.
+                let ai_text = self.loaded_settings.settings.ai_enabled
+                    && clip.is_some_and(|c| {
+                        !matches!(
+                            c.kind,
+                            ClipboardTypeFilter::Image | ClipboardTypeFilter::File
+                        )
+                    });
                 let target = self.paste_target_name();
                 // C# `ClipboardActions`: the default takes Enter, Paste the key it left free.
                 let chords = [
@@ -2126,16 +2135,27 @@ impl ActionService for RealBackend {
                         })
                     })
                     .collect();
-                entries.extend(vec![
-                    ActionEntry {
-                        id: "paste-keep-open".to_owned(),
-                        label: "開いたまま貼り付け".to_owned(),
-                        glyph: '\u{EE5E}',
-                        shortcut: vec!["Alt".to_owned(), "↵".to_owned()],
+                entries.push(ActionEntry {
+                    id: "paste-keep-open".to_owned(),
+                    label: "開いたまま貼り付け".to_owned(),
+                    glyph: '\u{EE5E}',
+                    shortcut: vec!["Alt".to_owned(), "↵".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                });
+                if ai_text {
+                    entries.push(ActionEntry {
+                        id: "ai-actions".to_owned(),
+                        label: "AI で…".to_owned(),
+                        glyph: '\u{EB34}',
+                        shortcut: vec![],
                         destructive: false,
                         requires_confirm: false,
-                        separator_before: false,
-                    },
+                        separator_before: true,
+                    });
+                }
+                entries.extend(vec![
                     ActionEntry {
                         id: "pin".to_owned(),
                         label: if pinned {
@@ -3834,6 +3854,13 @@ impl FridayBackend for RealBackend {
 
     fn paste_target_name(&self) -> Option<String> {
         self.last_foreground.as_ref().map(|(_, name)| name.clone())
+    }
+
+    fn paste_target_matches(&self, hwnd: isize, pid: u32) -> bool {
+        self.last_foreground
+            .as_ref()
+            .is_some_and(|(h, _)| *h == hwnd)
+            && win32::window_process_id(hwnd) == Some(pid)
     }
 
     fn expand_snippet(

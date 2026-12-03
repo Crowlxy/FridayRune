@@ -250,6 +250,9 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
         .scroll(ScrollSpec::default())
         .scroll_fade(ScrollFade::strength(16.0));
 
+    if let Some(action) = s.ai_action.as_ref().filter(|_| s.ai_action_pending()) {
+        return ai_action_pane(pane, action, t);
+    }
     if s.backend.ai_turns().is_empty() {
         pane = pane.child(empty_row(
             ":/",
@@ -308,11 +311,15 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
             .w_full()
             .gap(10.0)
             .child(
-                text(turn.question.as_str())
-                    .w_full()
-                    .wrap()
-                    .font(typo::ai_question())
-                    .color(t.text_secondary),
+                // An AI Actions prompt runs up to 32,000 characters: lay out its edges only.
+                text(friday_core::ai_actions::confirmation_preview(
+                    &turn.question,
+                    friday_core::ai_actions::PREVIEW_EDGE,
+                ))
+                .w_full()
+                .wrap()
+                .font(typo::ai_question())
+                .color(t.text_secondary),
             )
             .child(
                 if matches!(turn.status, AiTurnStatus::Sending | AiTurnStatus::Streaming)
@@ -339,6 +346,109 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
         pane = pane.child(turn_col);
     }
 
+    pane
+}
+
+/// `12345` → `12,345` (C# `N0`).
+fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// AI Actions before sending (C# `RenderAiActions`): the operation list, the Ask hint, or the
+/// exact text that Enter sends.
+fn ai_action_pane(mut pane: El, action: &crate::state::AiActionState, t: &FridayTheme) -> El {
+    use friday_core::ai_actions::{self, AiActionKind};
+
+    let status = |label: String| {
+        text(label)
+            .w_full()
+            .wrap()
+            .font(typo::ai_question())
+            .color(t.text_tertiary)
+    };
+    if action.text.is_empty() && action.prompt.is_none() {
+        return pane.child(status("選択中の文字を読めませんでした".to_owned()));
+    }
+    if let Some((prompt, provider)) = &action.prompt {
+        let kind = action.kind.map_or("", ai_actions::name);
+        let keys = row()
+            .gap(6.0)
+            .center_y()
+            .child(keycap("↵", KeycapKind::Standard, t))
+            .child(
+                text("送る")
+                    .font(typo::ai_question())
+                    .color(t.text_tertiary),
+            )
+            .child(keycap("Esc", KeycapKind::Standard, t))
+            .child(
+                text("やめる")
+                    .font(typo::ai_question())
+                    .color(t.text_tertiary),
+            );
+        return pane
+            .gap(10.0)
+            .child(status(format!(
+                "{} · {kind}",
+                friday_core::palette::ai_provider_name(Some(provider))
+            )))
+            .child(status(format!(
+                "送る文（{} 文字）",
+                thousands(ai_actions::utf16_len(prompt))
+            )))
+            .child(
+                text(ai_actions::confirmation_preview(
+                    prompt,
+                    ai_actions::PREVIEW_EDGE,
+                ))
+                .key("ai-action-preview")
+                .w_full()
+                .wrap()
+                .font(typo::ai_question())
+                .color(t.text_primary),
+            )
+            .child(keys);
+    }
+    pane = pane.gap(6.0).child(status(format!(
+        "AI Actions · {} 文字",
+        thousands(ai_actions::utf16_len(&action.text))
+    )));
+    if action.kind == Some(AiActionKind::Ask) {
+        return pane.child(status(
+            "入力欄に質問を入れ、Enter で送る文を確認してください".to_owned(),
+        ));
+    }
+    for (i, (kind, name)) in ai_actions::ALL.iter().copied().enumerate() {
+        let selected = i == action.index;
+        pane = pane.child(
+            row()
+                .key(format!("ai-action-{i}"))
+                .role("option")
+                .label(name)
+                .checked(selected)
+                .w_full()
+                .h(dim::ROW_HEIGHT)
+                .px(8.0)
+                .center_y()
+                .radius(dim::RADIUS_ROW)
+                .fill(if selected {
+                    t.selection
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(t.row_hover)
+                .on_press(move |s: &mut FridayUiState| s.confirm_ai_action(kind))
+                .child(text(name).font(typo::row_title()).color(t.text_primary)),
+        );
+    }
     pane
 }
 

@@ -511,6 +511,12 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         None
     }
 
+    /// Whether the remembered paste target is still window `hwnd` of process `pid` (AI Actions
+    /// replace only the selection they read: C# `ReplaceAiSelectionAsync`).
+    fn paste_target_matches(&self, _hwnd: isize, _pid: u32) -> bool {
+        false
+    }
+
     /// Expands a snippet template using live local date/time, clipboard history, nested snippet
     /// references, pipe modifiers, and any user-supplied argument values.
     fn expand_snippet(

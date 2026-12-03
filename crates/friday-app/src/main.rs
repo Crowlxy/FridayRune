@@ -2213,6 +2213,51 @@ fn screen_unavailable_message(s: &FridayUiState, mode: PaletteMode) -> Option<&'
 /// A dedicated screen hotkey (File Search / Clipboard / Snippets / Tasks / AI), C# `Toggle*`:
 /// hides the palette while it shows that screen; when the feature is off, opens the Launcher
 /// (if hidden) and explains why in a HUD; otherwise `ShowPalette(mode)`.
+///
+/// AI Actions hotkey (C# `ShowSelectedAiActionsAsync`, audit H10): reads the foreground
+/// selection first (Friday must not take the focus before), off the UI thread, then shows the
+/// AI screen with the action list. A press while a read is pending does nothing.
+fn start_ai_actions(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) {
+    if !s.backend.settings().ai_enabled || s.ai_action_reading {
+        return;
+    }
+    let target = win32::foreground_window()
+        .map(|(hwnd, _)| hwnd)
+        .and_then(|hwnd| Some((hwnd, win32::window_process_id(hwnd)?)));
+    s.ai_action_reading = true;
+    let handle = handle.clone();
+    let spawned = std::thread::Builder::new()
+        .name("friday-ai-selection".into())
+        .spawn(move || {
+            // Friday's own windows (Notes) are not read through UI Automation: their provider
+            // would answer on the UI thread this read waits for.
+            let text = target
+                .filter(|(_, pid)| *pid != std::process::id())
+                .and_then(|(hwnd, _)| {
+                    friday_backend::selection::read_isolated(
+                        hwnd,
+                        friday_backend::selection::AI_ACTIONS_TIMEOUT,
+                    )
+                });
+            // The read counts only if the same window is still in front (C# `unchanged`).
+            let unchanged = target.is_some_and(|(hwnd, _)| {
+                win32::foreground_window().is_some_and(|(fg, _)| fg == hwnd)
+            });
+            let show = handle.clone();
+            handle.update(move |s, tx| {
+                s.ai_action_reading = false;
+                if !s.backend.settings().ai_enabled {
+                    return;
+                }
+                show_palette(s, tx, &show, PaletteMode::Ai, false);
+                s.show_selected_ai_actions(text.filter(|_| unchanged), target);
+            });
+        });
+    if spawned.is_err() {
+        s.ai_action_reading = false;
+    }
+}
+
 fn toggle_palette_mode_from_hotkey(
     s: &mut FridayUiState,
     tx: &mut Tx,
@@ -2222,7 +2267,7 @@ fn toggle_palette_mode_from_hotkey(
     let visible = s.window_visible && s.active_window == FridayWindowKind::Palette;
     // The AI Actions hotkey is not a toggle in C# (`ShowSelectedAiActionsAsync`).
     if mode == PaletteMode::Ai {
-        show_palette(s, tx, handle, mode, false);
+        start_ai_actions(s, handle);
         return;
     }
     match decide_screen_hotkey(visible, s.mode, mode, screen_unavailable_message(s, mode)) {
@@ -2614,7 +2659,9 @@ fn scene_first_empty_tile(s: &FridayUiState) -> usize {
 
 fn main() {
     // Child started by the Store app scan: print the list and exit (no window, no lock).
-    if friday_backend::store_apps::run_child_if_requested() {
+    if friday_backend::store_apps::run_child_if_requested()
+        || friday_backend::selection::run_child_if_requested()
+    {
         return;
     }
     #[cfg(feature = "bench")]
@@ -2816,6 +2863,30 @@ fn main() {
                 st.clipboard_excluded_titles = vec!["*パスワード*".into()];
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::Clipboard;
+            }),
+            ("ai-actions", |s| {
+                s.show_selected_ai_actions(
+                    Some("来週の定例は 10 時から A 会議室で行います。資料は前日までに共有してください。".into()),
+                    Some((1, 1)),
+                );
+                if let Some(action) = s.ai_action.as_mut() {
+                    action.index = 1;
+                }
+            }),
+            ("ai-actions-confirm", |s| {
+                let text =
+                    "来週の定例は 10 時から A 会議室で行います。資料は前日までに共有してください。"
+                        .repeat(30);
+                s.show_selected_ai_actions(Some(text.clone()), Some((1, 1)));
+                if let Some(action) = s.ai_action.as_mut() {
+                    let kind = friday_core::ai_actions::AiActionKind::Polite;
+                    action.kind = Some(kind);
+                    action.index = 2;
+                    action.prompt = Some((
+                        friday_core::ai_actions::build_prompt(kind, &text, ""),
+                        "claude".into(),
+                    ));
+                }
             }),
             ("settings-shared", |s| {
                 s.backend.settings_mut().shared_definition_files =

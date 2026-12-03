@@ -133,6 +133,11 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
     }
 
     let ctrl = ev.mods.ctrl || ev.mods.cmd;
+    // AI Actions list / confirmation (C# `HandleAiActionKey`, ahead of the conversation keys).
+    if !ctrl && !ev.mods.alt && !ev.mods.shift && !s.popover_open && s.handle_ai_action_key(&ev.key)
+    {
+        return true;
+    }
     // Compact 64px bar (ADR-0105): rows are hidden, so block list/action/item keys and only let
     // Down expand, Esc hide, and typing edit the search box.
     if s.is_compact() && !s.left_menu_open {

@@ -178,7 +178,10 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         (Some(folder), PaletteMode::FileSearch) => {
             friday_core::file_search::folder_placeholder(folder)
         }
-        _ => s.mode.placeholder().to_owned(),
+        _ => s
+            .ai_action_placeholder()
+            .unwrap_or_else(|| s.mode.placeholder())
+            .to_owned(),
     };
     let mut field = text_input(&s.query, typo::search())
         .key("search-input")
@@ -186,6 +189,7 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .single_line()
         .color(t.text_primary)
         .placeholder(placeholder, t.text_tertiary)
+        .read_only(s.ai_action_query_read_only())
         .on_edit(|s: &mut FridayUiState| &mut s.query)
         .on_input_change(|s: &mut FridayUiState, tx: &mut Tx| {
             #[cfg(feature = "bench")]

@@ -1693,6 +1693,19 @@ mod imp {
         }
     }
 
+    /// Process ID of window `hwnd`, or `None` when the window no longer exists.
+    pub fn window_process_id(hwnd: isize) -> Option<u32> {
+        // SAFETY: Read-only queries; Win32 validates the handle.
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            (pid != 0).then_some(pid)
+        }
+    }
+
     fn process_info_for_hwnd(hwnd: Hwnd) -> (String, Option<String>) {
         let mut pid: u32 = 0;
         // SAFETY: pid points to a writable process ID. Win32 validates the window.
@@ -2974,6 +2987,9 @@ mod imp {
     }
     pub fn register_pasteable_own_window(_hwnd: isize) {}
     pub fn foreground_window() -> Option<(isize, String)> {
+        None
+    }
+    pub fn window_process_id(_hwnd: isize) -> Option<u32> {
         None
     }
     pub fn send_ctrl_v() -> Result<(), String> {

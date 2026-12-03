@@ -157,6 +157,35 @@ impl WorkspaceService for Spy {
 }
 
 impl FridayBackend for Spy {
+    fn ai_providers(&self) -> Vec<friday_core::models::AiProviderSummary> {
+        vec![friday_core::models::AiProviderSummary {
+            id: "claude".to_owned(),
+            name: "Claude".to_owned(),
+            monogram: "C".to_owned(),
+            tone: friday_core::models::TileTone::Slate,
+            subtitle: String::new(),
+            status: "準備完了".to_owned(),
+            available: true,
+            enabled: true,
+            is_default: true,
+        }]
+    }
+    fn ask_ai_with_provider(&mut self, provider: Option<&str>, prompt: &str) {
+        self.push(format!(
+            "ask-ai {} {}",
+            provider.unwrap_or("-"),
+            prompt.lines().next().unwrap_or_default()
+        ));
+        self.inner.ask_ai(prompt);
+    }
+    fn clear_ai_conversation(&mut self) {
+        self.push("clear-ai");
+        self.inner.clear_ai_conversation();
+    }
+    fn paste_target_matches(&self, hwnd: isize, pid: u32) -> bool {
+        self.push(format!("paste-target {hwnd} {pid}"));
+        (hwnd, pid) == (42, 7)
+    }
     fn folder_exists(&self, path: &str) -> bool {
         self.push(format!("folder-exists {path}"));
         !self.missing_folders
@@ -3610,5 +3639,132 @@ fn tiles_stay_usable_while_the_search_bar_is_open() {
     assert!(
         ui.state().hide_requested,
         "the tile opened and the window hides"
+    );
+}
+
+fn ai_action(ui: &Ui) -> crate::state::AiActionState {
+    ui.state().ai_action.clone().expect("AI Actions active")
+}
+
+#[test]
+fn ai_actions_pick_confirm_send_and_replace_the_selection() {
+    let mut ui = Ui::new();
+    ui.run(|s| s.show_selected_ai_actions(Some("おはよう ございます".to_owned()), Some((42, 7))));
+    assert_eq!(ui.state().mode, PaletteMode::Ai);
+    assert_eq!(ui.count_prefix("ai-action-"), 7, "seven operations");
+    assert!(ui.shows_text("AI Actions · 10 文字"));
+    assert!(ui.state().ai_action_query_read_only(), "typing is ignored");
+
+    // ↓ to 校正, Enter shows the exact text and the provider.
+    assert!(ui.key(Key::Down));
+    assert!(ui.key(Key::Enter));
+    let action = ai_action(&ui);
+    let (prompt, provider) = action.prompt.clone().unwrap();
+    assert_eq!(provider, "claude");
+    assert!(prompt.starts_with("次の文の誤字、脱字、文法を校正してください。"));
+    assert!(prompt.ends_with("[対象の文]\nおはよう ございます"));
+    assert!(ui.has("ai-action-preview"));
+    assert!(ui.shows_text("Claude · 校正"));
+    assert!(
+        !ui.logged("ask-ai"),
+        "nothing is sent before the second Enter"
+    );
+
+    // Esc goes back to the list, Enter confirms again, Enter sends.
+    assert!(ui.key(Key::Escape));
+    assert!(ai_action(&ui).prompt.is_none());
+    assert_eq!(ui.count_prefix("ai-action-"), 7);
+    ui.key(Key::Enter);
+    ui.key(Key::Enter);
+    assert!(ui.logged("ask-ai claude 次の文の誤字"));
+    assert!(ai_action(&ui).sent);
+    assert!(
+        !ui.state().ai_action_pending(),
+        "the conversation shows the answer"
+    );
+
+    // Ctrl+Enter replaces the selection in the window it was read from.
+    ui.take_log();
+    ui.press(Key::Enter, ctrl());
+    assert!(ui.logged("paste-target 42 7"));
+    assert!(ui.logged("execute paste_snippet"), "{:?}", ui.take_log());
+}
+
+#[test]
+fn ai_actions_copy_when_the_target_changed_and_never_paste_history_text() {
+    let mut ui = Ui::new();
+    ui.run(|s| s.show_selected_ai_actions(Some("本文".to_owned()), Some((99, 1))));
+    ui.key(Key::Enter);
+    ui.key(Key::Enter);
+    ui.take_log();
+    ui.press(Key::Enter, ctrl());
+    assert!(ui.logged("execute copy-text"));
+    assert!(!ui.logged("execute paste"));
+    assert_eq!(
+        ui.hud(),
+        Some((
+            "貼り付け先が変わったため、答えをコピーしました".to_owned(),
+            false
+        ))
+    );
+
+    // Clipboard history 「AI で…」: the answer is never pasted over anything.
+    ui.run(|s| {
+        s.run_action("ai-actions", &ItemId::from("clip:2"), false);
+    });
+    let action = ai_action(&ui);
+    assert_eq!(
+        action.entry,
+        friday_core::ai_actions::AiActionEntry::ClipboardHistory
+    );
+    assert!(action.text.starts_with("〒100-0001"));
+    ui.key(Key::Enter);
+    ui.key(Key::Enter);
+    assert!(ui.logged("ask-ai claude 次の文を日本語で簡潔に要約"));
+    ui.take_log();
+    ui.press(Key::Enter, ctrl());
+    assert!(!ui.logged("execute"), "{:?}", ui.take_log());
+}
+
+#[test]
+fn ai_actions_ask_waits_for_a_question_and_empty_reads_say_so() {
+    let mut ui = Ui::new();
+    ui.run(|s| s.show_selected_ai_actions(Some("仕様書".to_owned()), Some((42, 7))));
+    for _ in 0..6 {
+        ui.key(Key::Down);
+    }
+    ui.key(Key::Enter);
+    assert_eq!(
+        ai_action(&ui).kind,
+        Some(friday_core::ai_actions::AiActionKind::Ask)
+    );
+    assert!(
+        !ui.state().ai_action_query_read_only(),
+        "the question is typed"
+    );
+    assert_eq!(
+        ui.state().ai_action_placeholder(),
+        Some("選択した文章について聞く…")
+    );
+    ui.run(|s| s.query = rune::TextEdit::new("要点は？"));
+    ui.key(Key::Enter);
+    let (prompt, _) = ai_action(&ui).prompt.unwrap();
+    assert!(prompt.contains("[質問]\n要点は？"));
+    // A second Esc leaves AI Actions (the normal Esc runs after it).
+    ui.key(Key::Escape);
+    assert!(ai_action(&ui).kind.is_none());
+    ui.key(Key::Escape);
+    assert!(ui.state().ai_action.is_none());
+
+    ui.run(|s| s.show_selected_ai_actions(None, None));
+    assert_eq!(
+        ui.hud(),
+        Some(("選択中の文字を読めませんでした".to_owned(), true))
+    );
+    assert!(ui.shows_text("選択中の文字を読めませんでした"));
+    ui.key(Key::Enter);
+    assert!(
+        ui.hud()
+            .is_some_and(|(m, e)| m == "対象の文がありません" && e)
     );
 }

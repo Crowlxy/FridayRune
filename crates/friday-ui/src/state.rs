@@ -32,7 +32,10 @@ use crate::motion::DampedSpring;
 use crate::palette::rows::{LauncherRowDesc, build_launcher_rows};
 use crate::tokens::dim;
 
+mod ai_actions;
 mod notes;
+
+pub use ai_actions::AiActionState;
 
 /// Settings tab enum matching `SettingsCatalog.cs` (all 21 categories across 4 sections).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -267,6 +270,10 @@ pub struct FridayUiState {
 
     // Modal confirmation dialog & HUD
     pub confirm_dialog: Option<ConfirmDialog>,
+    /// AI Actions on the AI screen (C# `MainWindow.AiActions`, audit H10).
+    pub ai_action: Option<AiActionState>,
+    /// The AI Actions hotkey is reading the selection (C# `_readingAction`).
+    pub ai_action_reading: bool,
     pub hud: Option<HudNotice>,
     /// Monotonic counter bumped whenever `hud` is updated, used to reset the 2.4s auto-dismiss timer.
     pub hud_generation: u64,
@@ -563,6 +570,8 @@ impl FridayUiState {
             left_menu_open: false,
             left_menu_selected: 0,
             confirm_dialog: None,
+            ai_action: None,
+            ai_action_reading: false,
             hud: None,
             hud_generation: 0,
             hud_seen_generation: 0,
@@ -1630,6 +1639,9 @@ impl FridayUiState {
         let Some(frame) = self.nav.pop() else {
             return false;
         };
+        if frame.mode != PaletteMode::Ai {
+            self.ai_action = None;
+        }
         self.mode = frame.mode;
         self.close_transients();
         self.focused_arg = None;
@@ -1642,6 +1654,9 @@ impl FridayUiState {
     }
 
     fn apply_mode_entry(&mut self, mode: PaletteMode) {
+        if mode != PaletteMode::Ai {
+            self.ai_action = None;
+        }
         self.mode = mode;
         self.query.clear();
         self.selected = 0;
@@ -2434,6 +2449,10 @@ impl FridayUiState {
                 self.paste_last_ai_answer();
                 return;
             }
+            if self.ai_action_pending() {
+                self.activate_ai_action();
+                return;
+            }
             if self.ai_in_flight() {
                 return;
             }
@@ -2598,6 +2617,7 @@ impl FridayUiState {
         }
         let provider = ask.provider.clone();
         let prompt = ask.prompt.clone();
+        self.ai_action = None;
         // A new question from the Launcher starts a fresh conversation (C# `AskAi`).
         self.backend.clear_ai_conversation();
         self.push_mode(PaletteMode::Ai);
@@ -2650,6 +2670,9 @@ impl FridayUiState {
             self.set_hud("貼り付ける答えはまだありません", true);
             return;
         };
+        if self.replace_ai_selection(answer.clone()) {
+            return;
+        }
         self.run_action("paste", &ItemId(answer), false);
     }
 
@@ -2891,6 +2914,12 @@ impl FridayUiState {
             "open-ai-settings" => {
                 self.popover_open = false;
                 self.open_settings_tab(SettingsCategory::Ai);
+                return true;
+            }
+            // Clipboard history 「AI で…」 (C# `ShowClipboardAiActionsAsync`).
+            "ai-actions" => {
+                self.popover_open = false;
+                self.show_clipboard_ai_actions(target);
                 return true;
             }
             "edit-launcher-item" => {
