@@ -49,6 +49,27 @@ pub fn pick_backup_file(
     }
 }
 
+/// Shows the 「開く」 dialog for a shared definition file (`.json`, C# `PickFileAsync(".json")`).
+/// `Ok(None)` when cancelled.
+pub fn pick_shared_definition_file(owner: isize) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        imp::pick_one(
+            owner,
+            false,
+            "",
+            "共有定義 (*.json)\0*.json\0すべてのファイル (*.*)\0*.*\0\0",
+            "共有定義ファイルを選ぶ",
+            "json",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = owner;
+        Err("選択画面はこの OS では使えません".to_owned())
+    }
+}
+
 /// Splits a `GetOpenFileNameW` result buffer: one full path, or (multi-select) the folder followed
 /// by file names, each NUL-terminated and ended by an empty string (C# `FileDialog.PickFiles`).
 pub fn split_open_file_buffer(buffer: &[u16]) -> Vec<String> {
@@ -296,6 +317,30 @@ mod imp {
         save: bool,
         suggested: &str,
     ) -> Result<Option<String>, String> {
+        pick_one(
+            owner,
+            save,
+            suggested,
+            "Friday のバックアップ (*.fridaybackup)\0*.fridaybackup\0すべてのファイル (*.*)\0*.*\0\0",
+            if save {
+                "バックアップを書き出す"
+            } else {
+                "バックアップを読み込む"
+            },
+            "fridaybackup",
+        )
+    }
+
+    /// One file through the common 「保存」 (`save`) or 「開く」 dialog. `filter` is the
+    /// NUL-separated `OPENFILENAMEW` filter list ending in two NULs.
+    pub(super) fn pick_one(
+        owner: isize,
+        save: bool,
+        suggested: &str,
+        filter: &str,
+        title: &str,
+        extension: &str,
+    ) -> Result<Option<String>, String> {
         const OFN_OVERWRITEPROMPT: u32 = 0x2;
         let _com = ComGuard::init();
         let mut buffer = vec![0u16; BUFFER_CHARS];
@@ -306,16 +351,9 @@ mod imp {
         {
             *slot = unit;
         }
-        let filter: Vec<u16> =
-            "Friday のバックアップ (*.fridaybackup)\0*.fridaybackup\0すべてのファイル (*.*)\0*.*\0\0"
-                .encode_utf16()
-                .collect();
-        let title = wide(if save {
-            "バックアップを書き出す"
-        } else {
-            "バックアップを読み込む"
-        });
-        let extension = wide("fridaybackup");
+        let filter: Vec<u16> = filter.encode_utf16().collect();
+        let title = wide(title);
+        let extension = wide(extension);
         let mut flags = OFN_EXPLORER
             | OFN_PATHMUSTEXIST
             | OFN_NOCHANGEDIR

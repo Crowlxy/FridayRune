@@ -423,6 +423,15 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         Vec::new()
     }
 
+    /// Settings › 共有定義: Commands and snippets read from the shared files, and why some
+    /// entries or files were skipped.
+    fn shared_definitions_status(&self) -> (usize, usize, Vec<String>) {
+        (0, 0, Vec::new())
+    }
+
+    /// Settings › 共有定義 「再読み込み」: reads the shared files again.
+    fn reload_shared_definitions(&mut self) {}
+
     /// Settings › アプリ: every listed app as (id, name) sorted by name, hidden ones included
     /// (C# `ApplicationPreferences.Rows`).
     fn application_rows(&self) -> Vec<(String, String)> {

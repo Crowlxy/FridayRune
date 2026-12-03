@@ -209,6 +209,9 @@ impl FridayBackend for Spy {
     fn reload_applications(&mut self) {
         self.push("reload-apps");
     }
+    fn reload_shared_definitions(&mut self) {
+        self.push("reload-shared");
+    }
     fn clear_clipboard_history(&mut self) -> Result<String, String> {
         self.push("clear-clipboard");
         Ok("クリップボード履歴をクリアしました".to_owned())
@@ -1826,6 +1829,33 @@ fn apps_page_with_many_apps_rebuilds_quickly() {
 }
 
 #[test]
+fn shared_definition_files_add_pick_remove_and_reload() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::SharedDefinitions);
+    assert!(ui.has("shared-files-empty"));
+    assert!(ui.has("shared-status-summary"));
+    ui.run(|s| s.shared_file_input = rune::TextEdit::new(r#" "W:\team.json" "#));
+    ui.click("shared-file-add-button");
+    assert_eq!(
+        ui.state().backend.settings().shared_definition_files,
+        [r"W:\team.json"]
+    );
+    ui.run(|s| assert!(!s.add_shared_file(Some(r"w:\TEAM.json")), "duplicate"));
+    ui.click("shared-file-pick-button");
+    assert!(ui.state().shared_file_pick_requested);
+    ui.click("shared-file-0-delete");
+    assert!(
+        ui.state()
+            .backend
+            .settings()
+            .shared_definition_files
+            .is_empty()
+    );
+    ui.click("shared-status-reload");
+    assert!(ui.logged("reload-shared"));
+}
+
+#[test]
 fn browser_choices_keep_a_missing_browser() {
     let choices = crate::state::browser_choices(
         Some("Gone"),
@@ -1852,6 +1882,8 @@ fn implemented_settings_rows_have_no_mock_controls() {
         (SettingsCategory::Fallbacks, "ブラウザ"),
         (SettingsCategory::Applications, "アプリの一覧"),
         (SettingsCategory::Applications, "アプリを再読み込み"),
+        (SettingsCategory::SharedDefinitions, "定義ファイルの一覧"),
+        (SettingsCategory::SharedDefinitions, "読み込んだ内容"),
     ] {
         let row = catalog::rows(cat)
             .iter()

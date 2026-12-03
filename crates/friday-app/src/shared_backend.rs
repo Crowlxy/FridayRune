@@ -677,6 +677,14 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow().fallback_destinations()
     }
 
+    fn shared_definitions_status(&self) -> (usize, usize, Vec<String>) {
+        self.hub.backend.borrow().shared_definitions_status()
+    }
+
+    fn reload_shared_definitions(&mut self) {
+        self.hub.backend.borrow_mut().reload_shared_definitions();
+    }
+
     fn application_rows(&self) -> Vec<(String, String)> {
         self.hub.backend.borrow().application_rows()
     }

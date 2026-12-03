@@ -276,6 +276,18 @@ impl LoadedSettings {
         if let Some(b) = raw.get("loadSharedDefinitions").and_then(Value::as_bool) {
             s.shared_definitions_enabled = b;
         }
+        s.shared_definition_files = raw
+            .get("sharedDefinitionFiles")
+            .and_then(Value::as_array)
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|f| f.trim().to_owned())
+                    .filter(|f| !f.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         if let Some(value) = nested_str(&raw, "notes", "tasksHotkey").or_else(|| {
             raw.get("tasksHotkey")
@@ -932,6 +944,18 @@ impl LoadedSettings {
             "loadSharedDefinitions".to_owned(),
             Value::Bool(s.shared_definitions_enabled),
         );
+        if self.raw.contains_key("sharedDefinitionFiles") || !s.shared_definition_files.is_empty() {
+            self.raw.insert(
+                "sharedDefinitionFiles".to_owned(),
+                Value::Array(
+                    s.shared_definition_files
+                        .iter()
+                        .cloned()
+                        .map(Value::String)
+                        .collect(),
+                ),
+            );
+        }
     }
 }
 
@@ -2172,6 +2196,29 @@ mod tests {
         assert_eq!(
             saved.raw["fallbacks"]["disabled"],
             serde_json::json!(["files", "web"])
+        );
+    }
+
+    #[test]
+    fn shared_definition_files_round_trip() {
+        let paths = FridayPaths::from_root(crate::tests::temp_root("shared-files"));
+        write_atomic(
+            &paths.settings_json(),
+            br#"{"sharedDefinitionFiles":[" W:\\a.json ","",7],"loadSharedDefinitions":false}"#,
+        )
+        .unwrap();
+        let mut loaded = LoadedSettings::load(&paths);
+        assert_eq!(loaded.settings.shared_definition_files, [r"W:\a.json"]);
+        assert!(!loaded.settings.shared_definitions_enabled);
+        loaded
+            .settings
+            .shared_definition_files
+            .push(r"X:\b.json".into());
+        let settings = loaded.settings.clone();
+        loaded.save(&paths, &settings).unwrap();
+        assert_eq!(
+            LoadedSettings::load(&paths).raw["sharedDefinitionFiles"],
+            serde_json::json!([r"W:\a.json", r"X:\b.json"])
         );
     }
 

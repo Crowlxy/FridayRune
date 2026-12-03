@@ -301,6 +301,10 @@ pub struct FridayUiState {
     pub settings_form_fields: [TextEdit; 3],
     /// Settings › クリップボード 「除外」 add field (`KeePass.exe` or a title pattern).
     pub clip_exclusion_input: TextEdit,
+    /// Settings › 共有定義: path field for 「追加」.
+    pub shared_file_input: TextEdit,
+    /// Settings › 共有定義 「参照…」: the app shell opens the `.json` picker on a worker thread.
+    pub shared_file_pick_requested: bool,
     /// Settings › アプリ: filter over names and aliases (C# `ApplicationFilter`).
     pub app_filter: TextEdit,
     /// Settings › アプリ: the app whose aliases are being edited in `app_alias_input`.
@@ -587,6 +591,8 @@ impl FridayUiState {
             backup_pick_requested: None,
             clip_exclusion_input: TextEdit::new(""),
             app_filter: TextEdit::new(""),
+            shared_file_input: TextEdit::new(""),
+            shared_file_pick_requested: false,
             app_alias_id: None,
             app_alias_input: TextEdit::new(""),
             backup_opened: None,
@@ -3265,6 +3271,53 @@ impl FridayUiState {
         self.clip_exclusion_input.clear();
         self.notify_settings_changed();
         true
+    }
+
+    /// Settings › 共有定義 「追加」: adds `path` (or the field's text when `None`) to
+    /// `sharedDefinitionFiles` unless it is already listed.
+    pub fn add_shared_file(&mut self, path: Option<&str>) -> bool {
+        let entry = path
+            .unwrap_or(&self.shared_file_input.text)
+            .trim()
+            .trim_matches('"')
+            .to_owned();
+        if entry.is_empty() {
+            return false;
+        }
+        let files = &mut self.backend.settings_mut().shared_definition_files;
+        if files.iter().any(|f| f.eq_ignore_ascii_case(&entry)) {
+            self.set_hud("すでに追加しています", true);
+            return false;
+        }
+        files.push(entry);
+        if path.is_none() {
+            self.shared_file_input.clear();
+        }
+        self.notify_settings_changed();
+        true
+    }
+
+    /// Removes shared definition file `index`.
+    pub fn remove_shared_file(&mut self, index: usize) {
+        let files = &mut self.backend.settings_mut().shared_definition_files;
+        if index < files.len() {
+            files.remove(index);
+            self.notify_settings_changed();
+        }
+    }
+
+    /// Settings › 共有定義 「再読み込み」.
+    pub fn reload_shared_definitions(&mut self) {
+        self.backend.reload_shared_definitions();
+        let (commands, snippets, warnings) = self.backend.shared_definitions_status();
+        if warnings.is_empty() {
+            self.set_hud(
+                format!("Commands {commands} 件・スニペット {snippets} 件を読み込みました"),
+                false,
+            );
+        } else {
+            self.set_hud(format!("{} 件を読めませんでした", warnings.len()), true);
+        }
     }
 
     /// Settings › アプリ: shows or hides app `id` in the launcher (C# `SetHidden`).

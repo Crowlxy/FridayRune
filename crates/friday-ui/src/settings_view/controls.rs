@@ -230,6 +230,8 @@ fn setting_row(
         Control::Custom(Custom::ClipExclusions) => return clip_exclusion_rows(s, t),
         Control::Custom(Custom::FallbackList) => return fallback_rows(s, t),
         Control::Custom(Custom::AppList) => return app_rows(s, t),
+        Control::Custom(Custom::SharedFiles) => return shared_file_rows(s, t),
+        Control::Custom(Custom::SharedStatus) => return shared_status_rows(s, t),
         Control::Custom(Custom::ImportBackup) => return backup_import_rows(s, t),
         Control::Custom(Custom::AddQuicklink) => {
             return add_form_row(s, key, spec.title, SettingsFormKind::Quicklink, t);
@@ -637,6 +639,116 @@ fn app_rows(s: &FridayUiState, t: &FridayTheme) -> El {
         list = list
             .child(inset_divider(t))
             .child(empty_list_row("apps-empty", &message, t));
+    }
+    list
+}
+
+/// Settings › 共有定義 › 定義ファイル (C# `SharedList`): each file with a delete button, then a
+/// path field with 「追加」 and 「参照…」.
+fn shared_file_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let files = &s.backend.settings().shared_definition_files;
+    let mut list = col().key("shared-files").w_full();
+    if files.is_empty() {
+        list = list.child(empty_list_row(
+            "shared-files-empty",
+            "定義ファイルはまだありません",
+            t,
+        ));
+    }
+    for (i, path) in files.iter().enumerate() {
+        let key = format!("shared-file-{i}");
+        list = list
+            .child(
+                entry_row(key.clone(), path, "ファイルのパス", t).child(trash_button(
+                    format!("{key}-delete"),
+                    format!("{path} を一覧から外す"),
+                    t,
+                    move |s: &mut FridayUiState| s.remove_shared_file(i),
+                )),
+            )
+            .child(inset_divider(t));
+    }
+    list.child(
+        row()
+            .key("shared-file-add")
+            .w_full()
+            .px(14.0)
+            .py(10.0)
+            .gap(8.0)
+            .center_y()
+            .child(form_field(
+                "shared-file-input",
+                "定義ファイルのパス",
+                "W:\\共有\\friday\\definitions.json",
+                &s.shared_file_input,
+                t,
+                |s: &mut FridayUiState| &mut s.shared_file_input,
+                |s: &mut FridayUiState| {
+                    s.add_shared_file(None);
+                },
+            ))
+            .child(settings_button(
+                "shared-file-add-button",
+                "追加",
+                t,
+                |s: &mut FridayUiState| {
+                    s.add_shared_file(None);
+                },
+            ))
+            .child(settings_button(
+                "shared-file-pick-button",
+                "参照…",
+                t,
+                |s: &mut FridayUiState| s.shared_file_pick_requested = true,
+            )),
+    )
+}
+
+/// Settings › 共有定義 › 読み込んだ内容: counts, why entries were skipped, and 「再読み込み」.
+/// The note on approval is C#'s text under the switch.
+fn shared_status_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let (commands, snippets, warnings) = s.backend.shared_definitions_status();
+    let summary = if s.backend.settings().shared_definitions_enabled {
+        format!("Commands {commands} 件・スニペット {snippets} 件")
+    } else {
+        "共有定義は無効です".to_owned()
+    };
+    let mut list = col().key("shared-status").w_full().child(
+        entry_row(
+            "shared-status-summary".to_owned(),
+            &summary,
+            "共有の Command は、初回と内容が変わったときに実行を確認します",
+            t,
+        )
+        .child(settings_button(
+            "shared-status-reload",
+            "再読み込み",
+            t,
+            |s: &mut FridayUiState| s.reload_shared_definitions(),
+        )),
+    );
+    for (i, warning) in warnings.iter().take(5).enumerate() {
+        list = list.child(inset_divider(t)).child(
+            row()
+                .key(format!("shared-warning-{i}"))
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .child(
+                    text(warning)
+                        .w_full()
+                        .wrap()
+                        .font(typo::subtitle())
+                        .color(fixed::DESTRUCTIVE),
+                ),
+        );
+    }
+    if warnings.len() > 5 {
+        list = list.child(inset_divider(t)).child(empty_list_row(
+            "shared-warning-more",
+            &format!("ほか {} 件", warnings.len() - 5),
+            t,
+        ));
     }
     list
 }
@@ -1697,7 +1809,9 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::ImportBackup
         | Custom::ClipExclusions
         | Custom::FallbackList
-        | Custom::AppList => el(),
+        | Custom::AppList
+        | Custom::SharedFiles
+        | Custom::SharedStatus => el(),
         Custom::ReloadApps => settings_button(
             format!("{key}-run"),
             "再読み込み",

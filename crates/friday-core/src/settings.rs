@@ -403,6 +403,9 @@ pub struct FridaySettings {
     #[serde(default)]
     pub applications_aliases: std::collections::BTreeMap<String, Vec<String>>,
     pub shared_definitions_enabled: bool,
+    /// Shared definition files with `commands` and `snippets` (C# `sharedDefinitionFiles`).
+    #[serde(default)]
+    pub shared_definition_files: Vec<String>,
     /// Check GitHub Releases for a newer version 30 s after start and every 4 h
     /// (C# `update.checkAutomatically`, default true).
     #[serde(default = "default_true")]
@@ -496,6 +499,7 @@ impl Default for FridaySettings {
             applications_hidden: Vec::new(),
             applications_aliases: Default::default(),
             shared_definitions_enabled: true,
+            shared_definition_files: Vec::new(),
             update_check_automatically: true,
         }
     }

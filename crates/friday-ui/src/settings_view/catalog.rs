@@ -73,6 +73,10 @@ pub enum Custom {
     AppList,
     /// Settings › アプリ 「再読み込み」.
     ReloadApps,
+    /// Settings › 共有定義: the file list with delete buttons, a path field and 「参照…」.
+    SharedFiles,
+    /// Settings › 共有定義: what was read, skipped entries and 「再読み込み」 (whole rows).
+    SharedStatus,
     /// `FridaySettings::browser`: Windows' default or a registered browser.
     Browser,
     /// 「履歴をクリア」 (`clear_clipboard_history`).
@@ -810,20 +814,20 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                     r(
                         "",
                         "共有定義を有効にする",
-                        "共有フォルダの定義ファイルから読み込みます。",
+                        "共有フォルダの定義ファイルから、Commands とスニペットを読み込みます。",
                         Bool(field!(shared_definitions_enabled)),
                     ),
                     r(
                         "定義ファイル",
-                        "定義ファイルの場所",
-                        "W:\\共有\\friday\\definitions.json",
-                        Button("フォルダの選択（Phase 3）"),
+                        "定義ファイルの一覧",
+                        "",
+                        Control::Custom(self::Custom::SharedFiles),
                     ),
                     r(
                         "定義ファイル",
-                        "最終読み込み",
-                        "Commands 4 件・スニペット 12 件（モック）",
-                        Value("10:30"),
+                        "読み込んだ内容",
+                        "",
+                        Control::Custom(self::Custom::SharedStatus),
                     ),
                 ]
             }

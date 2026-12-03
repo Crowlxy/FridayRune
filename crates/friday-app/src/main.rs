@@ -1272,6 +1272,44 @@ fn poll_backup_pick(s: &mut FridayUiState) -> bool {
     true
 }
 
+/// Settings › 共有定義 「参照…」: the `.json` picker on a worker thread, owned by the settings
+/// window; the picked path is added to the list.
+fn poll_shared_file_pick(s: &mut FridayUiState) -> bool {
+    if !std::mem::take(&mut s.shared_file_pick_requested) {
+        return false;
+    }
+    let handles = UI_WINDOWS.with(|cell| {
+        let reg = cell.borrow();
+        let (settings, window) = reg.settings.as_ref()?;
+        #[cfg(windows)]
+        let owner = activation::raw_hwnd(window).unwrap_or(0);
+        #[cfg(not(windows))]
+        let owner = {
+            let _ = window;
+            0
+        };
+        Some((settings.clone(), owner))
+    });
+    let Some((settings, owner)) = handles else {
+        return false;
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("friday-shared-picker".into())
+        .spawn(
+            move || match friday_backend::file_picker::pick_shared_definition_file(owner) {
+                Ok(Some(path)) => settings.update(move |s, _| {
+                    s.add_shared_file(Some(&path));
+                }),
+                Ok(None) => {}
+                Err(error) => settings.update(move |s, _| s.set_hud(error, true)),
+            },
+        )
+    {
+        s.set_hud(error.to_string(), true);
+    }
+    true
+}
+
 fn make_settings_window(
     hub: &Rc<SharedBackendHub>,
     initial_tab: Option<SettingsCategory>,
@@ -1281,8 +1319,10 @@ fn make_settings_window(
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
         poll: Some(|s, _now, _tx| {
-            let dirty =
-                s.poll_backend() | notes_window::poll_folder_settings(s) | poll_backup_pick(s);
+            let dirty = s.poll_backend()
+                | notes_window::poll_folder_settings(s)
+                | poll_backup_pick(s)
+                | poll_shared_file_pick(s);
             if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
                 s.active_window = FridayWindowKind::Settings;
                 close_secondary_on_ui(FridayWindowKind::Settings);
@@ -2772,6 +2812,12 @@ fn main() {
                 st.clipboard_excluded_titles = vec!["*パスワード*".into()];
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::Clipboard;
+            }),
+            ("settings-shared", |s| {
+                s.backend.settings_mut().shared_definition_files =
+                    vec![r"W:\共有\friday\definitions.json".into()];
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::SharedDefinitions;
             }),
             ("settings-apps", |s| {
                 s.open_window(FridayWindowKind::Settings);

@@ -20,6 +20,7 @@ mod preview_text;
 mod raw_input;
 #[cfg(windows)]
 mod settings_watch;
+pub mod shared_defs;
 pub mod storage;
 pub mod store_apps;
 pub mod switcher_thumbnails;
@@ -198,6 +199,15 @@ pub struct RealBackend {
     preview: CancellableLookup<FilePreviewKey, PreviewData>,
     clipboard_preview: Lookup<(ItemId, String), Option<IconBitmap>>,
     snippets: Vec<SnippetEntry>,
+    /// Personal snippets, then shared ones (C# `SnippetLibrary.Merge`): what search, preview,
+    /// expansion and keyword typing use. `snippets` stays the personal list Settings edits.
+    snippet_library: Vec<SnippetEntry>,
+    /// Commands and snippets from `sharedDefinitionFiles` (H9).
+    shared_defs: shared_defs::SharedDefinitions,
+    /// `loadSharedDefinitions` and the file list `shared_defs` was read with.
+    shared_defs_key: (bool, Vec<String>),
+    /// Approved shared Commands (`approved-commands.json`).
+    approvals: shared_defs::ApprovalStore,
     notes_root: PathBuf,
     notes: Vec<NoteDocument>,
     tasks: Vec<TaskEntry>,
@@ -250,6 +260,11 @@ impl RealBackend {
         let tile_tabs = load_tiles(&paths);
         let tiles_read_only = tiles_file_unreadable(&paths);
         let snippets = load_snippets(&paths);
+        let shared_defs_key = shared_key(&loaded_settings);
+        let shared = load_shared(&shared_defs_key);
+        let snippet_library = shared_defs::merge_snippets(&snippets, &shared.snippets);
+        let approvals =
+            shared_defs::ApprovalStore::load(paths.local.join("approved-commands.json"));
         let mut clipboard = ClipboardStore::open(paths.clipboard_db());
         let _ = clipboard.prune_expired(loaded_settings.settings.clipboard_retention_days);
         let _ = clipboard.prune_excess(loaded_settings.settings.clipboard_max_items);
@@ -266,7 +281,7 @@ impl RealBackend {
             items: manual_items,
             order: manual_order,
             core_items: core_manual,
-        } = build_manual_catalog_with(&loaded_settings, &paths, &shortcut_apps, &[]);
+        } = build_manual_catalog_with(&loaded_settings, &shortcut_apps, &[], &shared.commands);
 
         let mut initial_index = Index::new();
         // A backup import staged usage and learning for this start (C# `BackupUsagePending`).
@@ -393,6 +408,10 @@ impl RealBackend {
                 clipboard::preview_image(&clipboard_db, id, path)
             }),
             snippets,
+            snippet_library,
+            shared_defs: shared,
+            shared_defs_key,
+            approvals,
             notes_root,
             notes,
             tasks,
@@ -469,14 +488,33 @@ impl RealBackend {
             });
     }
 
+    fn refresh_snippet_library(&mut self) {
+        self.snippet_library =
+            shared_defs::merge_snippets(&self.snippets, &self.shared_defs.snippets);
+        self.sync_raw_input();
+    }
+
+    /// Reads the shared files again when `loadSharedDefinitions` or the list changed. Returns
+    /// whether the catalog needs a rebuild.
+    fn reload_shared_if_changed(&mut self) -> bool {
+        let key = shared_key(&self.loaded_settings);
+        if key == self.shared_defs_key {
+            return false;
+        }
+        self.shared_defs = load_shared(&key);
+        self.shared_defs_key = key;
+        self.refresh_snippet_library();
+        true
+    }
+
     fn rebuild_manual_catalog(&mut self) {
         self.built_app_prefs = app_prefs(&self.loaded_settings);
         let store = self.store_apps.lock().ok().and_then(|apps| apps.clone());
         let catalog = build_manual_catalog_with(
             &self.loaded_settings,
-            &self.paths,
             &self.shortcut_apps,
             store.as_deref().unwrap_or_default(),
+            &self.shared_defs.commands,
         );
         let mut index = self.index.write().unwrap();
         index.replace_source_prepared(
@@ -493,7 +531,7 @@ impl RealBackend {
         {
             let settings = &self.loaded_settings.settings;
             let library = if settings.snippets_enabled && settings.snippets_global_expand {
-                self.snippets
+                self.snippet_library
                     .iter()
                     .filter(|snippet| snippet.enabled)
                     .map(snippet_ref)
@@ -626,7 +664,7 @@ impl RealBackend {
     fn update_snippets(&mut self, entries: Vec<SnippetEntry>) -> Result<(), String> {
         save_snippets(&self.paths, &entries)?;
         self.snippets = entries;
-        self.sync_raw_input();
+        self.refresh_snippet_library();
         Ok(())
     }
 
@@ -762,7 +800,7 @@ impl RealBackend {
         if let Some(clip) = self.clipboard.entries().iter().find(|c| &c.id == id) {
             return Some(clip.full_text.clone());
         }
-        if let Some(snip) = self.snippets.iter().find(|s| &s.id == id) {
+        if let Some(snip) = self.snippet_library.iter().find(|s| &s.id == id) {
             return Some(snip.template.clone());
         }
         if let Some(rest) = id.0.strip_prefix("app:") {
@@ -1331,11 +1369,30 @@ fn listed_apps(
     shortcuts.iter().cloned().chain(packaged).collect()
 }
 
+/// `loadSharedDefinitions` and the files to read; empty when shared definitions are off.
+fn shared_key(loaded: &LoadedSettings) -> (bool, Vec<String>) {
+    (
+        loaded.settings.shared_definitions_enabled,
+        loaded.settings.shared_definition_files.clone(),
+    )
+}
+
+fn load_shared(key: &(bool, Vec<String>)) -> shared_defs::SharedDefinitions {
+    if !key.0 {
+        return shared_defs::SharedDefinitions::default();
+    }
+    let defs = shared_defs::load(&key.1);
+    for warning in &defs.warnings {
+        eprintln!("Friday: {warning}");
+    }
+    defs
+}
+
 fn build_manual_catalog_with(
     loaded: &LoadedSettings,
-    _paths: &FridayPaths,
     shortcuts: &[catalog::DiscoveredApp],
     store: &[store_apps::StoreApp],
+    shared_commands: &[shared_defs::SharedCommand],
 ) -> ManualCatalog {
     let mut map = HashMap::new();
     let mut order = Vec::new();
@@ -1468,6 +1525,33 @@ fn build_manual_catalog_with(
             opens_window: None,
         };
         insert(item, CoreItemKind::Command, aliases);
+    }
+
+    // Shared Commands (C# `CommandRegistry`): listed like personal ones; running asks first.
+    for cmd in shared_commands {
+        let item = SearchItem {
+            id: ItemId(cmd.id.clone()),
+            kind: ItemKind::Command,
+            title: cmd.name.clone(),
+            location: None,
+            target_path: cmd.command_line(),
+            section: "Commands".to_owned(),
+            icon: IconHint::Glyph {
+                codepoint: '\u{EE6F}',
+                tone: Some(TileTone::Ink),
+            },
+            pinned: false,
+            primary_action_label: "Command を実行".to_owned(),
+            match_ranges: Vec::new(),
+            arguments: Vec::new(),
+            opens_mode: None,
+            opens_window: None,
+        };
+        insert(
+            item,
+            CoreItemKind::Command,
+            cmd.alias.iter().cloned().collect(),
+        );
     }
 
     {
@@ -1767,7 +1851,7 @@ impl SearchService for RealBackend {
 
     fn search_snippets(&self, query: &str) -> Vec<SnippetEntry> {
         let q = query.trim().to_lowercase();
-        self.snippets
+        self.snippet_library
             .iter()
             .filter(|s| s.enabled)
             .filter(|s| {
@@ -1873,7 +1957,7 @@ impl PreviewService for RealBackend {
     }
 
     fn preview_snippet(&self, id: &ItemId) -> PreviewData {
-        if let Some(entry) = self.snippets.iter().find(|s| &s.id == id) {
+        if let Some(entry) = self.snippet_library.iter().find(|s| &s.id == id) {
             return build_snippet_preview(entry);
         }
         PreviewData {
@@ -2506,7 +2590,7 @@ impl ActionService for RealBackend {
                         notice: "コピーしました".to_owned(),
                     };
                 }
-                if let Some(snip) = self.snippets.iter().find(|s| &s.id == target) {
+                if let Some(snip) = self.snippet_library.iter().find(|s| &s.id == target) {
                     let name = snip.name.clone();
                     let expanded = self
                         .expand_snippet(target, &HashMap::new())
@@ -2691,6 +2775,42 @@ impl ActionService for RealBackend {
             }
             _ => {
                 // Default "open" / "launch" action.
+                // Shared Commands (C# `LaunchAsync` + `CommandApprovalStore`): the first run and
+                // any change to the command line ask before running.
+                if target.0.starts_with("cmd:shared:")
+                    && self.manual_items.contains_key(&target.0)
+                    && let Some(command) = self
+                        .shared_defs
+                        .commands
+                        .iter()
+                        .find(|c| c.id == target.0)
+                        .cloned()
+                {
+                    if !self.approvals.is_approved(&command) {
+                        if !confirmed {
+                            return ActionResult::NeedsConfirmation {
+                                title: "このコマンドを実行しますか？".to_owned(),
+                                message: format!(
+                                    "共有定義の Command です。一度承認すると、内容が変わるまで再確認しません。\n{}",
+                                    command.command_line()
+                                ),
+                                confirm_label: "実行".to_owned(),
+                                destructive: false,
+                            };
+                        }
+                        self.approvals.approve(&command);
+                    }
+                    return match win32::launch_custom_command(
+                        &command.file,
+                        command.args.as_deref(),
+                        command.working_directory.as_deref(),
+                    ) {
+                        Ok(()) => ActionResult::Success {
+                            notice: "コマンドを起動しました".to_owned(),
+                        },
+                        Err(message) => ActionResult::Error { message },
+                    };
+                }
                 if target.0.starts_with("cmd:")
                     && self.manual_items.contains_key(&target.0)
                     && let Some(command) = self.loaded_settings.commands.iter().find(|cmd| {
@@ -2873,7 +2993,9 @@ impl FridayBackend for RealBackend {
         if root != self.notes_root || snapshot.notes_enabled != notes_were_enabled {
             self.replace_notes_root(root);
         }
+        let shared_changed = self.reload_shared_if_changed();
         if snapshot.notes_enabled != notes_were_enabled
+            || shared_changed
             || app_prefs(&self.loaded_settings) != self.built_app_prefs
         {
             self.rebuild_manual_catalog();
@@ -3098,6 +3220,21 @@ impl FridayBackend for RealBackend {
         .into_iter()
         .map(|e| (e.id, e.title))
         .collect()
+    }
+
+    fn shared_definitions_status(&self) -> (usize, usize, Vec<String>) {
+        (
+            self.shared_defs.commands.len(),
+            self.shared_defs.snippets.len(),
+            self.shared_defs.warnings.clone(),
+        )
+    }
+
+    fn reload_shared_definitions(&mut self) {
+        self.shared_defs_key = shared_key(&self.loaded_settings);
+        self.shared_defs = load_shared(&self.shared_defs_key);
+        self.refresh_snippet_library();
+        self.rebuild_manual_catalog();
     }
 
     fn application_rows(&self) -> Vec<(String, String)> {
@@ -3452,6 +3589,7 @@ impl FridayBackend for RealBackend {
         }
         if outcome.snippets_changed {
             self.snippets = load_snippets(&self.paths);
+            self.refresh_snippet_library();
         }
         if outcome.settings_written {
             // The watcher will see this write too; the reload then finds nothing new.
@@ -3598,8 +3736,8 @@ impl FridayBackend for RealBackend {
         id: &ItemId,
         values: &HashMap<String, String>,
     ) -> Option<friday_core::template::SnippetExpansion> {
-        let snip = self.snippets.iter().find(|s| &s.id == id)?;
-        let lib: Vec<_> = self.snippets.iter().map(snippet_ref).collect();
+        let snip = self.snippet_library.iter().find(|s| &s.id == id)?;
+        let lib: Vec<_> = self.snippet_library.iter().map(snippet_ref).collect();
         let target = snippet_ref(snip);
         let ctx = friday_core::template::SnippetContext {
             clipboard_history: if friday_core::template::snippet_uses_clipboard(&target, &lib) {
@@ -3785,6 +3923,7 @@ impl RealBackend {
         {
             self.replace_notes_root(root);
         }
+        self.reload_shared_if_changed();
         self.rebuild_manual_catalog();
         if self.background_index
             && previous
@@ -4595,6 +4734,73 @@ mod tests {
     }
     use friday_core::models::TileSize;
     use friday_core::settings::{LightPalette, ThemeMode, WindowMode};
+
+    #[test]
+    fn shared_definitions_add_commands_and_snippets_and_ask_before_running() {
+        let root = temp_root("shared-backend");
+        let paths = FridayPaths::from_root(&root);
+        let team = root.join("team.json");
+        fs::write(
+            &team,
+            r#"{"commands":[{"name":"Deploy","file":"Z:\\missing\\deploy.exe","alias":"dep"}],
+               "snippets":[{"name":"共有署名","text":"チーム","keyword":";sig"},{"name":"共有挨拶","text":"こんにちは","keyword":";hi"}]}"#,
+        )
+        .unwrap();
+        write_atomic(
+            &paths.settings_json(),
+            serde_json::json!({ "sharedDefinitionFiles": [team.to_string_lossy()] })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        write_atomic(
+            &paths.snippets_json(),
+            r#"{"snippets":[{"id":"mine","name":"個人署名","text":"私","keyword":";SIG"}]}"#
+                .as_bytes(),
+        )
+        .unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        assert_eq!(backend.shared_definitions_status().0, 1);
+        let id = format!("cmd:shared:{}:Deploy", team.to_string_lossy());
+        assert!(backend.manual_items.contains_key(&id));
+        let target = ItemId(id.clone());
+        assert!(matches!(
+            backend.execute("open", &target, false),
+            ActionResult::NeedsConfirmation { .. }
+        ));
+        // Confirmed: approved and launched (the program is missing, so the launch fails).
+        assert!(matches!(
+            backend.execute("open", &target, true),
+            ActionResult::Error { .. }
+        ));
+        let approvals = read_json(paths.local.join("approved-commands.json"));
+        assert!(approvals["approved"][&id].is_string());
+        assert!(
+            !matches!(
+                backend.execute("open", &target, false),
+                ActionResult::NeedsConfirmation { .. }
+            ),
+            "approved until the command line changes"
+        );
+
+        let found = backend.search_snippets("署名");
+        assert_eq!(found.len(), 2);
+        let shared = found.iter().find(|s| s.shared).unwrap();
+        assert_eq!(shared.keyword, None, "personal ;SIG wins");
+        assert!(backend.search_snippets("挨拶")[0].shared);
+        assert_eq!(
+            backend.all_snippets().len(),
+            1,
+            "Settings edits personal ones only"
+        );
+
+        backend.settings_mut().shared_definitions_enabled = false;
+        backend.notify_settings_changed().unwrap();
+        assert!(!backend.manual_items.contains_key(&id));
+        assert_eq!(backend.search_snippets("署名").len(), 1);
+        drop(backend);
+        fs::remove_dir_all(root).ok();
+    }
 
     #[test]
     fn hidden_apps_leave_the_launcher_and_aliases_join_it() {
