@@ -1788,7 +1788,10 @@ impl ActionService for MockBackend {
                 }
             }
             "toggle-task" => {
-                let done = self.toggle_task_completed(target);
+                let done = match self.toggle_task_completed(target) {
+                    Ok(done) => done,
+                    Err(message) => return ActionResult::Error { message },
+                };
                 ActionResult::Success {
                     notice: if done {
                         "タスクを完了にしました"
@@ -1884,12 +1887,14 @@ impl WorkspaceService for MockBackend {
         false
     }
 
-    fn toggle_task_completed(&mut self, id: &ItemId) -> bool {
-        if let Some(t) = self.tasks.iter_mut().find(|t| &t.id == id) {
-            t.completed = !t.completed;
-            return t.completed;
-        }
-        false
+    fn toggle_task_completed(&mut self, id: &ItemId) -> Result<bool, String> {
+        let task = self
+            .tasks
+            .iter_mut()
+            .find(|t| &t.id == id)
+            .ok_or_else(|| "このタスクは見つかりません".to_owned())?;
+        task.completed = !task.completed;
+        Ok(task.completed)
     }
 }
 

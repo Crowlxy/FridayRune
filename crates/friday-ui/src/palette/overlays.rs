@@ -241,11 +241,7 @@ pub fn arg_choices(s: &FridayUiState, i: usize, t: &FridayTheme) -> El {
                 .radius(dim::RADIUS_ROW)
                 .fill(if on { t.selection } else { Color::TRANSPARENT })
                 .hover(t.row_hover)
-                .on_press(move |s: &mut FridayUiState| {
-                    if let Some((_, e)) = s.active_args.get_mut(i) {
-                        e.replace_text(value.clone());
-                    }
-                })
+                .on_press(move |s: &mut FridayUiState| s.pick_arg_choice(i, value.clone()))
                 .child(
                     text(c.as_str())
                         .truncate()

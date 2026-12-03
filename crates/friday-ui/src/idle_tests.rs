@@ -242,7 +242,7 @@ fn preview_ready_refreshes_preview_without_re_running_search() {
         fn toggle_favorite_item(&mut self, id: &ItemId) -> bool {
             self.inner.toggle_favorite_item(id)
         }
-        fn toggle_task_completed(&mut self, id: &ItemId) -> bool {
+        fn toggle_task_completed(&mut self, id: &ItemId) -> Result<bool, String> {
             self.inner.toggle_task_completed(id)
         }
     }

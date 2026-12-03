@@ -2127,6 +2127,12 @@ mod imp {
         delete_count: usize,
         expected_seq: u32,
     ) -> Result<(), String> {
+        verify_clipboard_sequence(expected_seq)?;
+        send_keys(&replace_keystrokes(delete_count))
+    }
+
+    /// `delete_count` Backspaces, then Ctrl+V.
+    fn replace_keystrokes(delete_count: usize) -> Vec<Input> {
         const VK_BACK: u16 = 8;
         let mut inputs = Vec::with_capacity(delete_count * 2 + 4);
         for _ in 0..delete_count {
@@ -2136,8 +2142,7 @@ mod imp {
             ]);
         }
         inputs.extend(paste_keystrokes());
-        verify_clipboard_sequence(expected_seq)?;
-        send_keys(&inputs)
+        inputs
     }
 
     pub(crate) fn snippet_target_allowed(hwnd: Hwnd, control: Hwnd, excluded: &[String]) -> bool {
@@ -2166,6 +2171,16 @@ mod imp {
         target_hwnd: Option<isize>,
         expected_seq: u32,
     ) -> Result<(), String> {
+        paste_into_window_replacing(target_hwnd, expected_seq, 0)
+    }
+
+    /// [`paste_into_window_checked`] that first deletes `backspaces` characters (a keyword typed
+    /// before the palette asked for the snippet's arguments, C# `TakePendingKeyword`).
+    pub fn paste_into_window_replacing(
+        target_hwnd: Option<isize>,
+        expected_seq: u32,
+        backspaces: usize,
+    ) -> Result<(), String> {
         let Some(hwnd) = target_hwnd else {
             return Ok(());
         };
@@ -2188,7 +2203,7 @@ mod imp {
             return Err("修飾キーが押されたままです".to_owned());
         }
         verify_clipboard_sequence(expected_seq)?;
-        send_ctrl_v()
+        send_keys(&replace_keystrokes(backspaces))
     }
 
     pub(crate) fn modifiers_pressed() -> bool {
@@ -3001,6 +3016,13 @@ mod imp {
     pub fn paste_into_window_checked(
         target_hwnd: Option<isize>,
         _expected_seq: u32,
+    ) -> Result<(), String> {
+        paste_into_window(target_hwnd)
+    }
+    pub fn paste_into_window_replacing(
+        target_hwnd: Option<isize>,
+        _expected_seq: u32,
+        _backspaces: usize,
     ) -> Result<(), String> {
         paste_into_window(target_hwnd)
     }

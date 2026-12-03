@@ -58,7 +58,12 @@ impl DirectPath {
         } else {
             expand_environment(text)
         };
-        if text.contains(['*', '?', '"', '\0', '\r', '\n']) {
+        // An extended-length prefix (`\\?\C:\…`, C# `DirectPath.Parse`) is the only `?` allowed.
+        let body = [r"\\?\", "//?/"]
+            .iter()
+            .find_map(|prefix| text.strip_prefix(prefix))
+            .unwrap_or(&text);
+        if body.contains(['*', '?', '"', '\0', '\r', '\n']) {
             return None;
         }
         #[cfg(windows)]
@@ -460,6 +465,7 @@ mod tests {
             ),
             (r"\\server\share", r"\\server\share", false),
             ("~/Desktop", r"C:\Users\Test\Desktop", false),
+            (r"\\?\C:\Windows", r"\\?\C:\Windows", false),
         ] {
             let path = DirectPath::parse(query, Some(home)).unwrap();
             assert_eq!(path.path.as_os_str(), expected);
@@ -473,6 +479,8 @@ mod tests {
             r"\relative",
             r"\\server",
             r"C:\*.rs",
+            r"C:\a?b",
+            r"\\?\C:\a?b",
             "ext:md",
             "content:text",
         ] {

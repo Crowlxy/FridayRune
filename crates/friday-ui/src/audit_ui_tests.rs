@@ -151,7 +151,7 @@ impl WorkspaceService for Spy {
     fn toggle_favorite_item(&mut self, id: &ItemId) -> bool {
         self.inner.toggle_favorite_item(id)
     }
-    fn toggle_task_completed(&mut self, id: &ItemId) -> bool {
+    fn toggle_task_completed(&mut self, id: &ItemId) -> Result<bool, String> {
         self.inner.toggle_task_completed(id)
     }
 }
@@ -3827,4 +3827,99 @@ fn snippet_actions_edit_duplicate_and_create_in_settings() {
         Some(crate::state::SettingsFormKind::Snippet)
     );
     assert!(ui.state().settings_form_fields[0].text.is_empty());
+}
+
+// ── M6: keyword expansion asks for arguments ───────────────────────────────
+
+#[test]
+fn keyword_with_arguments_selects_the_snippet_and_focuses_its_first_argument() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.navigate_to(PaletteMode::Snippets, false);
+        s.set_query("お礼");
+        s.refresh_results();
+    });
+    ui.rt
+        .update(|s, tx| s.select_keyword_snippet(&ItemId::from("snip:mtg"), tx));
+    ui.settle();
+    let s = ui.state();
+    assert!(
+        s.query.text.is_empty(),
+        "a filter hiding the snippet is cleared"
+    );
+    assert_eq!(s.snippet_items[s.selected].id, ItemId::from("snip:mtg"));
+    assert_eq!(s.active_args.len(), 2);
+    assert_eq!(s.focused_arg, Some(0));
+    assert_eq!(ui.rt.presented_focus_key(), Some("arg-input-0"));
+}
+
+// ── M7: Alt+Enter pastes and keeps the palette open ────────────────────────
+
+#[test]
+fn alt_enter_in_clipboard_pastes_in_place_and_keeps_the_palette() {
+    let mut ui = Ui::new();
+    ui.run(|s| s.push_mode(PaletteMode::Clipboard));
+    ui.take_log();
+    let alt = Mods {
+        alt: true,
+        ..Default::default()
+    };
+    assert!(ui.press(Key::Enter, alt));
+    assert!(ui.logged("execute paste-keep-open"), "{:?}", ui.take_log());
+    assert!(!ui.state().hide_requested, "the palette stays");
+    assert!(
+        ui.state().paste_in_place_requested,
+        "the host takes the foreground back"
+    );
+}
+
+// ── M8: a failed task toggle reports the error ─────────────────────────────
+
+#[test]
+fn failed_task_toggle_reports_the_error_instead_of_a_toggle() {
+    let mut ui = Ui::new();
+    ui.run(|s| {
+        s.push_mode(PaletteMode::Tasks);
+        s.task_items[0].id = ItemId::from("task:missing#1");
+        s.toggle_task_at(0);
+    });
+    let (msg, err) = ui.hud().expect("hud");
+    assert!(err, "{msg}");
+    assert!(!msg.contains("未完了に戻しました"), "{msg}");
+}
+
+// ── M10: picking an argument choice closes the list ────────────────────────
+
+#[test]
+fn picking_an_argument_choice_closes_the_list_until_the_text_changes() {
+    let mut ui = Ui::new();
+    select_meeting_snippet(&mut ui);
+    ui.run(|s| s.focused_arg = Some(1));
+    ui.settle();
+    assert!(ui.has("arg-choices"));
+    ui.click("arg-choice-1");
+    ui.settle();
+    assert_eq!(ui.state().active_args[1].1.text, "第2会議室");
+    assert!(!ui.has("arg-choices"), "the picked choice closes the list");
+    ui.run(|s| s.active_args[1].1.replace_text("第".to_owned()));
+    ui.settle();
+    assert!(ui.has("arg-choices"), "editing the field opens it again");
+}
+
+// ── M11: a settings group name lists the whole group ───────────────────────
+
+#[test]
+fn settings_search_by_group_name_lists_its_categories() {
+    use crate::settings_view::catalog::{SearchHit, search};
+    use crate::state::SettingsCategory;
+    let cats: Vec<SettingsCategory> = search("機能")
+        .into_iter()
+        .filter_map(|h| match h {
+            SearchHit::Category(c) => Some(c),
+            _ => None,
+        })
+        .collect();
+    assert!(cats.contains(&SettingsCategory::TileLauncher), "{cats:?}");
+    assert!(cats.contains(&SettingsCategory::Extensions), "{cats:?}");
+    assert!(cats.contains(&SettingsCategory::Ai), "{cats:?}");
 }

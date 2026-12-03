@@ -978,6 +978,16 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         }
     }
 
+    // A typed keyword whose snippet asks for arguments (C# `PromptKeywordArguments`): ask in the
+    // Snippets palette; the paste then replaces the keyword.
+    if let Some(id) = s.backend.poll_keyword_prompt()
+        && let Some(handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone())
+    {
+        show_palette(s, tx, &handle, PaletteMode::Snippets, false);
+        s.select_keyword_snippet(&id, tx);
+        dirty = true;
+    }
+
     // Settings › 一般 「パレット位置をリセット」: clear in-memory cache and snap back to Home.
     let reset_rev = bridge
         .position_reset_rev

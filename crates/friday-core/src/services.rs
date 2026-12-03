@@ -67,7 +67,7 @@ pub trait WorkspaceService {
     fn ask_ai(&mut self, prompt: &str);
     fn toggle_pin_clipboard(&mut self, id: &ItemId) -> bool;
     fn toggle_favorite_item(&mut self, id: &ItemId) -> bool;
-    fn toggle_task_completed(&mut self, id: &ItemId) -> bool;
+    fn toggle_task_completed(&mut self, id: &ItemId) -> Result<bool, String>;
 }
 
 /// Unified backend interface implemented by both `MockBackend` (tests / headless scenes)
@@ -256,6 +256,13 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Non-blocking poll reporting whether a Raw Input double-click on empty desktop space
     /// (ADR-0170 — no `WH_MOUSE_LL` hook) requested opening the Tile Launcher at physical `(x, y)`.
     fn poll_desktop_double_click(&mut self) -> Option<(i32, i32)> {
+        None
+    }
+
+    /// Non-blocking poll for a typed keyword whose snippet asks for arguments (C#
+    /// `PromptKeywordArguments`). Returns the snippet to select in the Snippets palette; the next
+    /// paste into the same window first deletes the keyword.
+    fn poll_keyword_prompt(&mut self) -> Option<ItemId> {
         None
     }
 

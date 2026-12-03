@@ -1051,7 +1051,9 @@ pub fn search(query: &str) -> Vec<SearchHit> {
     let mut by_summary = Vec::new();
     for cat in SettingsCategory::ALL {
         let i = info(cat);
-        if all(&normalize(&format!("{} {}", i.title, i.aliases))) {
+        // C# `SettingsCatalog.Filter`: a group name hit (「機能」) lists that whole group.
+        if all(&normalize(group_of(cat))) || all(&normalize(&format!("{} {}", i.title, i.aliases)))
+        {
             out.push(SearchHit::Category(cat));
         } else if all(&normalize(i.summary)) {
             by_summary.push(SearchHit::Category(cat));

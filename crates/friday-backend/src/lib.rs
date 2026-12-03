@@ -223,6 +223,12 @@ pub struct RealBackend {
     has_selection_snippets: bool,
     /// The selection read when the palette last opened, for `{selection}`.
     selection_prefetch: Option<selection::Prefetch>,
+    /// Keyword typed in `(window, characters)` whose snippet the palette is asking arguments for
+    /// (C# `_pendingKeyword`). The next paste into that window deletes it first.
+    pending_keyword: Option<(isize, usize)>,
+    /// Paths moved to the Recycle Bin from File Search, hidden until they exist again (C#
+    /// `PendingDeletions`): the index may list them until its next scan.
+    trashed: Mutex<Vec<String>>,
     notes_root: PathBuf,
     notes: Vec<NoteDocument>,
     tasks: Vec<TaskEntry>,
@@ -441,6 +447,8 @@ impl RealBackend {
             approvals,
             has_selection_snippets: false,
             selection_prefetch: None,
+            pending_keyword: None,
+            trashed: Mutex::new(Vec::new()),
             notes_root,
             notes,
             tasks,
@@ -918,6 +926,40 @@ impl RealBackend {
             return Some(id.0.clone());
         }
         None
+    }
+
+    /// Most paths remembered by [`Self::remember_trashed`] (C# `PendingDeletions.Capacity`).
+    const TRASHED_CAPACITY: usize = 1024;
+
+    fn remember_trashed(&self, path: &str) {
+        let key = trashed_key(path);
+        let mut trashed = self.trashed.lock().unwrap_or_else(|e| e.into_inner());
+        trashed.retain(|p| *p != key);
+        if trashed.len() >= Self::TRASHED_CAPACITY {
+            trashed.remove(0);
+        }
+        trashed.push(key);
+    }
+
+    /// Drops hits moved to the Recycle Bin that the index still lists. Only those rows touch the
+    /// disk; one that exists again (restored) is forgotten and shown (C# `PendingDeletions.Filter`).
+    fn hide_trashed(&self, hits: &mut Vec<friday_search::ranking::Hit>) {
+        let mut trashed = self.trashed.lock().unwrap_or_else(|e| e.into_inner());
+        if trashed.is_empty() {
+            return;
+        }
+        hits.retain(|hit| {
+            let key = trashed_key(&hit.path);
+            let Some(at) = trashed.iter().position(|p| *p == key) else {
+                return true;
+            };
+            if Path::new(&hit.path).exists() {
+                trashed.remove(at);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn hit_to_search_item(
@@ -1987,6 +2029,7 @@ impl SearchService for RealBackend {
                 && (!q.is_empty() || hit.score > 0.0)
         });
         drop(index);
+        self.hide_trashed(&mut hits);
         self.browse.clear();
         let section = if q.is_empty() {
             friday_core::file_search::RECENT_TITLE
@@ -2774,6 +2817,12 @@ impl ActionService for RealBackend {
                 );
                 let paste_hwnd = self.last_foreground.as_ref().map(|(h, _)| *h);
                 let paste_app = self.last_foreground.as_ref().map(|(_, n)| n.clone());
+                // C# `TakePendingKeyword`: a snippet pasted into the window its keyword was typed
+                // in replaces the keyword. Taken once, whichever way this action goes.
+                let keyword_backspaces = match self.pending_keyword.take() {
+                    Some((hwnd, count)) if Some(hwnd) == paste_hwnd => count,
+                    _ => 0,
+                };
 
                 if let Some(clip) = self.clipboard.entries().iter().find(|c| &c.id == target) {
                     let written = if clip.kind == ClipboardTypeFilter::Image {
@@ -2823,9 +2872,10 @@ impl ActionService for RealBackend {
                         return ActionResult::Error { message };
                     }
                     if should_paste && paste_hwnd.is_some() {
-                        if let Err(message) = win32::paste_into_window_checked(
+                        if let Err(message) = win32::paste_into_window_replacing(
                             paste_hwnd,
                             self.clipboard.last_write_sequence(),
+                            keyword_backspaces,
                         ) {
                             return ActionResult::Error { message };
                         }
@@ -2848,9 +2898,15 @@ impl ActionService for RealBackend {
                     return ActionResult::Error { message };
                 }
                 if should_paste && paste_hwnd.is_some() {
-                    if let Err(message) = win32::paste_into_window_checked(
+                    let backspaces = if action_id == "paste_snippet" {
+                        keyword_backspaces
+                    } else {
+                        0
+                    };
+                    if let Err(message) = win32::paste_into_window_replacing(
                         paste_hwnd,
                         self.clipboard.last_write_sequence(),
+                        backspaces,
                     ) {
                         return ActionResult::Error { message };
                     }
@@ -2985,9 +3041,12 @@ impl ActionService for RealBackend {
                 // C# MainWindow.FileSearch.MoveToTrashAsync: no confirmation dialog (Recycle Bin is undoable),
                 // and rejects non-fixed / UNC drives inside `win32::trash_file`.
                 match win32::trash_file(&path) {
-                    Ok(()) => ActionResult::Success {
-                        notice: "ゴミ箱へ移動しました".to_owned(),
-                    },
+                    Ok(()) => {
+                        self.remember_trashed(&path);
+                        ActionResult::Success {
+                            notice: "ゴミ箱へ移動しました".to_owned(),
+                        }
+                    }
                     Err(message) => ActionResult::Error { message },
                 }
             }
@@ -3144,8 +3203,8 @@ impl WorkspaceService for RealBackend {
         next
     }
 
-    fn toggle_task_completed(&mut self, id: &ItemId) -> bool {
-        self.toggle_task(id).unwrap_or(false)
+    fn toggle_task_completed(&mut self, id: &ItemId) -> Result<bool, String> {
+        self.toggle_task(id)
     }
 }
 
@@ -3593,6 +3652,27 @@ impl FridayBackend for RealBackend {
         }
     }
 
+    fn poll_keyword_prompt(&mut self) -> Option<ItemId> {
+        #[cfg(windows)]
+        {
+            let prompt = self.raw_input.as_ref()?.take_keyword_prompt()?;
+            let settings = &self.loaded_settings.settings;
+            if !settings.snippets_enabled || !settings.snippets_global_expand {
+                return None;
+            }
+            let snippet = self
+                .snippet_library
+                .iter()
+                .find(|s| s.id.0 == prompt.snippet_id && s.enabled)?;
+            self.pending_keyword = Some((prompt.target, prompt.delete_count));
+            Some(snippet.id.clone())
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     fn reset_palette_positions(&mut self) -> Result<String, String> {
         self.clear_palette_positions()
             .map_err(|error| format!("パレットの位置をリセットできません: {error}"))?;
@@ -3604,6 +3684,9 @@ impl FridayBackend for RealBackend {
     }
 
     fn release_idle_caches(&mut self) {
+        // C# `HidePalette`: a palette opened from a keyword and closed forgets the keyword, so a
+        // later paste into the same window does not delete unrelated characters.
+        self.pending_keyword = None;
         self.preview.clear();
         self.clipboard_preview.clear();
         self.browse.clear();
@@ -4102,6 +4185,13 @@ fn matches_file_type_filter(hit: &friday_search::ranking::Hit, filter: FileTypeF
 #[cfg(test)]
 fn starts_with_folder(path: &str, scope: &str) -> bool {
     friday_search::index::within(path, scope.trim_end_matches(['\\', '/']))
+}
+
+/// Case-insensitive path key with `\` separators and no trailing separator.
+fn trashed_key(path: &str) -> String {
+    path.replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
 }
 
 fn snippet_ref(entry: &SnippetEntry) -> friday_core::template::SnippetRef {
@@ -5717,6 +5807,37 @@ mod tests {
     }
 
     #[test]
+    fn trashed_files_stay_hidden_until_they_exist_again() {
+        let root = temp_root("trashed");
+        let paths = FridayPaths::from_root(&root);
+        let backend = RealBackend::start_in(paths, false);
+        let file = root.join("見積.txt");
+        let hit = |path: &Path| friday_search::ranking::Hit {
+            id: format!("file:{}", path.display()),
+            kind: CoreItemKind::File,
+            name: "見積.txt".to_owned(),
+            path: path.display().to_string(),
+            score: 1.0,
+            pinned: false,
+        };
+        // Gone from disk, still in the index: hidden (case and separators do not matter).
+        backend.remember_trashed(&file.display().to_string().to_uppercase().replace('\\', "/"));
+        let mut hits = vec![hit(&file), hit(&root.join("other.txt"))];
+        backend.hide_trashed(&mut hits);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "見積.txt");
+        assert!(hits[0].path.ends_with("other.txt"));
+        // Restored from the Recycle Bin: shown and forgotten.
+        fs::write(&file, "x").unwrap();
+        let mut hits = vec![hit(&file)];
+        backend.hide_trashed(&mut hits);
+        assert_eq!(hits.len(), 1);
+        assert!(backend.trashed.lock().unwrap().is_empty());
+        drop(backend);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn notes_and_tasks_toggle_persists_to_markdown() {
         let root = temp_root("notes");
         let paths = FridayPaths::from_root(&root);
@@ -5753,11 +5874,18 @@ mod tests {
 
         let prefix = format!("task:{}", note_file.display());
         for line in [2, 5, 7] {
-            assert!(!backend.toggle_task_completed(&ItemId(format!("{prefix}#{line}"))));
+            assert!(
+                backend
+                    .toggle_task_completed(&ItemId(format!("{prefix}#{line}")))
+                    .is_err()
+            );
             assert_eq!(fs::read_to_string(&note_file).unwrap(), before);
         }
-        assert!(!backend.toggle_task_completed(&ItemId(format!("{prefix}#8"))));
-        assert!(backend.toggle_task_completed(&open_tasks[0].id));
+        assert_eq!(
+            backend.toggle_task_completed(&ItemId(format!("{prefix}#8"))),
+            Ok(false)
+        );
+        assert_eq!(backend.toggle_task_completed(&open_tasks[0].id), Ok(true));
 
         let disk = fs::read_to_string(&note_file).unwrap();
         let today = win32::local_date_time();

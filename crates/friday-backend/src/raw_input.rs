@@ -235,6 +235,15 @@ mod platform {
         fn GetGUIThreadInfo(thread: u32, info: *mut GuiThreadInfo) -> i32;
         fn GetKeyboardLayout(thread: u32) -> isize;
         fn GetAsyncKeyState(vk: i32) -> i16;
+        fn SendMessageTimeoutW(
+            hwnd: Hwnd,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+            flags: u32,
+            timeout: u32,
+            result: *mut usize,
+        ) -> isize;
         fn ToUnicodeEx(
             vk: u32,
             scan: u32,
@@ -244,6 +253,20 @@ mod platform {
             flags: u32,
             layout: isize,
         ) -> i32;
+    }
+
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmGetDefaultIMEWnd(hwnd: Hwnd) -> Hwnd;
+    }
+
+    /// A keyword whose snippet asks for arguments (C# `PromptKeywordArguments`): the palette asks
+    /// for them, then deletes the keyword in `target` before it pastes.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) struct KeywordPrompt {
+        pub(crate) snippet_id: String,
+        pub(crate) delete_count: usize,
+        pub(crate) target: Hwnd,
     }
 
     #[derive(PartialEq, Eq)]
@@ -301,6 +324,7 @@ mod platform {
         desktop_generation: u64,
         desktop_enabled_at: i64,
         desktop_click: Option<desktop::Press>,
+        keyword_prompt: Option<KeywordPrompt>,
     }
 
     struct Shared {
@@ -328,6 +352,7 @@ mod platform {
                     desktop_generation: 0,
                     desktop_enabled_at: desktop::tick() as i64,
                     desktop_click: None,
+                    keyword_prompt: None,
                 }),
                 triggered: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
@@ -418,6 +443,12 @@ mod platform {
 
         pub(crate) fn take_trigger(&self) -> bool {
             self.shared.triggered.swap(false, Ordering::AcqRel)
+        }
+
+        pub(crate) fn take_keyword_prompt(&self) -> Option<KeywordPrompt> {
+            let prompt = self.shared.state.lock().unwrap().keyword_prompt.take()?;
+            // SAFETY: Read-only query of the current foreground window.
+            (unsafe { GetForegroundWindow() } == prompt.target).then_some(prompt)
         }
 
         pub(crate) fn take_desktop_click(&self) -> Option<(i32, i32)> {
@@ -890,6 +921,45 @@ mod platform {
         }
     }
 
+    /// Whether the IME in the focused control is converting (C# `IsComposing`): open and in
+    /// native (kana) mode. Unknown counts as not composing. The IME state is per thread, so the
+    /// focused control is asked rather than the frame (Windows 11 Notepad uses two threads).
+    fn ime_composing(focus: &Focus) -> bool {
+        const WM_IME_CONTROL: u32 = 0x0283;
+        const IMC_GETCONVERSIONMODE: usize = 0x0001;
+        const IMC_GETOPENSTATUS: usize = 0x0005;
+        const IME_CMODE_NATIVE: usize = 0x0001;
+        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+        let target = if focus.control != 0 {
+            focus.control
+        } else {
+            focus.hwnd
+        };
+        // SAFETY: Read-only IMM query for a window handle; 0 means no IME window.
+        let ime = unsafe { ImmGetDefaultIMEWnd(target) };
+        if ime == 0 {
+            return false;
+        }
+        let query = |command: usize| {
+            let mut result = 0usize;
+            // SAFETY: The result pointer is a live local; the timeout bounds a hung target.
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    ime,
+                    WM_IME_CONTROL,
+                    command,
+                    0,
+                    SMTO_ABORTIFHUNG,
+                    100,
+                    &mut result,
+                )
+            };
+            (sent != 0).then_some(result)
+        };
+        query(IMC_GETOPENSTATUS).is_some_and(|open| open != 0)
+            && query(IMC_GETCONVERSIONMODE).is_some_and(|mode| mode & IME_CMODE_NATIVE != 0)
+    }
+
     fn normalized_key(key: &RawKeyboard) -> u16 {
         match key.vk {
             0x11 => {
@@ -956,7 +1026,9 @@ mod platform {
                 && !win32::modifiers_pressed()
                 && win32::snippet_target_allowed_style(focus.control)
         };
-        if !still_focused() {
+        // C# `IsComposing`: with the IME converting, the keys arrive as romaji and the screen
+        // shows unconfirmed text, so the keyword is not expanded.
+        if !still_focused() || ime_composing(&focus) {
             return;
         }
         let snippet = &binding.library[index];
@@ -972,7 +1044,23 @@ mod platform {
             fixed_uuid: None,
         };
         let expanded = snippet_expand(snippet, &binding.library, &context, &HashMap::new());
-        if !expanded.missing_arguments.is_empty() || expanded.text.is_empty() || !still_focused() {
+        if !expanded.missing_arguments.is_empty() {
+            let mut state = shared.state.lock().unwrap();
+            if !Arc::ptr_eq(&state.binding, binding) || !still_focused() {
+                return;
+            }
+            state.keyword_prompt = Some(KeywordPrompt {
+                snippet_id: snippet.id.clone(),
+                delete_count,
+                target: focus.hwnd,
+            });
+            drop(state);
+            if let Some(wake) = &shared.wake {
+                wake();
+            }
+            return;
+        }
+        if expanded.text.is_empty() || !still_focused() {
             return;
         }
         let state = shared.state.lock().unwrap();

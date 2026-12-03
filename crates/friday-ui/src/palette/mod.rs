@@ -91,7 +91,7 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>) -> E
             root = root.child(overlays::filter_dropdown(s, t));
         }
         if let Some(i) = s.focused_arg
-            && s.active_arg_choices.get(i).is_some_and(|c| !c.is_empty())
+            && s.arg_choices_open(i)
         {
             root = root.child(overlays::arg_choices(s, i, t));
         }

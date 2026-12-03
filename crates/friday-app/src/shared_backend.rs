@@ -286,7 +286,7 @@ impl WorkspaceService for SharedBackendProxy {
         self.hub.backend.borrow_mut().toggle_favorite_item(id)
     }
 
-    fn toggle_task_completed(&mut self, id: &ItemId) -> bool {
+    fn toggle_task_completed(&mut self, id: &ItemId) -> Result<bool, String> {
         let ok = {
             let mut guard = self.hub.backend.borrow_mut();
             let res = guard.toggle_task_completed(id);
@@ -521,6 +521,10 @@ impl FridayBackend for SharedBackendProxy {
 
     fn poll_desktop_double_click(&mut self) -> Option<(i32, i32)> {
         self.hub.backend.borrow_mut().poll_desktop_double_click()
+    }
+
+    fn poll_keyword_prompt(&mut self) -> Option<ItemId> {
+        self.hub.backend.borrow_mut().poll_keyword_prompt()
     }
 
     fn reset_palette_positions(&mut self) -> Result<String, String> {

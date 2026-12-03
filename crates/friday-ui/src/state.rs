@@ -251,6 +251,9 @@ pub struct FridayUiState {
     // Inline Quicklink/Snippet arguments
     pub active_args: Vec<(String, TextEdit)>,
     pub active_arg_choices: Vec<Vec<String>>,
+    /// Choice picked from the list of argument `.0` (C# `ArgumentFields.OpensChoicesOnEdit`): the
+    /// list stays closed while the field still holds that value.
+    pub arg_choice_committed: Option<(usize, String)>,
     pub focused_arg: Option<usize>,
     pub args_attempted: bool,
     /// Element key to focus after the current handler (an argument field flagged on Enter).
@@ -561,6 +564,7 @@ impl FridayUiState {
             show_completed_tasks: false,
             active_args: Vec::new(),
             active_arg_choices: Vec::new(),
+            arg_choice_committed: None,
             focused_arg: None,
             args_attempted: false,
             pending_focus: None,
@@ -1587,6 +1591,7 @@ impl FridayUiState {
         if specs.is_empty() {
             self.active_args.clear();
             self.active_arg_choices.clear();
+            self.arg_choice_committed = None;
             self.focused_arg = None;
             self.args_attempted = false;
             return;
@@ -1603,6 +1608,7 @@ impl FridayUiState {
                 .map(|a| (a.name.clone(), TextEdit::new("")))
                 .collect();
             self.active_arg_choices = specs.iter().map(|a| a.choices.clone()).collect();
+            self.arg_choice_committed = None;
             self.focused_arg = None;
             self.args_attempted = false;
         }
@@ -2295,17 +2301,21 @@ impl FridayUiState {
     pub fn toggle_task_at(&mut self, idx: usize) {
         if let Some(task) = self.task_items.get(idx) {
             let id = task.id.clone();
-            let done = self.backend.toggle_task_completed(&id);
+            let result = self.backend.toggle_task_completed(&id);
             self.selected = idx;
             self.refresh_results();
-            self.set_hud(
-                if done {
-                    "タスクを完了にしました"
-                } else {
-                    "タスクを未完了に戻しました"
-                },
-                false,
-            );
+            match result {
+                Ok(done) => self.set_hud(
+                    if done {
+                        "タスクを完了にしました"
+                    } else {
+                        "タスクを未完了に戻しました"
+                    },
+                    false,
+                ),
+                // C# `ToggleTaskDoneAsync` reports the failure instead of a toggle.
+                Err(message) => self.set_hud(message, true),
+            }
         }
     }
 
@@ -2734,6 +2744,32 @@ impl FridayUiState {
     }
 
     /// Whether argument `i` has choices and a typed value that is not exactly one of them.
+    /// Whether argument `i` shows its choice list: it has choices and the field does not hold
+    /// the choice just picked from the list.
+    pub fn arg_choices_open(&self, i: usize) -> bool {
+        self.active_arg_choices
+            .get(i)
+            .is_some_and(|c| !c.is_empty())
+            && !self
+                .arg_choice_committed
+                .as_ref()
+                .is_some_and(|(at, value)| {
+                    *at == i
+                        && self
+                            .active_args
+                            .get(i)
+                            .is_some_and(|(_, e)| e.text == *value)
+                })
+    }
+
+    /// Picks `value` from the list of argument `i` and closes the list.
+    pub fn pick_arg_choice(&mut self, i: usize, value: String) {
+        if let Some((_, e)) = self.active_args.get_mut(i) {
+            e.replace_text(value.clone());
+            self.arg_choice_committed = Some((i, value));
+        }
+    }
+
     pub fn arg_choice_invalid(&self, i: usize) -> bool {
         let (Some((_, edit)), Some(choices)) =
             (self.active_args.get(i), self.active_arg_choices.get(i))
@@ -2856,6 +2892,32 @@ impl FridayUiState {
             // C# `LaunchAsync` records only after a successful launch.
             self.backend.record_launch(&item.id, &query);
             self.clear_arguments();
+        }
+    }
+
+    /// C# `SelectPendingSnippet`: the Snippets palette opened from a typed keyword selects that
+    /// snippet and moves to its first argument field.
+    pub fn select_keyword_snippet(&mut self, id: &ItemId, tx: &mut Tx) {
+        if self.mode != PaletteMode::Snippets {
+            return;
+        }
+        let find = |s: &Self| s.snippet_items.iter().position(|e| &e.id == id);
+        let index = match find(self) {
+            Some(index) => Some(index),
+            None if !self.query.text.is_empty() => {
+                self.set_query("");
+                self.refresh_results();
+                find(self)
+            }
+            None => None,
+        };
+        let Some(index) = index else {
+            return;
+        };
+        self.select(index);
+        if !self.active_args.is_empty() {
+            self.focused_arg = Some(0);
+            tx.focus_when_shown("arg-input-0", true);
         }
     }
 
@@ -3061,6 +3123,11 @@ impl FridayUiState {
                         && matches!(self.mode, PaletteMode::Clipboard | PaletteMode::Snippets));
                 if hides && self.active_window == FridayWindowKind::Palette {
                     self.hide_requested = true;
+                }
+                // C# `PasteInPlaceAsync`: the host keeps the palette shown through the paste and
+                // takes the foreground back.
+                if action_id == "paste-keep-open" {
+                    self.paste_in_place_requested = true;
                 }
                 self.refresh_results();
                 true
