@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use rune::{
     Align, App, Color, ConfiguredOverlay, Cx, El, OverlayHandle, OverlayOptions, OverlaySpec,
-    ScreenEdge, TextStyle, col, el, row, text,
+    RendererKind, ScreenEdge, TextStyle, col, el, row, text,
 };
 
 use friday_ui::FridayUiState;
@@ -96,6 +96,10 @@ pub fn register(app: &mut App<FridayUiState>) {
         .options(OverlayOptions::default())
         .fit_content_height()
         .max_size((WIDTH, 260.0))
+        // Flat fills, text and glyphs only: Rune's CPU painter draws it through a layered window,
+        // so a notice (often the hotkey warning at startup) never creates a D3D12 device, which
+        // alone costs ~125 MB of commit on the resident tray process.
+        .renderer(RendererKind::Cpu)
         .release_gpu_when_hidden();
     let handle = app.overlay(configured, NoticeState::default());
     let _ = HANDLE.set(handle);

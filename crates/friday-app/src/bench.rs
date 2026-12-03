@@ -124,11 +124,31 @@ pub fn configure_exit(handle: &AppHandle<FridayUiState>) {
                     });
                 } else if cmd == "open-settings" {
                     handle.update_urgent(move |_s, _tx| {
-                        crate::open_independent_window_on_ui(FridayWindowKind::Settings, None);
+                        crate::open_independent_window_on_ui(
+                            FridayWindowKind::Settings,
+                            None,
+                            None,
+                        );
                     });
                 } else if cmd == "close-settings" {
                     handle.update_urgent(move |_s, _tx| {
                         crate::close_secondary_on_ui(FridayWindowKind::Settings);
+                    });
+                } else if cmd == "toast" {
+                    handle.update_urgent(move |s, _tx| {
+                        crate::snippet_toast::show("bench", s.backend.settings());
+                    });
+                } else if cmd == "rescan" {
+                    handle.update_urgent(move |s, _tx| {
+                        let _ = s.backend.trigger_index_rescan();
+                    });
+                } else if let Some(kind) = cmd.strip_prefix("open ").and_then(secondary_kind) {
+                    handle.update_urgent(move |_s, _tx| {
+                        crate::open_independent_window_on_ui(kind, None, None);
+                    });
+                } else if let Some(kind) = cmd.strip_prefix("close ").and_then(secondary_kind) {
+                    handle.update_urgent(move |_s, _tx| {
+                        crate::close_secondary_on_ui(kind);
                     });
                 } else if cmd == "hide" {
                     let h = handle.clone();
@@ -142,6 +162,16 @@ pub fn configure_exit(handle: &AppHandle<FridayUiState>) {
                 }
             }
         });
+    }
+}
+
+fn secondary_kind(name: &str) -> Option<FridayWindowKind> {
+    match name {
+        "settings" => Some(FridayWindowKind::Settings),
+        "notes" => Some(FridayWindowKind::Notes),
+        "tiles" => Some(FridayWindowKind::TileLauncher),
+        "switcher" => Some(FridayWindowKind::WindowSwitcher),
+        _ => None,
     }
 }
 

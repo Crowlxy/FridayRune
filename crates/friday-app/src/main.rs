@@ -51,9 +51,9 @@ use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, notes_view, palette_view, root_view, settings_view, tiles_view};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, CpuFirst, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut,
-    ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
-    WindowSpec, WindowsWindowOptions,
+    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut, ShortcutId,
+    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions, WindowSpec,
+    WindowsWindowOptions,
 };
 use window_switcher::{hide_switcher_on_ui, open_switcher};
 
@@ -125,9 +125,12 @@ struct OpenSecondaryWindows {
     hub: Option<Rc<SharedBackendHub>>,
     settings: Option<(AppHandle<FridayUiState>, WindowHandle)>,
     notes: Option<(AppHandle<FridayUiState>, WindowHandle)>,
+    notes_visible: bool,
     tiles: Option<(AppHandle<FridayUiState>, WindowHandle)>,
     switcher: Option<(AppHandle<FridayUiState>, WindowHandle)>,
     switcher_visible: bool,
+    release_palette_glass: Option<Box<dyn Fn()>>,
+    release_switcher_glass: Option<Box<dyn Fn()>>,
     /// Answer channel of the Tile Launcher's OS picker while it is showing.
     tile_pick_answer: Option<TilePickAnswer>,
 }
@@ -719,7 +722,7 @@ fn clear_tiles_bridge_state() {
 
 fn sync_secondary_count(reg: &OpenSecondaryWindows) {
     let count = u64::from(reg.settings.is_some())
-        + u64::from(reg.notes.is_some())
+        + u64::from(reg.notes_visible)
         + u64::from(reg.tiles.is_some())
         + u64::from(reg.switcher_visible);
     if let Some(b) = WINDOW_BRIDGE.get() {
@@ -795,7 +798,10 @@ fn close_secondary_on_ui(kind: FridayWindowKind) {
         let mut reg = cell.borrow_mut();
         let slot = match kind {
             FridayWindowKind::Settings => reg.settings.take(),
-            FridayWindowKind::Notes => reg.notes.take(),
+            FridayWindowKind::Notes => {
+                reg.notes_visible = false;
+                reg.notes.take()
+            }
             FridayWindowKind::TileLauncher => reg.tiles.take(),
             FridayWindowKind::WindowSwitcher => None,
             FridayWindowKind::Palette => None,
@@ -808,7 +814,6 @@ fn close_secondary_on_ui(kind: FridayWindowKind) {
             app_h.close();
         }
     });
-    maybe_trim_working_set(false, "secondary_close");
 }
 
 fn open_tiles_window_on_ui(cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
@@ -957,7 +962,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     if !s.window_visible {
         trace::record("hidden_poll", Detail::None);
     }
-    let mut dirty = (s.window_visible && s.step_animations(now, tx)) | s.poll_notes(now, tx);
+    let mut dirty = s.window_visible && (s.step_animations(now, tx) | s.poll_notes(now, tx));
     if s.poll_backend() {
         dirty = true;
         notify_update_staged(s);
@@ -1100,6 +1105,16 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     dirty
 }
 
+fn ensure_raw_input_registered() {
+    UI_WINDOWS.with(|cell| {
+        if let Ok(registry) = cell.try_borrow()
+            && let Some(hub) = registry.hub.as_ref()
+        {
+            hub.ensure_raw_input_registered();
+        }
+    });
+}
+
 fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
     s.window_visible = visible;
     #[cfg(feature = "bench")]
@@ -1112,6 +1127,11 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
             }
         }
     } else {
+        UI_WINDOWS.with(|cell| {
+            if let Some(release) = &cell.borrow().release_palette_glass {
+                release();
+            }
+        });
         s.commit_note_if_open();
         s.release_idle_caches();
         if let Some(bridge) = WINDOW_BRIDGE.get()
@@ -1249,10 +1269,14 @@ fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) {
         let mut reg = cell.borrow_mut();
         match kind {
             FridayWindowKind::Settings => reg.settings = None,
-            FridayWindowKind::Notes => reg.notes = None,
+            FridayWindowKind::Notes => {
+                reg.notes = None;
+                reg.notes_visible = false;
+            }
             FridayWindowKind::TileLauncher => reg.tiles = None,
             FridayWindowKind::WindowSwitcher => {
                 reg.switcher = None;
+                reg.release_switcher_glass = None;
                 reg.switcher_visible = false;
             }
             FridayWindowKind::Palette => {}
@@ -1262,7 +1286,20 @@ fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) {
         }
         sync_secondary_count(&reg);
     });
-    maybe_trim_working_set(false, "secondary_close");
+    trim_after_secondary_hide();
+}
+
+fn trim_after_secondary_hide() {
+    if let Some(handle) = WINDOW_BRIDGE
+        .get()
+        .and_then(|bridge| bridge.app_handle.lock().ok()?.clone())
+    {
+        // Rune releases the native window and its GPU resources after the visibility/close hook.
+        handle.update_if(|_, _| {
+            maybe_trim_working_set(false, "secondary_close");
+            false
+        });
+    }
 }
 
 /// Shows the backup save / open dialog Settings asked for (`backup_pick_requested`) on a
@@ -1390,12 +1427,15 @@ fn make_settings_window(
     };
     let app = App::new(spec)
         .release_gpu_when_closed()
-        .cpu_first(CpuFirst::Only)
+        .gpu_memory_policy(GpuMemoryPolicy::Manual {
+            block_size: (2 * 1024 * 1024)..(4 * 1024 * 1024),
+        })
         .font_smoothing(FontSmoothing::WindfoilChromium)
+        .compositor(UiGlassCompositor::new())
         .windows_window(WindowsWindowOptions::default().tool_window(false))
         .window_options(WindowOptions {
             borderless: true,
-            transparent: false,
+            transparent: true,
             resizable: true,
             always_on_top: false,
             min_size: Some((680.0, 480.0)),
@@ -1403,6 +1443,7 @@ fn make_settings_window(
         })
         // Borderless + resizable: drop the OS caption again on every native (re)creation.
         .on_window(|_window| {
+            ensure_raw_input_registered();
             #[cfg(windows)]
             activation::refresh_frame(_window);
         })
@@ -1838,7 +1879,7 @@ fn make_tiles_window(
     let app = App::new(spec)
         .release_gpu_when_closed()
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
-            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+            block_size: (2 * 1024 * 1024)..(4 * 1024 * 1024),
         })
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .compositor(UiGlassCompositor::new())
@@ -1858,6 +1899,7 @@ fn make_tiles_window(
     let resize_handle = app.handle();
     let app = app
         .on_window(move |win_h| {
+            ensure_raw_input_registered();
             if let Some(bridge) = WINDOW_BRIDGE.get()
                 && bridge.tiles_active_seq.load(Ordering::Acquire) == seq
                 && let Ok(mut slot) = bridge.tiles_window.lock()
@@ -1965,6 +2007,11 @@ fn make_tiles_window(
 
 /// Generates a crisp 32×32 RGBA Friday `:(` squircle icon for the Windows notification tray.
 fn build_friday_tray_icon() -> TrayIcon {
+    if let Some((width, height, rgba)) = embedded_tray_icon() {
+        return TrayIcon::rgba(width, height, rgba);
+    }
+
+    // Fallback if a future update replaces the embedded 32px PNG with an invalid frame.
     const W: usize = 32;
     const H: usize = 32;
     let mut px = vec![0u8; W * H * 4];
@@ -2013,6 +2060,29 @@ fn build_friday_tray_icon() -> TrayIcon {
     }
 
     TrayIcon::rgba(W as u32, H as u32, px)
+}
+
+fn embedded_tray_icon() -> Option<(u32, u32, Vec<u8>)> {
+    const ICO: &[u8] = include_bytes!("../../../assets/brand/app.ico");
+    let count = u16::from_le_bytes(ICO.get(4..6)?.try_into().ok()?) as usize;
+    let entry = ICO
+        .get(6..6 + count * 16)?
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .find(|entry| entry[..2] == [32, 32])?;
+    let length = u32::from_le_bytes(entry[8..12].try_into().ok()?) as usize;
+    let offset = u32::from_le_bytes(entry[12..16].try_into().ok()?) as usize;
+    let rgba = rune::image::png_rgba8(ICO.get(offset..offset.checked_add(length)?)?).ok()?;
+    (rgba.dimensions() == (32, 32)).then(|| (32, 32, rgba.into_raw()))
+}
+
+#[cfg(test)]
+#[test]
+fn tray_uses_the_embedded_32px_brand_frame() {
+    let (width, height, rgba) = embedded_tray_icon().unwrap();
+    assert_eq!((width, height, rgba.len()), (32, 32, 32 * 32 * 4));
+    assert!(rgba.iter().skip(3).step_by(4).any(|&alpha| alpha != 255));
 }
 
 /// What the tray menu shows (C# `ShowTrayMenu`, audit L-03). Kept so a settings change and a
@@ -2816,7 +2886,9 @@ fn startup_notice() {
             // C# opens the first-run guide here; it is held (DEC-0026), so say where Friday is.
             notice::show(
                 "インストールしました",
-                &format!("Friday {version} をインストールしました。スタートメニューから起動できます。"),
+                &format!(
+                    "Friday {version} をインストールしました。スタートメニューから起動できます。"
+                ),
                 notice::NoticeKind::Done,
                 None,
             );
@@ -3403,15 +3475,20 @@ fn main() {
         ..Default::default()
     };
 
+    let glass = UiGlassCompositor::new();
+    UI_WINDOWS.with(|cell| {
+        cell.borrow_mut().release_palette_glass = Some(glass.transient_release());
+    });
     let mut app = App::new(spec)
         // Window management and switcher shortcuts accept Shift as the sole modifier.
         .allow_unmodified_shortcuts()
         .windows_window(WindowsWindowOptions::default().tool_window(!headless))
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
-            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+            block_size: (2 * 1024 * 1024)..(4 * 1024 * 1024),
         })
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .on_window(move |handle| {
+            ensure_raw_input_registered();
             if let Some(bridge) = WINDOW_BRIDGE.get()
                 && let Ok(mut win) = bridge.window.lock()
             {
@@ -3429,7 +3506,7 @@ fn main() {
         .on_focus(on_focus)
         .on_modifiers(on_modifiers)
         .on_quit(on_quit)
-        .compositor(UiGlassCompositor::new());
+        .compositor(glass);
 
     #[cfg(feature = "bench")]
     if trace::timestamp_us().is_some() {
@@ -3502,6 +3579,7 @@ fn main() {
         let ready_handle = handle.clone();
         let shortcuts_tray = tray.clone();
         handle.update_if(move |s, tx| {
+            ensure_raw_input_registered();
             register_configured_shortcuts(
                 &ready_handle,
                 shortcuts_tray.as_deref(),

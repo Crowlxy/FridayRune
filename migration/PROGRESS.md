@@ -293,3 +293,37 @@
 
 - ファイルとクリップボードのプレビュー、Ctrl+E の個別編集、インライン引数の初期値とフォーカス移動、クリップボードの空表示とコピー操作名を修正した。対応範囲は DEC-0034。
 - 検証は `friday-core` 63、`friday-backend` 162、`friday-ui` 227、`friday-app` 8 件成功。既存の除外は 3 件。tooling 付きのワークスペース Clippy は警告 0 件。
+
+## 2026-12-03 — Apple Liquid Glass / UI・UX 全面刷新（Sonnet 5.5 High 実装・Opus 5.5 + Neon 監査）
+
+- **方針**: C# UI 同一性ルールを撤回し、`$apple-design`（Apple HIG / Liquid Glass 2 層モデル）を基準に全面刷新（DEC-0035 / DEC-0036）。
+- **主な実装**:
+  - Notes / Settings の透過・GPU・Liquid Glass 復旧（`.release_gpu_when_closed()` で閉鎖時 VRAM 0 B 維持）。
+  - Window Switcher / Tile Launcher に薄い背景 `SurfaceDensity::Airy` を導入。
+  - Light モード専用の光学補強（`bevel_shade`・`edge_def`・内側スペキュラハイライト・低い `light_range` 下限）を追加し、Dark モード含め泥臭い暗帯のない本家 Liquid Glass へ調整。
+  - Notes のツールバー・書式バー・検索バーの同心円角丸統一＋スプリング開閉・スタッガーアニメーション実装。
+  - 設定画面の配色ピッカーをテーマ別表示（Dark/Light/System）に切替、ホットキー登録 UI を 28px インラインカプセルへ刷新。
+- **Opus 5.5 + Neon 監査に基づく最終修正**:
+  - `Glass::Menu` のティントを `0.38 / 0.34` へ引き上げて背面テキスト透けを解消。
+  - Switcher 選択カードからコンテンツ層の Glass を外し、同心 17px リング＋表面明度差に統一。
+  - Window Management 無効時のホットキー記録 UI に `enabled` を貫通させ、子ボタンの `disabled(true)`・`on_press` 非付与・`toggle_hotkey_recording` ガード＋回帰テストを追加。
+  - Palette `filter-button` を `glass_surface` へ移行、Settings サイドバーを 4px インセット・6px 同心角丸へ統一、ホットキー操作アイコンの休止時不透明度を 78%・押下後フォーカス復帰に対応。
+
+## 2026-12-03 — ランチャー初回起動・トレイアイコン・ガラス描画
+
+- Raw Input の登録上書きからの復旧を Windows の登録 API で検証した。デスクトップの DPI 別のダブルクリック、UI Automation の確認猶予、Ctrl の2タップ間隔も調整した。トレイは公式 ICO の 32px PNG を使う。
+- ガラスのぼかし用テクスチャは 750×475px で 1,896,048 B → 471,048 B（テクセルからの計算値）。GPU テストで4段のパスを生成・送信した。Palette と Switcher は非表示時にぼかし用テクスチャを解放する。最後の補助ウィンドウを閉じた場合は、Rune の解放処理の後にワーキングセットのトリムを予約する。
+- friday-backend 162件、friday-core 63件、friday-ui-glass 5件、friday-app 9件成功。既存の除外は3件。cargo check -p friday-app も成功。iGPU のフレーム時間と共有メモリ使用量は未計測。
+- Notes 書式バーの開閉軸固定（広い窓・狭い窓・開閉反転ともドリフト 0.5pt 未満の回帰テスト追加）とダーク glass の tint 微増・rim 0.76 調整を完了し、ワークスペース全体のユニットテストで検証。
+
+## 2026-12-04 — 非表示時のコミットサイズ調査（DEC-0037）
+
+- 隔離データの bench ビルドで内訳を計測した。トレイのみで約 42 MB。D3D12 デバイスが約 +125 MB。各窓・検索・再走査を繰り返しても 165〜230 MB で頭打ちになり、リークはなかった。
+- 通知とスニペットのトーストを CPU 描画にした。起動時の通知だけで D3D12 デバイスを作らない（166 MB → 46 MB）。
+- bench: 既存のコンパイルエラー（`open_independent_window_on_ui` の引数不足）を直した。`open|close settings|notes|tiles|switcher`・`rescan`・`toast` コマンドを追加した。
+- friday-app 9 件成功。`cargo clippy -p friday-app --features bench` の警告 1 件（`main.rs` の `chunks_exact`）は既存の未コミット変更のもの。
+
+## 2026-12-04 — v0.3.0
+
+- Apple Liquid Glass による UI 刷新（DEC-0035/0036）、Raw Input の再登録とガラス描画のメモリ削減、通知・トーストの CPU 描画（DEC-0037）を含めて 0.3.0 とした。
+- 検証: `cargo fmt --check`、`cargo clippy --workspace --lib --bins --tests -D warnings`（既存の `chunks_exact` を `as_chunks` に直した）、`cargo test --workspace` 652 件成功（除外 3 件は既存）。release の `friday.exe`（FileVersion 0.3.0）を隔離プロファイルで起動し、トレイ常駐 41.3 MB を確認。

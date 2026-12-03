@@ -1,9 +1,9 @@
 //! Rune `Compositor<S>` driving Friday's in-UI translucent Liquid Glass surfaces via
 //! `Renderer::draw_with_backdrop` (zero DXGI capture, zero second GPU device, zero idle overhead).
 
-use std::num::NonZeroU64;
 #[cfg(windows)]
 use std::sync::mpsc::{Receiver, sync_channel};
+use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
 
 use bytemuck::{Pod, Zeroable};
 use rune::compose::{Compositor, DeviceKey, Frame};
@@ -19,7 +19,7 @@ pub const MARK_GLASS_THICK: u32 = 0xF202;
 /// (matched to `rust-glass` `Material::CLEAR`).
 pub const MARK_GLASS_CLEAR: u32 = 0xF203;
 
-const PYRAMID_MIPS: u32 = 5;
+const PYRAMID_MIPS: u32 = 4;
 const MAX_GLASS_SLOTS: usize = 32;
 const UNIFORM_STRIDE: u32 = 256;
 const SHADER_WGSL: &str = include_str!("glass.wgsl");
@@ -122,10 +122,12 @@ struct Preset {
     rim: f32,
     rim_width: f32,
     rim_base: f32,
-    dark_edge: f32,
+    /// Light-mode outline hairline strength (cool slate, 1px). Ignored in dark mode.
+    edge_def: f32,
     light_spill: f32,
     inner_glow: f32,
-    inner_shadow: f32,
+    /// Light-mode shoulder shade on the curved bevel (thickness cue). Ignored in dark mode.
+    bevel_shade: f32,
     shadow: f32,
     shadow_radius: f32,
     shadow_y: f32,
@@ -134,84 +136,85 @@ struct Preset {
 }
 
 impl Preset {
-    // Refined from MasterKPG/rust-glass `Material::REGULAR` + Apple Liquid Glass HIG:
-    // razor-thin optical rim, zero milky white inner fog, deeper obsidian contrast in dark mode.
+    // Apple Liquid Glass HIG (`liquid-glass.md`, `materials.md`):
+    // Clean backdrop blur, mild saturation boost (1.28-1.36x), smooth curved refraction,
+    // crisp luminous hairline rim — ZERO muddy dark inner border, ZERO rainbow smudge.
     const REGULAR: Self = Self {
-        refraction: 16.0,
-        depth: 12.0,
-        outer_refraction: 2.8,
-        outer_depth: 3.5,
-        dispersion: 0.10,
-        blur: 5.5,
-        magnify: 1.0,
-        light_range: (0.68, 1.0),
-        dark_range: (0.045, 0.48),
-        saturation: 1.40,
-        rim: 0.72,
-        rim_width: 0.68,
-        rim_base: 0.22,
-        dark_edge: 0.20,
-        light_spill: 0.16,
-        inner_glow: 0.055,
-        inner_shadow: 0.04,
-        shadow: 0.16,
-        shadow_radius: 14.0,
-        shadow_y: 5.0,
-        shadow_tint: 0.30,
-        body_opacity: 0.28,
-    };
-
-    // Refined from MasterKPG/rust-glass `Material::THICK` (floating menus, popovers, Quick Look, dialogs):
-    // unmistakable curved refraction around bevel + silky frost + grounded elevation shadow.
-    const THICK: Self = Self {
-        refraction: 30.0,
-        depth: 22.0,
-        outer_refraction: 3.8,
-        outer_depth: 4.5,
-        dispersion: 0.10,
-        blur: 11.5,
-        magnify: 1.0,
-        light_range: (0.72, 1.0),
-        dark_range: (0.055, 0.40),
-        saturation: 1.55,
-        rim: 0.74,
-        rim_width: 0.72,
-        rim_base: 0.22,
-        dark_edge: 0.22,
-        light_spill: 0.22,
-        inner_glow: 0.04,
-        inner_shadow: 0.045,
-        shadow: 0.32,
-        shadow_radius: 30.0,
-        shadow_y: 12.0,
-        shadow_tint: 0.30,
-        body_opacity: 0.68,
-    };
-
-    // Refined from MasterKPG/rust-glass `Material::CLEAR` (crystal optical pills & active segments):
-    // optically clear lens with delicate specular rim & dispersion, zero milky haze.
-    const CLEAR: Self = Self {
         refraction: 20.0,
         depth: 14.0,
         outer_refraction: 3.5,
-        outer_depth: 3.5,
-        dispersion: 0.18,
-        blur: 0.9,
-        magnify: 1.0,
-        light_range: (0.16, 1.0),
-        dark_range: (0.03, 0.86),
-        saturation: 1.25,
-        rim: 0.78,
-        rim_width: 0.66,
-        rim_base: 0.18,
-        dark_edge: 0.22,
+        outer_depth: 4.0,
+        dispersion: 0.035,
+        blur: 6.5,
+        magnify: 1.022,
+        light_range: (0.60, 1.0),
+        dark_range: (0.07, 0.48),
+        saturation: 1.34,
+        rim: 0.56,
+        rim_width: 0.72,
+        rim_base: 0.24,
+        edge_def: 0.16,
+        light_spill: 0.16,
+        inner_glow: 0.06,
+        bevel_shade: 0.55,
+        shadow: 0.16,
+        shadow_radius: 16.0,
+        shadow_y: 5.0,
+        shadow_tint: 0.24,
+        body_opacity: 0.30,
+    };
+
+    // Elevated Liquid Glass (`THICK` — menus, popovers, Quick Look, dialogs):
+    // Clean, luminous frosted glass with smooth shoulder refraction and crisp hairline edge.
+    const THICK: Self = Self {
+        refraction: 28.0,
+        depth: 20.0,
+        outer_refraction: 4.2,
+        outer_depth: 4.8,
+        dispersion: 0.04,
+        blur: 11.5,
+        magnify: 1.02,
+        light_range: (0.66, 1.0),
+        dark_range: (0.065, 0.42),
+        saturation: 1.40,
+        rim: 0.60,
+        rim_width: 0.76,
+        rim_base: 0.26,
+        edge_def: 0.18,
+        light_spill: 0.18,
+        inner_glow: 0.065,
+        bevel_shade: 0.60,
+        shadow: 0.26,
+        shadow_radius: 28.0,
+        shadow_y: 10.0,
+        shadow_tint: 0.24,
+        body_opacity: 0.64,
+    };
+
+    // Clear optical glass (`CLEAR` — active segments & controls over rich media):
+    // Highly translucent with crisp hairline highlight and minimal frost.
+    const CLEAR: Self = Self {
+        refraction: 22.0,
+        depth: 14.0,
+        outer_refraction: 3.6,
+        outer_depth: 3.8,
+        dispersion: 0.055,
+        blur: 1.2,
+        magnify: 1.03,
+        light_range: (0.14, 1.0),
+        dark_range: (0.04, 0.86),
+        saturation: 1.26,
+        rim: 0.60,
+        rim_width: 0.70,
+        rim_base: 0.22,
+        edge_def: 0.14,
         light_spill: 0.14,
-        inner_glow: 0.045,
-        inner_shadow: 0.05,
+        inner_glow: 0.055,
+        bevel_shade: 0.50,
         shadow: 0.14,
         shadow_radius: 12.0,
         shadow_y: 4.0,
-        shadow_tint: 0.35,
+        shadow_tint: 0.26,
         body_opacity: 0.16,
     };
 
@@ -225,17 +228,21 @@ impl Preset {
     }
 }
 
-#[allow(dead_code)]
 struct PyramidTarget {
     size: (u32, u32),
-    pyramid_tex: wgpu::Texture,
     pyramid_full_view: wgpu::TextureView,
     pyramid_mip_views: Vec<wgpu::TextureView>,
     down_bgs: Vec<wgpu::BindGroup>,
+    backdrops: [Option<BackdropBindings>; 2],
+}
+
+struct BackdropBindings {
+    view: wgpu::TextureView,
+    srgb_blend: bool,
+    copy_bg: wgpu::BindGroup,
     glass_bg: wgpu::BindGroup,
 }
 
-#[allow(dead_code)]
 struct GpuResources {
     format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
@@ -424,6 +431,16 @@ impl GpuResources {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -464,12 +481,12 @@ impl GpuResources {
     }
 
     fn ensure_pyramid(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, size: (u32, u32)) {
-        let w = size.0.max(2);
-        let h = size.1.max(2);
-        if self.pyramid.as_ref().is_some_and(|p| p.size == (w, h)) {
+        if self.pyramid.as_ref().is_some_and(|p| p.size == size) {
             return;
         }
         self.pyramid = None;
+        let w = (size.0 / 2).max(2);
+        let h = (size.1 / 2).max(2);
         queue.write_buffer(
             &self.copy_params_srgb,
             0,
@@ -491,7 +508,7 @@ impl GpuResources {
             }),
         );
 
-        let max_mips = ((w.max(h) as f32).log2().floor() as u32 + 1).clamp(2, PYRAMID_MIPS);
+        let max_mips = (w.max(h).ilog2() + 1).min(PYRAMID_MIPS);
         let pyramid_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("friday-ui-glass-pyramid"),
             size: wgpu::Extent3d {
@@ -540,36 +557,12 @@ impl GpuResources {
             }));
         }
 
-        let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("friday-ui-glass-bg"),
-            layout: &self.glass_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uniform_buf,
-                        offset: 0,
-                        size: NonZeroU64::new(size_of::<GlassUniforms>() as u64),
-                    }),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&pyramid_full_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-
         self.pyramid = Some(PyramidTarget {
-            size: (w, h),
-            pyramid_tex,
+            size,
             pyramid_full_view,
             pyramid_mip_views,
             down_bgs,
-            glass_bg,
+            backdrops: [None, None],
         });
     }
 
@@ -585,17 +578,21 @@ impl GpuResources {
         }
     }
 
-    fn build_pyramid_from_backdrop(
-        &self,
+    fn bind_backdrop(
+        &mut self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         backdrop: &wgpu::TextureView,
-        srgb_input: bool,
+        index: usize,
+        srgb_blend: bool,
     ) {
-        let Some(pyramid) = self.pyramid.as_ref() else {
+        let pyramid = self.pyramid.as_mut().expect("pyramid initialized");
+        if pyramid.backdrops[index]
+            .as_ref()
+            .is_some_and(|cached| &cached.view == backdrop && cached.srgb_blend == srgb_blend)
+        {
             return;
-        };
-        let params_buf = if srgb_input {
+        }
+        let params_buf = if srgb_blend {
             &self.copy_params_srgb
         } else {
             &self.copy_params_linear
@@ -619,7 +616,49 @@ impl GpuResources {
             ],
         });
 
-        // Pass 0: copy backdrop into mip 0 in linear RGB
+        let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("friday-ui-glass-bg"),
+            layout: &self.glass_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.uniform_buf,
+                        offset: 0,
+                        size: NonZeroU64::new(size_of::<GlassUniforms>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&pyramid.pyramid_full_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(backdrop),
+                },
+            ],
+        });
+
+        pyramid.backdrops[index] = Some(BackdropBindings {
+            view: backdrop.clone(),
+            srgb_blend,
+            copy_bg,
+            glass_bg,
+        });
+    }
+
+    #[allow(unsafe_code)]
+    fn build_pyramid_from_backdrop(&self, encoder: &mut wgpu::CommandEncoder, index: usize) {
+        let pyramid = self.pyramid.as_ref().expect("pyramid initialized");
+        let bindings = pyramid.backdrops[index].as_ref().expect("backdrop bound");
+        // SAFETY: Each fullscreen triangle writes every mip texel, with no blending or discard.
+        let load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
+
+        // Downsample into mip 0 in perceptual sRGB.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("friday-ui-glass-copy-mip0"),
@@ -628,7 +667,7 @@ impl GpuResources {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -638,7 +677,7 @@ impl GpuResources {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.copy_pipe);
-            pass.set_bind_group(0, &copy_bg, &[]);
+            pass.set_bind_group(0, &bindings.copy_bg, &[]);
             pass.draw(0..3, 0..1);
         }
 
@@ -651,7 +690,7 @@ impl GpuResources {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        load,
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -700,21 +739,22 @@ impl GpuResources {
         // pills (`28pt` tall) scale down bevel depth & bend proportionally instead of washing out.
         let min_half_pt = (site.instance.rect[2].min(site.instance.rect[3]) * 0.5) / ppp;
         let k = ((min_half_pt * 0.92) / preset.depth.max(0.1)).clamp(0.25, 1.0);
-        let depth_px = preset.depth * k * ppp;
-        let refraction_px = preset.refraction * k.max(0.35) * ppp;
-        let outer_depth_px = preset.outer_depth * k * ppp;
-        let outer_refraction_px = preset.outer_refraction * k * ppp;
+        let thickness = if dark { 1.12 } else { 1.0 };
+        let depth_px = preset.depth * k * thickness * ppp;
+        let refraction_px = preset.refraction * k.max(0.35) * thickness * ppp;
+        let outer_depth_px = preset.outer_depth * k * thickness * ppp;
+        let outer_refraction_px = preset.outer_refraction * k * thickness * ppp;
         // Match rust-glass `paint.rs` dark-mode attenuation (and Apple Liquid Glass dark discipline):
         // directional top/corner specular catches cleanly like cut crystal while unlit sides stay quiet
         // and inner glow never creates milky fog.
-        let rim_strength = if dark { preset.rim * 0.62 } else { preset.rim };
+        let rim_strength = if dark { preset.rim * 0.76 } else { preset.rim };
         let rim_base = if dark {
-            preset.rim_base * 0.45
+            preset.rim_base * 0.55
         } else {
             preset.rim_base
         };
         let inner_glow = if dark {
-            preset.inner_glow * 0.30
+            preset.inner_glow * 0.55
         } else {
             preset.inner_glow
         };
@@ -732,7 +772,8 @@ impl GpuResources {
             viewport: [pyramid.size.0 as f32, pyramid.size.1 as f32, ppp, radius_px],
             lens: [refraction_px, depth_px, outer_refraction_px, outer_depth_px],
             optics: [
-                preset.dispersion,
+                // Light glass shows less content to bend, so its chromatic fringe is stronger.
+                preset.dispersion * if dark { 1.0 } else { 1.7 },
                 preset.blur * ppp,
                 preset.magnify,
                 site.opacity,
@@ -747,16 +788,16 @@ impl GpuResources {
                 rim_strength,
                 preset.rim_width * ppp,
                 rim_base,
-                preset.dark_edge,
+                if dark { 0.0 } else { preset.edge_def },
             ],
             light_cfg: [
                 preset.light_spill,
                 inner_glow,
-                preset.inner_shadow,
+                if dark { 0.0 } else { preset.bevel_shade },
                 if site.srgb_blend { 1.0 } else { 0.0 },
             ],
             shadow_cfg: [
-                preset.shadow * if dark { 1.15 } else { 0.85 },
+                preset.shadow * if dark { 1.15 } else { 1.0 },
                 preset.shadow_radius * k.max(0.55) * ppp,
                 preset.shadow_y * k.max(0.55) * ppp,
                 preset.shadow_tint,
@@ -768,7 +809,13 @@ impl GpuResources {
                 (pyramid.pyramid_mip_views.len().saturating_sub(1)) as f32,
                 brightness,
             ],
-            alpha_cfg: [preset.body_opacity, 0.0, 0.0, 0.0],
+            // Light glass keeps less body so the lens reads translucent, not matte white.
+            alpha_cfg: [
+                preset.body_opacity * if dark { thickness } else { 0.82 },
+                0.0,
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -777,7 +824,7 @@ impl GpuResources {
 /// directly over Rune's own in-window backdrop (coexisting cleanly with Windows 11 Acrylic).
 #[derive(Default)]
 pub struct UiGlassCompositor {
-    gpu: Option<(DeviceKey, GpuResources)>,
+    gpu: Rc<RefCell<Option<(DeviceKey, GpuResources)>>>,
     #[cfg(windows)]
     warmed: Option<Receiver<WarmedGlass>>,
 }
@@ -785,6 +832,18 @@ pub struct UiGlassCompositor {
 impl UiGlassCompositor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Releases the backdrop allocation on hide while keeping the pipelines ready for reopen.
+    pub fn transient_release(&self) -> Box<dyn Fn()> {
+        let gpu = Rc::downgrade(&self.gpu);
+        Box::new(move || {
+            if let Some(gpu) = gpu.upgrade()
+                && let Some((_, resources)) = gpu.borrow_mut().as_mut()
+            {
+                resources.pyramid = None;
+            }
+        })
     }
 
     /// Compile the standard Windows surface pipelines on Rune's GPU warm-up thread.
@@ -829,7 +888,7 @@ struct WarmedGlass {
 
 impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
     fn release_gpu(&mut self) {
-        self.gpu = None;
+        *self.gpu.borrow_mut() = None;
         #[cfg(windows)]
         {
             self.warmed = None;
@@ -843,13 +902,15 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
     }
 
     fn render(&mut self, f: &mut Frame<'_, S>) {
+        let shared_gpu = Rc::clone(&self.gpu);
+        let mut resources = shared_gpu.borrow_mut();
         let has_glass =
             f.rt.effect_slots()
                 .any(|slot| Preset::for_mark(slot.mark).is_some());
 
         // Fast path: zero extra GPU passes or pyramid VRAM when no in-UI glass slot is visible
         if !has_glass {
-            if let Some((_, gpu)) = self.gpu.as_mut() {
+            if let Some((_, gpu)) = resources.as_mut() {
                 gpu.pyramid = None;
             }
             f.draw_ui();
@@ -857,19 +918,18 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
         }
 
         let device_key = f.device_key();
-        let needs_rebuild = self
-            .gpu
+        let needs_rebuild = resources
             .as_ref()
             .is_none_or(|(key, gpu)| *key != device_key || gpu.format != f.format);
         if needs_rebuild {
-            self.gpu = None;
+            *resources = None;
             let gpu = self
                 .take_warmed(f.device, f.format)
                 .unwrap_or_else(|| GpuResources::new(f.device, f.format));
-            self.gpu = Some((device_key, gpu));
+            *resources = Some((device_key, gpu));
         }
 
-        let (_, gpu) = self.gpu.as_mut().expect("ui glass gpu initialized");
+        let (_, gpu) = resources.as_mut().expect("ui glass gpu initialized");
         gpu.ensure_pyramid(f.device, f.queue, f.size);
 
         let default_dark = f.rt.state.ui_glass_dark(f.rt.env.system_dark);
@@ -886,33 +946,39 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
         let device = f.device;
         let queue = f.queue;
         let mut next_slot = 0usize;
+        let mut used_backdrops = [false; 2];
 
         f.ui.draw_with_backdrop(f.encoder, f.target, clear, &mut |phase, site| {
             let Some(preset) = Preset::for_mark(site.mark) else {
                 return;
             };
+            let Some(backdrop) = site.backdrop else {
+                return;
+            };
             if next_slot >= MAX_GLASS_SLOTS {
                 return;
             }
+            let index = usize::from(site.in_layer);
+            let u = gpu.build_uniforms(site, preset, default_dark);
+            let Some([sx, sy, sw, sh]) = glass_scissor_rect(
+                u.rect,
+                u.shadow_cfg[1],
+                u.shadow_cfg[2],
+                site.origin,
+                site.size,
+            ) else {
+                return;
+            };
             match phase {
                 EffectPhase::Backdrop(encoder) => {
-                    if let Some(backdrop) = site.backdrop {
-                        gpu.build_pyramid_from_backdrop(device, encoder, backdrop, site.srgb_blend);
-                    }
+                    used_backdrops[index] = true;
+                    gpu.bind_backdrop(device, backdrop, index, site.srgb_blend);
+                    // The view is pooled, but Rune copies new painter-order pixels into it.
+                    gpu.build_pyramid_from_backdrop(encoder, index);
                 }
                 EffectPhase::Draw(pass) => {
                     let offset = (next_slot as u32) * UNIFORM_STRIDE;
                     next_slot += 1;
-                    let u = gpu.build_uniforms(site, preset, default_dark);
-                    let Some([sx, sy, sw, sh]) = glass_scissor_rect(
-                        u.rect,
-                        u.shadow_cfg[1],
-                        u.shadow_cfg[2],
-                        site.origin,
-                        site.size,
-                    ) else {
-                        return;
-                    };
                     queue.write_buffer(&gpu.uniform_buf, u64::from(offset), bytemuck::bytes_of(&u));
                     let isolated = site.format == wgpu::TextureFormat::Rgba16Float
                         && site.format != gpu.format;
@@ -926,7 +992,11 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                     } else {
                         &gpu.glass_pipe
                     };
-                    let glass_bg = &gpu.pyramid.as_ref().expect("pyramid initialized").glass_bg;
+                    let glass_bg = &gpu.pyramid.as_ref().expect("pyramid initialized").backdrops
+                        [index]
+                        .as_ref()
+                        .expect("backdrop bound")
+                        .glass_bg;
                     pass.set_scissor_rect(sx, sy, sw, sh);
                     pass.set_pipeline(pipe);
                     pass.set_bind_group(0, glass_bg, &[offset]);
@@ -936,6 +1006,12 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                 }
             }
         });
+        let pyramid = gpu.pyramid.as_mut().expect("pyramid initialized");
+        for (cached, used) in pyramid.backdrops.iter_mut().zip(used_backdrops) {
+            if !used {
+                *cached = None;
+            }
+        }
     }
 }
 
@@ -955,6 +1031,103 @@ mod tests {
         assert!(Preset::for_mark(MARK_GLASS_THICK).is_some());
         assert!(Preset::for_mark(MARK_GLASS_CLEAR).is_some());
         assert!(Preset::for_mark(0).is_none());
+    }
+
+    /// Minimal single-future executor: the wgpu adapter and device requests resolve without a
+    /// reactor, so parking the thread until woken is enough.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Wake, Waker};
+        struct Unpark(std::thread::Thread);
+        impl Wake for Unpark {
+            fn wake(self: Arc<Self>) {
+                self.0.unpark();
+            }
+        }
+        let mut future = std::pin::pin!(future);
+        let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+        let mut cx = Context::from_waker(&waker);
+        loop {
+            if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+                return out;
+            }
+            std::thread::park();
+        }
+    }
+
+    /// Compiles `glass.wgsl` and builds every pipeline on whatever adapter the machine offers
+    /// (skipped when there is none): a WGSL or layout error panics here rather than at runtime.
+    #[test]
+    fn glass_shader_builds_pipelines_and_submits_the_half_resolution_pyramid() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            eprintln!("no wgpu adapter available; skipping shader compile test");
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            eprintln!("no wgpu device available; skipping shader compile test");
+            return;
+        };
+        let mut gpu = GpuResources::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+        gpu.ensure_f16_pipe(&device);
+        gpu.ensure_pyramid(&device, &queue, (33, 35));
+        let pyramid = gpu.pyramid.as_ref().unwrap();
+        assert_eq!(pyramid.pyramid_mip_views.len(), 4);
+        let tex = pyramid.pyramid_full_view.texture();
+        assert_eq!((tex.width(), tex.height()), (16, 17));
+
+        let backdrop = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("glass test backdrop"),
+            size: wgpu::Extent3d {
+                width: 33,
+                height: 35,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = backdrop.create_view(&Default::default());
+        gpu.bind_backdrop(&device, &view, 0, true);
+        let cached = gpu.pyramid.as_ref().unwrap().backdrops[0]
+            .as_ref()
+            .unwrap()
+            .copy_bg
+            .clone();
+        gpu.bind_backdrop(&device, &view, 0, true);
+        assert_eq!(
+            gpu.pyramid.as_ref().unwrap().backdrops[0]
+                .as_ref()
+                .unwrap()
+                .copy_bg,
+            cached
+        );
+
+        let mut commands = device.create_command_encoder(&Default::default());
+        gpu.build_pyramid_from_backdrop(&mut commands, 0);
+        queue.submit([commands.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+
+    #[test]
+    fn light_glass_is_more_translucent_and_dark_ignores_light_terms() {
+        // Light faces now bottom out well below the old matte-white floors, so the backdrop
+        // shows through; the edge and bevel cues are light-only (dark passes 0 to the shader).
+        for preset in [Preset::REGULAR, Preset::THICK] {
+            assert!(preset.light_range.0 <= 0.66, "{:?}", preset.light_range);
+            assert!(preset.edge_def > 0.0 && preset.bevel_shade > 0.0);
+        }
+        assert_eq!(Preset::REGULAR.dark_range, (0.07, 0.48));
+        assert_eq!(Preset::THICK.dark_range, (0.065, 0.42));
+        assert_eq!(Preset::CLEAR.dark_range, (0.04, 0.86));
     }
 
     #[test]

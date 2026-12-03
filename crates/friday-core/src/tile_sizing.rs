@@ -88,7 +88,10 @@ impl ControlDoubleTap {
             return false;
         }
         self.held &= !bit;
-        if !self.alone || self.held != 0 || now_ms.wrapping_sub(self.down_at) > TAP_MS {
+        if !self.alone
+            || self.held != 0
+            || !(0..=TAP_MS).contains(&now_ms.saturating_sub(self.down_at))
+        {
             self.first_up = None;
             return false;
         }
@@ -96,7 +99,7 @@ impl ControlDoubleTap {
         if self
             .first_up
             .take()
-            .is_some_and(|first| now_ms.wrapping_sub(first) <= TAP_MS)
+            .is_some_and(|first| (0..=TAP_MS).contains(&self.down_at.saturating_sub(first)))
         {
             true
         } else {

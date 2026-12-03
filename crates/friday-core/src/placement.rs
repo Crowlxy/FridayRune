@@ -227,11 +227,22 @@ impl DesktopDoubleClick {
         interval_ms: i64,
         distance_px: i32,
     ) -> bool {
+        self.press_with_tolerance(timestamp_ms, x, y, interval_ms, [distance_px; 2])
+    }
+
+    pub fn press_with_tolerance(
+        &mut self,
+        timestamp_ms: i64,
+        x: i32,
+        y: i32,
+        interval_ms: i64,
+        [distance_x, distance_y]: [i32; 2],
+    ) -> bool {
         if let Some(first) = self.first_at_ms {
             let dt = timestamp_ms.saturating_sub(first);
             if (0..=interval_ms).contains(&dt)
-                && (x.saturating_sub(self.first_x)).abs() <= distance_px
-                && (y.saturating_sub(self.first_y)).abs() <= distance_px
+                && (x.saturating_sub(self.first_x)).abs() <= distance_x
+                && (y.saturating_sub(self.first_y)).abs() <= distance_y
             {
                 self.first_at_ms = None;
                 return true;

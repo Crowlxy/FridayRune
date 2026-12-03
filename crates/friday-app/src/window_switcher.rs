@@ -6,7 +6,7 @@ use std::{
 };
 
 use friday_backend::{switcher_thumbnails, win32};
-use friday_core::{models::FridayWindowKind, services::WorkspaceService, settings::FridaySettings};
+use friday_core::{models::FridayWindowKind, settings::FridaySettings};
 use friday_ui::{FridayUiState, switcher_view};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
@@ -35,7 +35,7 @@ pub(super) fn open_switcher(
     shortcut: Option<Shortcut>,
     same_app: bool,
 ) {
-    if !hub.proxy().settings().navigation_enabled {
+    if !hub.settings().navigation_enabled {
         return;
     }
     let poll_interval = Duration::from_millis(20);
@@ -93,13 +93,15 @@ pub(super) fn open_switcher(
         activation::bring_to_front(window);
         window.focus();
         sync_secondary_count(reg);
-        refresh_switcher_shortcut_registration(hub.proxy().settings());
+        refresh_switcher_shortcut_registration(&hub.settings());
         return;
     }
     let mut state =
         FridayUiState::for_window(Box::new(hub.proxy()), FridayWindowKind::WindowSwitcher);
     setup(&mut state);
-    let (spec, app) = make_switcher_window(state);
+    let glass = UiGlassCompositor::new();
+    reg.release_switcher_glass = Some(glass.transient_release());
+    let (spec, app) = make_switcher_window(state, glass);
     let window = rune::open_window(spec);
     let waker = app.clone();
     hub.set_waker(FridayWindowKind::WindowSwitcher, move || {
@@ -110,7 +112,7 @@ pub(super) fn open_switcher(
     app.update(move |_, tx| tx.wake_after(poll_interval));
     reg.switcher = Some((app, window));
     sync_secondary_count(reg);
-    refresh_switcher_shortcut_registration(hub.proxy().settings());
+    refresh_switcher_shortcut_registration(&hub.settings());
 }
 
 fn refresh_switcher_shortcut_registration(settings: &FridaySettings) {
@@ -136,16 +138,20 @@ pub(super) fn hide_switcher_on_ui() {
         if let Some((_, window)) = reg.switcher.as_ref() {
             window.hide_now();
         }
+        if let Some(release) = &reg.release_switcher_glass {
+            release();
+        }
         sync_secondary_count(&reg);
         reg.hub.clone()
     });
     if let Some(hub) = hub {
-        refresh_switcher_shortcut_registration(hub.proxy().settings());
+        refresh_switcher_shortcut_registration(&hub.settings());
     }
 }
 
 fn make_switcher_window(
     mut state: FridayUiState,
+    glass: UiGlassCompositor,
 ) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
     let initial_size = state.switcher_size();
     let position = state.switcher_position(initial_size);
@@ -260,10 +266,10 @@ fn make_switcher_window(
     // Keep the window as WinUI does. DWM thumbnails, item data, and image caches clear on hide.
     let app = App::new(spec)
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
-            block_size: (4 * 1024 * 1024)..(4 * 1024 * 1024),
+            block_size: (2 * 1024 * 1024)..(4 * 1024 * 1024),
         })
         .font_smoothing(FontSmoothing::WindfoilChromium)
-        .compositor(UiGlassCompositor::new())
+        .compositor(glass)
         .windows_window(WindowsWindowOptions::default().tool_window(true))
         .window_options(WindowOptions {
             borderless: true,
@@ -276,6 +282,19 @@ fn make_switcher_window(
             ..Default::default()
         })
         .init(move || state)
+        .on_window(|_| crate::ensure_raw_input_registered())
+        .on_visibility(|s, visible, _| {
+            if visible {
+                return;
+            }
+            if s.window_visible {
+                s.window_visible = false;
+                s.switcher = Default::default();
+                s.backend.clear_switcher_windows();
+                s.release_idle_caches();
+            }
+            crate::trim_after_secondary_hide();
+        })
         .on_ready(|window| {
             #[cfg(windows)]
             {

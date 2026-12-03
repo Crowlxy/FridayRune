@@ -2,10 +2,11 @@
 //! implementations (Phase 3-5) and deterministic Phase 2 mocks (`crate::mock`).
 
 use crate::models::{
-    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
-    BackupResultLine, ClipboardEntry, ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter,
-    IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewData,
-    QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab, UpdateStatus,
+    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, BackupCategory,
+    BackupOpened, BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
+    CustomCommandEntry, FileTypeFilter, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument,
+    PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem,
+    TaskEntry, TileTab, UpdateStatus,
 };
 use crate::settings::FridaySettings;
 

@@ -37,18 +37,8 @@ type HResult = i32;
 #[repr(C)]
 struct Guid(u32, u16, u16, [u8; 8]);
 
-const CLSID_SHELL_LINK: Guid = Guid(
-    0x0002_1401,
-    0,
-    0,
-    [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
-);
-const IID_ISHELL_LINK_W: Guid = Guid(
-    0x0002_14F9,
-    0,
-    0,
-    [0xC0, 0, 0, 0, 0, 0, 0, 0x46],
-);
+const CLSID_SHELL_LINK: Guid = Guid(0x0002_1401, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+const IID_ISHELL_LINK_W: Guid = Guid(0x0002_14F9, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 const IID_IPERSIST_FILE: Guid = Guid(0x0000_010B, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
 /// `FOLDERID_Programs` (the user's Start menu programs).
 const FOLDERID_PROGRAMS: Guid = Guid(
@@ -252,9 +242,12 @@ pub fn desktop_shortcut() -> Option<PathBuf> {
 pub fn install_and_launch(desktop: bool) -> Result<(), String> {
     let directory = update_install::install_current()?;
     let exe = directory.join(crate::update_manifest::EXE_NAME);
-    for link in [start_menu_shortcut(), desktop.then(desktop_shortcut).flatten()]
-        .into_iter()
-        .flatten()
+    for link in [
+        start_menu_shortcut(),
+        desktop.then(desktop_shortcut).flatten(),
+    ]
+    .into_iter()
+    .flatten()
     {
         if let Err(error) = write_shortcut(&link, &exe) {
             crate::log_warn!("Friday セットアップ: {error}");
@@ -309,9 +302,11 @@ pub(crate) fn cleanup_arguments(root: &Path, directories: &[PathBuf], pid: u32) 
 }
 
 fn is_protected(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| PROTECTED_EXTENSIONS.iter().any(|p| p.eq_ignore_ascii_case(e)))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        PROTECTED_EXTENSIONS
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(e))
+    })
 }
 
 fn is_reparse_point(path: &Path) -> bool {

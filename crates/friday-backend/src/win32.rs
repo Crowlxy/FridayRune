@@ -2435,6 +2435,13 @@ mod imp {
         unsafe { GetForegroundWindow() }
     }
 
+    pub(crate) fn dpi_at_point(x: i32, y: i32) -> u32 {
+        let _dpi = PerMonitorDpi::enter();
+        // SAFETY: The point is passed by value and the returned monitor is a borrowed handle.
+        let monitor = unsafe { MonitorFromPoint(Point { x, y }, MONITOR_DEFAULTTONEAREST) };
+        monitor_dpi(monitor) as u32
+    }
+
     pub fn switcher_monitor(foreground: isize) -> (isize, Option<WorkArea>) {
         let _dpi = PerMonitorDpi::enter();
         let monitor = if foreground == 0 {

@@ -230,9 +230,7 @@ pub fn needs_setup() -> bool {
 /// installation root (C# `AppInstaller.InstallAsync`). Returns the version directory.
 pub fn install_current() -> Result<PathBuf, String> {
     let exe = env::current_exe().map_err(|_| "実行ファイルの場所を特定できません".to_owned())?;
-    let directory = exe
-        .parent()
-        .ok_or("実行ファイルの場所を特定できません")?;
+    let directory = exe.parent().ok_or("実行ファイルの場所を特定できません")?;
     let manifest = read_installed_manifest(directory)?;
     let version =
         AppVersion::parse(&manifest.version).ok_or("release.json の版番号を読めません")?;
@@ -240,7 +238,12 @@ pub fn install_current() -> Result<PathBuf, String> {
     if !matches_file(&exe, file) {
         return Err(FILE_MISMATCH.to_owned());
     }
-    stage_from(version, &manifest, || File::open(&exe).map_err(install_error), |_| {})
+    stage_from(
+        version,
+        &manifest,
+        || File::open(&exe).map_err(install_error),
+        |_| {},
+    )
 }
 
 /// Starts the installed version (it shows itself; this process then exits).

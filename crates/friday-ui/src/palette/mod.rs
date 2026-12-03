@@ -306,25 +306,30 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                 };
                 (g, s.clipboard_filter.label())
             };
-            bar = bar.child(
-                row()
-                    .key("filter-button")
+            bar = bar.child(crate::glass::glass_surface(
+                el().key("filter-button")
                     .role("button")
                     .label(format!("種類: {label}"))
                     .focusable(true)
                     .h(28.0)
+                    .no_window_drag()
+                    .on_press(|s: &mut FridayUiState| s.toggle_filter_menu()),
+                "filter-button-glass",
+                crate::glass::Glass::Regular,
+                dim::RADIUS_ROW,
+                t,
+                if s.filter_menu_open { 0.04 } else { 0.0 },
+                row()
+                    .h_full()
                     .px(8.0)
                     .gap(6.0)
                     .center_y()
-                    .radius(dim::RADIUS_ROW)
                     .fill(if s.filter_menu_open {
                         t.selection
                     } else {
                         Color::TRANSPARENT
                     })
                     .hover(t.row_hover)
-                    .no_window_drag()
-                    .on_press(|s: &mut FridayUiState| s.toggle_filter_menu())
                     .child(glyph(filter_glyph, 16.0, t.text_secondary))
                     .child(text(label).font(typo::row_subtitle()).color(t.text_primary))
                     .child(glyph(
@@ -336,7 +341,7 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                         12.0,
                         t.text_secondary,
                     )),
-            );
+            ));
         }
         _ => {}
     }

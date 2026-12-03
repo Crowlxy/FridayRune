@@ -495,7 +495,7 @@ fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
         );
     }
 
-    // Settings is always opaque, whatever the palette uses.
+    // Settings shares the window surface: Acrylic requests one material, Opaque none.
     ui.with(|s| {
         s.backend.settings_mut().surface_material = SurfaceMaterial::Acrylic;
         s.open_window(FridayWindowKind::Settings);
@@ -503,12 +503,16 @@ fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
     ui.settle();
     assert_eq!(
         ui.material_count(),
-        0,
-        "Settings never blurs behind the window"
+        1,
+        "Settings draws the same Acrylic window surface"
     );
+    ui.with(|s| s.backend.settings_mut().surface_material = SurfaceMaterial::Opaque);
+    ui.settle();
+    assert_eq!(ui.material_count(), 0, "Opaque Settings has no material");
 
     // Compact mode keeps the Acrylic surface on the 64px bar.
     ui.with(|s| {
+        s.backend.settings_mut().surface_material = SurfaceMaterial::Acrylic;
         s.open_window(FridayWindowKind::Palette);
         s.backend.settings_mut().window_mode = WindowMode::Compact;
         s.query.clear();
@@ -667,16 +671,40 @@ fn cards_pills_and_toolbars_are_regular_glass() {
     ui.with(|s| {
         s.hud = None;
         s.open_window(FridayWindowKind::Notes);
+        s.note_toolbar_open = true;
+        s.note_find_open = true;
     });
     ui.settle();
-    // Notes renders on the CPU without a glass compositor: its floats are opaque, not glass.
-    assert!(glass_marks_inside(&ui, "notes-toolbar").is_empty());
+    // Notes uses GPU UiGlassCompositor: floating toolbars and find bar use Regular Liquid Glass,
+    // while popovers/switcher/dialogs use Thick/Menu Liquid Glass.
+    assert!(glass_marks_inside(&ui, "notes-toolbar").contains(&MARK_GLASS_REGULAR));
+    assert!(glass_marks_inside(&ui, "notes-format-bar").contains(&MARK_GLASS_REGULAR));
+    assert!(glass_marks_inside(&ui, "note-find-bar").contains(&MARK_GLASS_REGULAR));
+    ui.with(|s| s.note_switcher_open = true);
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "note-switcher").contains(&friday_ui_glass::MARK_GLASS_THICK));
+
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::Palette);
+        s.mode = PaletteMode::FileSearch;
+        s.refresh_results();
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "filter-button").contains(&MARK_GLASS_REGULAR));
 
     ui.with(|s| s.open_window(FridayWindowKind::TileLauncher));
     ui.settle();
     let active = ui.state().active_tile_tab;
     assert!(glass_marks_inside(&ui, &format!("tile-tab-{active}")).contains(&MARK_GLASS_REGULAR));
-    ui.with(|s| s.open_tile_grid_dialog());
+    ui.with(|s| s.open_tile_search());
+    ui.settle();
+    assert!(
+        glass_marks_inside(&ui, "tile-search-bar").contains(&friday_ui_glass::MARK_GLASS_THICK)
+    );
+    ui.with(|s| {
+        s.close_tile_search();
+        s.open_tile_grid_dialog();
+    });
     ui.settle();
     let size = glass_marks_inside(&ui, "tile-size");
     assert!(size.contains(&MARK_GLASS_REGULAR));
@@ -684,6 +712,15 @@ fn cards_pills_and_toolbars_are_regular_glass() {
         size.contains(&MARK_GLASS_CLEAR),
         "active size segment lens: {size:?}"
     );
+
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::WindowSwitcher);
+        s.switcher.searching = true;
+        s.switcher.holding = true;
+    });
+    ui.settle();
+    assert!(glass_marks_inside(&ui, "switcher-query-field").contains(&MARK_GLASS_REGULAR));
+    assert!(glass_marks_inside(&ui, "switcher-footer-pill").contains(&MARK_GLASS_REGULAR));
 }
 
 #[test]
@@ -1381,4 +1418,126 @@ fn every_show_requeries_and_selects_the_top_row() {
         landing,
         "Clipboard: back to the landing row"
     );
+}
+
+#[test]
+fn window_boards_wear_a_thinner_veil_than_the_palette() {
+    use crate::widgets::acrylic_scrim_alpha;
+    let alpha = |ui: &Ui, key: &str| {
+        ui.rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.fill.a)
+            .unwrap_or_else(|| panic!("{key}"))
+    };
+    let mut ui = Ui::new();
+    ui.rt
+        .set_window_backdrop_supported(rune::WindowBackdrop::Acrylic, true);
+    for (window, root) in [
+        (FridayWindowKind::Notes, "notes-root"),
+        (FridayWindowKind::WindowSwitcher, "switcher-root"),
+        (FridayWindowKind::TileLauncher, "tiles-root"),
+    ] {
+        ui.with(|s| s.open_window(window));
+        ui.settle();
+        let standard = acrylic_scrim_alpha(52.0, true);
+        let got = alpha(&ui, root);
+        if window == FridayWindowKind::Notes {
+            assert!((got - standard).abs() < 0.01, "{root}: {got} vs {standard}");
+        } else {
+            assert!(
+                got < standard * 0.6 && got > 0.2,
+                "{root}: airy veil {got} vs standard {standard}"
+            );
+        }
+    }
+}
+
+#[test]
+fn notes_pill_buttons_are_concentric_with_their_pills() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.open_window(FridayWindowKind::Notes);
+        s.note_toolbar_open = true;
+    });
+    ui.settle();
+    let radius = |ui: &Ui, key: &str| {
+        ui.rt
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .map(|e| e.radius)
+            .unwrap_or_else(|| panic!("{key}"))
+    };
+    // Outer 18 - inset 4 = 14: every 28 px button inside a pill is a full circle / capsule.
+    for key in ["note-new", "note-browse", "note-folder", "note-format"] {
+        assert_eq!(radius(&ui, key), 14.0, "{key}");
+    }
+    for key in ["fmt-heading", "fmt-bold", "fmt-quote", "fmt-list"] {
+        assert_eq!(radius(&ui, key), 14.0, "{key} (expanded format bar)");
+    }
+}
+
+/// The format toggle is the pivot the format bar opens and closes around: wherever the glass pill's
+/// edges are mid-spring, `note-format` itself never moves on screen, opening, closing, or turning
+/// back halfway, in a wide window (one row) and in a narrow one (the bar wraps to two rows and
+/// grows upward).
+#[test]
+fn note_format_toggle_holds_its_axis_while_the_format_bar_opens_and_closes() {
+    // `Runtime::frame` takes the frame's duration; `Ui::frame` passes a growing clock, which lands
+    // every spring at once, so the frames below step 60 Hz themselves.
+    const DT: f64 = 1.0 / 60.0;
+    for (w, h) in [(750.0, 475.0), (420.0, 475.0)] {
+        let mut rt = Runtime::new(FridayUiState::new(), root_view, (w, h), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let mut ui = Ui { rt, t: 0.0 };
+        ui.with(|s| s.open_window(FridayWindowKind::Notes));
+        ui.settle();
+        let rest = ui.rect("note-format");
+        // (end state, frames before toggling back halfway, if at all)
+        for (open, turn_back) in [(true, None), (false, None), (false, Some(8))] {
+            let bar_from = ui.rect("notes-format-bar");
+            ui.rt.update(|s, tx| s.toggle_note_toolbar(tx));
+            ui.rt.frame(DT);
+            let bar_to = ui
+                .rt
+                .elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("notes-format-bar"))
+                .map(|e| e.target)
+                .unwrap();
+            let (mut worst, mut moved) = (0.0_f32, false);
+            for frame in 0..60 {
+                if turn_back == Some(frame) {
+                    ui.rt.update(|s, tx| s.toggle_note_toolbar(tx));
+                }
+                let r = ui.rect("note-format");
+                worst = worst
+                    .max((r[0] - rest[0]).abs())
+                    .max((r[1] - rest[1]).abs());
+                let bar = ui.rect("notes-format-bar");
+                let (lo, hi) = (bar_from[2].min(bar_to[2]), bar_from[2].max(bar_to[2]));
+                moved |= bar[2] > lo + 1.0 && bar[2] < hi - 1.0;
+                ui.rt.frame(DT);
+            }
+            let label = format!("{w}x{h} open={open} turn_back={turn_back:?}");
+            assert_eq!(ui.state().note_toolbar_open, open, "{label}");
+            assert!(
+                moved,
+                "{label}: the format bar springs ({bar_from:?} -> {bar_to:?})"
+            );
+            assert!(
+                worst < 0.5,
+                "{label}: note-format drifted {worst} pt from {rest:?}"
+            );
+            if open {
+                assert_eq!(
+                    ui.rect("notes-format-bar")[3] > 60.0,
+                    w < 455.0,
+                    "{w}: only the narrow window wraps the format bar to two rows"
+                );
+            }
+        }
+    }
 }

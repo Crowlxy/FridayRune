@@ -4,6 +4,7 @@ use std::ptr;
 
 const SM_SWAPBUTTON: i32 = 23;
 const SM_CXDOUBLECLK: i32 = 36;
+const SM_CYDOUBLECLK: i32 = 37;
 const PRIMARY_BUTTON_DOWNS: u16 = 0x0005;
 const UIA_LIST_ITEM_CONTROL_TYPE: i32 = 50007;
 
@@ -32,10 +33,16 @@ unsafe extern "system" {
     fn GetMessageTime() -> i32;
     fn GetDoubleClickTime() -> u32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32;
     fn GetForegroundWindow() -> isize;
     fn WindowFromPoint(point: Point) -> isize;
     fn GetParent(hwnd: isize) -> isize;
     fn GetClassNameW(hwnd: isize, name: *mut u16, capacity: i32) -> i32;
+}
+
+pub(super) fn is_any_button_down(flags: u16) -> bool {
+    const BUTTON_DOWNS: u16 = 0x0155;
+    flags & BUTTON_DOWNS != 0
 }
 
 pub(super) fn is_button_down(flags: u16) -> bool {
@@ -46,7 +53,7 @@ pub(super) fn detect(
     detector: &mut DesktopDoubleClick,
     flags: u16,
     swapped: impl FnOnce() -> bool,
-    probe: impl FnOnce() -> Option<(Press, i32)>,
+    probe: impl FnOnce() -> Option<(Press, [i32; 2])>,
     foreground: impl FnOnce() -> bool,
 ) -> Option<Press> {
     if !is_button_down(flags) {
@@ -61,7 +68,7 @@ pub(super) fn detect(
         detector.reset();
         return None;
     };
-    (detector.press(
+    (detector.press_with_tolerance(
         press.at,
         press.point.x,
         press.point.y,
@@ -92,7 +99,7 @@ pub(super) fn message_tick(now: u64, message_time: u32) -> i64 {
     now as i64 - i64::from((now as u32).wrapping_sub(message_time))
 }
 
-pub(super) fn probe_press() -> Option<(Press, i32)> {
+pub(super) fn probe_press() -> Option<(Press, [i32; 2])> {
     // SAFETY: The Raw Input thread is processing its retrieved message. The APIs only read its
     // position and timestamp and the current OS double-click settings.
     unsafe {
@@ -103,7 +110,10 @@ pub(super) fn probe_press() -> Option<(Press, i32)> {
         }
         let at = message_tick(tick(), message_time);
         let interval = i64::from(GetDoubleClickTime());
-        let distance = (GetSystemMetrics(SM_CXDOUBLECLK) / 2).max(2);
+        let dpi = crate::win32::dpi_at_point(point.x, point.y);
+        let minimum = (8 * dpi).div_ceil(96) as i32;
+        let distance = [SM_CXDOUBLECLK, SM_CYDOUBLECLK]
+            .map(|axis| GetSystemMetricsForDpi(axis, dpi).max(minimum));
         Some((
             Press {
                 point,
@@ -154,6 +164,11 @@ impl Press {
         (0..=self.interval).contains(&(now as i64 - self.at))
     }
 
+    pub(super) fn is_confirmation_fresh(self, now: u64) -> bool {
+        // UI Automation can take longer than the click interval on its first query.
+        (0..=self.interval.max(1500)).contains(&(now as i64 - self.at))
+    }
+
     pub(super) fn is_confirmed(
         self,
         control_type: Option<i32>,
@@ -163,7 +178,7 @@ impl Press {
     ) -> bool {
         // Explorer exposes icons as ListItem. A failed UIA query cannot certify empty space.
         control_type.is_some_and(|kind| kind != UIA_LIST_ITEM_CONTROL_TYPE)
-            && self.is_fresh(now)
+            && self.is_confirmation_fresh(now)
             && foreground()
             && at_desktop_list(self.point)
     }

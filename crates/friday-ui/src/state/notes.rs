@@ -188,6 +188,8 @@ impl FridayUiState {
             self.note_toolbar_open = !self.note_toolbar_open;
             self.note_heading_open = false;
             self.focus_note_editor(tx);
+            // Moving focus into the editor reads as typing and would land the bar instantly.
+            tx.animated();
         }
     }
 

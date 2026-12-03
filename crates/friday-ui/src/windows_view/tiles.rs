@@ -20,7 +20,7 @@ use rune::{
     Sequence, Shape, TextStyle, Tx, WheelEvent, canvas, col, el, row, spacer, text, text_input,
 };
 
-use super::surface_window;
+use super::surface_window_airy;
 use crate::glass::{Glass, glass_layer, glass_surface};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
@@ -70,7 +70,7 @@ pub fn tiles_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState
         })
         .child(titlebar(s, t))
         .child(board);
-    let mut root = surface_window("tiles-root", "タイルランチャー", s, t, content);
+    let mut root = surface_window_airy("tiles-root", "タイルランチャー", s, t, content);
     if s.tile_search_open {
         root = root.child(search_overlay(s, t));
     } else if let Some(pill) = status_pill(s, t) {
@@ -1021,42 +1021,41 @@ fn grid(s: &FridayUiState, t: &FridayTheme) -> El {
 
 // ── Floating status / search ───────────────────────────────────────────────
 
-/// Bottom status bar for errors and the move hint (`TileWindow.xaml` `StatusBar`): spans the
-/// board's width over the grid without ever resizing it, `TileStatusPadding` (10,6),
-/// `SurfaceSolid` + `CardStroke`, 8px radius, `SettingsSubtitle` text wrapped to at most three
-/// lines (`MaxLines="3"`), and a press dismisses an error.
+/// Floating bottom status pill for tile errors: Liquid Glass over the tile board without
+/// resizing it (`liquid-glass.md › The two layers`). Press dismisses an error.
 fn status_pill(s: &FridayUiState, t: &FridayTheme) -> Option<El> {
-    let bar = |key: &str| {
-        row()
-            .key(key.to_owned())
+    let hud = s.hud.as_ref().filter(|h| h.is_error)?;
+    let content = row()
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .child(glyph(glyphs::DANGER, 14.0, fixed::DESTRUCTIVE))
+        .child(
+            text(hud.message.as_str())
+                .key("tiles-status-text")
+                .grow(1.0)
+                .min_w(0.0)
+                .max_lines(3)
+                .font(typo::subtitle())
+                .color(t.text_primary),
+        );
+    let body = glass_surface(
+        el().key("tiles-status")
             .role("status")
-            .w_full()
-            .px(10.0)
-            .py(6.0)
-            .gap(6.0)
-            .center_y()
-            .radius(dim::RADIUS_CONTROL)
-            .continuous_corners()
-            .fill(t.surface_solid)
-            .border(1.0, t.card_stroke)
-            .no_window_drag()
-    };
-    let body = {
-        let hud = s.hud.as_ref().filter(|h| h.is_error)?;
-        bar("tiles-status")
             .label(hud.message.as_str())
             .help("クリックで閉じる")
-            .on_press(|s: &mut FridayUiState| s.hud = None)
-            .child(
-                text(hud.message.as_str())
-                    .key("tiles-status-text")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .max_lines(3)
-                    .font(typo::subtitle())
-                    .color(t.text_secondary),
-            )
-    };
+            .w_full()
+            .no_window_drag()
+            .on_press(|s: &mut FridayUiState| s.hud = None),
+        "tiles-status-glass",
+        Glass::Regular,
+        dim::RADIUS_CONTROL,
+        t,
+        0.0,
+        content,
+    );
     Some(
         col()
             .key("tiles-status-layer")
@@ -1106,20 +1105,7 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
     let selected = s.tile_search_selection(hits.len());
     let tabs = s.backend.tile_tabs();
     let typed = !s.tile_search.text.trim().is_empty();
-    let mut panel = col()
-        .key("tile-search-bar")
-        .role("search")
-        .label("登録を探す")
-        .w_full()
-        .px(10.0)
-        .py(6.0)
-        .gap(GRID_GAP)
-        .radius(dim::RADIUS_CONTROL)
-        .continuous_corners()
-        .fill(t.surface_solid)
-        .border(1.0, t.card_stroke)
-        .no_window_drag()
-        .on_background_press(|_: &mut FridayUiState| {});
+    let mut panel_content = col().w_full().px(10.0).py(8.0).gap(GRID_GAP);
     if typed {
         let mut list = col()
             .key("tile-search-results")
@@ -1177,7 +1163,7 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
                     .color(t.text_secondary),
             );
         }
-        panel = panel.child(list);
+        panel_content = panel_content.child(list);
     }
     let mut field = row()
         .key("tile-search-field")
@@ -1188,8 +1174,6 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
         .center_y()
         .radius(dim::RADIUS_CONTROL)
         .continuous_corners()
-        // C# `Ui/TextField` (TextField.cs:128-130): focused → SelectionBrush face with a
-        // NeutralAccent border; otherwise CardFill + CardStroke, RowHover on hover.
         .fill(if s.tile_search.focused {
             t.selection
         } else {
@@ -1224,7 +1208,21 @@ fn search_overlay(s: &FridayUiState, t: &FridayTheme) -> El {
     if !s.tile_search.focused {
         field = field.hover(t.row_hover);
     }
-    panel = panel.child(field);
+    panel_content = panel_content.child(field);
+    let panel = glass_surface(
+        el().key("tile-search-bar")
+            .role("search")
+            .label("登録を探す")
+            .w_full()
+            .no_window_drag()
+            .on_background_press(|_: &mut FridayUiState| {}),
+        "tile-search-bar-glass",
+        Glass::Menu,
+        dim::RADIUS_POPOVER,
+        t,
+        0.0,
+        panel_content,
+    );
     // C# `SearchPanel` lies over the bottom of the board only: the tiles above stay usable (a
     // click opens a tile, the wheel switches tabs) and the bar closes only by Esc, opening a
     // result or hiding the window.

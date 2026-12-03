@@ -201,7 +201,11 @@ impl IconService {
         while let Some(job) = state.queue.pop_front() {
             state.in_flight.remove(&job.cache_key);
         }
-        state.trim(64);
+        state.trim(32);
+        state.cache.shrink_to_fit();
+        state.order.shrink_to_fit();
+        state.queue.shrink_to_fit();
+        state.in_flight.shrink_to_fit();
     }
 
     fn ensure_worker_started(&self) {
@@ -1674,7 +1678,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_icon_trim_keeps_the_latest_sixty_four_entries() {
+    fn idle_icon_trim_keeps_the_latest_thirty_two_entries() {
         let icons = IconService::new(None);
         let key = |index| CacheKey {
             key: IconKey::FileExt(format!(".{index}")),
@@ -1689,7 +1693,7 @@ mod tests {
         assert!(icons.resolve(ItemKind::File, "0.0", 32).is_none());
         icons.trim_idle();
         let state = icons.shared.0.lock().unwrap();
-        assert_eq!(state.cache.len(), 64);
+        assert_eq!(state.cache.len(), 32);
         assert!(!state.cache.contains_key(&key(1)));
         assert!(state.cache.contains_key(&key(0)));
         assert!(state.cache.contains_key(&key(79)));

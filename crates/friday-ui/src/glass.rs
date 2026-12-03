@@ -2,7 +2,7 @@
 //!
 //! A glass surface is an unclipped wrapper with two children:
 //! 1. an `El::effect` slot pinned to the wrapper's edges (`effect_backdrop(true)`), which the
-//!    `UiGlassCompositor` paints with refraction, blur, specular rim, dark edge and its own soft
+//!    `UiGlassCompositor` paints with refraction, blur, specular rim and its own soft
 //!    coloured drop shadow, sampling the real palette rows already drawn behind it;
 //! 2. the crisp content (text, icons, rows), clipped to the same continuous rounded rectangle.
 //!
@@ -25,9 +25,9 @@ pub enum Glass {
     Thick,
     /// Ultra-clear optical lens over vivid content (active segments, close pills).
     Clear,
-    /// Menus and in-window confirm dialogs: THICK optics with a dense frost, the Liquid Glass
-    /// counterpart of C# `MenuGlassBrush` / `DialogSurfaceBrush` (Acrylic tint 0.9 / 0.7), which
-    /// exist so rows and tiles behind a menu never read through its text (ADR-0056 / ADR-0175).
+    /// Menus, popovers, and confirm dialogs: THICK Liquid Glass optics with balanced
+    /// frost so underlying rows/tiles subtly refract through without hurting text legibility
+    /// (`liquid-glass.md › Which variant`, Regular/Thick over text-heavy surfaces).
     Menu,
 }
 
@@ -40,19 +40,21 @@ impl Glass {
         }
     }
 
-    /// Neutral tint strength: low enough that the refracted rows behind stay clearly visible,
-    /// high enough that text on top keeps crisp contrast. Because `friday-ui-glass` runs in
-    /// perceptual sRGB (matching `rust-glass` 1:1), dark glass naturally holds deep obsidian
-    /// contrast without heavy smoke tint.
+    /// Neutral tint strength: Regular/Thick stay light so optical refraction and bevel volume stay
+    /// vivid, while `Menu` carries enough frost over busy list rows that menu labels and keycaps
+    /// never compete with underlying text (`liquid-glass.md › Which variant`, ADR-0056/0175).
+    /// Dark glass carries a little more body than light (`materials.md`: thicker materials give
+    /// better contrast for fine detail) so it reads as a slab over dark content rather than a film,
+    /// still well short of an opaque fill; Clear stays untinted (highly translucent by design).
     pub fn tint(self, dark: bool) -> f32 {
         match (self, dark) {
-            (Self::Thick, true) => 0.16,
-            (Self::Thick, false) => 0.14,
-            (Self::Regular, true) => 0.05,
-            (Self::Regular, false) => 0.05,
+            (Self::Thick, true) => 0.11,
+            (Self::Thick, false) => 0.05,
+            (Self::Regular, true) => 0.04,
+            (Self::Regular, false) => 0.02,
             (Self::Clear, _) => 0.0,
-            (Self::Menu, true) => 0.62,
-            (Self::Menu, false) => 0.58,
+            (Self::Menu, true) => 0.42,
+            (Self::Menu, false) => 0.34,
         }
     }
 }

@@ -32,9 +32,9 @@ mod preview_text;
 mod raw_input;
 pub mod selection;
 #[cfg(windows)]
-pub mod setup;
-#[cfg(windows)]
 mod settings_watch;
+#[cfg(windows)]
+pub mod setup;
 pub mod shared_defs;
 pub mod storage;
 pub mod store_apps;
@@ -69,12 +69,12 @@ use std::thread;
 #[cfg(feature = "bench")]
 use friday_core::bench::{self, Detail};
 use friday_core::models::{
-    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, ArgumentSpec, BackupCategory, BackupOpened,
-    BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
-    CustomCommandEntry, FileTypeFilter, IconBitmap, IconHint, IndexStatus, ItemId, ItemKind,
-    MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData, QuicklinkEntry,
-    RegisteredFolderItem, SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem,
-    TaskEntry, TileTab, TileTone,
+    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, ArgumentSpec,
+    BackupCategory, BackupOpened, BackupPreviewSection, BackupResultLine, ClipboardEntry,
+    ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter, IconBitmap, IconHint, IndexStatus,
+    ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData,
+    QuicklinkEntry, RegisteredFolderItem, SearchItem, SearchPage, SearchStatus, SnippetEntry,
+    SwitcherWindowItem, TaskEntry, TileTab, TileTone,
 };
 use friday_core::placement::PalettePosition;
 use friday_core::services::{
@@ -297,7 +297,10 @@ impl RealBackend {
         let settings_notice = match (&loaded_settings.warning, loaded_settings.created) {
             (Some(warning), _) => Some((warning.clone(), true)),
             (None, true) => Some((
-                format!("設定ファイルを作成しました: {}", loaded_settings.path.display()),
+                format!(
+                    "設定ファイルを作成しました: {}",
+                    loaded_settings.path.display()
+                ),
                 false,
             )),
             (None, false) => None,
@@ -672,6 +675,17 @@ impl RealBackend {
         self.manual_order = catalog.order;
     }
 
+    pub fn ensure_raw_input_registered(&mut self) {
+        #[cfg(windows)]
+        if let Some(service) = &mut self.raw_input {
+            service.repair_registration();
+            self.raw_input_warning = service.registration_error().map(raw_input_warning);
+            if let Some(warning) = &self.raw_input_warning {
+                crate::log_warn!("{warning}");
+            }
+        }
+    }
+
     fn sync_raw_input(&mut self) {
         #[cfg(windows)]
         {
@@ -706,7 +720,7 @@ impl RealBackend {
             self.raw_input_warning = None;
             match (
                 raw_input::Binding::new(
-                    settings.tile_double_ctrl,
+                    settings.tile_launcher_enabled && settings.tile_double_ctrl,
                     settings.tile_launcher_enabled && settings.tile_desktop_double_click,
                     library,
                     exclusions,
@@ -3798,6 +3812,7 @@ impl FridayBackend for RealBackend {
         // C# `HidePalette`: a palette opened from a keyword and closed forgets the keyword, so a
         // later paste into the same window does not delete unrelated characters.
         self.pending_keyword = None;
+        // Lookups drop their owned results, and the content cache replaces its backing map.
         self.preview.clear();
         self.clipboard_preview.clear();
         self.browse.clear();
@@ -3931,7 +3946,12 @@ impl FridayBackend for RealBackend {
     }
 
     fn ai_model_choices(&self) -> Vec<AiModelChoice> {
-        let listed = self.ai_models.listed.lock().map(|m| m.clone()).unwrap_or_default();
+        let listed = self
+            .ai_models
+            .listed
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         self.loaded_settings
             .ai
             .model_choices(&self.loaded_settings.settings.ai_default_provider, &listed)
@@ -3986,7 +4006,8 @@ impl FridayBackend for RealBackend {
     fn set_ai_provider_location(&mut self, provider_id: &str, value: &str) -> Result<(), String> {
         let mut settings = self.loaded_settings.clone();
         settings.ai.set_location(provider_id, value)?;
-        let endpoint_changed = settings.ai.ollama_endpoint != self.loaded_settings.ai.ollama_endpoint;
+        let endpoint_changed =
+            settings.ai.ollama_endpoint != self.loaded_settings.ai.ollama_endpoint;
         self.persist_ai_settings(settings);
         if endpoint_changed {
             self.refresh_ai_models();

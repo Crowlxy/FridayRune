@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rune::{
     Align, App, ContentSizing, Cx, DisplayTarget, El, OverlayHandle, OverlayOptions, OverlaySpec,
-    ScreenEdge, TextStyle, el, row, text,
+    RendererKind, ScreenEdge, TextStyle, el, row, text,
 };
 
 use friday_core::settings::{DarkPalette, FridaySettings, LightPalette, ThemeMode};
@@ -38,6 +38,9 @@ pub fn register(app: &mut App<FridayUiState>) {
             ..Default::default()
         })
         .sizing(ContentSizing::Fit)
+        // Flat fill, text and a glyph: drawn by Rune's CPU painter, so an expansion while the
+        // palette was never shown creates no D3D12 device (~125 MB of commit).
+        .renderer(RendererKind::Cpu)
         .release_gpu_when_hidden();
     let _ = HANDLE.set(app.overlay(configured, Toast::default()));
 }

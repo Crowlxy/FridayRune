@@ -100,6 +100,9 @@ impl Thumbnails {
         state.cache.clear();
         state.queue.clear();
         state.pending.clear();
+        state.cache.shrink_to_fit();
+        state.queue.shrink_to_fit();
+        state.pending.shrink_to_fit();
         state.generation = state.generation.wrapping_add(1);
         state.ready = false;
     }

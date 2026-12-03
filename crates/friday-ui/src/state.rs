@@ -2484,7 +2484,9 @@ impl FridayUiState {
     /// Moves keyboard focus to the element a state change asked for (`pending_focus`).
     pub fn apply_pending_focus(&mut self, tx: &mut Tx) {
         if let Some(key) = self.pending_focus.take() {
-            if key == "settings-form-field-0" && let Some(kind) = self.settings_form {
+            if key == "settings-form-field-0"
+                && let Some(kind) = self.settings_form
+            {
                 tx.scroll_into_view(format!("settings-form-{kind:?}"));
             }
             tx.focus(key, false);
@@ -3417,6 +3419,12 @@ impl FridayUiState {
 
     /// Starts (or stops, when already recording it) recording `target`'s shortcut.
     pub fn toggle_hotkey_recording(&mut self, target: HotkeyTarget) {
+        if matches!(target, HotkeyTarget::WindowCommand(_))
+            && !self.backend.settings().window_management_enabled
+        {
+            self.cancel_hotkey_recording();
+            return;
+        }
         self.hotkey_held_mods = rune::Mods::default();
         if self.recording_hotkey && self.hotkey_target == target {
             self.recording_hotkey = false;

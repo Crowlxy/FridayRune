@@ -1,12 +1,14 @@
 //! The Notes editor, its searchable list, and its floating controls.
 
 use friday_core::note_title::{NoteInlineKind, note_inlines};
+
 use rune::{
-    Align, Color, Cx, El, KeyEvent, LineFill, Shape, Span, TextHighlight, TextStyle, Tx, canvas,
-    col, el, row, spacer, text, text_input,
+    Align, Color, Cx, El, KeyEvent, LineFill, ScrollFade, Shape, Span, Spring, TextHighlight,
+    TextStyle, Transition, Tx, canvas, col, el, row, spacer, text, text_input,
 };
 
 use super::surface_window;
+use crate::glass::{Glass, glass_surface};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{FridayUiState, NoteFormat};
@@ -62,6 +64,25 @@ const LIST: [(&str, &str, &str, NoteFormat); 3] = [
 /// and a 12 margin (142), plus 8 breathing room, mirrored on the left so the title stays centred.
 const HEADER_TITLE_INSET: f32 = 150.0;
 
+/// Outer radius of the floating Notes pills (toolbar, format bar, empty-state pill).
+const PILL_RADIUS: f32 = 18.0;
+/// Inset between a pill's edge and its buttons.
+const PILL_INSET: f32 = 4.0;
+/// The find bar is a capsule: its 24 px buttons sit 5 px in, so they are 24 / 2 = 12 round and
+/// the bar is 12 + 5 = 17 round (outer = inner + inset).
+const FIND_HEIGHT: f32 = 34.0;
+const FIND_INSET: f32 = 5.0;
+/// Hover / press / selection fills spring quickly and without bounce (a pointer feels no lag).
+const BUTTON_SPRING: Spring = Spring::new(0.18, 0.0);
+/// The format bar opens and closes on a soft spring with a hint of bounce, so the glass pill
+/// breathes open towards the left rather than snapping (`motion.md`: brief, cancellable).
+const BAR_SPRING: Spring = Spring::new(0.42, 0.12);
+/// How far a two-row format bar (2 × 28 buttons + 4 gap + 2 × 4 inset = 68) rises above the
+/// footer's fixed 52 pt (it sits 8 pt off the bottom): 68 + 8 − 52.
+const WRAPPED_BAR_RISE: f32 = 24.0;
+/// Seconds between successive format buttons popping in or out.
+const BUTTON_STAGGER: f32 = 0.018;
+
 const HEADINGS: [(u8, &str); 4] = [
     (1, "見出し 1"),
     (2, "見出し 2"),
@@ -73,45 +94,54 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
     let [width, height] = cx
         .layout_size("notes-root")
         .unwrap_or([s.note_window_width, s.note_window_height]);
-    let toolbar = float(row().key("notes-toolbar").gap(2.0).padding(4.0), 18.0, t)
-        .role("toolbar")
-        .label("ノートの操作")
-        .child(note_button(
-            "note-new",
-            glyphs::ADD,
-            "新しいノート  Ctrl+N",
-            t.text_secondary,
-            28.0,
-            t,
-            |s, tx| {
-                s.new_note();
-                s.focus_note_editor(tx);
-            },
-        ))
-        .child(note_button(
-            "note-browse",
-            glyphs::NOTES_BROWSE,
-            "ノートを選ぶ  Ctrl+P",
-            t.text_secondary,
-            28.0,
-            t,
-            |s, tx| {
-                if s.note_switcher_open {
-                    s.close_note_switcher(tx)
-                } else {
-                    s.open_note_switcher(tx)
-                }
-            },
-        ))
-        .child(note_button(
-            "note-folder",
-            glyphs::FOLDER,
-            "ノートのフォルダを開く  Ctrl+O",
-            t.text_secondary,
-            28.0,
-            t,
-            |s, _| s.open_notes_folder(),
-        ));
+    let toolbar = glass_float(
+        el().key("notes-toolbar")
+            .role("toolbar")
+            .label("ノートの操作"),
+        "notes-toolbar-glass",
+        Glass::Regular,
+        PILL_RADIUS,
+        t,
+        row()
+            .gap(2.0)
+            .padding(PILL_INSET)
+            .child(note_button(
+                "note-new",
+                glyphs::ADD,
+                "新しいノート  Ctrl+N",
+                t.text_secondary,
+                28.0,
+                t,
+                |s, tx| {
+                    s.new_note();
+                    s.focus_note_editor(tx);
+                },
+            ))
+            .child(note_button(
+                "note-browse",
+                glyphs::NOTES_BROWSE,
+                "ノートを選ぶ  Ctrl+P",
+                t.text_secondary,
+                28.0,
+                t,
+                |s, tx| {
+                    if s.note_switcher_open {
+                        s.close_note_switcher(tx)
+                    } else {
+                        s.open_note_switcher(tx)
+                    }
+                },
+            ))
+            .child(note_button(
+                "note-folder",
+                glyphs::FOLDER,
+                "ノートのフォルダを開く  Ctrl+O",
+                t.text_secondary,
+                28.0,
+                t,
+                |s, _| s.open_notes_folder(),
+            )),
+    );
 
     let title = s.active_note_display_title();
     let header = el()
@@ -164,7 +194,10 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
 
     let mut content = col().key("notes-content").child(header);
     if s.has_active_note() {
-        content = content.child(editor(s, t)).child(footer(s, width, t));
+        let wraps = format_bar_wraps(s, width);
+        content = content
+            .child(editor(s, wraps, t))
+            .child(footer(s, wraps, t));
     } else {
         content = content.child(empty_editor(s.note_empty_eyes, t));
     }
@@ -194,12 +227,21 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
         root = root.child(trash_dialog(s, t));
     }
     if let Some(h) = &s.hud {
-        root = root.child(crate::palette::overlays::hud_toast_on(h, false, false, t));
+        root = root.child(crate::palette::overlays::hud_toast_on(h, false, true, t));
     }
     root
 }
 
-fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
+/// Whether the open format bar is too wide for the window and wraps to two rows.
+fn format_bar_wraps(s: &FridayUiState, width: f32) -> bool {
+    let digits = s.note_editor.text.encode_utf16().count().to_string().len();
+    s.note_toolbar_open && s.note_toolbar_available() && width < 455.0 + digits as f32 * 7.0
+}
+
+fn editor(s: &FridayUiState, wraps: bool, t: &FridayTheme) -> El {
+    // A wrapped format bar floats this far over the editor's bottom edge (`footer`), so the last
+    // line can scroll clear of it and the caret is revealed above it.
+    let under_bar = if wraps { WRAPPED_BAR_RISE } else { 0.0 };
     let (spans, strikes, line_fills) = if s.backend.settings().notes_render_markdown {
         markdown_spans(&s.note_editor.text, s.note_editor.range(), t)
     } else {
@@ -214,7 +256,8 @@ fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
         .min_h(0.0)
         .grow(1.0)
         .scroll(rune::ScrollSpec::default())
-        .scroll_margin(6.0)
+        .scroll_fade(ScrollFade::strength(14.0))
+        .scroll_margin(6.0 + under_bar)
         .child(
             text_input(&s.note_editor, TextStyle::new(15.0, 400.0).lh(18.0))
                 .key("note-editor")
@@ -223,6 +266,7 @@ fn editor(s: &FridayUiState, t: &FridayTheme) -> El {
                 .grow(1.0)
                 .px(16.0)
                 .pt(6.0)
+                .pb(under_bar)
                 .color(note_text(t))
                 .text_highlights(highlight)
                 .spans(spans)
@@ -403,10 +447,20 @@ fn empty_editor(eyes: u8, t: &FridayTheme) -> El {
                 .font(row_text())
                 .color(t.text_secondary),
         )
-        .child(float(row().padding(4.0), 18.0, t).child(action))
+        .child(glass_float(
+            el().key("note-empty-pill"),
+            "note-empty-pill-glass",
+            Glass::Regular,
+            PILL_RADIUS,
+            t,
+            row().padding(PILL_INSET).child(
+                // Concentric with the pill: 18 - 4 = 14, a full capsule at 28 high.
+                action.radius(PILL_RADIUS - PILL_INSET).continuous_corners(),
+            ),
+        ))
 }
 
-fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
+fn footer(s: &FridayUiState, wraps: bool, t: &FridayTheme) -> El {
     let count = s.note_editor.text.encode_utf16().count().to_string();
     let grouped = count
         .as_bytes()
@@ -423,24 +477,13 @@ fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
     if !s.note_toolbar_available() {
         return footer.h(28.0).center().child(counter);
     }
-    let wraps = s.note_toolbar_open && width < 455.0 + count.len() as f32 * 7.0;
-    let mut tools = float(
-        row()
-            .key("notes-format-bar")
-            .padding(4.0)
-            .gap(6.0)
-            .center_y(),
-        18.0,
-        t,
-    )
-    .role("toolbar")
-    .label("書式");
+    let mut tools_inner = row().padding(PILL_INSET).gap(6.0).center_y();
     if s.note_toolbar_open {
         let heading_open = s.note_heading_open;
         let mut first = row()
             .gap(4.0)
             .center_y()
-            .child(
+            .child(pop_in(
                 note_button(
                     "fmt-heading",
                     "",
@@ -465,20 +508,21 @@ fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
                 } else {
                     Color::TRANSPARENT
                 }),
-            )
-            .child(format_group(&STYLE, s, t));
+                0,
+            ))
+            .child(format_group(&STYLE, 1, s, t));
         let second = row()
             .gap(4.0)
-            .child(format_group(&BLOCK, s, t))
-            .child(format_group(&LIST, s, t));
+            .child(format_group(&BLOCK, 1 + STYLE.len(), s, t))
+            .child(format_group(&LIST, 1 + STYLE.len() + BLOCK.len(), s, t));
         if wraps {
-            tools = tools.child(col().gap(4.0).child(first).child(second));
+            tools_inner = tools_inner.child(col().gap(4.0).child(first).child(second));
         } else {
             first = first.child(second);
-            tools = tools.child(first);
+            tools_inner = tools_inner.child(first);
         }
     }
-    tools = tools.child(
+    tools_inner = tools_inner.child(
         note_button(
             "note-format",
             glyphs::FORMATTING,
@@ -492,10 +536,42 @@ fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
             t.selection
         } else {
             Color::TRANSPARENT
-        }),
+        })
+        // The toggle is the pivot the bar opens and closes around, so it keeps its place on
+        // screen while the pill's edges travel (`motion.md`: feedback motion that doesn't make
+        // sense can make people feel disoriented). Across, it rides the row's trailing edge, not
+        // the leading one whose spring would carry it out and back. Down, it sits on the row's
+        // bottom edge, which stays put while a wrapped bar grows upward, and its own frame moves
+        // on the bar's spring so that travel cancels the bar's top edge exactly.
+        .ride_trailing()
+        .self_end()
+        .frame_motion(BAR_SPRING),
     );
+    // The window shell lands every change at once (`instant_changes`); the format bar opts back in
+    // so its geometry (wrapper, glass slot and clip share one spring) opens and closes smoothly.
+    // Only geometry and child presence animate here: the wrapper itself never fades, which would
+    // isolate it into a layer with an empty backdrop (`glass.rs`).
+    // Anchored at the footer's bottom-right corner, so it opens up and to the left from the toggle.
+    let tools = glass_float(
+        el().key("notes-format-bar")
+            .role("toolbar")
+            .label("書式")
+            .self_end()
+            .animated_changes()
+            .motion(BAR_SPRING),
+        "notes-format-bar-glass",
+        Glass::Regular,
+        PILL_RADIUS,
+        t,
+        tools_inner.ride_trailing(),
+    );
+    // The footer keeps one height: a wrapped (two-row) bar floats up over the editor's faded
+    // bottom edge instead of growing the footer, whose height the window shell would land at
+    // once, jumping the bar and its toggle before the spring catches up (`liquid-glass.md`:
+    // content scrolls and peeks through the functional layer).
     footer
-        .h(if wraps { 84.0 } else { 52.0 })
+        .h(52.0)
+        .py(8.0)
         .pl(16.0)
         .pr(8.0)
         .child(counter)
@@ -505,12 +581,13 @@ fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
 
 fn format_group(
     formats: &[(&str, &str, &str, NoteFormat)],
+    first_index: usize,
     s: &FridayUiState,
     t: &FridayTheme,
 ) -> El {
     let mut group = row().gap(2.0);
-    for &(id, icon, label, format) in formats {
-        group = group.child(
+    for (offset, &(id, icon, label, format)) in formats.iter().enumerate() {
+        group = group.child(pop_in(
             note_button(
                 format!("fmt-{id}"),
                 icon,
@@ -531,24 +608,22 @@ fn format_group(
             } else {
                 Color::TRANSPARENT
             }),
-        );
+            first_index + offset,
+        ));
     }
     group
 }
 
+/// Format buttons grow in from 82 % and fade, one after another, as the bar opens (and leave the
+/// same way). They are content-layer children, so the glass slot behind keeps its backdrop.
+fn pop_in(button: El, index: usize) -> El {
+    button
+        .transition(Transition::scale(0.82).combined(Transition::opacity()))
+        .enter_delay(BUTTON_STAGGER * index as f32)
+}
+
 fn heading_menu(s: &FridayUiState, t: &FridayTheme) -> El {
-    let mut items = float(
-        col()
-            .key("note-heading-menu")
-            .w(220.0)
-            .padding(6.0)
-            .gap(2.0),
-        12.0,
-        t,
-    )
-    .role("menu")
-    .label("見出し")
-    .pin(None, None, Some(20.0), Some(52.0));
+    let mut items = col().w_full().padding(6.0).gap(2.0);
     for (index, &(level, label)) in HEADINGS.iter().enumerate() {
         items = items.child(
             row()
@@ -583,77 +658,93 @@ fn heading_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                 .child(keycap(&level.to_string(), KeycapKind::Standard, t)),
         );
     }
-    items
+    glass_float(
+        el().key("note-heading-menu")
+            .role("menu")
+            .label("見出し")
+            .w(220.0)
+            .pin(None, None, Some(20.0), Some(52.0)),
+        "note-heading-menu-glass",
+        Glass::Menu,
+        12.0,
+        t,
+        items,
+    )
 }
 
 fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
-    float(
-        row()
-            .key("note-find-bar")
-            .w(280.0)
-            .h(34.0)
-            .pl(10.0)
-            .pr(4.0)
-            .gap(6.0)
-            .center_y(),
-        12.0,
-        t,
-    )
-    .role("search")
-    .label("ノートの中を検索")
-    .pin(None, Some(52.0), Some(12.0), None)
-    .child(glyph(glyphs::SEARCH, 16.0, t.text_secondary))
-    .child(
-        text_input(&s.note_find_query, row_text())
-            .key("note-find-input")
+    let inner = row()
+        .w_full()
+        .h_full()
+        .pl(10.0)
+        .pr(FIND_INSET)
+        .gap(6.0)
+        .center_y()
+        .child(glyph(glyphs::SEARCH, 16.0, t.text_secondary))
+        .child(
+            text_input(&s.note_find_query, row_text())
+                .key("note-find-input")
+                .label("ノートの中を検索")
+                .single_line()
+                .grow(1.0)
+                .min_w(0.0)
+                .color(t.text_primary)
+                .placeholder("ノートの中を検索…", t.text_secondary)
+                .on_edit(|s: &mut FridayUiState| &mut s.note_find_query)
+                .on_input_change(FridayUiState::note_find_query_changed)
+                .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx)),
+        )
+        .child(
+            text(s.note_find_label())
+                .font(trailing())
+                .color(t.text_tertiary),
+        )
+        .child(
+            note_button(
+                "note-find-prev",
+                "",
+                "前を探す  Shift+Enter",
+                t.text_secondary,
+                24.0,
+                t,
+                |s, tx| s.step_note_find(false, tx),
+            )
+            .preserve_focus_on_press(true),
+        )
+        .child(
+            note_button(
+                "note-find-next",
+                "",
+                "次を探す  Enter",
+                t.text_secondary,
+                24.0,
+                t,
+                |s, tx| s.step_note_find(true, tx),
+            )
+            .preserve_focus_on_press(true),
+        )
+        .child(note_button(
+            "note-find-close",
+            "",
+            "検索を閉じる  Esc",
+            t.text_tertiary,
+            24.0,
+            t,
+            FridayUiState::close_note_find,
+        ));
+    glass_float(
+        el().key("note-find-bar")
+            .role("search")
             .label("ノートの中を検索")
-            .single_line()
-            .grow(1.0)
-            .min_w(0.0)
-            .color(t.text_primary)
-            .placeholder("ノートの中を検索…", t.text_secondary)
-            .on_edit(|s: &mut FridayUiState| &mut s.note_find_query)
-            .on_input_change(FridayUiState::note_find_query_changed)
-            .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx)),
-    )
-    .child(
-        text(s.note_find_label())
-            .font(trailing())
-            .color(t.text_tertiary),
-    )
-    .child(
-        note_button(
-            "note-find-prev",
-            "",
-            "前を探す  Shift+Enter",
-            t.text_secondary,
-            24.0,
-            t,
-            |s, tx| s.step_note_find(false, tx),
-        )
-        .preserve_focus_on_press(true),
-    )
-    .child(
-        note_button(
-            "note-find-next",
-            "",
-            "次を探す  Enter",
-            t.text_secondary,
-            24.0,
-            t,
-            |s, tx| s.step_note_find(true, tx),
-        )
-        .preserve_focus_on_press(true),
-    )
-    .child(note_button(
-        "note-find-close",
-        "",
-        "検索を閉じる  Esc",
-        t.text_tertiary,
-        24.0,
+            .w(280.0)
+            .h(FIND_HEIGHT)
+            .pin(None, Some(52.0), Some(12.0), None),
+        "note-find-bar-glass",
+        Glass::Regular,
+        FIND_HEIGHT / 2.0,
         t,
-        FridayUiState::close_note_find,
-    ))
+        inner,
+    )
 }
 
 fn note_switcher(s: &FridayUiState, height: f32, t: &FridayTheme) -> El {
@@ -694,7 +785,8 @@ fn note_switcher(s: &FridayUiState, height: f32, t: &FridayTheme) -> El {
             },
         ));
     }
-    let mut list = col().w_full().padding(8.0);
+    // Switcher radius 12 - list inset 6 = the 6 px row radius.
+    let mut list = col().w_full().padding(6.0);
     let mut count = 0usize;
     while let Some(index) = s.note_row_index(count) {
         list = list.child(note_row(s, count, index, t));
@@ -720,7 +812,7 @@ fn note_switcher(s: &FridayUiState, height: f32, t: &FridayTheme) -> El {
         col()
             .key("note-switcher-scroll")
             .w_full()
-            .h((16.0 + 36.0 * count as f32).min(206.0).min(available))
+            .h((12.0 + 36.0 * count as f32).min(206.0).min(available))
             .scroll(rune::ScrollSpec::default())
             .child(list)
     };
@@ -728,13 +820,17 @@ fn note_switcher(s: &FridayUiState, height: f32, t: &FridayTheme) -> El {
         .key("note-switcher-anchor")
         .pin(Some(0.0), Some(top), Some(0.0), None)
         .center()
-        .child(
-            float(col().key("note-switcher").w(300.0), 12.0, t)
+        .child(glass_float(
+            el().key("note-switcher")
                 .role("dialog")
                 .label("ノートを選ぶ")
-                .child(search)
-                .child(body),
-        )
+                .w(300.0),
+            "note-switcher-glass",
+            Glass::Menu,
+            12.0,
+            t,
+            col().w_full().child(search).child(body),
+        ))
 }
 
 fn note_row(s: &FridayUiState, row_index: usize, index: usize, t: &FridayTheme) -> El {
@@ -844,72 +940,99 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
         .fill(t.dialog_dimming)
         .center()
         .on_press(|_: &mut FridayUiState| {})
-        .child(
-            float(
-                col()
-                    .key("note-trash-dialog")
-                    .w(360.0)
-                    .padding(18.0)
-                    .gap(12.0),
-                18.0,
-                t,
-            )
-            .role("alertdialog")
-            .label("ごみ箱へ移す")
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .items_start()
-                    .child(glyph(
-                        glyphs::TRASH,
-                        16.0,
-                        crate::tokens::fixed::DESTRUCTIVE,
-                    ))
-                    .child(
-                        text(format!("「{title}」をごみ箱へ移しますか？"))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .wrap()
-                            .font(typo::row_title_bold())
-                            .color(t.text_primary),
-                    ),
-            )
-            .child(
-                text("ごみ箱から元に戻せます。")
-                    .w_full()
-                    .wrap()
-                    .font(row_text())
-                    .color(t.text_secondary),
-            )
-            .child(
-                row()
-                    .gap(8.0)
-                    .child(spacer())
-                    .child(
-                        text_button("note-trash-cancel", "キャンセル", t, |_| {}).on_press_tx(
-                            |s: &mut FridayUiState, tx| s.finish_note_trash(false, tx),
+        .child(glass_float(
+            el().key("note-trash-dialog")
+                .role("alertdialog")
+                .label("ごみ箱へ移す")
+                .w(360.0),
+            "note-trash-dialog-glass",
+            Glass::Menu,
+            18.0,
+            t,
+            col()
+                .w_full()
+                .padding(18.0)
+                .gap(12.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_start()
+                        .child(glyph(
+                            glyphs::TRASH,
+                            16.0,
+                            crate::tokens::fixed::DESTRUCTIVE,
+                        ))
+                        .child(
+                            text(format!("「{title}」をごみ箱へ移しますか？"))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap()
+                                .font(typo::row_title_bold())
+                                .color(t.text_primary),
                         ),
-                    )
-                    .child(
-                        text_button("note-trash-confirm", "ごみ箱へ移す", t, |_| {})
-                            .fill(crate::tokens::fixed::DESTRUCTIVE.alpha(0.32))
-                            .on_press_tx(|s: &mut FridayUiState, tx| s.finish_note_trash(true, tx)),
-                    ),
-            ),
-        )
+                )
+                .child(
+                    text("ごみ箱から元に戻せます。")
+                        .w_full()
+                        .wrap()
+                        .font(row_text())
+                        .color(t.text_secondary),
+                )
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(spacer())
+                        .child(
+                            text_button("note-trash-cancel", "キャンセル", t, |_| {}).on_press_tx(
+                                |s: &mut FridayUiState, tx| s.finish_note_trash(false, tx),
+                            ),
+                        )
+                        .child(
+                            el().key("note-trash-confirm")
+                                .role("button")
+                                .label("ごみ箱へ移す")
+                                .focusable(true)
+                                .h(28.0)
+                                .px(12.0)
+                                .radius(dim::RADIUS_CONTROL)
+                                .continuous_corners()
+                                .fill(crate::tokens::fixed::DESTRUCTIVE)
+                                .center()
+                                .no_window_drag()
+                                .press_scale(0.97)
+                                .on_press_tx(|s: &mut FridayUiState, tx| {
+                                    s.finish_note_trash(true, tx)
+                                })
+                                .child(
+                                    text("ごみ箱へ移す")
+                                        .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                                        .color(Color::WHITE),
+                                ),
+                        ),
+                ),
+        ))
 }
 
-/// Floating Notes surface (toolbar, find bar, menus, switcher, dialog). The Notes window renders
-/// on the CPU with no compositor (DEC-0010: 0 B VRAM), where a glass effect slot paints nothing
-/// and the editor text would show through. C# falls back to `FloatAcrylicFallbackColor` when its
-/// Acrylic cannot draw; this uses the opaque menu surface the same way.
-fn float(base: El, radius: f32, t: &FridayTheme) -> El {
-    base.radius(radius)
-        .continuous_corners()
-        .fill(t.menu_surface.alpha(1.0))
-        .border(1.0, t.card_stroke)
-        .no_window_drag()
+/// Floating Liquid Glass surface for Notes functional controls (toolbars, find bar, menus,
+/// switcher, dialog) per Apple Liquid Glass HIG (`liquid-glass.md › The two layers`).
+fn glass_float(
+    wrapper: El,
+    glass_key: impl Into<String>,
+    kind: Glass,
+    radius: f32,
+    t: &FridayTheme,
+    content: El,
+) -> El {
+    glass_surface(
+        wrapper.no_window_drag(),
+        glass_key,
+        kind,
+        radius,
+        t,
+        0.0,
+        content,
+    )
 }
 
 fn note_button(
@@ -927,9 +1050,14 @@ fn note_button(
         .help(label)
         .focusable(true)
         .size(size, size)
-        .radius(dim::RADIUS_ROW)
+        // Round: inside a pill the button is concentric with it (outer - inset = size / 2) and a
+        // list row's inline button is a circle, so hover and selection fills never show a boxy
+        // corner against the curved surface around them.
+        .radius(size / 2.0)
+        .continuous_corners()
         .hover(t.row_hover)
-        .press_scale(0.95)
+        .press_scale(0.92)
+        .motion(BUTTON_SPRING)
         .center()
         .no_window_drag()
         .on_press_tx(action)

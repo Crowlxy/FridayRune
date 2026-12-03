@@ -15,7 +15,7 @@ use rune::{El, Transition, el};
 
 use crate::state::FridayUiState;
 use crate::tokens::{FridayTheme, dim};
-use crate::widgets::window_surface;
+use crate::widgets::{SurfaceDensity, window_surface_with};
 
 /// Full-bleed window shell: Acrylic / opaque surface (per `settings.surface_material`), then `content`.
 pub(crate) fn surface_window(
@@ -25,7 +25,30 @@ pub(crate) fn surface_window(
     t: &FridayTheme,
     content: El,
 ) -> El {
-    window_surface(
+    surface_window_with(key, label, s, t, SurfaceDensity::Standard, content)
+}
+
+/// [`surface_window`] with a thin veil, for the window-management boards (Switcher, Tile
+/// Launcher) that sit over the desktop and should feel light rather than muddy.
+pub(crate) fn surface_window_airy(
+    key: &str,
+    label: &str,
+    s: &FridayUiState,
+    t: &FridayTheme,
+    content: El,
+) -> El {
+    surface_window_with(key, label, s, t, SurfaceDensity::Airy, content)
+}
+
+fn surface_window_with(
+    key: &str,
+    label: &str,
+    s: &FridayUiState,
+    t: &FridayTheme,
+    density: SurfaceDensity,
+    content: El,
+) -> El {
+    window_surface_with(
         el().key(key.to_owned())
             .role("dialog")
             .label(label)
@@ -37,6 +60,7 @@ pub(crate) fn surface_window(
             .instant_changes(),
         s,
         t,
+        density,
     )
     .child(
         content

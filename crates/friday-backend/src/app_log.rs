@@ -22,7 +22,9 @@ pub fn enable() {
 
 /// `%LOCALAPPDATA%\Friday\friday.log` (or under `FRIDAY_DATA_DIR`).
 pub fn path() -> PathBuf {
-    crate::paths::FridayPaths::resolve().local.join("friday.log")
+    crate::paths::FridayPaths::resolve()
+        .local
+        .join("friday.log")
 }
 
 pub fn info(message: &str) {
@@ -107,9 +109,10 @@ mod tests {
     #[test]
     fn formats_local_time_like_csharp() {
         // 2026-12-03 09:05:07.042
-        let ms = (friday_core::template::days_from_civil(2026, 12, 3) * 86_400 + 9 * 3600 + 5 * 60 + 7)
-            * 1000
-            + 42;
+        let ms =
+            (friday_core::template::days_from_civil(2026, 12, 3) * 86_400 + 9 * 3600 + 5 * 60 + 7)
+                * 1000
+                + 42;
         assert_eq!(format_local(ms), "2026-12-03 09:05:07.042");
         assert_eq!(format_local(0), "1970-01-01 00:00:00.000");
     }

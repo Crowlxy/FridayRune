@@ -215,7 +215,6 @@ mod platform {
         ) -> Hwnd;
         fn DestroyWindow(hwnd: Hwnd) -> i32;
         fn RegisterRawInputDevices(devices: *const Device, count: u32, size: u32) -> i32;
-        #[cfg(test)]
         fn GetRegisteredRawInputDevices(devices: *mut Device, count: *mut u32, size: u32) -> u32;
         fn GetRawInputData(
             input: isize,
@@ -427,7 +426,29 @@ mod platform {
             self.update_devices(mouse, keyboard);
         }
 
+        pub(crate) fn repair_registration(&mut self) {
+            let binding = self.shared.state.lock().unwrap().binding.clone();
+            self.update_devices(binding.uses_mouse(), binding.uses_keyboard());
+        }
+
         fn update_devices(&mut self, mouse: bool, keyboard: bool) {
+            // Registrations belong to the process. winit can replace them when it starts.
+            if let Ok(devices) = registered_devices() {
+                let owns = |usage| {
+                    devices.iter().any(|device| {
+                        device.page == 1
+                            && device.usage == usage
+                            && device.target == self.hwnd
+                            && device.flags == RIDEV_INPUTSINK
+                    })
+                };
+                self.mouse_registered = owns(MOUSE_USAGE);
+                self.keyboard_registered = owns(KEYBOARD_USAGE);
+            } else {
+                // Retry desired registrations if the system snapshot raced another registration.
+                self.mouse_registered &= !mouse;
+                self.keyboard_registered &= !keyboard;
+            }
             let mouse_result =
                 update_registration(self.hwnd, MOUSE_USAGE, &mut self.mouse_registered, mouse);
             let keyboard_result = update_registration(
@@ -471,7 +492,7 @@ mod platform {
 
         pub(crate) fn take_desktop_click(&self) -> Option<(i32, i32)> {
             let press = self.shared.state.lock().unwrap().desktop_click.take()?;
-            (press.is_fresh(desktop::tick())
+            (press.is_confirmation_fresh(desktop::tick())
                 && desktop::is_desktop_foreground()
                 && desktop::is_desktop_list_at(press.point))
             .then_some((press.point.x, press.point.y))
@@ -533,6 +554,34 @@ mod platform {
             // SAFETY: Destroys the live window on its owner thread.
             unsafe { DestroyWindow(self.0) };
         }
+    }
+
+    fn registered_devices() -> io::Result<Vec<Device>> {
+        let mut count = 0;
+        let size = size_of::<Device>() as u32;
+        // SAFETY: A null device pointer asks Win32 for the required count.
+        if unsafe { GetRegisteredRawInputDevices(ptr::null_mut(), &mut count, size) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut devices = vec![
+            Device {
+                page: 0,
+                usage: 0,
+                flags: 0,
+                target: 0
+            };
+            count as usize
+        ];
+        // SAFETY: The output buffer holds the count of initialized records passed to Win32.
+        let read = unsafe { GetRegisteredRawInputDevices(devices.as_mut_ptr(), &mut count, size) };
+        if read == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        devices.truncate(read as usize);
+        Ok(devices)
     }
 
     fn update_registration(
@@ -656,7 +705,6 @@ mod platform {
         let mut matcher = KeywordMatcher::default();
         let mut modifiers = Modifiers::current();
         let mut double_ctrl = ControlDoubleTap::default();
-        let started_at = Instant::now();
         let mut binding = shared.state.lock().unwrap().binding.clone();
         let mut desktop_click = DesktopDoubleClick::default();
         let mut desktop_generation = 0;
@@ -681,7 +729,10 @@ mod platform {
                 }
                 match input {
                     Some(Input::Mouse(flags)) => {
-                        if binding.double_ctrl && own_window_is_foreground() {
+                        if binding.double_ctrl
+                            && desktop::is_any_button_down(flags)
+                            && own_window_is_foreground()
+                        {
                             double_ctrl.interrupt();
                         }
                         if !desktop::is_button_down(flags) {
@@ -748,7 +799,7 @@ mod platform {
                         && double_ctrl.key(
                             vk,
                             down,
-                            now.duration_since(started_at).as_millis() as i64,
+                            desktop::message_tick(desktop::tick(), message.time),
                             Some(&is_physically_down),
                         )
                     {
@@ -928,7 +979,7 @@ mod platform {
                 return;
             }
             let mut state = self.shared.state.lock().unwrap();
-            if !self.is_current(&state) || !self.press.is_fresh(desktop::tick()) {
+            if !self.is_current(&state) || !self.press.is_confirmation_fresh(desktop::tick()) {
                 return;
             }
             state.desktop_click = Some(self.press);
@@ -1124,7 +1175,7 @@ mod platform {
                 detector,
                 flags,
                 || swapped,
-                || Some((candidate, 3)),
+                || Some((candidate, [3, 3])),
                 || true,
             )
         }
@@ -1160,7 +1211,7 @@ mod platform {
                     &mut detector,
                     1,
                     || false,
-                    || Some((press(100, 0, 0), 3)),
+                    || Some((press(100, 0, 0), [3, 3])),
                     || panic!("first press queried foreground")
                 ),
                 None
@@ -1173,7 +1224,7 @@ mod platform {
                     &mut detector,
                     1,
                     || false,
-                    || Some((press(120, 0, 0), 3)),
+                    || Some((press(120, 0, 0), [3, 3])),
                     || false
                 ),
                 None
@@ -1288,7 +1339,7 @@ mod platform {
             }
             assert!(!candidate.is_confirmed(
                 Some(50008),
-                601,
+                1601,
                 || panic!("queried foreground"),
                 |_| panic!("queried desktop")
             ));
@@ -1301,7 +1352,7 @@ mod platform {
             assert!(!candidate.is_confirmed(Some(50008), 150, || true, |_| false));
             assert!(candidate.is_confirmed(
                 Some(50008),
-                600,
+                700,
                 || true,
                 |point| point == candidate.point
             ));
@@ -1327,29 +1378,12 @@ mod platform {
                 return;
             }
 
-            fn registered_devices() -> Vec<(u16, u32, Hwnd)> {
-                let mut devices = [Device {
-                    page: 0,
-                    usage: 0,
-                    flags: 0,
-                    target: 0,
-                }; 8];
-                let mut count = devices.len() as u32;
-                // SAFETY: Provides room for eight initialized RAWINPUTDEVICEs and a writable count.
-                let read = unsafe {
-                    GetRegisteredRawInputDevices(
-                        devices.as_mut_ptr(),
-                        &mut count,
-                        size_of::<Device>() as u32,
-                    )
-                };
-                assert_ne!(read, u32::MAX);
-                let mut registered: Vec<_> = devices[..read as usize]
-                    .iter()
-                    .map(|device| {
-                        assert_eq!(device.page, 1);
-                        (device.usage, device.flags, device.target)
-                    })
+            fn registrations() -> Vec<(u16, u32, Hwnd)> {
+                let mut registered: Vec<_> = registered_devices()
+                    .unwrap()
+                    .into_iter()
+                    .filter(|device| device.page == 1)
+                    .map(|device| (device.usage, device.flags, device.target))
                     .collect();
                 registered.sort_unstable();
                 registered
@@ -1362,10 +1396,25 @@ mod platform {
                 RawInput::start(binding(false, true).unwrap(), PathBuf::new(), None).unwrap();
             let keyboard = (KEYBOARD_USAGE, RIDEV_INPUTSINK, service.hwnd);
             let mouse = (MOUSE_USAGE, RIDEV_INPUTSINK, service.hwnd);
-            assert_eq!(registered_devices(), [mouse]);
+            assert_eq!(registrations(), [mouse]);
 
             service.rebind(binding(true, true).unwrap());
-            assert_eq!(registered_devices(), [mouse, keyboard]);
+            assert_eq!(registrations(), [mouse, keyboard]);
+            let other_window = InputWindow::new().unwrap();
+            let mut mouse_registered = false;
+            let mut keyboard_registered = false;
+            update_registration(other_window.0, MOUSE_USAGE, &mut mouse_registered, true).unwrap();
+            update_registration(
+                other_window.0,
+                KEYBOARD_USAGE,
+                &mut keyboard_registered,
+                true,
+            )
+            .unwrap();
+            assert_ne!(registrations(), [mouse, keyboard]);
+            service.repair_registration();
+            assert_eq!(registrations(), [mouse, keyboard]);
+
             let shared = Arc::clone(&service.shared);
             let old_generation = shared.state.lock().unwrap().desktop_generation;
             let candidate = press(10, 0, 0);
@@ -1374,10 +1423,10 @@ mod platform {
             assert!(DesktopQuery::try_new(&shared, old_generation, candidate).is_none());
             shared.state.lock().unwrap().desktop_click = Some(candidate);
             service.rebind(binding(true, false).unwrap());
-            assert_eq!(registered_devices(), [mouse, keyboard]);
+            assert_eq!(registrations(), [mouse, keyboard]);
             assert!(shared.state.lock().unwrap().desktop_click.is_none());
             service.rebind(binding(true, true).unwrap());
-            assert_eq!(registered_devices(), [mouse, keyboard]);
+            assert_eq!(registrations(), [mouse, keyboard]);
             assert!(!query.is_current(&shared.state.lock().unwrap()));
             drop(query);
             let generation = shared.state.lock().unwrap().desktop_generation;
@@ -1391,7 +1440,7 @@ mod platform {
             drop(service);
             assert!(shared.stopping.load(Ordering::Acquire));
             assert!(!query.is_current(&shared.state.lock().unwrap()));
-            assert!(registered_devices().is_empty());
+            assert!(registrations().is_empty());
         }
     }
 }
@@ -1407,7 +1456,7 @@ mod tests {
             (0xA2, true, 0, false),
             (0xA2, false, 30, false),
             (0xA3, true, 410, false),
-            (0xA3, false, 430, true),
+            (0xA3, false, 450, true),
             (0xA3, true, 500, false),
             (0x41, true, 540, false),
             (0xA3, false, 550, false),

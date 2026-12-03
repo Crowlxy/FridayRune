@@ -148,11 +148,10 @@ fn window_commands(s: &FridayUiState, t: &FridayTheme) -> El {
                             .font(typo::settings_row_title())
                             .color(t.text_primary),
                     )
-                    .child(super::controls::hotkey_recorder(s, &key, target, t).disabled(!enabled)),
+                    .child(super::controls::hotkey_recorder(
+                        s, &key, target, enabled, t,
+                    )),
             );
-            if enabled && s.recording_hotkey && s.hotkey_target == target {
-                rows = rows.child(super::controls::recorder_callout(s, target, t));
-            }
         }
         groups = groups.child(
             col()

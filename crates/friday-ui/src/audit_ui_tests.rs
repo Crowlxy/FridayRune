@@ -175,13 +175,17 @@ impl FridayBackend for Spy {
         }]
     }
     fn ai_model_choices(&self) -> Vec<friday_core::models::AiModelChoice> {
-        let choice = |provider: &str, model: &str, title: &str| friday_core::models::AiModelChoice {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-            title: title.to_owned(),
-            selected: self.ai_choice == (provider.to_owned(), model.to_owned()),
-        };
-        let mut out = vec![choice("", "", "自動"), choice("claude", "", "Claude · 既定")];
+        let choice =
+            |provider: &str, model: &str, title: &str| friday_core::models::AiModelChoice {
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                title: title.to_owned(),
+                selected: self.ai_choice == (provider.to_owned(), model.to_owned()),
+            };
+        let mut out = vec![
+            choice("", "", "自動"),
+            choice("claude", "", "Claude · 既定"),
+        ];
         if !self.ai_hidden.iter().any(|m| m == "opus") {
             out.push(choice("claude", "opus", "Claude · opus"));
         }
@@ -191,12 +195,18 @@ impl FridayBackend for Spy {
         self.push(format!("ai-model {provider_id} {model}"));
         self.ai_choice = (provider_id.to_owned(), model.to_owned());
     }
-    fn ai_provider_detail(&self, provider_id: &str) -> Option<friday_core::models::AiProviderDetail> {
+    fn ai_provider_detail(
+        &self,
+        provider_id: &str,
+    ) -> Option<friday_core::models::AiProviderDetail> {
         (provider_id == "claude").then(|| friday_core::models::AiProviderDetail {
             id: "claude".to_owned(),
             location_label: Some("実行ファイル".to_owned()),
             location: self.ai_location.clone(),
-            models: vec![("opus".to_owned(), !self.ai_hidden.iter().any(|m| m == "opus"))],
+            models: vec![(
+                "opus".to_owned(),
+                !self.ai_hidden.iter().any(|m| m == "opus"),
+            )],
         })
     }
     fn set_ai_provider_location(&mut self, provider_id: &str, value: &str) -> Result<(), String> {
@@ -2472,12 +2482,14 @@ fn theme_mode_cards_switch_the_theme_with_one_selected_card() {
 
 #[test]
 fn palette_cards_mark_the_applied_row_and_cue_the_other_appearance() {
-    use friday_core::settings::{DarkPalette, LightPalette};
+    use friday_core::settings::{DarkPalette, LightPalette, ThemeMode};
     let mut ui = settings_ui();
     open_settings(&mut ui, SettingsCategory::General);
-    // Dark theme: the ダーク row is the applied one.
+    // Dark theme: only the ダーク row is offered, and it is the applied one.
     assert_eq!(ui.keys_ending("-dark-applied").len(), 1);
     assert!(ui.keys_ending("-light-applied").is_empty());
+    assert_eq!(ui.keys_ending("-dark-group").len(), 1);
+    assert!(ui.keys_ending("-light-group").is_empty());
     assert!(ui.shows_text("適用中"));
 
     let midnight = ui.key_ending("-dark-midnight");
@@ -2491,6 +2503,12 @@ fn palette_cards_mark_the_applied_row_and_cue_the_other_appearance() {
         "a palette of the shown appearance applies silently"
     );
 
+    // System offers both rows (it switches between them); the other appearance is cued.
+    ui.run(|s| s.backend.settings_mut().theme = ThemeMode::System);
+    ui.settle();
+    assert_eq!(ui.keys_ending("-dark-group").len(), 1);
+    assert_eq!(ui.keys_ending("-light-group").len(), 1);
+
     // A light palette while dark: saved, with a cue saying when it shows.
     let light = LightPalette::ALL[1];
     let key = ui.key_ending(&format!("-light-{}", light.id()));
@@ -2501,6 +2519,13 @@ fn palette_cards_mark_the_applied_row_and_cue_the_other_appearance() {
         !err && msg.contains("ライトテーマのときに使われます"),
         "{msg}"
     );
+
+    // Light theme: only the ライト row is offered, and it is the applied one.
+    ui.run(|s| s.backend.settings_mut().theme = ThemeMode::Light);
+    ui.settle();
+    assert!(ui.keys_ending("-dark-group").is_empty());
+    assert_eq!(ui.keys_ending("-light-group").len(), 1);
+    assert_eq!(ui.keys_ending("-light-applied").len(), 1);
 }
 
 #[test]
@@ -2589,7 +2614,7 @@ fn acrylic_slider_click_and_drag_set_clamped_values_and_save_once() {
 }
 
 #[test]
-fn hotkey_recorder_clear_reset_presets_and_live_modifiers() {
+fn hotkey_recorder_is_one_compact_capsule_with_inline_actions() {
     let mut ui = settings_ui();
     open_settings(&mut ui, SettingsCategory::General);
     ui.run(|s| s.backend.settings_mut().palette_hotkey = "Ctrl+Q".to_owned());
@@ -2597,24 +2622,30 @@ fn hotkey_recorder_clear_reset_presets_and_live_modifiers() {
     let recorder = ui.key_ending("-recorder");
     let field = recorder.trim_end_matches("-recorder").to_owned();
 
-    // ↺ 既定に戻す appears while the chord differs from Alt+Space.
+    // The capsule is 28 high at rest (the macOS System Settings height), not a row of its own.
+    assert!((ui.rect(&recorder)[3] - 28.0).abs() < 0.5);
+
+    // ↺ appears inside the capsule while the chord differs from Alt+Space.
     ui.click(&format!("{field}-reset"));
     assert_eq!(ui.state().backend.settings().palette_hotkey, "Alt+Space");
     ui.settle();
     assert!(!ui.has(&format!("{field}-reset")), "already the default");
 
-    // ✕ unbinds immediately and the well invites a click.
+    // ✕ unbinds immediately and the capsule invites a click.
     ui.click(&format!("{field}-clear"));
     assert!(ui.state().backend.settings().palette_hotkey.is_empty());
     ui.settle();
-    assert!(ui.shows_text("未設定 — クリックして設定"));
+    assert!(ui.shows_text("クリックして記録"));
     assert!(!ui.has(&format!("{field}-clear")));
 
-    // Recording: callout with presets and a live modifier preview.
+    // Recording stays inline: no callout, same height, an inline cancel and a live preview.
     ui.click(&field);
     assert!(ui.state().recording_hotkey);
-    assert!(ui.has("hotkey-callout") && ui.has("hotkey-presets"));
-    assert!(ui.shows_text("記録中… キーを押してください"));
+    ui.settle();
+    assert!(!ui.has("hotkey-callout") && !ui.has("hotkey-presets"));
+    assert!(ui.has("hotkey-cancel"));
+    assert!(ui.shows_text("キーを押してください"));
+    assert!((ui.rect(&recorder)[3] - 28.0).abs() < 0.5);
     ui.press(
         Key::Modifier {
             modifier: rune::Modifier::ControlLeft,
@@ -2624,14 +2655,13 @@ fn hotkey_recorder_clear_reset_presets_and_live_modifiers() {
     );
     assert!(ui.state().hotkey_held_mods.ctrl && ui.state().recording_hotkey);
     ui.settle();
-    assert!(ui.has("hotkey-live-preview"));
-    ui.click("hotkey-preset-1");
-    assert_eq!(ui.state().backend.settings().palette_hotkey, "Ctrl+Space");
-    assert!(!ui.state().recording_hotkey);
-    assert_eq!(ui.state().hotkey_held_mods, Mods::default());
+    assert!(
+        !ui.shows_text("キーを押してください"),
+        "held keys replace the hint"
+    );
+    assert!(ui.shows_text("+ …"));
 
-    // キャンセル, Esc and a press on empty page space all stop recording, chord untouched.
-    ui.click(&field);
+    // Cancel, Esc and a press on empty page space all stop recording, chord untouched.
     ui.click("hotkey-cancel");
     assert!(!ui.state().recording_hotkey);
     ui.click(&field);
@@ -2647,7 +2677,7 @@ fn hotkey_recorder_clear_reset_presets_and_live_modifiers() {
     ui.rt.pointer_up(x, y);
     ui.frame();
     assert!(!ui.state().recording_hotkey);
-    assert_eq!(ui.state().backend.settings().palette_hotkey, "Ctrl+Space");
+    assert!(ui.state().backend.settings().palette_hotkey.is_empty());
 
     // Moving into the settings search ends recording, so typing reaches the field.
     ui.click(&field);
@@ -2660,16 +2690,10 @@ fn hotkey_recorder_clear_reset_presets_and_live_modifiers() {
     ui.rt.pointer_up(x, y);
     ui.frame();
     assert!(!ui.state().recording_hotkey);
-
-    // 解除 inside the callout unbinds too.
-    ui.click(&field);
-    ui.click("hotkey-unbind");
-    assert!(ui.state().backend.settings().palette_hotkey.is_empty());
-    assert!(!ui.state().recording_hotkey);
 }
 
 #[test]
-fn hotkey_preset_used_elsewhere_is_refused() {
+fn hotkey_chord_used_elsewhere_is_refused() {
     let mut ui = settings_ui();
     ui.run(|s| {
         s.backend.settings_mut().file_search_hotkey = "Alt+C".to_owned();
@@ -2678,8 +2702,9 @@ fn hotkey_preset_used_elsewhere_is_refused() {
         s.toggle_hotkey_recording(HotkeyTarget::Clipboard);
     });
     ui.settle();
-    assert!(ui.has("hotkey-preset-0"));
-    ui.click("hotkey-preset-0");
+    ui.run(|s| {
+        assert!(!s.apply_hotkey_preset(HotkeyTarget::Clipboard, "Alt+C"));
+    });
     let (msg, err) = ui.hud().expect("conflict");
     assert!(err && msg.contains("ファイル検索"), "{msg}");
     assert!(ui.state().backend.settings().clipboard_hotkey.is_empty());
@@ -4167,7 +4192,11 @@ fn ai_screen_hands_browser_questions_off_through_the_confirmation() {
     let dialog = ui.state().confirm_dialog.clone().expect("confirmation");
     assert_eq!(dialog.pending_action_id, crate::state::AI_BROWSER_OPEN);
     assert_eq!(dialog.pending_target_id.0, "chatgpt\n秘密の質問");
-    assert_eq!(ui.state().backend.ai_turns().len(), before, "nothing was sent");
+    assert_eq!(
+        ui.state().backend.ai_turns().len(),
+        before,
+        "nothing was sent"
+    );
 }
 
 // ── M20: 既定のモデル, the executable path and hidden models ────────────────
@@ -4187,7 +4216,10 @@ fn ai_settings_choose_models_edit_locations_and_hide_models() {
     ui.run(|s| s.cycle_ai_model_choice());
     assert!(ui.log.borrow().iter().any(|e| e == "ai-model claude opus"));
     ui.run(|s| s.cycle_ai_model_choice());
-    assert_eq!(ui.log.borrow().last().map(String::as_str), Some("ai-model  "));
+    assert_eq!(
+        ui.log.borrow().last().map(String::as_str),
+        Some("ai-model  ")
+    );
 
     ui.run(|s| {
         s.ai_location_edits
@@ -4196,7 +4228,12 @@ fn ai_settings_choose_models_edit_locations_and_hide_models() {
             .replace_text(r"C:/tools\claude.exe".to_owned());
         s.save_ai_location("claude");
     });
-    assert!(ui.log.borrow().iter().any(|e| e.starts_with("ai-location claude C:")));
+    assert!(
+        ui.log
+            .borrow()
+            .iter()
+            .any(|e| e.starts_with("ai-location claude C:"))
+    );
     ui.run(|s| {
         s.ai_location_edits
             .get_mut("claude")
@@ -4208,7 +4245,12 @@ fn ai_settings_choose_models_edit_locations_and_hide_models() {
     assert!(err, "{msg}");
 
     ui.click("ai-model-claude-opus-switch");
-    assert!(ui.log.borrow().iter().any(|e| e == "ai-hidden claude opus true"));
+    assert!(
+        ui.log
+            .borrow()
+            .iter()
+            .any(|e| e == "ai-hidden claude opus true")
+    );
 }
 
 // ── M22: 「アンインストール…」 asks inline, then quits ─────────────────────────
@@ -4223,10 +4265,35 @@ fn uninstall_asks_with_the_remove_data_choice_then_quits() {
     assert!(ui.has(run));
     ui.click(run);
     assert!(ui.has("uninstall-confirm"));
-    assert!(!ui.state().exit_requested, "nothing happens before confirming");
+    assert!(
+        !ui.state().exit_requested,
+        "nothing happens before confirming"
+    );
     ui.click("uninstall-remove-data");
     ui.click("uninstall-confirm-run");
     assert!(ui.log.borrow().iter().any(|e| e == "uninstall true"));
     assert!(ui.state().exit_requested);
     assert!(!ui.has("uninstall-confirm"));
+}
+
+#[test]
+fn disabled_window_management_blocks_hotkey_recording() {
+    use crate::state::{HotkeyTarget, SettingsCategory};
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::WindowManagement);
+    ui.run(|s| s.backend.settings_mut().window_management_enabled = false);
+    ui.settle();
+
+    let key = "wm-hotkey-left-half";
+    assert!(ui.has(key));
+    ui.click(key);
+    assert!(
+        !ui.state().recording_hotkey,
+        "clicking a disabled window command hotkey row must not start recording"
+    );
+    ui.run(|s| s.toggle_hotkey_recording(HotkeyTarget::WindowCommand("window.left-half")));
+    assert!(
+        !ui.state().recording_hotkey,
+        "toggle_hotkey_recording must refuse disabled window commands"
+    );
 }

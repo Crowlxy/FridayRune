@@ -1,7 +1,7 @@
-//! Settings window (DESIGN §7): always OPAQUE `surface_solid` (ADR-0104 — no Acrylic / behind-window
-//! blur, no in-UI glass). Full-height split pane: a recessed 236px sidebar (search + 4 sections × 21
-//! categories with colored tiles and 「準備中」 badges) beside the detail pane, whose 48px draggable
-//! titlebar carries Back / Forward history; pages are data-driven from [`catalog`].
+//! Settings window: translucent Acrylic / opaque shell (per `settings.surface_material`, with
+//! `.release_gpu_when_closed()` keeping VRAM at 0 B when closed) and a floating Liquid Glass
+//! sidebar (`sidebars.md`) beside the detail pane, whose 48px draggable titlebar carries Back /
+//! Forward history; pages are data-driven from [`catalog`].
 
 pub mod catalog;
 pub mod controls;
@@ -12,13 +12,11 @@ use rune::{
     Color, Cx, El, KeyEvent, ScrollSpec, Transition, Tx, col, el, row, spacer, text, text_input,
 };
 
+use crate::glass::{Glass, glass_surface};
 use crate::glyphs;
 use crate::state::{FridayUiState, SettingsCategory};
-use crate::tokens::{
-    FridayTheme, dim, fixed, raised_fill, raised_stroke, recessed_fill, sidebar_surface,
-    tile_tone_color, typo,
-};
-use crate::widgets::{badge, glyph, hairline, vline};
+use crate::tokens::{FridayTheme, dim, fixed, recessed_fill, tile_tone_color, typo};
+use crate::widgets::{badge, glyph, hairline, window_surface};
 use catalog::{SearchHit, info};
 
 pub fn view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> El {
@@ -40,52 +38,61 @@ pub fn view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiState>) -> 
         // their own presses.
         root = root.on_background_press(|s: &mut FridayUiState| s.cancel_hotkey_recording());
     }
-    root.role("dialog")
-        .label("Friday 設定")
-        .w_full()
-        .h_full()
-        .radius(dim::RADIUS_WINDOW)
-        .continuous_corners()
-        .clip_rounded(dim::RADIUS_WINDOW)
-        .fill(t.surface_solid)
-        .border(1.0, t.window_border)
-        .transition(Transition::none())
-        .instant_changes()
-        .child(sidebar(s, t))
-        .child(vline(t))
-        .child(detail)
+    window_surface(
+        root.role("dialog")
+            .label("Friday 設定")
+            .w_full()
+            .h_full()
+            .radius(dim::RADIUS_WINDOW)
+            .clip_rounded(dim::RADIUS_WINDOW)
+            .border(1.0, t.panel_border)
+            .transition(Transition::none())
+            .instant_changes(),
+        s,
+        t,
+    )
+    .child(
+        // Floating Liquid Glass sidebar (`sidebars.md › Best practices` & `liquid-glass.md`):
+        // 4 px inset inside the 10 px window radius -> concentric 6 px sidebar radius.
+        el().h_full().padding(4.0).child(sidebar(s, t)),
+    )
+    .child(detail)
 }
 
-/// Compact opaque status pill in the Settings titlebar (ADR-0104: zero Glass, zero content overlap).
+/// Floating Liquid Glass status pill in the Settings titlebar.
 fn settings_hud(hud: &friday_core::models::HudNotice, t: &FridayTheme) -> El {
     let (icon, color) = if hud.is_error {
         (glyphs::DANGER, fixed::DESTRUCTIVE)
     } else {
         (glyphs::SUCCESS, fixed::SUCCESS)
     };
-    row()
-        .key("settings-hud-toast")
-        .role("status")
-        .label(hud.message.as_str())
-        .h(26.0)
-        .max_w(320.0)
-        .px(10.0)
-        .mr(6.0)
-        .gap(6.0)
-        .center_y()
-        .radius(dim::RADIUS_HUD)
-        .continuous_corners()
-        .fill(raised_fill(t))
-        .border(1.0, raised_stroke(t))
-        .no_window_drag()
-        .on_press(|s: &mut FridayUiState| s.hud = None)
-        .child(glyph(icon, 14.0, color))
-        .child(
-            text(hud.message.as_str())
-                .truncate()
-                .font(typo::subtitle())
-                .color(t.text_primary),
-        )
+    glass_surface(
+        el().key("settings-hud-toast")
+            .role("status")
+            .label(hud.message.as_str())
+            .h(26.0)
+            .max_w(320.0)
+            .mr(6.0)
+            .no_window_drag()
+            .on_press(|s: &mut FridayUiState| s.hud = None),
+        "settings-hud-glass",
+        Glass::Regular,
+        dim::RADIUS_HUD,
+        t,
+        0.0,
+        row()
+            .h_full()
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .child(glyph(icon, 14.0, color))
+            .child(
+                text(hud.message.as_str())
+                    .truncate()
+                    .font(typo::subtitle())
+                    .color(t.text_primary),
+            ),
+    )
 }
 
 fn nav_button(
@@ -150,36 +157,33 @@ fn titlebar(s: &FridayUiState, t: &FridayTheme) -> El {
     if let Some(hud) = &s.hud {
         bar = bar.child(settings_hud(hud, t));
     }
-    bar.child(
-        row()
-            .key("settings-to-palette")
+    bar.child(glass_surface(
+        el().key("settings-to-palette")
             .role("button")
             .label("パレットへ戻る")
             .focusable(true)
-            .h(26.0)
+            .h(28.0)
+            .no_window_drag()
+            .on_press(|s: &mut FridayUiState| s.open_window(FridayWindowKind::Palette)),
+        "settings-to-palette-glass",
+        Glass::Regular,
+        8.0,
+        t,
+        0.0,
+        row()
+            .h_full()
             .pl(8.0)
             .pr(11.0)
             .gap(5.0)
             .center_y()
-            .radius(7.0)
-            .continuous_corners()
-            .fill(raised_fill(t))
-            .border(1.0, raised_stroke(t))
-            .shadow(
-                1.0,
-                2.0,
-                Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
-            )
             .hover(t.row_hover)
-            .no_window_drag()
-            .on_press(|s: &mut FridayUiState| s.open_window(FridayWindowKind::Palette))
             .child(glyph(glyphs::BACK, 12.0, t.text_secondary))
             .child(
                 text("パレットへ戻る")
                     .font(typo::row_subtitle())
                     .color(t.text_primary),
             ),
-    )
+    ))
 }
 
 /// Rounded-square category tile: 20 (sidebar, 12px glyph), 32/34 (page headers, 16px glyph).
@@ -321,24 +325,32 @@ fn sidebar(s: &FridayUiState, t: &FridayTheme) -> El {
         }
     }
 
-    col()
-        .key("settings-sidebar")
-        .role("navigation")
-        .w(dim::SETTINGS_SIDEBAR_WIDTH)
-        .h_full()
-        .fill(sidebar_surface(t))
-        .child(
-            // Draggable top band, vertically aligned with the detail pane's 48px titlebar.
-            row()
-                .key("settings-sidebar-top")
-                .w_full()
-                .h(dim::SETTINGS_TITLEBAR_HEIGHT)
-                .px(10.0)
-                .center_y()
-                .window_drag()
-                .child(search),
-        )
-        .child(list)
+    glass_surface(
+        el().key("settings-sidebar")
+            .role("navigation")
+            .w(dim::SETTINGS_SIDEBAR_WIDTH - 8.0)
+            .h_full(),
+        "settings-sidebar-glass",
+        Glass::Regular,
+        dim::RADIUS_WINDOW - 4.0,
+        t,
+        0.0,
+        col()
+            .w_full()
+            .h_full()
+            .child(
+                // Draggable top band, vertically aligned with the detail pane's titlebar.
+                row()
+                    .key("settings-sidebar-top")
+                    .w_full()
+                    .h(dim::SETTINGS_TITLEBAR_HEIGHT - 4.0)
+                    .px(10.0)
+                    .center_y()
+                    .window_drag()
+                    .child(search),
+            )
+            .child(list),
+    )
 }
 
 fn cat_item(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -> El {

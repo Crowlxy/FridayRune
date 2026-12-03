@@ -461,7 +461,11 @@ impl AiConfig {
                 name: "Ollama".to_owned(),
                 monogram: "O".to_owned(),
                 tone: TileTone::Slate,
-                subtitle: format!("@ollama · {} ({})", self.ollama_model_or_default(), self.ollama_endpoint),
+                subtitle: format!(
+                    "@ollama · {} ({})",
+                    self.ollama_model_or_default(),
+                    self.ollama_endpoint
+                ),
                 status: "ローカル HTTP".to_owned(),
                 available: true,
                 enabled: self.ollama_enabled,
@@ -2235,15 +2239,22 @@ mod tests {
         cfg.set_model_hidden("ollama", "llama3.1", true);
         assert!(!cfg.model_visible("ollama", "llama3.1"));
 
-        assert!(cfg.set_location("ollama", "http://example.com:11434").is_err());
-        cfg.set_location("ollama", " http://localhost:11500 ").unwrap();
+        assert!(
+            cfg.set_location("ollama", "http://example.com:11434")
+                .is_err()
+        );
+        cfg.set_location("ollama", " http://localhost:11500 ")
+            .unwrap();
         cfg.set_location("claude", r"C:\tools\claude.exe").unwrap();
         cfg.write_to_raw(&mut raw);
         let ollama = &raw["ai"]["providers"]["ollama"];
         assert_eq!(ollama["endpoint"], "http://localhost:11500");
         assert_eq!(ollama["model"], "qwen2.5");
         assert_eq!(ollama["hiddenModels"], serde_json::json!(["llama3.1"]));
-        assert_eq!(raw["ai"]["providers"]["claude"]["executable"], r"C:\tools\claude.exe");
+        assert_eq!(
+            raw["ai"]["providers"]["claude"]["executable"],
+            r"C:\tools\claude.exe"
+        );
         assert_eq!(raw["ai"]["providers"]["claude"]["model"], "");
         // An empty endpoint goes back to the default.
         cfg.set_location("ollama", "").unwrap();

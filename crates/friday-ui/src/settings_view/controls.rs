@@ -9,8 +9,8 @@ use friday_core::settings::{
     ThemeMode, WindowCycleMode, WindowMode,
 };
 use rune::{
-    Color, Cursor, Drag, El, KeyEvent, LineCap, LoopSpec, Path, Phase, Shape, Span, TextStyle, Tx,
-    canvas, col, el, rich, row, spacer, text, text_input,
+    Beat, Color, Cursor, Drag, Easing, El, KeyEvent, LineCap, LoopSpec, Path, Phase, Sequence,
+    Shape, Span, TextStyle, Tx, canvas, col, el, rich, row, spacer, text, text_input,
 };
 
 use super::catalog::{self, Control, Custom, RowSpec};
@@ -26,8 +26,7 @@ use crate::tokens::{
 };
 use crate::widgets::{
     badge, caption, combo, form_field, glyph, segment, segmented_track, settings_button,
-    settings_button_disabled, settings_button_enabled, settings_button_face, tinted_badge,
-    toggle_switch,
+    settings_button_disabled, settings_button_enabled, tinted_badge, toggle_switch,
 };
 
 /// Renders every catalog row of `cat`, grouped into section cards. A feature head (first row with
@@ -64,12 +63,6 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
             }
             let head = section.is_empty() && n == 0 && matches!(spec.control, Control::Bool(_));
             card = card.child(setting_row(s, cat, start + n, spec, head, t));
-            if let Control::Custom(Custom::Hotkey(target)) = spec.control
-                && s.recording_hotkey
-                && s.hotkey_target == target
-            {
-                card = card.child(recorder_callout(s, target, t));
-            }
         }
         cards = cards.child(card);
         let mut block = col().w_full().gap(7.0);
@@ -1493,7 +1486,7 @@ fn control_el(s: &FridayUiState, key: &str, spec: &RowSpec, t: &FridayTheme) -> 
 fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> El {
     let st = s.backend.settings();
     match c {
-        Custom::Hotkey(target) => hotkey_recorder(s, key, target, t),
+        Custom::Hotkey(target) => hotkey_recorder(s, key, target, true, t),
         Custom::CycleMode => {
             let mode = st.window_cycle_mode;
             let control = combo(key, mode.label(), t, |s| {
@@ -1779,7 +1772,10 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 catalog::SEARCH_ENGINES
                     .iter()
                     .find(|(id, _)| id.eq_ignore_ascii_case(&st.web_search_engine))
-                    .map_or_else(|| st.web_search_engine.clone(), |(_, label)| (*label).to_owned())
+                    .map_or_else(
+                        || st.web_search_engine.clone(),
+                        |(_, label)| (*label).to_owned(),
+                    )
             };
             combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
                 let opts = &catalog::SEARCH_ENGINES;
@@ -2103,40 +2099,82 @@ fn check_badge(t: &FridayTheme) -> El {
         .child(check_mark(13.0, t.on_neutral_accent))
 }
 
-/// Small borderless icon button next to the recorder field (✕ 解除).
+/// Shell of the Shortcut Recorder: a 28 px capsule with a 3 px inset, so the 22 px field inside is
+/// 11 round within the 14 round shell (outer = inner + inset).
+const RECORDER_HEIGHT: f32 = 28.0;
+const RECORDER_INSET: f32 = 3.0;
+/// Inline action buttons (✕ unbind / cancel, ↺ default) are circles filling the shell's inner height.
+const RECORDER_ACTION: f32 = RECORDER_HEIGHT - 2.0 * RECORDER_INSET;
+
+/// The red dot announces "listening" with one pop and two slow breaths, then rests solid. The
+/// sequence is finite on purpose: a visible window at rest must request no frames
+/// (`idle_tests`), and the cue only matters when recording starts.
+const RECORDING_DOT_BEATS: &[Beat] = &[
+    Beat::new(0.0),
+    Beat::new(0.18).scale(1.45).easing(Easing::EASE_OUT),
+    Beat::new(0.4).easing(Easing::EASE_IN_OUT),
+    Beat::new(0.9).opacity(0.35).easing(Easing::EASE_IN_OUT),
+    Beat::new(1.4).easing(Easing::EASE_IN_OUT),
+];
+
+/// Round borderless icon button inside the recorder capsule. It rests at 78 % (>= 3:1 contrast
+/// in both Light and Dark) and brightens to 100 % with the capsule's hover or keyboard focus.
 fn recorder_icon_button(
     key: String,
-    g: &str,
+    return_focus_to: String,
+    icon: El,
     label: String,
+    enabled: bool,
     t: &FridayTheme,
     action: impl Fn(&mut FridayUiState) + 'static,
 ) -> El {
-    el().key(key)
+    let mut b = el()
+        .key(key)
         .role("button")
-        .label(label)
-        .size(26.0, 26.0)
-        .radius(dim::RADIUS_ROW)
-        .hover(t.row_hover)
-        .press_scale(0.94)
+        .label(label.clone())
+        .help(label)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .size(RECORDER_ACTION, RECORDER_ACTION)
+        .radius(RECORDER_ACTION / 2.0)
+        .continuous_corners()
         .center()
-        .on_press(action)
-        .child(glyph(g, 12.0, t.text_secondary))
+        .child(icon);
+    if enabled {
+        b = b
+            .hover(t.row_hover)
+            .press_scale(0.9)
+            .group_opacity(0.78, 1.0)
+            .on_press_tx(move |s: &mut FridayUiState, tx: &mut Tx| {
+                action(s);
+                tx.focus(return_focus_to.clone(), true);
+            });
+    } else {
+        b = b.opacity(0.45);
+    }
+    b
 }
 
-/// Shortcut Recorder (`Ui/ShortcutRecorder`). At rest: a recessed keycap well showing the chord
-/// (or 「未設定 — クリックして設定」) with an inline ✕ 解除 and 「既定に戻す」 when the chord
-/// differs from Friday's default. While recording: a high-contrast active field that previews
-/// the modifiers held so far; the callout below offers presets, 解除 and キャンセル.
+/// Shortcut Recorder (`Ui/ShortcutRecorder`), modelled on macOS System Settings: one compact
+/// capsule that is the whole control.
+///
+/// - Set: the chord as keycaps; ↺ (only when it differs from Friday's default) and ✕ sit inside
+///   the capsule and brighten on hover or keyboard focus.
+/// - Unset: a quiet 「クリックして記録」 placeholder.
+/// - Recording: the capsule takes an accent ring, a pulsing red dot and the modifiers held so far
+///   (「キーを押してください」 until one is down); an inline ✕ cancels (Esc and a press elsewhere
+///   do too). Nothing opens underneath, so the row keeps its height.
 pub(super) fn hotkey_recorder(
     s: &FridayUiState,
     key: &str,
     target: HotkeyTarget,
+    enabled: bool,
     t: &FridayTheme,
 ) -> El {
     let hk = target.get(s.backend.settings()).to_owned();
-    let recording = s.recording_hotkey && s.hotkey_target == target;
+    let recording = enabled && s.recording_hotkey && s.hotkey_target == target;
     let default = target.default_chord();
-    let mut keys = row().gap(4.0).center_y();
+    let mut keys = row().gap(3.0).center_y();
     if recording {
         let held = held_modifier_names(s.hotkey_held_mods);
         keys = keys.child(
@@ -2144,11 +2182,12 @@ pub(super) fn hotkey_recorder(
                 .size(7.0, 7.0)
                 .radius(3.5)
                 .fill(fixed::DESTRUCTIVE)
-                .mr(2.0),
+                .mr(3.0)
+                .sequence(Sequence::new(RECORDING_DOT_BEATS)),
         );
         if held.is_empty() {
             keys = keys.child(
-                text("記録中… キーを押してください")
+                text("キーを押してください")
                     .font(TextStyle::new(12.0, 600.0).lh(16.0))
                     .color(t.text_primary),
             );
@@ -2164,7 +2203,7 @@ pub(super) fn hotkey_recorder(
         }
     } else if hk.is_empty() {
         keys = keys.child(
-            text("未設定 — クリックして設定")
+            text("クリックして記録")
                 .font(typo::subtitle())
                 .color(t.text_tertiary),
         );
@@ -2173,20 +2212,44 @@ pub(super) fn hotkey_recorder(
             keys = keys.child(keycap(part, KeycapKind::Standard, t));
         }
     }
-    let field = row()
+    let inner_height = RECORDER_HEIGHT - 2.0 * RECORDER_INSET;
+    let mut field = row()
         .key(key.to_owned())
         .role("button")
-        .label(if hk.is_empty() {
-            format!("{}のショートカット: 未設定", target.label())
+        .label(match (recording, hk.is_empty()) {
+            (true, _) => format!("{}のショートカットを記録中", target.label()),
+            (false, true) => format!("{}のショートカット: 未設定", target.label()),
+            (false, false) => format!("{}のショートカット: {hk}", target.label()),
+        })
+        .help(if recording {
+            "Ctrl・Alt・Win のいずれかを含む組み合わせを押すと保存されます（Esc で取り消し）"
         } else {
-            format!("{}のショートカット: {hk}", target.label())
+            "クリックしてショートカットを記録"
         })
         .checked(recording)
-        .focusable(true)
-        .min_w(150.0)
-        .h(30.0)
-        .px(10.0)
-        .radius(7.0)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .min_w(124.0)
+        .h(inner_height)
+        .px(8.0)
+        .radius(inner_height / 2.0)
+        .continuous_corners()
+        .center()
+        .child(keys);
+    if enabled {
+        field = field
+            .hover(t.row_hover)
+            .press_scale(0.98)
+            .on_press(move |s: &mut FridayUiState| s.toggle_hotkey_recording(target));
+    }
+    let mut wrap = row()
+        .key(format!("{key}-recorder"))
+        .disabled(!enabled)
+        .h(RECORDER_HEIGHT)
+        .px(RECORDER_INSET)
+        .gap(2.0)
+        .center_y()
+        .radius(RECORDER_HEIGHT / 2.0)
         .continuous_corners()
         .fill(if recording {
             t.selection
@@ -2201,202 +2264,53 @@ pub(super) fn hotkey_recorder(
                 t.card_stroke
             },
         )
-        .hover_border(if recording {
-            t.neutral_accent
-        } else {
-            t.outline
-        })
-        .center()
-        .on_press(move |s: &mut FridayUiState| s.toggle_hotkey_recording(target))
-        .child(keys);
-    let mut wrap = row()
-        .key(format!("{key}-recorder"))
-        .gap(2.0)
-        .center_y()
         .child(field);
-    if !recording && !hk.is_empty() {
+    if enabled {
+        wrap = wrap
+            .hover_border(if recording {
+                t.neutral_accent
+            } else {
+                t.outline
+            })
+            .hover_group();
+    }
+    if recording {
+        wrap = wrap.child(recorder_icon_button(
+            "hotkey-cancel".to_owned(),
+            key.to_owned(),
+            glyph(glyphs::DISMISS, 12.0, t.text_secondary),
+            "キャンセル (Esc)".to_owned(),
+            true,
+            t,
+            |s: &mut FridayUiState| s.cancel_hotkey_recording(),
+        ));
+        return wrap;
+    }
+    if !default.is_empty() && normalize_hotkey(&hk) != normalize_hotkey(&default) {
+        wrap = wrap.child(recorder_icon_button(
+            format!("{key}-reset"),
+            key.to_owned(),
+            reset_arrow(t.text_secondary),
+            format!("既定（{default}）に戻す"),
+            enabled,
+            t,
+            move |s: &mut FridayUiState| {
+                s.reset_hotkey(target);
+            },
+        ));
+    }
+    if !hk.is_empty() {
         wrap = wrap.child(recorder_icon_button(
             format!("{key}-clear"),
-            glyphs::DISMISS,
+            key.to_owned(),
+            glyph(glyphs::DISMISS, 12.0, t.text_secondary),
             format!("{}のショートカットを解除", target.label()),
+            enabled,
             t,
             move |s: &mut FridayUiState| s.clear_hotkey(target),
         ));
     }
-    if !recording && !default.is_empty() && normalize_hotkey(&hk) != normalize_hotkey(&default) {
-        wrap = wrap.child(
-            row()
-                .key(format!("{key}-reset"))
-                .role("button")
-                .label(format!("既定（{default}）に戻す"))
-                .h(26.0)
-                .px(7.0)
-                .gap(4.0)
-                .center_y()
-                .radius(dim::RADIUS_ROW)
-                .hover(t.row_hover)
-                .on_press(move |s: &mut FridayUiState| {
-                    s.reset_hotkey(target);
-                })
-                .child(reset_arrow(t.text_secondary))
-                .child(
-                    text("既定に戻す")
-                        .font(typo::subtitle())
-                        .color(t.text_secondary),
-                ),
-        );
-    }
     wrap
-}
-
-/// Recording callout under the row: a live preview of what is held, one-click preset chips for
-/// `target` (a chip another feature already uses is marked and refused on press), plus explicit
-/// 解除 and キャンセル (Esc).
-pub(super) fn recorder_callout(s: &FridayUiState, target: HotkeyTarget, t: &FridayTheme) -> El {
-    let st = s.backend.settings();
-    let held = held_modifier_names(s.hotkey_held_mods);
-    let mut preview = row().key("hotkey-live-preview").h(30.0).gap(4.0).center_y();
-    if held.is_empty() {
-        preview = preview.opacity(0.45);
-        for k in ["Ctrl", "Alt", "キー"] {
-            preview = preview.child(keycap(k, KeycapKind::Hero, t));
-        }
-    } else {
-        for k in held {
-            preview = preview.child(keycap(k, KeycapKind::Hero, t));
-        }
-        preview = preview.child(
-            text("+ キー")
-                .font(TextStyle::new(13.0, 500.0).lh(17.0))
-                .color(t.text_secondary),
-        );
-    }
-
-    let current = normalize_hotkey(target.get(st));
-    let mut chips = row().key("hotkey-presets").gap(6.0).center_y().wrap();
-    for (i, chord) in target.presets().iter().copied().enumerate() {
-        let taken = s.hotkey_conflict(target, chord);
-        let on = normalize_hotkey(chord) == current;
-        let mut caps = row().gap(3.0).center_y();
-        for part in chord.split('+') {
-            caps = caps.child(keycap(part, KeycapKind::Field, t));
-        }
-        let mut chip = row()
-            .key(format!("hotkey-preset-{i}"))
-            .role("button")
-            .label(match taken {
-                Some(other) => format!("{chord}（「{}」で使用中）", other.label()),
-                None => chord.to_owned(),
-            })
-            .checked(on)
-            .h(28.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .radius(7.0)
-            .continuous_corners()
-            .fill(if on { t.selection } else { raised_fill(t) })
-            .border(
-                1.0,
-                if on {
-                    t.neutral_accent
-                } else {
-                    raised_stroke(t)
-                },
-            )
-            .hover(t.row_hover)
-            .press_scale(0.97)
-            .on_press(move |s: &mut FridayUiState| {
-                s.apply_hotkey_preset(target, chord);
-            })
-            .child(caps);
-        if let Some(other) = taken {
-            chip = chip.opacity(0.55).child(
-                text(format!("{}で使用中", other.label()))
-                    .font(typo::preview_info())
-                    .color(t.text_tertiary),
-            );
-        }
-        chips = chips.child(chip);
-    }
-
-    let bubble = col()
-        .key("hotkey-callout-bubble")
-        .role("status")
-        .label("キーを押してください")
-        .w_full()
-        .padding(12.0)
-        .gap(10.0)
-        .radius(10.0)
-        .continuous_corners()
-        .fill(recessed_fill(t))
-        .border(1.0, t.neutral_accent.alpha(0.55))
-        // Presses inside the callout stay in it (empty page space ends recording).
-        .on_background_press(|_: &mut FridayUiState| {})
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(preview)
-                .child(spacer())
-                .child(
-                    text("記録中… キーを押してください")
-                        .font(TextStyle::new(12.0, 600.0).lh(16.0))
-                        .color(t.text_primary),
-                ),
-        )
-        .child(
-            text("Ctrl・Alt・Win のいずれかを含む組み合わせを押すと保存されます。")
-                .w_full()
-                .wrap()
-                .font(typo::subtitle())
-                .color(t.text_secondary),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(
-                    text("よく使う組み合わせ")
-                        .font(typo::preview_info())
-                        .color(t.text_tertiary),
-                )
-                .child(chips),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(spacer())
-                // Real buttons (surface + border) like every other Settings command; 解除 is
-                // disabled while nothing is bound.
-                .child(settings_button_enabled(
-                    "hotkey-unbind",
-                    "解除",
-                    !target.get(s.backend.settings()).is_empty(),
-                    t,
-                    move |s: &mut FridayUiState| s.clear_hotkey(target),
-                ))
-                .child(
-                    settings_button_face("hotkey-cancel", "キャンセル", t)
-                        .label("キャンセル (Esc)")
-                        .gap(6.0)
-                        .focusable(true)
-                        .hover(t.row_hover)
-                        .press_scale(0.97)
-                        .on_press(|s: &mut FridayUiState| s.cancel_hotkey_recording())
-                        .child(keycap("Esc", KeycapKind::Standard, t)),
-                ),
-        );
-    col()
-        .key("hotkey-callout")
-        .w_full()
-        .px(14.0)
-        .pb(12.0)
-        .child(bubble)
 }
 
 /// WindowModePicker thumbnail (148×88): a smooth layered ambient wallpaper (no hard stripes), a
@@ -2928,12 +2842,16 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
             },
         ));
     }
-    col()
-        .key(key.to_owned())
-        .w_full()
-        .gap(6.0)
-        .child(group(true, dark_row))
-        .child(group(false, light_row))
+    // Only the palettes the chosen theme can ever draw with are offered: 「ダーク」 hides the light
+    // set, 「ライト」 hides the dark set, 「システム」 shows both (it switches between them).
+    let mut picker = col().key(key.to_owned()).w_full().gap(6.0);
+    if st.theme != ThemeMode::Light {
+        picker = picker.child(group(true, dark_row));
+    }
+    if st.theme != ThemeMode::Dark {
+        picker = picker.child(group(false, light_row));
+    }
+    picker
 }
 
 /// Track width of the Acrylic sliders and the hit area around their 6px rail.

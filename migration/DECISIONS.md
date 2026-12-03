@@ -353,3 +353,58 @@
 - L26: Ctrl+E は選択した個人の Quicklink、Command、スニペットを設定の編集フォームで開く。Quicklink と Command は元の ID で保存する。アプリは設定の「アプリ」を名前で絞り込む。共有定義は編集対象外。
 - L27: 選択式はテンプレートの初期値から始まり、必須欄が空ならそこへフォーカスを移す。選択範囲がなくカーソルが欄の端にあるとき、左右キーで隣の欄か検索欄へ移る。行を切り替えると入力欄を初期化する。各行の入力値の保持と Ctrl+Enter の変更は今回の対象外。
 - L28: 空の履歴と検索の一致なしで文言を分けた。コピー元とコピー日時は保存済みの情報を表示し、単語数はテキストのプレビュー時に数える。コピー操作名を「クリップボードにコピー」にした。「AI で…」は既存の処理を使う。
+
+
+## DEC-0035: C# UI 同一性ルールの撤回と Apple Liquid Glass HIG 準拠の質感調整・Notes 透過復旧・浮遊 UI の Glass 化
+
+- **日付**: 2026-12-03
+- **背景**: ユーザー指示により、①「UI は C# と同じにする」というルールが存在する場合は撤回すること、②不透明化していた Notes を透過・Glass 化すること、③マット過ぎず光沢があり過ぎない、本家 Apple Liquid Glass（`$apple-design` / `liquid-glass.md` / `materials.md` / `color.md` / `dark-mode.md`）を参考にした質感へ調整し、アプリ内の浮遊 UI へ Glass 化を広げることを決定。
+- **決定**:
+  1. **C# UI 同一性ルールの撤回**: 機能・データ互換性（設定・索引・バックアップ・ショートカット等）は維持しつつ、**UI・質感・コンポーネント選定については C# WinUI に合わせる制約を撤回**し、Apple Human Interface Guidelines（Liquid Glass 2 層モデル：浮遊機能レイヤーのみ Glass、コンテンツレイヤーは標準マテリアル）を基準とする。
+  2. **光学シェーダー・プリセットの本家 Liquid Glass 調整（`friday-ui-glass` / `friday-ui/src/glass.rs`）**:
+     - Dark・Light 双方の縁から泥臭い内側暗帯（旧 `dark_edge` / `inner_shadow`）を撤去し、滑らかな曲面屈折（`REGULAR`/`THICK`/`CLEAR` `dispersion: 0.035–0.055`, `rim: 0.56–0.60`, `blur: 6.5 / 11.5 / 1.2`, 縁ブラー比 `0.14`, 上面ドームリフト `dome_top`）と 1px のシャープなスペキュラヘアラインへ再調整。`Glass::Menu` のティントは可読性と屈折のバランスから `0.38 / 0.34`（Dark / Light）に設定（`Thick: 0.08/0.05`, `Regular: 0.02`, `Clear: 0.0`）。
+     - Settings ウィンドウも同様に `transparent: true`・`UiGlassCompositor::new()`・4 MB `GpuMemoryPolicy`（`.release_gpu_when_closed()` 維持で閉鎖時 VRAM 0 B）を有効化し、サイドバーを `4 px` インセット・同心円 `6 px`（`RADIUS_WINDOW(10) - 4`）の浮遊 `Glass::Regular` へ移行。タイトルバーの「パレットへ戻る」・HUD も `Glass::Regular` 化。
+  3. **Notes ウィンドウの透過復旧＆全浮遊部品の Liquid Glass 化（`friday-app/src/notes_window.rs` / `friday-ui/src/windows_view/notes.rs`）**:
+     - DEC-0010 / DEC-0019 の CPU 固定・不透明化を改め、`transparent: true`・`UiGlassCompositor::new()`・4 MB `GpuMemoryPolicy` を有効化（`.release_gpu_when_closed()` は維持するため、閉鎖時の VRAM は引き続き 0 B）。
+     - Notes の浮遊ツールバー・書式バー・空状態作成ピル・検索バー・HUD を `Glass::Regular`、ノート一覧スイッチャー・見出しメニュー・ごみ箱確認ダイアログを `Glass::Menu` へ移行し、本文スクロール端に `ScrollFade(14.0)`、ごみ箱確認の破壊的ボタンに単色プライマリ背景（`fixed::DESTRUCTIVE`＋白文字）を適用。
+  4. **新規 Glass 適用（浮遊機能レイヤーのみ）**:
+     - **Palette**: ファイル検索／クリップボードのヘッダー右フィルタボタン（`filter-button`）を `Glass::Regular` 化し、ランチャーの `AI に聞く` ピルと統一。
+     - **Tile Launcher**: 浮遊検索オーバーレイ（`tile-search-bar`）を `Glass::Menu`、エラー通知バー（`tiles-status`）を `Glass::Regular` へ移行。
+     - **Window Switcher**: 絞り込み検索バー（`switcher-query-field`）・フィルタチップ（`このモニターだけ` / `このアプリだけ`）・下部ヒントピル（`switcher-footer-pill`）を `Glass::Regular` 化（ウィンドウサムネイルカードはコンテンツレイヤーのため Glass 非適用）。
+
+
+## DEC-0036: Apple HIG による UI/UX 仕上げ（Light ガラス・薄いウィンドウ面・同心円半径・コンパクトなショートカット記録）
+
+- **日付**: 2026-12-03
+- **背景**: DEC-0035 の方針（C# UI 同一性の撤回）に沿い、`$apple-design`（`liquid-glass.md` / `materials.md` / `layout.md` / `motion.md`）を基準にした仕上げ。
+- **決定**:
+  1. **Window Switcher / Tile Launcher の面を薄くする**: `widgets::window_surface_with(.., SurfaceDensity::Airy)` を追加。Acrylic の scrim を標準の 55 %（既定 0.62/0.74 → 約 0.34/0.41）、輝度ブレンドを 60 % にする。Palette・Notes・Settings は標準のまま。ライブブラーが無い環境のマット代替（0.94）と Opaque は変えない。
+  2. **Light モード専用の光学補強**: DEC-0035 で整えた共通光学をベースに、Light のみ `light_range` の下限を 0.60/0.66/0.14 へ下げ（背景が透けて白いマットにならない）、色収差を ×1.7、`body_opacity` を ×0.82、影を 0.85 → 1.0 とした。シェーダーに Light 専用（`lt = 1.0 - dark` で Dark 時は無効）で (a) 曲面の肩の青灰色の薄い陰（`bevel_shade`）、(b) 1px の寒色アウトライン（`edge_def`）を追加し、鏡面ハイライトを約 1px 内側へ寄せて「明るい内縁＋細い外縁」にした。
+  3. **同心円の半径**（外側 − 余白 = 内側）: Notes の pill（外径 18、余白 4）内のボタンは全て 14（`note_button` は `size/2` の円形）。検索バーは 17 のカプセル（24px ボタン＝12）、ノート一覧は余白 6 で行 6、空状態ボタンは 14、Switcher の選択リングはカード 8 ＋ 余白 9 ＝ 17、Settings のサイドバーは窓 10 − 余白 4 ＝ 6。
+  4. **Notes のモーション**: 書式バーは `animated_changes()` ＋ `Spring(0.42, 0.12)` でガラス・クリップ・幅を同じバネで開閉（wrapper を fade しないので `effect_backdrop` は壊れない）。ボタンは 0.82 倍から 18ms ずつずらして出入り。ホバー／選択の塗りは `Spring(0.18, 0)`、押下は 0.92 倍。トグル時は `tx.animated()` でフォーカス移動による即時化を避ける。
+  5. **設定のパレット**: テーマが ダーク → ダークのみ、ライト → ライトのみ、システム → 両方を表示。
+  6. **ショートカット記録**: 下に開く複数行の callout とプリセットを廃止。28px のカプセル 1 つに、キーキャップ／「クリックして記録」、右に ↺（既定と違うとき）と ✕（設定済み）を内包し、休止時 78 %（コントラスト 3:1+）・ホバー／フォーカスで 100 %。記録中はアクセントの輪郭・赤いドット（1 回のポップと 2 回の呼吸の有限シーケンスで `idle_tests` 準拠）・押している修飾キー・インラインのキャンセル。✕・↺・キャンセル押下後はレコーダー欄へフォーカスを戻す。Window Management 無効時は `hotkey_recorder(..., enabled=false)` で子ボタン含め `disabled(true)`・`on_press` 非付与とし、`toggle_hotkey_recording` 側でも拒否する。
+- **今回触れていないこと**: `state::HotkeyTarget::presets()` / `apply_hotkey_preset`（UI からは使わなくなった。衝突検査のテストで使用）、Tile Launcher の個別部品の半径。
+
+## Raw Input の再登録とガラス描画のメモリ削減（2026-12-03）
+
+- winit の初期化とネイティブウィンドウ作成後に Raw Input の登録先を確認し、上書きされた Friday の登録を復元する。デスクトップの2クリックは DPI 別の OS 設定と軸別の許容幅を使い、UI Automation の確認結果には少なくとも1.5秒の猶予を設ける。Ctrl の2タップは最初に離してから次に押すまでを計測する。
+- ガラスは半解像度4段のぼかしとハードウェアのトリリニア補間を使う。鮮明な背景と低ブラーの屈折はフル解像度の背景から読み、RGB の屈折は最大3サンプルで計算する。Rune が描画順に上書きする背景の内容は各スロットで取り直し、同じビューのバインドは再利用する。
+- Palette と Switcher は非表示時にガラス用のぼかしテクスチャを解放する。GPU サブアロケータのブロック設定を 2〜4 MiB にし、バックエンドのアイコンは休止時に最近の32件まで残す。
+- ダークモードのガラスは `thickness = 1.12`（depth・refraction・outer lens・`body_opacity`）と `rim * 0.76` に加え、`Glass::tint` をダークのみ微増（`Regular: 0.04` / `Thick: 0.11` / `Menu: 0.42`、`Clear` とライトは据え置き）して質感を少しだけ厚くする。
+- Notes の書式バーは右下を起点（`.self_end()`）に左上へ開閉し、`note-format` トグルボタンに `.ride_trailing().self_end().frame_motion(BAR_SPRING)`、`tools_inner` に `.ride_trailing()` を与えて開閉中も軸が動かないようにする。footer 高さは 52px 固定とし、狭い幅で 2 段になる間はエディタ下端に `pb(24)` と `scroll_margin(30)` を足してガラスバーと重ならないようにする（`liquid-glass.md › The two layers` / `motion.md › Providing feedback`）。
+
+## DEC-0037: 非表示時のコミットサイズ調査と通知・トーストの CPU 描画
+
+- **日付**: 2026-12-04
+- **背景**: 非表示時のコミットサイズが C# 版 230,260 K に対し Rune 版 361,008 K と報告された。隔離データ（実プロファイルの写し、278,201 件の索引）で bench ビルドを起動し、`PrivateMemorySize64`・`VirtualQueryEx`・GPU Process Memory カウンタで内訳を測った（GTX 1660 / DX12）。
+- **内訳（非表示時）**:
+  - トレイのみ（窓なし）: 約 41〜44 MB。
+  - 最初に GPU で描いた時点で約 +125 MB。D3D12 デバイスと NVIDIA ドライバの固定分（1 GB 予約内 約 30 MB、32 MB 予約の書き込み結合領域、共有セクション約 36 MB など）。wgpu のサブアロケータが持つのは 12〜16 MB だけ。
+  - パレット・設定・Notes・Tiles・Switcher の開閉、ファイル検索、索引の再走査を繰り返しても 165〜230 MB で頭打ちになり、リークは見つからなかった。増える分はドライバ内部プールの最大使用量（wgpu-core のコマンドエンコーダのプールは縮まない）で、繰り返しても増え続けない。
+  - 閉じた二次窓の GPU は Rune が 5 分保持する（`render/warm.rs` の `PARKED`）。閉じた直後に戻らないのは仕様。
+- **決定**:
+  1. 通知（`notice.rs`）とスニペットのトースト（`snippet_toast.rs`）を `RendererKind::Cpu`（レイヤードウィンドウ）で描く。塗り・枠・文字・グリフだけなので見た目は同じ（スクリーンショットで確認）。起動時のホットキー衝突の通知だけで D3D12 デバイスができていた。通知を出した常駐は 166 MB → 46 MB、トーストは 約 42.8 MB のまま。
+  2. 非表示時にパレットの GPU を捨てない。捨てると次の表示が 5 ms → 約 480 ms（デバイス作成 約 280 ms ＋ガラス初期化 187 ms）になり、性能を落とすため。
+  3. `HeapSetInformation(HeapOptimizeResources)` は A/B で差がなかったため入れない。
+- **保留**: ドライバ内部プールの縮小は wgpu-core（コマンドエンコーダのプール）の変更が要るため保留。

@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use friday_backend::RealBackend;
 use friday_core::models::{
-    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, BackupCategory, BackupOpened, BackupPreviewSection,
-    BackupResultLine, ClipboardEntry, ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter,
-    FridayWindowKind, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode,
-    PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileSize,
-    TileTab,
+    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, BackupCategory,
+    BackupOpened, BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
+    CustomCommandEntry, FileTypeFilter, FridayWindowKind, IconBitmap, IndexStatus, ItemId,
+    ItemKind, NoteDocument, PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry,
+    SwitcherWindowItem, TaskEntry, TileSize, TileTab,
 };
 use friday_core::placement::PalettePosition;
 use friday_core::services::{
@@ -50,6 +50,10 @@ impl SharedBackendHub {
         })
     }
 
+    pub fn ensure_raw_input_registered(&self) {
+        self.backend.borrow_mut().ensure_raw_input_registered();
+    }
+
     pub fn set_waker(&self, kind: FridayWindowKind, waker: impl Fn() + 'static) {
         self.on_change.borrow_mut().insert(kind, Box::new(waker));
     }
@@ -78,6 +82,10 @@ impl SharedBackendHub {
 
     pub fn save_palette_positions(&self, positions: &BTreeMap<String, PalettePosition>) {
         let _ = self.backend.borrow().save_palette_positions(positions);
+    }
+
+    pub fn settings(&self) -> std::cell::Ref<'_, FridaySettings> {
+        std::cell::Ref::map(self.backend.borrow(), |backend| backend.settings())
     }
 
     pub fn tile_launcher_enabled(&self) -> bool {

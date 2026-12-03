@@ -1,6 +1,6 @@
 // Friday In-UI Translucent Liquid Glass WGSL Shader (v4 — Apple HIG & rust-glass optical polish)
 // Optical model adapted from MasterKPG/rust-glass (MIT OR Apache-2.0) and Apple Liquid Glass
-// principles for Rune's in-window `EffectSite::backdrop` + 6-mip tent-filter blur pyramid.
+// principles for Rune's in-window `EffectSite::backdrop` + half-resolution tent-filter blur pyramid.
 //
 // Key optical guarantees:
 // 1. Perceptual sRGB optical pipeline (matching `rust-glass` 1:1)
@@ -20,9 +20,9 @@ struct Uniforms {
     optics: vec4<f32>,
     // [face_lo, face_hi, saturation, dark_01]
     face: vec4<f32>,
-    // [rim, rim_width_px, rim_base, dark_edge]
+    // [rim, rim_width_px, rim_base, edge_def (light-mode outline hairline strength)]
     rim_cfg: vec4<f32>,
-    // [light_spill, inner_glow, inner_shadow, srgb_blend_01]
+    // [light_spill, inner_glow, bevel_shade (light-mode shoulder shade), srgb_blend_01]
     light_cfg: vec4<f32>,
     // [shadow_alpha, shadow_radius_px, shadow_y_px, shadow_tint]
     shadow_cfg: vec4<f32>,
@@ -37,6 +37,7 @@ struct Uniforms {
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var pyramid_tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
+@group(0) @binding(3) var backdrop_tex: texture_2d<f32>;
 
 @vertex
 fn vs_fullscreen(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
@@ -137,55 +138,34 @@ fn lens_shift(depth: f32) -> f32 {
     return outer_b - inner_b;
 }
 
-// Bicubic B-spline filter over the prefiltered sRGB+alpha mip pyramid.
-fn bicubic_rgba(uv: vec2<f32>, lod: f32) -> vec4<f32> {
-    let dim = vec2<f32>(textureDimensions(pyramid_tex, i32(lod)));
-    let x = uv * dim - 0.5;
-    let f = fract(x);
-    let i = floor(x);
-    let w0 = (1.0 - f) * (1.0 - f) * (1.0 - f) / 6.0;
-    let w1 = (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0;
-    let w3 = f * f * f / 6.0;
-    let w2 = 1.0 - w0 - w1 - w3;
-    let g0 = w0 + w1;
-    let g1 = w2 + w3;
-    let h0 = (i - 0.5 + w1 / g0) / dim;
-    let h1 = (i + 1.5 + w3 / g1) / dim;
-    let a = textureSampleLevel(pyramid_tex, samp, vec2<f32>(h0.x, h0.y), lod);
-    let b = textureSampleLevel(pyramid_tex, samp, vec2<f32>(h1.x, h0.y), lod);
-    let c = textureSampleLevel(pyramid_tex, samp, vec2<f32>(h0.x, h1.y), lod);
-    let d = textureSampleLevel(pyramid_tex, samp, vec2<f32>(h1.x, h1.y), lod);
-    return mix(mix(d, c, g0.x), mix(b, a, g0.x), g0.y);
+fn perceptual_backdrop(raw: vec4<f32>, srgb_input: f32) -> vec4<f32> {
+    var rgb = raw.rgb / max(raw.a, 1e-4);
+    if (srgb_input < 0.5) {
+        rgb = linear_to_srgb(rgb);
+    }
+    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), raw.a);
+}
+
+fn backdrop_uv(p: vec2<f32>) -> vec2<f32> {
+    let sz = u.viewport.xy;
+    return clamp(p, vec2<f32>(0.5), sz - 0.5) / sz;
+}
+
+fn blur_lod(r: f32) -> f32 {
+    // Mip 0 already covers about two source pixels.
+    return clamp(log2(1.0 + r * 0.75) - 1.0, 0.0, u.extra.z);
 }
 
 fn sample_bg_rgba(p: vec2<f32>, r: f32) -> vec4<f32> {
-    let sz = max(u.viewport.xy, vec2<f32>(2.0));
-    let q = clamp(p, vec2<f32>(0.5), sz - 0.5);
-    let uv = q / sz;
-    if (r < 0.35) {
-        return textureSampleLevel(pyramid_tex, samp, uv, 0.0);
+    let uv = backdrop_uv(p);
+    if (r < 1.0) {
+        return perceptual_backdrop(textureSampleLevel(backdrop_tex, samp, uv, 0.0), u.light_cfg.w);
     }
-    let max_mip = max(u.extra.z, 1.0);
-    let lod = clamp(log2(1.0 + r * 0.75), 0.0, max_mip);
-    let l0 = floor(lod);
-    let frac = lod - l0;
-    let first = select(bicubic_rgba(uv, l0), textureSampleLevel(pyramid_tex, samp, uv, 0.0), l0 < 0.5);
-    if (frac < 0.02) {
-        return first;
-    }
-    return mix(first, bicubic_rgba(uv, min(l0 + 1.0, max_mip)), frac);
-}
-
-fn sample_bg(p: vec2<f32>, r: f32) -> vec3<f32> {
-    return sample_bg_rgba(p, r).rgb;
+    return textureSampleLevel(pyramid_tex, samp, uv, blur_lod(r));
 }
 
 fn sample_wide(p: vec2<f32>, r: f32) -> vec3<f32> {
-    let sz = max(u.viewport.xy, vec2<f32>(2.0));
-    let q = clamp(p, vec2<f32>(0.5), sz - 0.5);
-    let max_mip = max(u.extra.z, 1.0);
-    let lod = clamp(round(log2(1.0 + r * 0.75)), 0.0, max_mip);
-    return bicubic_rgba(q / sz, lod).rgb;
+    return textureSampleLevel(pyramid_tex, samp, backdrop_uv(p), blur_lod(r)).rgb;
 }
 
 @fragment
@@ -205,10 +185,8 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let sz = max(u.viewport.xy, vec2<f32>(2.0));
-    let dst_uv = clamp(p, vec2<f32>(0.5), sz - 0.5) / sz;
-    let dst_raw = textureSampleLevel(pyramid_tex, samp, dst_uv, 0.0);
-    let dst_pre = vec4<f32>(dst_raw.rgb * dst_raw.a, dst_raw.a);
+    let pixel = vec2<i32>(clamp(floor(p), vec2<f32>(0.0), u.viewport.xy - 1.0));
+    let dst_linear_or_srgb = textureLoad(backdrop_tex, pixel, 0);
 
     let cov = edge_aa(d);
     let op = clamp(u.optics.w, 0.0, 1.0);
@@ -232,8 +210,15 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         }
         under = vec4<f32>(s_rgb * a, a);
     }
+    if (cov <= 0.0 && under.a <= 0.0) {
+        return dst_linear_or_srgb;
+    }
+    var dst_pre = dst_linear_or_srgb;
+    if (u.light_cfg.w < 0.5) {
+        let dst_srgb = perceptual_backdrop(dst_linear_or_srgb, u.light_cfg.w);
+        dst_pre = vec4<f32>(dst_srgb.rgb * dst_srgb.a, dst_srgb.a);
+    }
     let under_over_dst = under + dst_pre * (1.0 - under.a);
-
     var out = under_over_dst;
     if (cov > 0.0) {
         let depth = max(-d, 0.0);
@@ -249,43 +234,20 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         let base = center + (p - center) / max(u.optics.z, 0.05);
         let shift = lens_shift(depth);
         let foot = abs(1.0 - lens_shift(depth + 0.5) + lens_shift(max(depth - 0.5, 0.0)));
-        // Real glass rim stays optically clearer than the frosted interior
-        var blur = u.optics.y * mix(0.40, 1.0, smoothstep(0.0, max(u.lens.y, 1.0), depth));
-
-        var c: vec3<f32>;
-        var bg_a: f32 = dst_raw.a;
-        let spread = abs(shift * disp);
-        if (blur < 3.0 && (spread > 0.35 || foot > 1.3)) {
-            var sum = vec3<f32>(0.0);
-            var wsum = vec3<f32>(0.0);
-            var asum = 0.0;
-            let rr = max(select(blur, 0.0, blur < 1.2), min(foot * 0.09, 2.0));
-            for (var i = 0; i < 8; i = i + 1) {
-                let t = (f32(i) + 0.5) / 8.0;
-                let sub = (f32((i * 5 + 2) % 8) + 0.5) / 8.0 - 0.5;
-                let w = max(vec3<f32>(1.0) - abs(vec3<f32>(t) - vec3<f32>(0.0, 0.5, 1.0)) * 1.9, vec3<f32>(0.0));
-                let hue = 1.0 - 2.0 * t;
-                let k = lens_shift(max(depth + sub, 0.0)) * (1.0 + disp * hue) - sub;
-                let samp_v = sample_bg_rgba(base + n * k, rr);
-                sum += samp_v.rgb * w;
-                wsum += w;
-                asum += samp_v.a;
-            }
-            c = sum / max(wsum, vec3<f32>(1e-4));
-            bg_a = asum / 8.0;
-        } else {
-            blur = max(blur, min((foot - 1.0) * 0.4, 6.0));
-            let center_samp = sample_bg_rgba(base + n * shift, blur);
-            bg_a = center_samp.a;
-            if (spread > 0.35) {
-                c = vec3<f32>(
-                    sample_bg(base + n * shift * (1.0 + disp), blur).r,
-                    center_samp.g,
-                    sample_bg(base + n * shift * (1.0 - disp), blur).b,
-                );
-            } else {
-                c = center_samp.rgb;
-            }
+        // Thick glass rim stays optically sharp so refracted shapes visibly bend inside the curved bevel
+        let blur = max(
+            u.optics.y * mix(0.14, 1.0, smoothstep(0.0, max(u.lens.y * 0.95, 1.0), depth)),
+            min((foot - 1.0) * 0.4, 6.0),
+        );
+        let center_samp = sample_bg_rgba(base + n * shift, blur);
+        let bg_a = center_samp.a;
+        var c = center_samp.rgb;
+        if (abs(shift * disp) > 0.35) {
+            c = vec3<f32>(
+                sample_bg_rgba(base + n * shift * (1.0 + disp), blur).r,
+                center_samp.g,
+                sample_bg_rgba(base + n * shift * (1.0 - disp), blur).b,
+            );
         }
 
         // 3. Ambient light spill from surroundings onto the curved glass shoulder
@@ -311,50 +273,60 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             c = mix(c, toned, ta);
         }
 
-        // 5. Restrained optical bevel depth (tight to the curved shoulder, NEVER milky fog!)
-        let body = max(min(min_half * 0.55, u.lens.y * 0.85), 2.0 * ppp);
+        // 5. Clean Apple Liquid Glass internal luminosity & gentle caustic glow:
+        //    ZERO dark grey inner smudge / embossed bevel dirt — purely luminous optical glass.
+        let body = max(min(min_half * 0.65, u.lens.y * 1.0), 3.0 * ppp);
         let eb = 1.0 - smoothstep(0.0, body, depth);
         let eb_sq = eb * eb;
-        // Subtle shade on the light-facing shoulder and ultra-delicate caustic on the far shoulder
-        c = c * (1.0 - u.light_cfg.z * eb_sq * near * op);
-        let glow_target = mix(vec3<f32>(1.0), min(c * 1.45 + vec3<f32>(0.18), vec3<f32>(1.0)), dark);
-        c = mix(c, glow_target, u.light_cfg.y * eb_sq * eb * far * op);
+        let caustic_band = smoothstep(0.0, 0.40, eb) * eb_sq;
+        let glow_target = mix(
+            vec3<f32>(1.0, 1.0, 1.0),
+            min(c * 1.45 + vec3<f32>(0.20, 0.22, 0.25), vec3<f32>(1.0)),
+            dark,
+        );
+        c = mix(c, glow_target, u.light_cfg.y * caustic_band * (0.30 + 0.70 * far) * op);
 
-        // 6. Crisp dark optical refraction seam right inside the glass outline
+        // Very subtle overhead light lift across the curved glass face (keeps depth without darkening edges)
+        let v_pos = clamp((p.y - u.rect.y) / max(u.rect.w, 1.0), 0.0, 1.0);
+        let dome_top = (1.0 - v_pos) * (1.0 - v_pos);
+        c = mix(
+            c,
+            min(c * 1.08 + vec3<f32>(0.04), vec3<f32>(1.0)),
+            dome_top * mix(0.14, 0.22, dark) * op,
+        );
+
+        // 6. Light-mode lens definition (dark mode is untouched: every term below is gated by `lt`).
+        //    Over a bright backdrop a white specular edge alone vanishes, so the light lens gets
+        //    (a) a soft cool shade on the curved shoulder (thickness cue, desaturated blue-grey,
+        //    never a wide muddy grey halo) and (b) a crisp ~1px cool-slate outline hairline just
+        //    outside the bright rim. Strengths come from the preset (`rim_cfg.w` / `light_cfg.z`).
+        let lt = 1.0 - dark;
         let sd = -d;
-        let edge = gauss(max(sd - 0.15 * ppp, 0.0) / max(0.36 * ppp, 0.65));
-        if (edge > 0.01 && u.rim_cfg.w > 0.0) {
-            let q = mix(p - n * min_half, center, 0.8);
-            let body_c = vibrance(sample_wide(q, max(min_half * 0.85, 6.0 * ppp)), 6.0);
-            let k = u.rim_cfg.w * edge * op * (1.0 - 0.78 * smoothstep(0.15, 0.85, far));
-            c = mix(c, body_c * mix(0.45, 0.22, dark), k);
-        }
+        let shoulder = bevel(depth / max(u.lens.y * 0.6, 1.0));
+        let shade = u.light_cfg.z * lt * shoulder * (0.35 + 0.65 * far) * op;
+        c = mix(c, c * vec3<f32>(0.90, 0.93, 1.0), clamp(shade, 0.0, 1.0));
+        let outer_def = gauss(sd / max(0.45 * ppp, 0.65));
+        let edge_ink = vec3<f32>(0.26, 0.30, 0.40);
+        c = mix(c, edge_ink, outer_def * u.rim_cfg.w * lt * (0.55 + 0.45 * lum) * op);
 
-        // Subtle curved-away turning band on light glass so edges feel physically bent
-        let band_w = max(min(u.lens.y * 0.50, min_half * 0.45), 2.0 * ppp);
-        let band = 1.0 - smoothstep(0.0, band_w, depth);
-        c = mix(c, vec3<f32>(0.0), band * band * mix(0.035, 0.0, dark) * op);
-
-        // 7. Apple Liquid Glass / rust-glass jewel specular rim:
-        //    Razor-sharp ~1px optical highlight catching the upper edge + opposing diagonal
-        //    corner crystal glint, with ZERO thick white fog and ZERO chalky wireframe outline.
+        // 7. Apple Liquid Glass clean specular hairline rim (`liquid-glass.md`):
+        //    Crisp, continuous ~1px luminous highlight catching top-left key light and gentle
+        //    bottom-right counter-caustic — zero muddy border, zero thick glossy plastic stripe.
         let rw = max(u.rim_cfg.y, 0.72);
-        let line = gauss((sd - rw * 0.50) / (rw * 0.45));
-        let bevel_sheen = exp(-max(sd, 0.0) / max(rw * 1.45, 1.0));
-        let profile = 0.88 * line + 0.12 * bevel_sheen * mix(1.0, 0.35, dark);
+        // Light mode seats the specular line ~1px inside the outline so the two read as one glass
+        // edge (bright inner highlight over a faint cool outline); dark mode keeps it on the rim.
+        let line = gauss((sd - rw * (0.65 + 0.9 * lt)) / (rw * 0.45));
+        let profile = line;
 
-        // Directional studio reflection: crisp crystal glint on upper bevel & diagonal corners,
-        // quiet receding sides so dark glass feels like real cut obsidian glass.
-        let upper_catch = pow(near, 1.85);
-        let lower_caustic = pow(far, 2.35) * mix(0.82, 0.48, dark);
+        let upper_catch = pow(near, 1.8);
+        let lower_caustic = pow(far, 2.2) * mix(0.65, 0.45, dark);
         let diag = abs(n.x * n.y) * 2.0;
-        let corner_glint = pow(diag, 1.6) * (0.36 * smoothstep(-0.15, 0.75, -n.x - n.y) + 0.24 * smoothstep(-0.15, 0.75, n.x + n.y));
-        let dir = clamp(upper_catch * (1.0 - 0.28 * u.rim_cfg.w) + lower_caustic + corner_glint, 0.0, 1.0);
+        let corner_glint = pow(diag, 1.7) * (0.22 * smoothstep(-0.10, 0.75, -n.x - n.y) + 0.16 * smoothstep(-0.10, 0.75, n.x + n.y));
+        let dir = clamp(upper_catch + lower_caustic + corner_glint, 0.0, 1.0);
 
         let key = u.rim_cfg.z + (1.0 - u.rim_cfg.z) * dir;
-        // Luminous cool-crystal specular softly tinted by refracted environment light
-        let env_tint = min(vibrance(c, 1.5) * mix(1.45, 1.85, dark) + vec3<f32>(mix(0.32, 0.28, dark)), vec3<f32>(1.0));
-        let rim_rgb = mix(vec3<f32>(0.96, 0.975, 1.0), env_tint, mix(0.24, 0.28, dark));
+        let env_tint = min(vibrance(c, 1.35) * mix(1.25, 1.55, dark) + vec3<f32>(mix(0.32, 0.24, dark)), vec3<f32>(1.0));
+        let rim_rgb = mix(vec3<f32>(0.97, 0.98, 1.0), env_tint, mix(0.22, 0.28, dark));
         let rim_a = clamp(u.rim_cfg.x * key * profile, 0.0, 1.0) * op;
         c = mix(c, rim_rgb, rim_a);
 
@@ -362,7 +334,7 @@ fn fs_glass(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         c = mix(c, vec3<f32>(1.0), clamp(u.extra.w, 0.0, 1.0) * op);
 
         // Preserve translucency over Windows 11 Acrylic without spiking rim into a chalk outline
-        let glass_a = clamp(mix(bg_a, 1.0, u.alpha_cfg.x * op) + rim_a * 0.22, 0.0, 1.0);
+        let glass_a = clamp(mix(bg_a, 1.0, u.alpha_cfg.x * op) + rim_a * 0.18, 0.0, 1.0);
         let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
         let glass_pre = vec4<f32>(clamped * glass_a, glass_a);
         let a = cov * smoothstep(0.0, 0.25, op);
@@ -394,12 +366,7 @@ fn fs_copy_srgb(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dst_sz = max(vec2<f32>(copy_params.dst_w, copy_params.dst_h), vec2<f32>(1.0));
     let uv = pos.xy / dst_sz;
     let raw = textureSampleLevel(copy_src, copy_samp, uv, 0.0);
-    let straight = select(vec3<f32>(0.0), raw.rgb / max(raw.a, 1e-4), raw.a > 1e-4);
-    var rgb = straight;
-    if (copy_params.srgb_input < 0.5) {
-        rgb = linear_to_srgb(rgb);
-    }
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(raw.a, 0.0, 1.0));
+    return perceptual_backdrop(raw, copy_params.srgb_input);
 }
 
 @fragment

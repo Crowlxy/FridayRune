@@ -75,6 +75,7 @@ pub(super) fn open(action: Option<NoteOpenAction>, toggle: bool) {
             }
         });
         reg.notes = Some((app.clone(), window));
+        reg.notes_visible = true;
         sync_secondary_count(&reg);
         app.update(move |s, tx| {
             s.restore_notes(saved.active_note.as_deref(), tx);
@@ -273,18 +274,22 @@ fn build(
     };
     let app = App::new(spec)
         .release_gpu_when_closed()
-        .cpu_first(CpuFirst::Only)
+        .gpu_memory_policy(GpuMemoryPolicy::Manual {
+            block_size: (2 * 1024 * 1024)..(4 * 1024 * 1024),
+        })
         .font_smoothing(FontSmoothing::WindfoilChromium)
+        .compositor(UiGlassCompositor::new())
         .windows_window(WindowsWindowOptions::default().tool_window(false))
         .window_options(WindowOptions {
             borderless: true,
-            transparent: false,
+            transparent: true,
             resizable: true,
             always_on_top: true,
             min_size: Some((440.0, 180.0)),
             ..Default::default()
         })
         .on_window(|window| {
+            crate::ensure_raw_input_registered();
             restore_bounds(window, true);
             #[cfg(windows)]
             activation::refresh_frame(window);
@@ -294,6 +299,19 @@ fn build(
             #[cfg(windows)]
             if let Some(hwnd) = activation::raw_hwnd(window) {
                 win32::register_pasteable_own_window(hwnd);
+            }
+        })
+        .on_visibility(|s, visible, _| {
+            let was_visible = UI_WINDOWS.with(|cell| {
+                let mut reg = cell.borrow_mut();
+                let previous = std::mem::replace(&mut reg.notes_visible, visible);
+                sync_secondary_count(&reg);
+                previous
+            });
+            if was_visible && !visible {
+                s.window_visible = false;
+                s.release_idle_caches();
+                trim_after_secondary_hide();
             }
         })
         .on_window_geometry(|s, geometry, _| {

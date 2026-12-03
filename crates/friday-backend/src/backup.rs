@@ -1872,7 +1872,9 @@ fn write_pre_import(
         .collect();
     for expired in expired_pre_imports(&names, PRE_IMPORT_KEEP) {
         if let Err(error) = fs::remove_file(dir.join(&expired)) {
-            crate::log_warn!("Friday: 古い読み込み前のバックアップを消せません: {expired}: {error}");
+            crate::log_warn!(
+                "Friday: 古い読み込み前のバックアップを消せません: {expired}: {error}"
+            );
         }
     }
     Ok(path)

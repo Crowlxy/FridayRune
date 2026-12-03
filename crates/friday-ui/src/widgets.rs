@@ -412,13 +412,55 @@ const FALLBACK_SCRIM_ALPHA: f32 = 0.94;
 ///
 /// Both keep the 1px `panel_border` and continuous corners.
 pub fn window_surface(base: El, s: &FridayUiState, t: &FridayTheme) -> El {
+    window_surface_with(base, s, t, SurfaceDensity::Standard)
+}
+
+/// How much scrim the window surface lays over the live Acrylic blur.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceDensity {
+    /// Palette, Notes, Settings: the calibrated scrim (`acrylic_scrim_alpha`).
+    Standard,
+    /// Window Switcher and Tile Launcher: a thin veil so the desktop stays visible behind the
+    /// board (`materials.md`: thinner materials keep more of the surrounding context visible).
+    Airy,
+}
+
+impl SurfaceDensity {
+    /// Share of the standard scrim and luminosity blend that stays on the surface.
+    const fn scrim_scale(self) -> f32 {
+        match self {
+            Self::Standard => 1.0,
+            Self::Airy => AIRY_SCRIM_SCALE,
+        }
+    }
+
+    const fn luminosity_scale(self) -> f32 {
+        match self {
+            Self::Standard => 1.0,
+            Self::Airy => AIRY_LUMINOSITY_SCALE,
+        }
+    }
+}
+
+/// `Airy` keeps ~55 % of the standard scrim (default 0.62 dark → 0.34, 0.74 light → 0.41) and
+/// ~60 % of the luminosity blend, so the live blur carries the surface rather than a tint.
+const AIRY_SCRIM_SCALE: f32 = 0.55;
+const AIRY_LUMINOSITY_SCALE: f32 = 0.6;
+
+/// [`window_surface`] with an explicit [`SurfaceDensity`]; `Opaque` ignores the density.
+pub fn window_surface_with(
+    base: El,
+    s: &FridayUiState,
+    t: &FridayTheme,
+    density: SurfaceDensity,
+) -> El {
     let st = s.backend.settings();
     let base = base.continuous_corners();
     match st.surface_material {
         SurfaceMaterial::Acrylic => {
             let o = (st.acrylic_opacity / 100.0).clamp(0.0, 1.0);
-            let lum = (st.acrylic_luminosity / 100.0).clamp(0.0, 1.0);
-            let mut alpha = acrylic_scrim_alpha(st.acrylic_opacity, t.dark);
+            let lum = (st.acrylic_luminosity / 100.0).clamp(0.0, 1.0) * density.luminosity_scale();
+            let mut alpha = acrylic_scrim_alpha(st.acrylic_opacity, t.dark) * density.scrim_scale();
             if !t.acrylic_live {
                 alpha = alpha.max(FALLBACK_SCRIM_ALPHA);
             }

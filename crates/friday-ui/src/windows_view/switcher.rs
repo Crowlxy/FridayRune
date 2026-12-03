@@ -9,9 +9,10 @@ use friday_core::window_layout::{
 use friday_core::window_switch::{
     FOOTER_HEIGHT, FlowLayout, HEADER_HEIGHT, PAD_X, PAD_Y, TITLE_HEIGHT, flow,
 };
-use rune::{Color, Cx, El, Shortcut, SurfaceFit, TextStyle, col, el, row, text, text_input};
+use rune::{Cx, El, Shortcut, SurfaceFit, TextStyle, col, el, row, text, text_input};
 
-use super::surface_window;
+use super::surface_window_airy;
+use crate::glass::{Glass, glass_layer, glass_surface};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::palette::rows::os_icon;
@@ -304,50 +305,46 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
     let page = layout.slots.get(selected).map_or(0, |slot| slot.page);
     let header_height = s.switcher_header_height() as f32;
     let hidden = header_height == 0.0;
-    // C# `Ui/TextField` (TileFieldHeight 28, TileFieldFontSize 13, inset 10, ControlCornerRadius
-    // 8). The field always holds focus here: SelectionBrush face and a NeutralAccent border.
-    // While the header is collapsed it stays focused but takes no space (C# header Opacity 0).
-    let field = row()
+    let mut field = row()
         .key("switcher-query-field")
         .grow(1.0)
         .min_w(0.0)
         .h(if hidden { 0.0 } else { dim::TILE_FIELD_HEIGHT })
         .px(dim::TILE_FIELD_INSET)
+        .gap(6.0)
         .center_y()
         .radius(dim::RADIUS_CONTROL)
         .continuous_corners()
-        .fill(if hidden {
-            Color::TRANSPARENT
-        } else {
-            t.selection
-        })
-        .border(
-            1.0,
-            if hidden {
-                Color::TRANSPARENT
-            } else {
-                t.neutral_accent
-            },
-        )
-        .opacity(if hidden { 0.0 } else { 1.0 })
-        .child(
-            text_input(&s.switcher.query, TextStyle::new(13.0, 400.0).lh(18.0))
-                .key("switcher-query")
-                .label("ウィンドウを絞り込む")
-                .placeholder("入力して絞り込み（題名・アプリ名）", t.text_tertiary)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(if hidden { 0.0 } else { 18.0 })
-                .color(t.text_primary)
-                .autofocus()
-                .single_line()
-                .on_edit(|s: &mut FridayUiState| &mut s.switcher.query)
-                .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx))
-                .on_input_change(|s: &mut FridayUiState, tx| {
-                    s.switcher_input_changed();
-                    tx.wake_after(Duration::ZERO);
-                }),
-        );
+        .opacity(if hidden { 0.0 } else { 1.0 });
+    if !hidden {
+        field = field
+            .child(glass_layer(
+                "switcher-query-glass",
+                Glass::Regular,
+                dim::RADIUS_CONTROL,
+                t,
+                0.03,
+            ))
+            .child(glyph(glyphs::SEARCH, 13.0, t.text_tertiary));
+    }
+    let field = field.child(
+        text_input(&s.switcher.query, TextStyle::new(13.0, 400.0).lh(18.0))
+            .key("switcher-query")
+            .label("ウィンドウを絞り込む")
+            .placeholder("入力して絞り込み（題名・アプリ名）", t.text_tertiary)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(if hidden { 0.0 } else { 18.0 })
+            .color(t.text_primary)
+            .autofocus()
+            .single_line()
+            .on_edit(|s: &mut FridayUiState| &mut s.switcher.query)
+            .on_input_key(|s: &mut FridayUiState, ev, tx| s.handle_key(ev, tx))
+            .on_input_change(|s: &mut FridayUiState, tx| {
+                s.switcher_input_changed();
+                tx.wake_after(Duration::ZERO);
+            }),
+    );
     let mut header = row()
         .key("switcher-header")
         .w_full()
@@ -421,8 +418,10 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
                     None,
                     None,
                 )
-                .radius(dim::RADIUS_CONTROL + RING_OFFSET - 3.0)
-                .border(3.0, t.neutral_accent),
+                // Concentric with the 8 px card it frames: inner radius + gap = outer radius.
+                .radius(dim::RADIUS_CONTROL + RING_OFFSET)
+                .continuous_corners()
+                .border(1.5, t.neutral_accent),
         );
     }
 
@@ -449,33 +448,49 @@ pub fn switcher_view(s: &FridayUiState, t: &FridayTheme, _cx: &mut Cx<FridayUiSt
                 .w_full()
                 .h(FOOTER_HEIGHT as f32)
                 .center()
-                .child(
-                    text(hint)
-                        .key("switcher-page")
-                        // C# `BarFontSize` (13).
-                        .font(typo::row_subtitle())
-                        .color(t.text_secondary),
-                ),
+                .child(glass_surface(
+                    el().key("switcher-footer-pill"),
+                    "switcher-footer-glass",
+                    Glass::Regular,
+                    12.0,
+                    t,
+                    0.0,
+                    row().px(12.0).py(4.0).center_y().child(
+                        text(hint)
+                            .key("switcher-page")
+                            .font(typo::row_subtitle())
+                            .color(t.text_primary),
+                    ),
+                )),
         );
     }
-    surface_window("switcher-root", "ウィンドウ切り替え", s, t, content)
+    surface_window_airy("switcher-root", "ウィンドウ切り替え", s, t, content)
 }
 
 fn chip(label: &str, monitor: bool, t: &FridayTheme) -> El {
-    // C# `ConfigureChip`: TileFieldHeight 28, PaletteRowRadius 6, BarFontSize 13.
-    el().role("button")
-        .label(label)
-        .h(dim::TILE_FIELD_HEIGHT)
-        .px(10.0)
-        .radius(dim::RADIUS_ROW)
-        .fill(t.neutral_accent)
-        .center()
-        .on_press(move |s: &mut FridayUiState| s.switcher_toggle_filter(monitor))
-        .child(
-            text(label)
-                .font(typo::row_subtitle())
-                .color(t.on_neutral_accent),
-        )
+    let key = if monitor {
+        "switcher-chip-monitor"
+    } else {
+        "switcher-chip-app"
+    };
+    glass_surface(
+        el().key(key)
+            .role("button")
+            .label(label)
+            .h(dim::TILE_FIELD_HEIGHT)
+            .on_press(move |s: &mut FridayUiState| s.switcher_toggle_filter(monitor)),
+        format!("{key}-glass"),
+        Glass::Regular,
+        dim::RADIUS_CONTROL,
+        t,
+        0.04,
+        row()
+            .h_full()
+            .px(10.0)
+            .center()
+            .hover(t.row_hover)
+            .child(text(label).font(typo::row_subtitle()).color(t.text_primary)),
+    )
 }
 
 fn card(
@@ -555,9 +570,10 @@ fn card(
         thumb = thumb.child(app_icon(32.0));
     }
 
-    // C# card: ControlCornerRadius 8 on ControlSurfaceBrush.
-    col()
-        .key(format!("switch-card-{idx}"))
+    // Content-layer cards stay on calm translucent surfaces (never Liquid Glass —
+    // `liquid-glass.md › Where the material belongs` & DEC-0035). Selection is communicated by
+    // the concentric 17 px ring and a subtle surface lift without remounting the card subtree.
+    el().key(format!("switch-card-{idx}"))
         .role("option")
         .label(window.title.as_str())
         .help(if window.minimized {
@@ -568,13 +584,14 @@ fn card(
         .checked(selected)
         .w_full()
         .radius(dim::RADIUS_CONTROL)
+        .continuous_corners()
         .clip_rounded(dim::RADIUS_CONTROL)
-        .fill(t.control_surface)
-        .child(band)
-        .child(thumb)
+        .fill(if selected { t.selection } else { t.card_fill })
+        .border(1.0, t.card_stroke)
         .on_hover(move |s: &mut FridayUiState| s.switcher_selected = idx)
         .on_press_tx(move |s: &mut FridayUiState, tx| {
             s.activate_switcher_window(idx);
             tx.wake_after(Duration::ZERO);
         })
+        .child(col().w_full().child(band).child(thumb))
 }
