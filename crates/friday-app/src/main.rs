@@ -1997,20 +1997,117 @@ fn build_friday_tray_icon() -> TrayIcon {
     TrayIcon::rgba(W as u32, H as u32, px)
 }
 
-fn build_tray_menu(palette_label: &str) -> Vec<TrayItem> {
-    vec![
-        TrayItem::action("open-palette", palette_label),
-        TrayItem::action("open-files", "ファイル検索"),
-        TrayItem::action("open-clipboard", "クリップボード履歴"),
-        TrayItem::action("open-tiles", "タイルランチャー"),
-        TrayItem::action("open-notes", "Notes"),
-        TrayItem::action("open-switcher", "ウィンドウ切り替え"),
-        TrayItem::Separator,
-        TrayItem::action("rebind-hotkeys", "ホットキーを再登録"),
-        TrayItem::action("open-settings", "設定…"),
-        TrayItem::Separator,
-        TrayItem::action("quit", "終了"),
-    ]
+/// What the tray menu shows (C# `ShowTrayMenu`, audit L-03). Kept so a settings change and a
+/// staged update can each rebuild the menu with the other's last values.
+#[derive(Clone, PartialEq, Eq)]
+struct TrayMenu {
+    palette_label: String,
+    clipboard: bool,
+    tiles: bool,
+    notes: bool,
+    switcher: bool,
+    updates_enabled: bool,
+    ready_version: Option<String>,
+}
+
+impl Default for TrayMenu {
+    fn default() -> Self {
+        Self {
+            palette_label: "表示".to_owned(),
+            clipboard: true,
+            tiles: true,
+            notes: true,
+            switcher: true,
+            updates_enabled: false,
+            ready_version: None,
+        }
+    }
+}
+
+static TRAY_MENU: Mutex<Option<TrayMenu>> = Mutex::new(None);
+/// 「更新を確認」 from the tray: the result is reported with a notice once the check ends.
+static TRAY_UPDATE_CHECK: AtomicBool = AtomicBool::new(false);
+
+fn build_tray_menu(menu: &TrayMenu) -> Vec<TrayItem> {
+    let mut items = Vec::new();
+    if let Some(version) = &menu.ready_version {
+        items.push(TrayItem::action(
+            "restart-update",
+            format!("再起動して {version} に更新"),
+        ));
+        items.push(TrayItem::Separator);
+    }
+    items.push(TrayItem::action("open-palette", &menu.palette_label));
+    items.push(TrayItem::action("open-files", "ファイル検索"));
+    // Disabled features are left out, as C# does for the tile launcher.
+    for (on, id, label) in [
+        (menu.clipboard, "open-clipboard", "クリップボード履歴"),
+        (menu.tiles, "open-tiles", "タイルランチャー"),
+        (menu.notes, "open-notes", "Notes"),
+        (menu.switcher, "open-switcher", "ウィンドウ切り替え"),
+    ] {
+        if on {
+            items.push(TrayItem::action(id, label));
+        }
+    }
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::action("rebind-hotkeys", "ホットキーを再登録"));
+    items.push(TrayItem::action("open-settings", "設定…"));
+    items.push(TrayItem::action("open-settings-file", "設定ファイルを開く"));
+    if menu.updates_enabled && menu.ready_version.is_none() {
+        items.push(TrayItem::action("check-updates", "更新を確認"));
+    }
+    items.push(TrayItem::Separator);
+    items.push(TrayItem::action("quit", "終了"));
+    items
+}
+
+/// Applies `change` to the remembered menu and sets it on the tray when it differs.
+fn update_tray_menu(change: impl FnOnce(&mut TrayMenu)) {
+    let Ok(mut slot) = TRAY_MENU.lock() else {
+        return;
+    };
+    let before = slot.clone();
+    let menu = slot.get_or_insert_with(TrayMenu::default);
+    change(menu);
+    if before.as_ref() == Some(menu) {
+        return;
+    }
+    let tray = WINDOW_BRIDGE
+        .get()
+        .and_then(|b| b.tray.lock().ok().and_then(|t| t.clone()));
+    if let Some(tray) = tray {
+        tray.set_menu(build_tray_menu(menu));
+    }
+}
+
+/// Tray 「設定ファイルを開く」 (C# `OpenSettingsFile`).
+fn open_settings_file() {
+    let path = FridayPaths::resolve().settings_json();
+    if let Err(error) = friday_backend::win32::shell_open(&path.to_string_lossy()) {
+        notice::show("Friday", &error, notice::NoticeKind::Error, None);
+    }
+}
+
+/// Tray 「更新を確認」 finished: say what was found unless a staged update already announced
+/// itself (C# `CheckForUpdatesFromTray`).
+fn report_tray_update_check(s: &FridayUiState) {
+    if !TRAY_UPDATE_CHECK.load(Ordering::Acquire) {
+        return;
+    }
+    let status = s.backend.update_status();
+    if status.busy {
+        return;
+    }
+    TRAY_UPDATE_CHECK.store(false, Ordering::Release);
+    if status.ready_version.is_none() {
+        notice::show(
+            "Friday の更新",
+            &status.status_text,
+            notice::NoticeKind::Info,
+            None,
+        );
+    }
 }
 
 fn maybe_retry_conflicted_shortcuts(handle: &AppHandle<FridayUiState>, st: &FridaySettings) {
@@ -2042,7 +2139,7 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
     let spec = TraySpec::new(instance_id(), "Friday", build_friday_tray_icon())
         .tooltip("Friday")
         // C# App.xaml.cs:549 「表示」 (shortcut shown beside it), :558 「終了」.
-        .menu(build_tray_menu("表示"));
+        .menu(build_tray_menu(&TrayMenu::default()));
 
     Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => {
@@ -2054,6 +2151,15 @@ fn spawn_tray(handle: AppHandle<FridayUiState>) -> Option<Tray> {
         }
         TrayEvent::Menu(id) => match id.as_str() {
             "quit" => handle.quit(),
+            "restart-update" => restart_to_update_from_notice(),
+            "open-settings-file" => open_settings_file(),
+            "check-updates" => {
+                handle.update_if(|s, _tx| {
+                    TRAY_UPDATE_CHECK.store(true, Ordering::Release);
+                    s.backend.check_for_updates(true);
+                    false
+                });
+            }
             "rebind-hotkeys" => {
                 let h = handle.clone();
                 handle.update_if(move |s, _tx| {
@@ -2661,7 +2767,13 @@ fn register_shortcuts(
             }
             (None, _) => format!("表示（競合: {}）", failed.join(", ")),
         };
-        tray.set_menu(build_tray_menu(&menu_label));
+        update_tray_menu(|menu| {
+            menu.palette_label = menu_label;
+            menu.clipboard = st.clipboard_enabled;
+            menu.tiles = st.tile_launcher_enabled;
+            menu.notes = st.notes_enabled;
+            menu.switcher = st.window_management_enabled;
+        });
     }
 }
 
@@ -2743,7 +2855,13 @@ fn restart_to_update_from_notice() {
 /// C# `UpdateService.Staged`: a newly staged version shows 「再起動して更新」 once.
 fn notify_update_staged(s: &FridayUiState) {
     static LAST: Mutex<Option<String>> = Mutex::new(None);
-    let ready = s.backend.update_status().ready_version;
+    let status = s.backend.update_status();
+    update_tray_menu(|menu| {
+        menu.updates_enabled = status.enabled;
+        menu.ready_version.clone_from(&status.ready_version);
+    });
+    report_tray_update_check(s);
+    let ready = status.ready_version;
     let Ok(mut last) = LAST.lock() else {
         return;
     };

@@ -474,19 +474,28 @@ impl AiConfig {
         if !self.default_provider.is_empty() {
             return self.default_provider.clone();
         }
-        for (id, on) in [
-            ("ollama", self.ollama_enabled),
+        // C# `AiPolicy.ProviderOrder` / `AiRouter` (audit A-06): the first enabled provider that is
+        // ready, else the first enabled one (its own error then explains why). A CLI is ready when
+        // it is found; Ollama and the browser AIs count as ready (no network probe per question).
+        // Gemini is never chosen automatically (C# has no Gemini provider; ask it with @gemini).
+        let order = [
             ("claude", self.claude_enabled),
             ("codex", self.codex_enabled),
-            ("gemini", self.gemini_enabled),
+            ("ollama", self.ollama_enabled),
             ("chatgpt", self.chatgpt_enabled),
             ("copilot", self.copilot_enabled),
-        ] {
-            if on {
-                return id.to_owned();
-            }
-        }
-        String::new()
+        ];
+        let ready = |id: &str| match id {
+            "claude" => resolve_cli("claude", &self.claude_executable).is_some(),
+            "codex" => resolve_cli("codex", &self.codex_executable).is_some(),
+            _ => true,
+        };
+        order
+            .iter()
+            .find(|(id, on)| *on && ready(id))
+            .or_else(|| order.iter().find(|(_, on)| *on))
+            .map(|(id, _)| (*id).to_owned())
+            .unwrap_or_default()
     }
 }
 
@@ -816,7 +825,8 @@ pub(crate) fn resolve_cli(default_name: &str, configured: &str) -> Option<String
     None
 }
 
-/// Streams a local Ollama `/api/generate` response over raw HTTP/1.1 `TcpStream`.
+/// Streams a local Ollama `/api/chat` response over raw HTTP/1.1 `TcpStream` (C#
+/// `OllamaProtocol.ChatBody`: the instruction as a `system` message, the question as `user`).
 fn run_ollama(
     cfg: &AiConfig,
     prompt: &str,
@@ -847,14 +857,16 @@ fn run_ollama(
     let model = cfg.ollama_model_or_default();
     let body = serde_json::json!({
         "model": model,
-        "prompt": prompt,
-        "system": CONVERSATION_INSTRUCTION,
-        "stream": true
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": CONVERSATION_INSTRUCTION},
+            {"role": "user", "content": prompt},
+        ],
     })
     .to_string();
 
     let req = format!(
-        "POST /api/generate HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST /api/chat HTTP/1.1\r\nHost: {endpoint}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     if let Err(err) = stream.write_all(req.as_bytes()) {
@@ -972,7 +984,11 @@ fn stream_ollama_response(
                     )
                 }
                 Ok(value) if value.get("done").and_then(Value::as_bool).is_some() => {
-                    if let Some(piece) = value.get("response").and_then(Value::as_str)
+                    // `/api/chat` streams `message.content`; `response` is the `/api/generate` form.
+                    if let Some(piece) = value
+                        .pointer("/message/content")
+                        .or_else(|| value.get("response"))
+                        .and_then(Value::as_str)
                         && !piece.is_empty()
                     {
                         acc.push_str(piece);
@@ -1905,6 +1921,22 @@ mod tests {
     }
 
     #[test]
+    fn ollama_reads_chat_message_content() {
+        let body = "{\"message\":{\"role\":\"assistant\",\"content\":\"こん\"},\"done\":false}
+{\"message\":{\"role\":\"assistant\",\"content\":\"にちは\"},\"done\":false}
+{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true}
+";
+        let updates = std::cell::RefCell::new(Vec::new());
+        stream_ollama_response(body.as_bytes(), &AtomicBool::new(false), &|text, status| {
+            updates.borrow_mut().push((text.to_owned(), status));
+        });
+        assert_eq!(
+            updates.into_inner().last().cloned(),
+            Some(("こんにちは".to_owned(), AiTurnStatus::Done))
+        );
+    }
+
+    #[test]
     fn ollama_preserves_partial_answer_and_reports_premature_end() {
         let first = b"{\"response\":\"partial\",\"done\":false}\n";
         let mut wire = format!("{:X}\r\n", first.len()).into_bytes();
@@ -1929,6 +1961,44 @@ mod tests {
             assert_eq!(updates[1].1, AiTurnStatus::Error);
             assert!(updates[1].0.starts_with("partial\n\nOllama"));
         }
+    }
+
+    #[test]
+    fn automatic_provider_follows_csharp_order() {
+        let off = AiConfig {
+            ollama_enabled: false,
+            claude_enabled: false,
+            codex_enabled: false,
+            gemini_enabled: false,
+            chatgpt_enabled: false,
+            copilot_enabled: false,
+            default_provider: String::new(),
+            ..AiConfig::default()
+        };
+        let cfg = AiConfig {
+            ollama_enabled: true,
+            chatgpt_enabled: true,
+            gemini_enabled: true,
+            ..off.clone()
+        };
+        assert_eq!(cfg.effective_default(), "ollama");
+        let cfg = AiConfig {
+            copilot_enabled: true,
+            chatgpt_enabled: true,
+            ..off.clone()
+        };
+        assert_eq!(cfg.effective_default(), "chatgpt");
+        // Gemini is never chosen automatically.
+        let cfg = AiConfig {
+            gemini_enabled: true,
+            ..off.clone()
+        };
+        assert_eq!(cfg.effective_default(), "");
+        let cfg = AiConfig {
+            default_provider: "gemini".to_owned(),
+            ..off
+        };
+        assert_eq!(cfg.effective_default(), "gemini");
     }
 
     #[test]

@@ -2184,7 +2184,7 @@ pub fn toggle_task_in_notes(notes: &mut [NoteDocument], task_id: &ItemId) -> Opt
 #[derive(Debug, Serialize, Deserialize)]
 struct SnippetDisk {
     id: Option<String>,
-    name: String,
+    name: Option<String>,
     keyword: Option<String>,
     template: Option<String>,
     text: Option<String>,
@@ -2203,8 +2203,35 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum SnippetsFile {
-    Wrapped { snippets: Vec<SnippetDisk> },
-    Legacy(Vec<SnippetDisk>),
+    Wrapped { snippets: Vec<Value> },
+    Legacy(Vec<Value>),
+}
+
+fn normalize_snippet(
+    item: &Value,
+    ids: &mut HashSet<String>,
+) -> Option<(String, String, SnippetDisk)> {
+    if !item.is_object() {
+        return None;
+    }
+    let mut snippet = SnippetDisk::deserialize(item).ok()?;
+    let name = snippet
+        .name
+        .take()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "無題".to_owned());
+    let id = snippet
+        .id
+        .take()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| format!("name:{name}"));
+    let mut unique = id.clone();
+    let mut suffix = 2;
+    while !ids.insert(unique.clone()) {
+        unique = format!("{id}#{suffix}");
+        suffix += 1;
+    }
+    Some((unique, name, snippet))
 }
 
 pub fn load_snippets(paths: &FridayPaths) -> Vec<SnippetEntry> {
@@ -2215,15 +2242,16 @@ pub fn load_snippets(paths: &FridayPaths) -> Vec<SnippetEntry> {
         Ok(SnippetsFile::Wrapped { snippets }) | Ok(SnippetsFile::Legacy(snippets)) => snippets,
         Err(_) => return Vec::new(),
     };
+    let mut ids = HashSet::new();
     items
-        .into_iter()
-        .enumerate()
-        .map(|(i, s)| {
+        .iter()
+        .filter_map(|item| normalize_snippet(item, &mut ids))
+        .map(|(id, name, s)| {
             let template = s.template.or(s.text).unwrap_or_default();
             let arguments = parse_placeholders(&template);
             SnippetEntry {
-                id: ItemId::from(s.id.unwrap_or_else(|| format!("snip:{i}")).as_str()),
-                name: s.name,
+                id: ItemId(id),
+                name,
                 keyword: s.keyword,
                 template,
                 shared: s.shared,
@@ -2254,17 +2282,17 @@ pub fn save_snippets(paths: &FridayPaths, entries: &[SnippetEntry]) -> Result<()
             .expect("validated snippet wrapper"),
         _ => unreachable!("validated snippet document"),
     };
-    let mut originals: std::collections::HashMap<_, _> = std::mem::take(items)
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| {
-            let id = item
-                .get("id")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("snip:{index}"), str::to_owned);
-            (id, item)
-        })
-        .collect();
+    let mut ids = HashSet::new();
+    let mut originals = std::collections::HashMap::new();
+    let mut invalid = Vec::new();
+    for item in std::mem::take(items) {
+        if let Some((id, _, _)) = normalize_snippet(&item, &mut ids) {
+            originals.insert(id, item);
+        } else if !item.is_null() {
+            // Leave malformed definitions in the file so the user can repair them.
+            invalid.push(item);
+        }
+    }
     *items = entries
         .iter()
         .map(|entry| {
@@ -2283,6 +2311,7 @@ pub fn save_snippets(paths: &FridayPaths, entries: &[SnippetEntry]) -> Result<()
             item["showConfirmation"] = Value::Bool(entry.show_confirmation);
             item
         })
+        .chain(invalid)
         .collect();
     let bytes = serde_json::to_vec_pretty(&raw).map_err(|error| error.to_string())?;
     write_atomic(&path, &bytes).map_err(|error| format!("スニペットを保存できません: {error}"))

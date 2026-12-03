@@ -177,7 +177,7 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
             SearchItem {
                 id: ItemId::from("friday:snippets"),
                 kind: ItemKind::BuiltinFeature,
-                title: "スニペット".to_owned(),
+                title: "スニペットを検索".to_owned(),
                 location: None,
                 target_path: "friday://snippets".to_owned(),
                 section: "よく使う項目".to_owned(),

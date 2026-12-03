@@ -22,6 +22,39 @@ use crate::widgets::glyph;
 const RING_OFFSET: f32 = 9.0;
 pub const WINDOW_THUMB_TRACE: &str = "window-thumbnail";
 
+fn exe_paths_equal(a: &str, b: &str) -> bool {
+    fn uppercase_char(c: char) -> char {
+        let mut uppercase = c.to_uppercase();
+        let first = uppercase.next().unwrap_or(c);
+        if uppercase.next().is_none() && c.is_ascii() == first.is_ascii() {
+            first
+        } else {
+            c
+        }
+    }
+
+    if a.is_ascii() && b.is_ascii() {
+        return a.eq_ignore_ascii_case(b);
+    }
+    a.chars()
+        .map(uppercase_char)
+        .eq(b.chars().map(uppercase_char))
+}
+
+#[cfg(test)]
+#[test]
+fn exe_path_comparison_ignores_case_without_expanding_characters() {
+    assert!(exe_paths_equal(
+        r"C:\Apps\EDITOR.exe",
+        r"c:\apps\editor.EXE"
+    ));
+    assert!(exe_paths_equal(r"C:\Straße.exe", r"c:\straße.EXE"));
+    assert!(exe_paths_equal(r"C:\Ångström.exe", r"c:\ångström.EXE"));
+    assert!(!exe_paths_equal(r"C:\Straße.exe", r"c:\STRASSE.exe"));
+    assert!(!exe_paths_equal(r"C:\ı.exe", r"c:\I.exe"));
+    assert!(!exe_paths_equal(r"C:\ſ.exe", r"c:\S.exe"));
+}
+
 #[derive(Default)]
 pub struct SwitcherSession {
     pub query: rune::TextEdit,
@@ -55,7 +88,7 @@ impl FridayUiState {
                     && session.app.as_ref().is_none_or(|app| {
                         w.exe_path
                             .as_ref()
-                            .is_some_and(|path| path.to_uppercase() == app.to_uppercase())
+                            .is_some_and(|path| exe_paths_equal(path, app))
                     })
                     && (query.is_empty()
                         || [&w.title, &w.app_name].iter().any(|value| {

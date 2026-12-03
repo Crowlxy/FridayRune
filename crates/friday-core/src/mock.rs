@@ -1798,9 +1798,9 @@ impl ActionService for MockBackend {
                 };
                 ActionResult::Success {
                     notice: if done {
-                        "タスクを完了にしました"
+                        "済みにしました"
                     } else {
-                        "タスクを未完了に戻しました"
+                        "未完了に戻しました"
                     }
                     .to_owned(),
                 }

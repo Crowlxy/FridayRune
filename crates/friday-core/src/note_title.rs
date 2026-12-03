@@ -640,6 +640,12 @@ mod tests {
     }
 
     #[test]
+    fn strips_link_destinations_with_balanced_parentheses() {
+        assert_eq!(note_display_title("無題", "[a](p_(q))"), "a");
+        assert_eq!(note_display_title("無題", "[a](p_(q_(r))) next"), "a next");
+    }
+
+    #[test]
     fn note_display_title_only_overrides_unnamed_notes() {
         assert_eq!(
             note_display_title("無題 2", "\n---\n# **Deploy** now\nrest"),

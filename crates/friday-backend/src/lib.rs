@@ -1194,13 +1194,13 @@ impl RealBackend {
             let verb = fallback_open_verb(entry.kind).to_owned();
             match entry.kind {
                 FallbackKind::WebSearch => {
-                    let Some(url) = entry.link else { continue };
+                    // Execution reports an invalid custom URL after the user chooses the row.
                     out.push(SearchItem {
                         id: ItemId(format!("fallback:web:{q}")),
                         kind: ItemKind::WebFallback,
                         title: entry.title,
                         location: None,
-                        target_path: url,
+                        target_path: entry.link.unwrap_or_default(),
                         section: section.clone(),
                         icon: IconHint::Browser,
                         pinned: false,
@@ -2851,7 +2851,7 @@ impl ActionService for RealBackend {
         // Web search fallback (`fallback:web:<query>`).
         if let Some(q) = target.0.strip_prefix("fallback:web:") {
             let url = match format_web_search_url(
-                &self.loaded_settings.web_search_engine,
+                &self.loaded_settings.settings.web_search_engine,
                 self.loaded_settings.web_search_custom_url.as_deref(),
                 q,
             ) {
@@ -2894,6 +2894,13 @@ impl ActionService for RealBackend {
                     action_id,
                     "paste" | "paste_plain" | "paste_snippet" | "paste-keep-open"
                 );
+                let clipboard_error = |message| {
+                    if should_paste {
+                        ActionResult::Error { message }
+                    } else {
+                        copy_failed(message)
+                    }
+                };
                 let paste_hwnd = self.last_foreground.as_ref().map(|(h, _)| *h);
                 let paste_app = self.last_foreground.as_ref().map(|(_, n)| n.clone());
                 // C# `TakePendingKeyword`: a snippet pasted into the window its keyword was typed
@@ -2926,7 +2933,7 @@ impl ActionService for RealBackend {
                         self.clipboard.write_to_system_clipboard(&txt)
                     };
                     if let Err(message) = written {
-                        return ActionResult::Error { message };
+                        return clipboard_error(message);
                     }
                     // C# `PerformClipAsync`: a used item moves to the top.
                     self.clipboard.promote(target);
@@ -2959,7 +2966,7 @@ impl ActionService for RealBackend {
                         self.clipboard.write_to_system_clipboard(&expanded)
                     };
                     if let Err(message) = write_res {
-                        return ActionResult::Error { message };
+                        return clipboard_error(message);
                     }
                     if should_paste && paste_hwnd.is_some() {
                         if let Err(message) = win32::paste_into_window_replacing(
@@ -2990,7 +2997,7 @@ impl ActionService for RealBackend {
                     self.clipboard.write_to_system_clipboard(&target.0)
                 };
                 if let Err(message) = write_res {
-                    return ActionResult::Error { message };
+                    return clipboard_error(message);
                 }
                 if should_paste && paste_hwnd.is_some() {
                     let backspaces = if action_id == "paste_snippet" {
@@ -3030,7 +3037,7 @@ impl ActionService for RealBackend {
                         }
                         .to_owned(),
                     },
-                    Err(message) => ActionResult::Error { message },
+                    Err(message) => copy_failed(message),
                 }
             }
             "copy-name" | "copy_name" => {
@@ -3044,7 +3051,7 @@ impl ActionService for RealBackend {
                     Ok(()) => ActionResult::Success {
                         notice: "名前をコピーしました".to_owned(),
                     },
-                    Err(message) => ActionResult::Error { message },
+                    Err(message) => copy_failed(message),
                 }
             }
             "copy-file" => {
@@ -3064,7 +3071,7 @@ impl ActionService for RealBackend {
                         }
                         .to_owned(),
                     },
-                    Err(message) => ActionResult::Error { message },
+                    Err(message) => copy_failed(message),
                 }
             }
             "forget-recent" => match self.forget_recent(target) {
@@ -3111,9 +3118,9 @@ impl ActionService for RealBackend {
                 };
                 ActionResult::Success {
                     notice: if done {
-                        "タスクを完了にしました".to_owned()
+                        "済みにしました".to_owned()
                     } else {
-                        "タスクを未完了に戻しました".to_owned()
+                        "未完了に戻しました".to_owned()
                     },
                 }
             }
@@ -4447,6 +4454,13 @@ fn definition_edit_id(id: String) -> String {
     }
 }
 
+fn copy_failed(error: String) -> ActionResult {
+    crate::log_warn!("クリップボードへ書けません: {error}");
+    ActionResult::Error {
+        message: "コピーできませんでした".to_owned(),
+    }
+}
+
 fn format_web_search_url(
     engine: &str,
     custom: Option<&str>,
@@ -4928,6 +4942,50 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_each_snippet_and_preserves_metadata_when_saving() {
+        let root = temp_root("snippets-normalize");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(
+            &paths.snippets_json(),
+            br#"{"snippets":[
+                {"name":"Given","text":"first","futureKey":1},
+                null,
+                {"id":"name:Given#2","text":null},
+                {"id":"name:Given","name":"  Kept  ","futureKey":2},
+                {"id":"invalid","name":42},
+                [],
+                {"id":"   ","name":"   ","enabled":false},
+                {"id":"NAME:Given","name":"Last","template":"legacy"}
+            ]}"#,
+        )
+        .unwrap();
+
+        let snippets = load_snippets(&paths);
+        let rows: Vec<_> = snippets
+            .iter()
+            .map(|s| (s.id.0.as_str(), s.name.as_str(), s.template.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("name:Given", "Given", "first"),
+                ("name:Given#2", "無題", ""),
+                ("name:Given#3", "  Kept  ", ""),
+                ("name:無題", "無題", ""),
+                ("NAME:Given", "Last", "legacy"),
+            ]
+        );
+        assert!(!snippets[3].enabled);
+        save_snippets(&paths, &snippets).unwrap();
+        let saved = read_json(paths.snippets_json());
+        assert_eq!(saved["snippets"][0]["futureKey"], 1);
+        assert_eq!(saved["snippets"][2]["futureKey"], 2);
+        assert_eq!(saved["snippets"][5]["id"], "invalid");
+        assert_eq!(load_snippets(&paths), snippets);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn snippet_confirmation_round_trips_and_preserves_unknown_keys() {
         let root = temp_root("snippet-confirmation");
         let paths = FridayPaths::from_root(&root);
@@ -5281,6 +5339,29 @@ mod tests {
         ] {
             assert!(format_web_search_url("Custom", bad, "query").is_err());
         }
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn invalid_custom_web_search_still_offers_a_fallback_and_reports_execution_error() {
+        let root = temp_root("web-search-invalid");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(
+            &paths.settings_json(),
+            br#"{"webSearch":{"engine":"Custom"}}"#,
+        )
+        .unwrap();
+        let mut backend = RealBackend::start_in(paths, false);
+        let web = backend
+            .build_fallbacks("query")
+            .into_iter()
+            .find(|item| item.kind == ItemKind::WebFallback)
+            .unwrap();
+        assert!(matches!(
+            backend.execute("open", &web.id, false),
+            ActionResult::Error { message } if message == "検索エンジンの URL が設定されていません"
+        ));
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }

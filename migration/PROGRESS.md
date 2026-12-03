@@ -278,3 +278,13 @@
 - M6: スニペットの「挿入時に通知する」と、キーワード展開後の短い通知（DEC-0023 の保留を解除）。
 - M26: 検索エンジンを C# の名前で書く（`Yahoo` → `YahooJapan`）。M27: 初回の settings.json に C# の既定値。M28: 7e78925 で対応済み。方針は DEC-0031。
 - 検証: `friday-core` 62、`friday-backend` 153 + 3 ignored、`friday-ui` 223、`friday-app` 8 件 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。通知の実機表示は確認していない。
+
+## 2026-12-03 — 低優先度のパリティ監査 D1・D5・W1・M3・B2-06・L22
+
+- 直接パス、同じアプリでの絞り込み、スニペットの読み込み、Web 検索のフォールバックと、関連するコマンド名・通知文言を修正した。括弧付き Markdown リンクのノート題名を含め、6 件の回帰テストを追加した。方針と対象外は DEC-0032。
+- 指定の tooling 付きテストは 454 件成功、3 件は既存の除外。ワークスペース全体の Clippy は完走し、並行作業中のアプリのトレイ項目に不要な借用の警告が 1 件出た。
+
+## 2026-12-03 — パリティ監査 低優先度（トレイ・スタートアップ・AI）
+
+- L-03、L-05、A-06、B2-13。保留と理由は DEC-0033。
+- 検証: `friday-core` 63、`friday-backend` 159 + 3 ignored、`friday-ui` 224、`friday-app` 8 件 PASS（全体実行で既知の不安定なテスト `stages_private_release_with_cross_host_redirect` が 1 回失敗、単独の再実行 2 回は PASS）。`cargo clippy --workspace --lib --tests --bins` 警告なし。トレイの実機表示は確認していない。

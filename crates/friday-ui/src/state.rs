@@ -2339,9 +2339,9 @@ impl FridayUiState {
             match result {
                 Ok(done) => self.set_hud(
                     if done {
-                        "タスクを完了にしました"
+                        "済みにしました"
                     } else {
-                        "タスクを未完了に戻しました"
+                        "未完了に戻しました"
                     },
                     false,
                 ),

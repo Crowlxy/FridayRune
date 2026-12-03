@@ -51,19 +51,16 @@ impl DirectPath {
         let text = text
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
-            .unwrap_or(text);
+            .unwrap_or(text)
+            .trim();
         let text = if let Some(rest) = text.strip_prefix("~/").or_else(|| text.strip_prefix("~\\"))
         {
             home?.join(rest).into_os_string().into_string().ok()?
         } else {
             expand_environment(text)
         };
-        // An extended-length prefix (`\\?\C:\…`, C# `DirectPath.Parse`) is the only `?` allowed.
-        let body = [r"\\?\", "//?/"]
-            .iter()
-            .find_map(|prefix| text.strip_prefix(prefix))
-            .unwrap_or(&text);
-        if body.contains(['*', '?', '"', '\0', '\r', '\n']) {
+        // Windows Path.GetInvalidPathChars excludes wildcards, including the ? in an extended path.
+        if text.bytes().any(|b| matches!(b, 0..=31 | b'"' | b'|')) {
             return None;
         }
         #[cfg(windows)]
@@ -478,13 +475,29 @@ mod tests {
             r"C:relative",
             r"\relative",
             r"\\server",
-            r"C:\*.rs",
-            r"C:\a?b",
-            r"\\?\C:\a?b",
             "ext:md",
             "content:text",
         ] {
             assert!(DirectPath::parse(query, Some(home)).is_none(), "{query}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trims_whitespace_inside_path_quotes() {
+        let path = DirectPath::parse(r#"" C:\Windows ""#, None).unwrap();
+        assert_eq!(path.path, Path::new(r"C:\Windows"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn accepts_wildcards_and_rejects_windows_invalid_path_characters() {
+        for query in [r"C:\*.rs", r"C:\a?b", r"\\?\C:\a?b", r"C:\a<b>"] {
+            assert!(DirectPath::parse(query, None).is_some(), "{query}");
+        }
+        for invalid in ('\0'..='\x1f').chain(['"', '|']) {
+            let query = format!(r"C:\a{invalid}b");
+            assert!(DirectPath::parse(&query, None).is_none(), "{query:?}");
         }
     }
 

@@ -1049,7 +1049,7 @@ mod imp {
 
     pub fn trash_file(path: &str) -> Result<(), String> {
         if !is_fixed_drive_recyclable(path) {
-            return Err("この場所のファイルはゴミ箱へ移動できません".to_owned());
+            return Err("この場所の項目はゴミ箱へ移動できません".to_owned());
         }
         trash_file_with_owner(path, 0, 0)
     }

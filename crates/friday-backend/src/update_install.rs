@@ -249,6 +249,12 @@ pub fn launch_installed(directory: &Path) -> Result<(), String> {
 }
 
 pub(super) fn maintain_installation(start_with_windows: bool) {
+    // C# `SyncStartupRegistration` (audit L-05): with the setting off, a registration left from an
+    // earlier run is removed at every start (one registry call). Turning it on is only re-applied
+    // by an installed copy, so a portable or development build never registers itself.
+    if !start_with_windows && let Err(error) = crate::win32::sync_startup_registration(false) {
+        crate::log_warn!("{error}");
+    }
     let Some((root, directory)) = installed_directory() else {
         return;
     };
