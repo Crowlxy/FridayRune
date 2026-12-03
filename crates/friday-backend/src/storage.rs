@@ -442,6 +442,12 @@ impl LoadedSettings {
         {
             s.clipboard_max_items = max.clamp(0, i64::from(u32::MAX)) as u32;
         }
+        s.browser = raw
+            .get("browser")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(str::to_owned);
         s.clipboard_excluded_apps = nested_str_list(&raw, "clipboard", "excludedApps");
         s.clipboard_excluded_titles = nested_str_list(&raw, "clipboard", "excludedWindowTitles");
 
@@ -625,15 +631,24 @@ impl LoadedSettings {
         );
         set_nested_str(&mut self.raw, "notes", "tasksHotkey", &s.tasks_hotkey);
         set_nested_str(&mut self.raw, "ai", "actionsHotkey", &s.ai_hotkey);
-        for (key, list) in [
-            ("excludedApps", &s.clipboard_excluded_apps),
-            ("excludedWindowTitles", &s.clipboard_excluded_titles),
+        let mut disabled = s.fallbacks_disabled.clone();
+        disabled.sort();
+        disabled.dedup();
+        for (section, key, list) in [
+            ("clipboard", "excludedApps", &s.clipboard_excluded_apps),
+            (
+                "clipboard",
+                "excludedWindowTitles",
+                &s.clipboard_excluded_titles,
+            ),
+            ("fallbacks", "order", &s.fallbacks_order),
+            ("fallbacks", "disabled", &disabled),
         ] {
-            let present = self.raw.get("clipboard").and_then(|c| c.get(key)).is_some();
+            let present = self.raw.get(section).and_then(|c| c.get(key)).is_some();
             if present || !list.is_empty() {
                 let entry = self
                     .raw
-                    .entry("clipboard".to_owned())
+                    .entry(section.to_owned())
                     .or_insert_with(|| Value::Object(Map::new()));
                 if let Some(obj) = entry.as_object_mut() {
                     obj.insert(
@@ -824,6 +839,18 @@ impl LoadedSettings {
             i64::from(s.window_gap.clamp(0, 32)),
         );
         set_nested_str(&mut self.raw, "webSearch", "engine", &s.web_search_engine);
+        // C# writes `"browser": null` for Windows' default; untouched files stay without the key.
+        match &s.browser {
+            Some(key) => {
+                self.raw
+                    .insert("browser".to_owned(), Value::String(key.clone()));
+            }
+            None => {
+                if self.raw.contains_key("browser") {
+                    self.raw.insert("browser".to_owned(), Value::Null);
+                }
+            }
+        }
         self.window_gap = s.window_gap.clamp(0, 32);
         self.web_search_engine = s.web_search_engine.clone();
         self.ai.default_provider = s.ai_default_provider.clone();
@@ -2054,6 +2081,48 @@ mod tests {
             saved.raw["windowManagement"]["hotkeys"]
                 .get("restore")
                 .is_none()
+        );
+    }
+
+    /// Lists the browsers registered on this PC (run by hand: depends on this PC).
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn lists_registered_browsers_on_this_pc() {
+        let browsers = crate::win32::registered_browsers();
+        eprintln!("{browsers:?}");
+        assert!(!browsers.is_empty());
+    }
+
+    #[test]
+    fn fallbacks_and_browser_round_trip_like_csharp() {
+        let paths = FridayPaths::from_root(crate::tests::temp_root("fallbacks-browser"));
+        write_atomic(
+            &paths.settings_json(),
+            br#"{"browser":"Firefox-308046B0AF4A39CB"}"#,
+        )
+        .unwrap();
+        let mut loaded = LoadedSettings::load(&paths);
+        assert_eq!(
+            loaded.settings.browser.as_deref(),
+            Some("Firefox-308046B0AF4A39CB")
+        );
+        assert!(loaded.raw.get("fallbacks").is_none());
+        loaded.settings.browser = None;
+        loaded.settings.fallbacks_order = vec!["ai".into(), "web".into()];
+        loaded.settings.fallbacks_disabled = vec!["web".into(), "files".into()];
+        let settings = loaded.settings.clone();
+        loaded.save(&paths, &settings).unwrap();
+        let saved = LoadedSettings::load(&paths);
+        assert!(
+            saved.raw["browser"].is_null(),
+            "C# writes null for the default"
+        );
+        assert_eq!(saved.settings.browser, None);
+        assert_eq!(saved.settings.fallbacks_order, ["ai", "web"]);
+        assert_eq!(
+            saved.raw["fallbacks"]["disabled"],
+            serde_json::json!(["files", "web"])
         );
     }
 

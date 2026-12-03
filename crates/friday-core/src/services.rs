@@ -417,6 +417,18 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Forgets the file opened by [`Self::open_backup`].
     fn close_backup(&mut self) {}
 
+    /// Settings › 検索アクション: every fallback destination as (id, title) in the saved order,
+    /// disabled ones included (C# `Fallbacks.Available`).
+    fn fallback_destinations(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
+    /// Browsers registered under `StartMenuInternet` as (key, name), sorted by name
+    /// (C# `BrowserCatalog.Enumerate`).
+    fn registered_browsers(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     /// Configured Quicklinks exposed to Settings › Quicklinks.
     fn quicklinks(&self) -> Vec<QuicklinkEntry> {
         Vec::new()

@@ -391,6 +391,10 @@ pub struct FridaySettings {
     pub fallbacks_order: Vec<String>,
     #[serde(default)]
     pub fallbacks_disabled: Vec<String>,
+    /// Browser for web searches and URL Quicklinks: a key under
+    /// `SOFTWARE\Clients\StartMenuInternet` (C# `browser`). `None` is Windows' default.
+    #[serde(default)]
+    pub browser: Option<String>,
     pub shared_definitions_enabled: bool,
     /// Check GitHub Releases for a newer version 30 s after start and every 4 h
     /// (C# `update.checkAutomatically`, default true).
@@ -481,6 +485,7 @@ impl Default for FridaySettings {
             web_search_engine: default_web_search_engine(),
             fallbacks_order: Vec::new(),
             fallbacks_disabled: Vec::new(),
+            browser: None,
             shared_definitions_enabled: true,
             update_check_automatically: true,
         }

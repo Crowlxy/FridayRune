@@ -3259,6 +3259,51 @@ impl FridayUiState {
         true
     }
 
+    /// Settings › 検索アクション: shows or hides fallback `id` in the launcher.
+    pub fn toggle_fallback(&mut self, id: &str) {
+        let disabled = &mut self.backend.settings_mut().fallbacks_disabled;
+        if let Some(i) = disabled.iter().position(|d| d == id) {
+            disabled.remove(i);
+        } else {
+            disabled.push(id.to_owned());
+        }
+        self.notify_settings_changed();
+    }
+
+    /// Settings › 検索アクション 「上へ」「下へ」: saves the whole shown order (C# `MoveFallback`).
+    pub fn move_fallback(&mut self, id: &str, delta: isize) {
+        let shown: Vec<String> = self
+            .backend
+            .fallback_destinations()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let order = friday_core::palette::move_fallback(&shown, id, delta);
+        if order != shown {
+            self.backend.settings_mut().fallbacks_order = order;
+            self.notify_settings_changed();
+        }
+    }
+
+    /// Settings › 検索アクション › ブラウザ: the next of Windows' default and the registered
+    /// browsers (a configured browser that is no longer installed stays in the cycle).
+    pub fn cycle_browser(&mut self) {
+        let keys = browser_choices(
+            self.backend.settings().browser.as_deref(),
+            self.backend.registered_browsers(),
+        );
+        let current = self.backend.settings().browser.clone();
+        let i = keys
+            .iter()
+            .position(|(k, _)| {
+                k.as_deref().map(str::to_ascii_lowercase)
+                    == current.as_deref().map(str::to_ascii_lowercase)
+            })
+            .map_or(0, |i| (i + 1) % keys.len());
+        self.backend.settings_mut().browser = keys[i].0.clone();
+        self.notify_settings_changed();
+    }
+
     /// Removes entry `index` of the excluded apps (`app`) or window titles.
     pub fn remove_clip_exclusion(&mut self, app: bool, index: usize) {
         let settings = self.backend.settings_mut();
@@ -5369,4 +5414,22 @@ fn toggle_category(list: &mut Vec<BackupCategory>, category: BackupCategory) {
         list.push(category);
         list.sort();
     }
+}
+
+/// C# `FillBrowsers`: 「Windows の既定」, the registered browsers, then the configured key marked
+/// missing when it is not installed any more. `None` is Windows' default.
+pub fn browser_choices(
+    current: Option<&str>,
+    registered: Vec<(String, String)>,
+) -> Vec<(Option<String>, String)> {
+    let mut out = vec![(None, "Windows の既定".to_owned())];
+    out.extend(registered.into_iter().map(|(k, n)| (Some(k), n)));
+    if let Some(cur) = current
+        && !out
+            .iter()
+            .any(|(k, _)| k.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(cur)))
+    {
+        out.push((Some(cur.to_owned()), format!("{cur}（見つかりません）")));
+    }
+    out
 }

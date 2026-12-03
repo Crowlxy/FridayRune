@@ -1894,6 +1894,32 @@ impl WorkspaceService for MockBackend {
 }
 
 impl FridayBackend for MockBackend {
+    fn fallback_destinations(&self) -> Vec<(String, String)> {
+        use crate::palette::{FallbackEntry, FallbackKind, order_and_filter_fallbacks};
+        let entries = [
+            ("web", "Google で検索", FallbackKind::WebSearch),
+            ("files", "ファイルを検索", FallbackKind::FileSearch),
+            ("ai", "AI に聞く", FallbackKind::Ai),
+        ]
+        .map(|(id, title, kind)| FallbackEntry {
+            id: id.to_owned(),
+            kind,
+            title: title.to_owned(),
+            link: None,
+        });
+        order_and_filter_fallbacks(entries.to_vec(), &self.settings.fallbacks_order, &[])
+            .into_iter()
+            .map(|e| (e.id, e.title))
+            .collect()
+    }
+
+    fn registered_browsers(&self) -> Vec<(String, String)> {
+        vec![
+            ("Google Chrome".to_owned(), "Google Chrome".to_owned()),
+            ("Microsoft Edge".to_owned(), "Microsoft Edge".to_owned()),
+        ]
+    }
+
     fn clear_ai_conversation(&mut self) {
         self.ai_turns.clear();
     }

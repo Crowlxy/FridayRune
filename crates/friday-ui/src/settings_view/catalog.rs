@@ -67,6 +67,10 @@ pub enum Custom {
     ClipMaxItems,
     /// Excluded apps and window titles with delete buttons and an add field (whole rows).
     ClipExclusions,
+    /// Fallback destinations with on/off switches and up/down buttons (whole rows).
+    FallbackList,
+    /// `FridaySettings::browser`: Windows' default or a registered browser.
+    Browser,
     /// 「履歴をクリア」 (`clear_clipboard_history`).
     ClearClipboard,
     /// `FridaySettings::web_search_engine` ([`SEARCH_ENGINES`]).
@@ -471,17 +475,10 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                 &[
                     r(
                         "項目と順序",
-                        "Google で検索",
-                        "Web 検索",
-                        Mock("fb.google", true),
+                        "検索アクションの一覧",
+                        "",
+                        Control::Custom(self::Custom::FallbackList),
                     ),
-                    r(
-                        "項目と順序",
-                        "ファイルを検索",
-                        "ファイル検索",
-                        Mock("fb.files", true),
-                    ),
-                    r("項目と順序", "AI に聞く", "AI", Mock("fb.ai", true)),
                     r(
                         "Web 検索",
                         "検索エンジン",
@@ -492,11 +489,7 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "Web 検索",
                         "ブラウザ",
                         "",
-                        Choice(
-                            "fb.browser",
-                            &["既定のブラウザ", "Microsoft Edge", "Google Chrome"],
-                            0,
-                        ),
+                        Control::Custom(self::Custom::Browser),
                     ),
                 ]
             }

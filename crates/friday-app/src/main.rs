@@ -2773,6 +2773,11 @@ fn main() {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::Clipboard;
             }),
+            ("settings-fallbacks", |s| {
+                s.backend.settings_mut().fallbacks_disabled = vec!["ai".into()];
+                s.open_window(FridayWindowKind::Settings);
+                s.settings_tab = SettingsCategory::Fallbacks;
+            }),
             ("settings-backup", |s| {
                 s.open_window(FridayWindowKind::Settings);
                 s.settings_tab = SettingsCategory::Backup;

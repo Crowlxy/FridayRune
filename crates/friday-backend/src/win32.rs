@@ -495,6 +495,16 @@ mod imp {
         ) -> u32;
         fn RegDeleteValueW(hkey: isize, lp_value_name: *const u16) -> u32;
         fn RegCloseKey(hkey: isize) -> u32;
+        fn RegEnumKeyExW(
+            hkey: isize,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write: *mut u64,
+        ) -> u32;
     }
 
     #[link(name = "user32")]
@@ -712,6 +722,90 @@ mod imp {
             }
         }
         None
+    }
+
+    /// C# `BrowserCatalog.Enumerate`: browsers under `Clients\StartMenuInternet` (current user,
+    /// then 64-bit, then 32-bit machine keys; first wins), as (key, name) sorted by name.
+    /// Entries whose program is missing and Internet Explorer are left out.
+    pub(crate) fn registered_browsers() -> Vec<(String, String)> {
+        const KEY_READ: u32 = 0x2_0019;
+        const STRING_TYPES: u32 = 0x06;
+        let clients = to_wide_null(r"SOFTWARE\Clients\StartMenuInternet");
+        let mut found: Vec<(String, String)> = Vec::new();
+        for (hive, view) in [
+            (HKEY_CURRENT_USER, 0),
+            (HKEY_LOCAL_MACHINE, 0x0100),
+            (HKEY_LOCAL_MACHINE, 0x0200),
+        ] {
+            let mut hkey: isize = 0;
+            // SAFETY: Predefined hive, NUL-terminated subkey and a valid out pointer.
+            if unsafe { RegOpenKeyExW(hive, clients.as_ptr(), 0, KEY_READ | view, &mut hkey) } != 0
+                || hkey == 0
+            {
+                continue;
+            }
+            for index in 0..256 {
+                let mut name = [0u16; 256];
+                let mut len = name.len() as u32;
+                // SAFETY: `hkey` is open; `name` holds `len` u16s; optional outputs are null.
+                let rc = unsafe {
+                    RegEnumKeyExW(
+                        hkey,
+                        index,
+                        name.as_mut_ptr(),
+                        &mut len,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                    )
+                };
+                if rc != 0 {
+                    break;
+                }
+                let key = String::from_utf16_lossy(&name[..(len as usize).min(name.len())]);
+                if found.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key))
+                    || registered_browser(&key).is_none()
+                {
+                    continue;
+                }
+                let sub = to_wide_null(&key);
+                let mut display = vec![0u16; 512];
+                let mut bytes = (display.len() * std::mem::size_of::<u16>()) as u32;
+                // SAFETY: `hkey` is open, `sub` is NUL-terminated, the default value (null name)
+                // is read into `display` whose byte capacity is `bytes`.
+                let rc = unsafe {
+                    RegGetValueW(
+                        hkey,
+                        sub.as_ptr(),
+                        ptr::null(),
+                        STRING_TYPES,
+                        ptr::null_mut(),
+                        display.as_mut_ptr().cast(),
+                        &mut bytes,
+                    )
+                };
+                let shown = if rc == 0 {
+                    String::from_utf16_lossy(&display[..(bytes as usize / 2).min(display.len())])
+                        .trim_end_matches('\0')
+                        .trim()
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                // `@file,-id` is a resource reference; C# shows the key name instead.
+                let shown = if shown.is_empty() || shown.starts_with('@') {
+                    key.clone()
+                } else {
+                    shown
+                };
+                found.push((key, shown));
+            }
+            // SAFETY: Closes the key opened above.
+            unsafe { RegCloseKey(hkey) };
+        }
+        found.sort_by_key(|(_, name)| name.to_lowercase());
+        found
     }
 
     fn registered_browser(key: &str) -> Option<String> {
@@ -2741,6 +2835,9 @@ mod imp {
     }
     pub(crate) fn browser_executable(_browser: Option<&str>) -> Option<String> {
         None
+    }
+    pub(crate) fn registered_browsers() -> Vec<(String, String)> {
+        Vec::new()
     }
     pub fn shell_open_with(
         target: &str,

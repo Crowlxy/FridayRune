@@ -163,6 +163,19 @@ pub fn fallback_section_title(query: &str, limit: usize) -> String {
 
 /// Orders `available` fallbacks by `stored_order` (unknown/removed IDs skipped; new ones appended),
 /// then filters out any IDs in `disabled`.
+/// C# `Fallbacks.Move`: swaps `id` with its neighbour `delta` away in the shown order and
+/// returns the whole order, so destinations added later keep their place.
+pub fn move_fallback(shown: &[String], id: &str, delta: isize) -> Vec<String> {
+    let mut ids = shown.to_vec();
+    if let Some(from) = ids.iter().position(|i| i == id)
+        && let Some(to) = from.checked_add_signed(delta)
+        && to < ids.len()
+    {
+        ids.swap(from, to);
+    }
+    ids
+}
+
 pub fn order_and_filter_fallbacks(
     available: Vec<FallbackEntry>,
     stored_order: &[String],
@@ -321,6 +334,22 @@ pub fn without_shortcut_duplicates<T: ShortcutDedupHit>(hits: Vec<T>) -> Vec<T> 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn move_fallback_swaps_neighbours_and_keeps_the_ends() {
+        let ids: Vec<String> = ["web", "files", "ai"].map(String::from).to_vec();
+        assert_eq!(
+            super::move_fallback(&ids, "files", -1),
+            ["files", "web", "ai"]
+        );
+        assert_eq!(
+            super::move_fallback(&ids, "files", 1),
+            ["web", "ai", "files"]
+        );
+        assert_eq!(super::move_fallback(&ids, "web", -1), ids);
+        assert_eq!(super::move_fallback(&ids, "ai", 1), ids);
+        assert_eq!(super::move_fallback(&ids, "gone", 1), ids);
+    }
+
     use super::*;
     use crate::models::{ClipboardTypeFilter, ItemId};
 

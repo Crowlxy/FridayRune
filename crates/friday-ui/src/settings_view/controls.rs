@@ -228,6 +228,7 @@ fn setting_row(
         Control::Custom(Custom::SnippetList) => return snippet_rows(s, t),
         Control::Custom(Custom::ExportBackup) => return backup_export_rows(s, t),
         Control::Custom(Custom::ClipExclusions) => return clip_exclusion_rows(s, t),
+        Control::Custom(Custom::FallbackList) => return fallback_rows(s, t),
         Control::Custom(Custom::ImportBackup) => return backup_import_rows(s, t),
         Control::Custom(Custom::AddQuicklink) => {
             return add_form_row(s, key, spec.title, SettingsFormKind::Quicklink, t);
@@ -469,6 +470,93 @@ fn clip_exclusion_rows(s: &FridayUiState, t: &FridayTheme) -> El {
                 },
             )),
     )
+}
+
+/// Settings › 検索アクション › 項目と順序 (C# `FallbackList`): each destination in the launcher's
+/// order with 「上へ」「下へ」 and a switch that shows or hides it.
+fn fallback_rows(s: &FridayUiState, t: &FridayTheme) -> El {
+    let disabled = &s.backend.settings().fallbacks_disabled;
+    let items = s.backend.fallback_destinations();
+    let mut list = col().key("fallbacks").w_full();
+    if items.is_empty() {
+        return list.child(empty_list_row(
+            "fallbacks-empty",
+            "検索アクションはありません",
+            t,
+        ));
+    }
+    let last = items.len() - 1;
+    for (i, (id, title)) in items.into_iter().enumerate() {
+        let key = format!("fallback-{i}");
+        let on = !disabled.contains(&id);
+        let (up_id, down_id, switch_id) = (id.clone(), id.clone(), id.clone());
+        let mut row = entry_row(
+            key.clone(),
+            &title,
+            if on {
+                "表示する"
+            } else {
+                "表示しない"
+            },
+            t,
+        );
+        row = row
+            .child(move_button(
+                format!("{key}-up"),
+                format!("{title} を上へ"),
+                glyphs::CHEVRON_UP,
+                i > 0,
+                t,
+                move |s: &mut FridayUiState| s.move_fallback(&up_id, -1),
+            ))
+            .child(move_button(
+                format!("{key}-down"),
+                format!("{title} を下へ"),
+                glyphs::CHEVRON_DOWN,
+                i < last,
+                t,
+                move |s: &mut FridayUiState| s.move_fallback(&down_id, 1),
+            ))
+            .child(toggle_switch(
+                format!("{key}-switch"),
+                &title,
+                on,
+                t,
+                move |s: &mut FridayUiState| s.toggle_fallback(&switch_id),
+            ));
+        list = list.child(row);
+        if i < last {
+            list = list.child(inset_divider(t));
+        }
+    }
+    list
+}
+
+/// 28×28 chevron button that moves a list entry; dimmed and inert at the ends.
+fn move_button(
+    key: String,
+    label: String,
+    icon: &'static str,
+    enabled: bool,
+    t: &FridayTheme,
+    action: impl Fn(&mut FridayUiState) + 'static,
+) -> El {
+    let b = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .size(28.0, 28.0)
+        .radius(dim::RADIUS_ROW)
+        .no_window_drag()
+        .center();
+    if enabled {
+        b.focusable(true)
+            .hover(t.row_hover)
+            .on_press(action)
+            .child(glyph(icon, 14.0, t.text_secondary))
+    } else {
+        b.child(glyph(icon, 14.0, t.text_tertiary))
+    }
 }
 
 /// What each backup category holds (C# `BackupPage` check box descriptions).
@@ -1498,7 +1586,21 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         | Custom::AddSnippet
         | Custom::ExportBackup
         | Custom::ImportBackup
-        | Custom::ClipExclusions => el(),
+        | Custom::ClipExclusions
+        | Custom::FallbackList => el(),
+        Custom::Browser => {
+            let current = st.browser.as_deref();
+            let label = crate::state::browser_choices(current, s.backend.registered_browsers())
+                .into_iter()
+                .find(|(k, _)| {
+                    k.as_deref().map(str::to_ascii_lowercase)
+                        == current.map(str::to_ascii_lowercase)
+                })
+                .map_or_else(|| "Windows の既定".to_owned(), |(_, name)| name);
+            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
+                s.cycle_browser();
+            })
+        }
     }
 }
 

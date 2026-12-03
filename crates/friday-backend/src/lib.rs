@@ -893,33 +893,25 @@ impl RealBackend {
         }
     }
 
-    fn build_fallbacks(&self, query: &str) -> Vec<SearchItem> {
+    /// C# `Fallbacks.Available` before ordering: every destination the settings allow. The web
+    /// search link is filled with `q` (`None` when a custom URL cannot take it).
+    fn fallback_candidates(&self, q: &str) -> Vec<friday_core::palette::FallbackEntry> {
         use friday_core::palette::{
-            FALLBACK_AI_ID, FALLBACK_FILE_SEARCH_ID, FALLBACK_TITLE_QUERY_LIMIT,
-            FALLBACK_WEB_SEARCH_ID, FallbackEntry, FallbackKind, fallback_open_verb,
-            fallback_quicklink_id, fallback_section_title, order_and_filter_fallbacks,
-            web_search_fallback_title,
+            FALLBACK_AI_ID, FALLBACK_FILE_SEARCH_ID, FALLBACK_WEB_SEARCH_ID, FallbackEntry,
+            FallbackKind, fallback_quicklink_id, web_search_fallback_title,
         };
-        let q = query.trim();
-        if q.is_empty() {
-            return Vec::new();
-        }
-        let engine = &self.loaded_settings.web_search_engine;
-        let web_url = format_web_search_url(
-            engine,
-            self.loaded_settings.web_search_custom_url.as_deref(),
-            q,
-        )
-        .ok();
-        let mut candidates = Vec::new();
-        if let Some(url) = web_url {
-            candidates.push(FallbackEntry {
-                id: FALLBACK_WEB_SEARCH_ID.to_owned(),
-                kind: FallbackKind::WebSearch,
-                title: web_search_fallback_title(engine),
-                link: Some(url),
-            });
-        }
+        let engine = &self.loaded_settings.settings.web_search_engine;
+        let mut candidates = vec![FallbackEntry {
+            id: FALLBACK_WEB_SEARCH_ID.to_owned(),
+            kind: FallbackKind::WebSearch,
+            title: web_search_fallback_title(engine),
+            link: format_web_search_url(
+                engine,
+                self.loaded_settings.web_search_custom_url.as_deref(),
+                q,
+            )
+            .ok(),
+        }];
         // ADR-0018 / Fallbacks.cs: only offer File Search fallback when search folders exist.
         if !self.loaded_settings.registered_folders.is_empty() {
             candidates.push(FallbackEntry {
@@ -948,8 +940,20 @@ impl RealBackend {
             });
         }
 
+        candidates
+    }
+
+    fn build_fallbacks(&self, query: &str) -> Vec<SearchItem> {
+        use friday_core::palette::{
+            FALLBACK_TITLE_QUERY_LIMIT, FallbackKind, fallback_open_verb, fallback_section_title,
+            order_and_filter_fallbacks,
+        };
+        let q = query.trim();
+        if q.is_empty() {
+            return Vec::new();
+        }
         let ordered = order_and_filter_fallbacks(
-            candidates,
+            self.fallback_candidates(q),
             &self.loaded_settings.settings.fallbacks_order,
             &self.loaded_settings.settings.fallbacks_disabled,
         );
@@ -2395,11 +2399,7 @@ impl ActionService for RealBackend {
                     };
                 }
             };
-            let browser = self
-                .loaded_settings
-                .raw
-                .get("browser")
-                .and_then(serde_json::Value::as_str);
+            let browser = self.loaded_settings.settings.browser.as_deref();
             return match win32::open_web_target(&url, browser) {
                 Ok(()) => ActionResult::Success {
                     notice: "ブラウザで検索しました".to_owned(),
@@ -2411,11 +2411,7 @@ impl ActionService for RealBackend {
         // Quicklink fallback (`fallback:ql:<filled_target>`).
         if let Some(filled) = target.0.strip_prefix("fallback:ql:") {
             let result = if friday_core::tile_sizing::is_web_target(filled) {
-                let browser = self
-                    .loaded_settings
-                    .raw
-                    .get("browser")
-                    .and_then(serde_json::Value::as_str);
+                let browser = self.loaded_settings.settings.browser.as_deref();
                 win32::open_web_target(filled, browser)
             } else {
                 win32::shell_open(filled)
@@ -2680,11 +2676,7 @@ impl ActionService for RealBackend {
                     };
                 };
                 let result = if friday_core::tile_sizing::is_web_target(&path) {
-                    let browser = self
-                        .loaded_settings
-                        .raw
-                        .get("browser")
-                        .and_then(serde_json::Value::as_str);
+                    let browser = self.loaded_settings.settings.browser.as_deref();
                     win32::open_web_target(&path, browser)
                 } else {
                     win32::shell_open(&path)
@@ -3055,17 +3047,29 @@ impl FridayBackend for RealBackend {
         })
     }
 
+    fn fallback_destinations(&self) -> Vec<(String, String)> {
+        friday_core::palette::order_and_filter_fallbacks(
+            self.fallback_candidates(""),
+            &self.loaded_settings.settings.fallbacks_order,
+            &[],
+        )
+        .into_iter()
+        .map(|e| (e.id, e.title))
+        .collect()
+    }
+
+    fn registered_browsers(&self) -> Vec<(String, String)> {
+        // The settings page asks on every rebuild; the registry is read once per run.
+        static BROWSERS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+        BROWSERS.get_or_init(win32::registered_browsers).clone()
+    }
+
     fn tiles_read_only(&self) -> bool {
         self.tiles_read_only
     }
 
     fn tile_browser_executable(&self) -> Option<String> {
-        let key = self
-            .loaded_settings
-            .raw
-            .get("browser")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned);
+        let key = self.loaded_settings.settings.browser.clone();
         let mut cache = self.tile_browser.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_key, exe)) = cache.as_ref()
             && *cached_key == key

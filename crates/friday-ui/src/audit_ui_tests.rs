@@ -190,6 +190,12 @@ impl FridayBackend for Spy {
     fn release_idle_caches(&mut self) {
         self.push("release-idle");
     }
+    fn fallback_destinations(&self) -> Vec<(String, String)> {
+        self.inner.fallback_destinations()
+    }
+    fn registered_browsers(&self) -> Vec<(String, String)> {
+        self.inner.registered_browsers()
+    }
     fn clear_clipboard_history(&mut self) -> Result<String, String> {
         self.push("clear-clipboard");
         Ok("クリップボード履歴をクリアしました".to_owned())
@@ -1719,6 +1725,50 @@ fn clipboard_exclusions_add_by_kind_and_delete() {
 }
 
 #[test]
+fn fallbacks_reorder_hide_and_pick_a_browser() {
+    let mut ui = settings_ui();
+    open_settings(&mut ui, SettingsCategory::Fallbacks);
+    assert!(ui.has("fallback-0"));
+    ui.click("fallback-1-up");
+    assert_eq!(
+        ui.state().backend.settings().fallbacks_order,
+        ["files", "web", "ai"]
+    );
+    ui.click("fallback-2-switch");
+    assert_eq!(ui.state().backend.settings().fallbacks_disabled, ["ai"]);
+    ui.click("fallback-2-switch");
+    assert!(ui.state().backend.settings().fallbacks_disabled.is_empty());
+    ui.run(|s| {
+        s.cycle_browser();
+        assert_eq!(
+            s.backend.settings().browser.as_deref(),
+            Some("Google Chrome")
+        );
+        s.cycle_browser();
+        s.cycle_browser();
+        assert_eq!(
+            s.backend.settings().browser,
+            None,
+            "wraps to Windows' default"
+        );
+    });
+}
+
+#[test]
+fn browser_choices_keep_a_missing_browser() {
+    let choices = crate::state::browser_choices(
+        Some("Gone"),
+        vec![("Edge".to_owned(), "Microsoft Edge".to_owned())],
+    );
+    assert_eq!(choices.len(), 3);
+    assert_eq!(choices[2].1, "Gone（見つかりません）");
+    assert_eq!(
+        crate::state::browser_choices(Some("edge"), vec![("Edge".into(), "E".into())]).len(),
+        2
+    );
+}
+
+#[test]
 fn implemented_settings_rows_have_no_mock_controls() {
     use catalog::Control;
     for (cat, title) in [
@@ -1727,6 +1777,8 @@ fn implemented_settings_rows_have_no_mock_controls() {
         (SettingsCategory::Backup, "ファイルから読み込む"),
         (SettingsCategory::Clipboard, "除外するアプリとウィンドウ"),
         (SettingsCategory::Clipboard, "最大件数"),
+        (SettingsCategory::Fallbacks, "検索アクションの一覧"),
+        (SettingsCategory::Fallbacks, "ブラウザ"),
     ] {
         let row = catalog::rows(cat)
             .iter()
