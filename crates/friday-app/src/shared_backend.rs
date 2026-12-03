@@ -592,6 +592,10 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.wake_all();
     }
 
+    fn take_settings_notice(&mut self) -> Option<(String, bool)> {
+        self.hub.backend.borrow_mut().take_settings_notice()
+    }
+
     fn ai_model_choices(&self) -> Vec<AiModelChoice> {
         self.hub.backend.borrow().ai_model_choices()
     }

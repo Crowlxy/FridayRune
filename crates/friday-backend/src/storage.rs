@@ -6,11 +6,12 @@
 //! - `snippets.json`
 //! - `usage.json` & `learning.json` (direct `friday_search` format)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use friday_core::models::{
     ItemId, NoteDocument, SnippetEntry, TaskEntry, TileSize, TileSlot, TileTab,
@@ -64,6 +65,9 @@ pub struct LoadedSettings {
     pub settings: FridaySettings,
     pub raw: Map<String, Value>,
     pub parse_failed: bool,
+    pub path: PathBuf,
+    pub created: bool,
+    pub warning: Option<String>,
     pub registered_folders: Vec<RegisteredFolder>,
     pub quicklinks: Vec<QuicklinkConfig>,
     pub commands: Vec<CommandConfig>,
@@ -75,16 +79,74 @@ pub struct LoadedSettings {
 
 impl LoadedSettings {
     pub fn load(paths: &FridayPaths) -> Self {
-        let loaded = match fs::read_to_string(paths.settings_json()) {
-            Ok(text) => {
-                serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{FEFF}'))
-                    .map_err(io::Error::from)
+        let path = paths.settings_json();
+        let loaded = match fs::read_to_string(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let mut defaults = Self::first_run_defaults(paths, &path);
+                match create_settings(&path, &defaults.raw) {
+                    Ok(()) => {
+                        defaults.created = true;
+                        return defaults;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                        fs::read_to_string(&path)
+                    }
+                    Err(error) => {
+                        let warning = format!("設定ファイルを作成できません: {error}");
+                        crate::log_warn!("Friday: {warning}");
+                        defaults.warning = Some(warning);
+                        return defaults;
+                    }
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Map::new()),
-            Err(error) => Err(error),
+            result => result,
         };
-        let parse_failed = loaded.is_err();
-        Self::from_raw(loaded.unwrap_or_default(), parse_failed)
+        let mut settings = match loaded.and_then(|text| {
+            serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{FEFF}'))
+                .map_err(io::Error::from)
+        }) {
+            Ok(raw) => match settings_type_error(&raw) {
+                Some(error) => {
+                    let mut defaults = Self::load_failed(error);
+                    defaults.raw = raw;
+                    defaults
+                }
+                None => Self::from_raw(raw, false),
+            },
+            Err(error) => Self::load_failed(error),
+        };
+        settings.path = path;
+        settings
+    }
+
+    fn first_run_defaults(paths: &FridayPaths, path: &Path) -> Self {
+        let folders: Vec<_> = paths
+            .home
+            .iter()
+            .filter(|home| !home.as_os_str().is_empty())
+            .map(|home| serde_json::json!({"path": home.to_string_lossy(), "maxDepth": 6}))
+            .collect();
+        let raw = serde_json::json!({
+            "registeredFolders": folders,
+            "quicklinks": [{
+                "name": "Friday 設定ファイル", "path": path.to_string_lossy(), "alias": "settings"
+            }],
+            "commands": [],
+            "sharedDefinitionFiles": [],
+        });
+        let mut defaults =
+            Self::from_raw(serde_json::from_value(raw).expect("settings object"), false);
+        defaults.path = path.to_owned();
+        defaults.apply_to_raw(&defaults.settings.clone());
+        defaults
+    }
+
+    fn load_failed(error: impl std::fmt::Display) -> Self {
+        let warning = format!("設定ファイルを読めないため既定値を使用します: {error}");
+        crate::log_warn!("Friday: {warning}");
+        let mut defaults = Self::from_raw(Map::new(), true);
+        defaults.warning = Some(warning);
+        defaults
     }
 
     fn from_raw(raw: Map<String, Value>, parse_failed: bool) -> Self {
@@ -166,7 +228,9 @@ impl LoadedSettings {
         s.notes_render_markdown = nested_bool(&raw, "notes", "renderMarkdown").unwrap_or(true);
         s.notes_show_formatting_bar =
             nested_bool(&raw, "notes", "showFormattingBar").unwrap_or(true);
-        if let Some(value) = nested_str(&raw, "notes", "taskInbox") {
+        if let Some(value) =
+            nested_str(&raw, "notes", "taskInbox").filter(|value| !value.is_empty())
+        {
             s.notes_task_inbox = value;
         }
         if let Some(hk) = nested_str(&raw, "navigation", "switchWindowsHotkey") {
@@ -380,39 +444,13 @@ impl LoadedSettings {
             .get("commands")
             .and_then(Value::as_array)
             .map(|arr| {
+                let mut names = HashSet::new();
                 arr.iter()
                     .enumerate()
                     .filter_map(|(index, v)| {
-                        let name = v.get("name")?.as_str()?.trim();
-                        let command = ["file", "command", "path"].into_iter().find_map(|key| {
-                            v.get(key)?
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        })?;
-                        if name.is_empty() {
-                            return None;
-                        }
-                        let alias = v
-                            .get("alias")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .trim()
-                            .to_owned();
-                        Some(CommandConfig {
-                            id: definition_id("commands", v, index),
-                            enabled: v.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                            name: name.to_owned(),
-                            command: command.to_owned(),
-                            args: v.get("args").and_then(Value::as_str).map(str::to_owned),
-                            working_directory: v
-                                .get("workingDirectory")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned),
-                            alias,
-                        })
+                        let (source_name, command) = parse_personal_command(index, v)?;
+                        // C# forms the registry ID from the original name using ordinal equality.
+                        (!command.enabled || names.insert(source_name)).then_some(command)
                     })
                     .collect()
             })
@@ -494,6 +532,9 @@ impl LoadedSettings {
             web_search_custom_url: nested_str(&raw, "webSearch", "customUrl"),
             raw,
             parse_failed,
+            path: PathBuf::new(),
+            created: false,
+            warning: None,
             registered_folders,
             quicklinks,
             commands,
@@ -966,11 +1007,327 @@ impl LoadedSettings {
     }
 }
 
+fn create_settings(path: &Path, raw: &Map<String, Value>) -> io::Result<()> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let json = serde_json::to_string_pretty(raw)?;
+    fs::create_dir_all(path.parent().expect("settings path has a parent"))?;
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let staged = path.with_file_name(format!(
+        ".settings.json.new.{}.{stamp}.{sequence}",
+        std::process::id()
+    ));
+    write_new_note(&staged, &json)?;
+    // Publish the complete file without overwriting a profile created by another process.
+    let result = fs::hard_link(&staged, path);
+    let _ = fs::remove_file(&staged);
+    result
+}
+
+#[derive(Clone, Copy)]
+enum SettingsType {
+    String,
+    Bool,
+    Integer,
+    Number,
+    Enum,
+    Array(&'static SettingsType),
+    Object(&'static [(&'static str, SettingsType)]),
+    Dictionary(&'static SettingsType),
+}
+
+impl SettingsType {
+    fn mismatch(self, value: &Value) -> Option<String> {
+        use SettingsType::*;
+        match self {
+            String if value.is_string() || value.is_null() => None,
+            Bool if value.is_boolean() => None,
+            Integer if value.is_i64() || value.is_u64() => None,
+            Number if value.is_number() => None,
+            Enum if value.is_string() || value.is_i64() || value.is_u64() => None,
+            Array(_) | Object(_) | Dictionary(_) if value.is_null() => None,
+            Array(item) if let Some(values) = value.as_array() => {
+                values.iter().enumerate().find_map(|(index, value)| {
+                    item.mismatch(value)
+                        .map(|error| format!("[{index}]{error}"))
+                })
+            }
+            Object(fields) if let Some(values) = value.as_object() => {
+                field_type_error(values, fields)
+            }
+            Dictionary(item) if let Some(values) = value.as_object() => {
+                values.iter().find_map(|(key, value)| {
+                    item.mismatch(value).map(|error| format!(".{key}{error}"))
+                })
+            }
+            _ => Some(" の JSON 型が不正です".to_owned()),
+        }
+    }
+}
+
+fn field_type_error(raw: &Map<String, Value>, fields: &[(&str, SettingsType)]) -> Option<String> {
+    fields.iter().find_map(|(key, expected)| {
+        expected
+            .mismatch(raw.get(*key)?)
+            .map(|error| format!(".{key}{error}"))
+    })
+}
+
+fn settings_type_error(raw: &Map<String, Value>) -> Option<String> {
+    use SettingsType::*;
+    const STRINGS: SettingsType = Array(&String);
+    const CLI: SettingsType = Object(&[
+        ("enabled", Bool),
+        ("executable", String),
+        ("model", String),
+        ("hiddenModels", STRINGS),
+    ]);
+    const FIELDS: &[(&str, SettingsType)] = &[
+        ("theme", Enum),
+        ("darkPalette", String),
+        ("lightPalette", String),
+        ("windowMode", Enum),
+        ("interfaceSize", Enum),
+        ("acrylicEnabled", Bool),
+        ("acrylicDensity", Number),
+        ("acrylicLuminosity", Number),
+        ("hotkey", String),
+        ("PaletteHotkey", String),
+        ("paletteHotkey", String),
+        ("palette_hotkey", String),
+        ("fileSearchHotkey", String),
+        ("clipboardHotkey", String),
+        ("snippetHotkey", String),
+        ("tasksHotkey", String),
+        ("aiHotkey", String),
+        ("startWithWindows", Bool),
+        ("paletteDraggable", Bool),
+        ("popToRootSeconds", Integer),
+        ("escapeKeyBehavior", Enum),
+        ("reducedMotion", Bool),
+        ("loadSharedDefinitions", Bool),
+        ("sharedDefinitionFiles", STRINGS),
+        ("browser", String),
+        (
+            "registeredFolders",
+            Array(&Object(&[("path", String), ("maxDepth", Integer)])),
+        ),
+        (
+            "quicklinks",
+            Array(&Object(&[
+                ("id", String),
+                ("enabled", Bool),
+                ("name", String),
+                ("path", String),
+                ("link", String),
+                ("alias", String),
+            ])),
+        ),
+        (
+            "commands",
+            Array(&Object(&[
+                ("id", String),
+                ("enabled", Bool),
+                ("name", String),
+                ("file", String),
+                ("command", String),
+                ("path", String),
+                ("alias", String),
+                ("args", String),
+                ("workingDirectory", String),
+            ])),
+        ),
+        (
+            "notes",
+            Object(&[
+                ("enabled", Bool),
+                ("folder", String),
+                ("hotkey", String),
+                ("createHotkey", String),
+                ("searchHotkey", String),
+                ("tasksHotkey", String),
+                ("taskInbox", String),
+                ("renderMarkdown", Bool),
+                ("showFormattingBar", Bool),
+            ]),
+        ),
+        (
+            "clipboard",
+            Object(&[
+                ("enabled", Bool),
+                ("retentionDays", Integer),
+                ("maxItems", Integer),
+                ("defaultAction", Enum),
+                ("searchTextInImages", Bool),
+                ("excludePasswords", Bool),
+                ("excludedApps", STRINGS),
+                ("excludedWindowTitles", STRINGS),
+            ]),
+        ),
+        (
+            "snippets",
+            Object(&[
+                ("enabled", Bool),
+                ("showInLauncher", Bool),
+                ("keywordExpansion", Bool),
+                ("globalExpand", Bool),
+            ]),
+        ),
+        (
+            "tileLauncher",
+            Object(&[
+                ("enabled", Bool),
+                ("hotkey", String),
+                ("doubleControl", Bool),
+                ("desktopDoubleClick", Bool),
+                ("openAtCursor", Bool),
+                ("hideOnMouseLeave", Bool),
+            ]),
+        ),
+        (
+            "navigation",
+            Object(&[
+                ("enabled", Bool),
+                ("switchWindowsHotkey", String),
+                ("switchAppWindowsHotkey", String),
+            ]),
+        ),
+        (
+            "windowManagement",
+            Object(&[
+                ("enabled", Bool),
+                ("showInLauncher", Bool),
+                ("gap", Integer),
+                ("cycle", String),
+                ("cycleMode", String),
+                ("hotkeys", Dictionary(&String)),
+            ]),
+        ),
+        ("windowsSettings", Object(&[("enabled", Bool)])),
+        (
+            "systemActions",
+            Object(&[("enabled", Bool), ("confirm", Bool)]),
+        ),
+        (
+            "calculator",
+            Object(&[("unitConversion", Bool), ("thousandsSeparator", Bool)]),
+        ),
+        (
+            "applications",
+            Object(&[("hidden", STRINGS), ("aliases", Dictionary(&STRINGS))]),
+        ),
+        (
+            "webSearch",
+            Object(&[("engine", Enum), ("customUrl", String)]),
+        ),
+        (
+            "fallbacks",
+            Object(&[("order", STRINGS), ("disabled", STRINGS)]),
+        ),
+        (
+            "update",
+            Object(&[("checkAutomatically", Bool), ("feed", String)]),
+        ),
+        (
+            "ai",
+            Object(&[
+                ("enabled", Bool),
+                ("defaultProvider", String),
+                ("actionsHotkey", String),
+                ("hotkey", String),
+                ("keepWarmMinutes", Integer),
+                (
+                    "providers",
+                    Object(&[
+                        ("claude", CLI),
+                        ("codex", CLI),
+                        (
+                            "gemini",
+                            Object(&[("enabled", Bool), ("executable", String)]),
+                        ),
+                        (
+                            "chatgpt",
+                            Object(&[
+                                ("enabled", Bool),
+                                ("model", String),
+                                ("hiddenModels", STRINGS),
+                            ]),
+                        ),
+                        (
+                            "copilot",
+                            Object(&[
+                                ("enabled", Bool),
+                                ("model", String),
+                                ("hiddenModels", STRINGS),
+                                ("tenantId", String),
+                                ("clientId", String),
+                            ]),
+                        ),
+                        (
+                            "ollama",
+                            Object(&[
+                                ("enabled", Bool),
+                                ("model", String),
+                                ("hiddenModels", STRINGS),
+                                ("endpoint", String),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]),
+        ),
+    ];
+    field_type_error(raw, FIELDS).map(|error| format!("settings{error}"))
+}
+
 fn definition_id(section: &str, item: &Value, index: usize) -> String {
     item.get("id")
         .and_then(Value::as_str)
         .filter(|id| !id.trim().is_empty())
         .map_or_else(|| format!("{section}-legacy-{index}"), str::to_owned)
+}
+
+fn parse_personal_command(index: usize, value: &Value) -> Option<(&str, CommandConfig)> {
+    let source_name = value.get("name")?.as_str()?;
+    let name = source_name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let command = ["file", "command", "path"].into_iter().find_map(|key| {
+        value
+            .get(key)?
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })?;
+    let alias = value
+        .get("alias")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim();
+    Some((
+        source_name,
+        CommandConfig {
+            id: definition_id("commands", value, index),
+            enabled: value
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            name: name.to_owned(),
+            command: command.to_owned(),
+            args: value.get("args").and_then(Value::as_str).map(str::to_owned),
+            working_directory: value
+                .get("workingDirectory")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            alias: alias.to_owned(),
+        },
+    ))
 }
 
 impl LoadedSettings {
@@ -1015,6 +1372,9 @@ impl LoadedSettings {
             (Some(_), Some(_)) => unreachable!("definition update must be an object"),
         }
         let mut next = Self::from_raw(raw, self.parse_failed);
+        next.path = self.path.clone();
+        next.created = self.created;
+        next.warning = self.warning.clone();
         next.save_inner(paths, &self.settings)
             .map_err(|error| error.to_string())?;
         *self = next;
@@ -1098,15 +1458,22 @@ pub(crate) fn validate_backup_settings(settings: &Map<String, Value>) -> Result<
         }
     }
     let parsed = LoadedSettings::from_raw(settings.clone(), false);
-    for (key, len) in [
-        ("quicklinks", parsed.quicklinks.len()),
-        ("commands", parsed.commands.len()),
-    ] {
-        if let Some(value) = settings.get(key).filter(|value| !value.is_null())
-            && value.as_array().is_none_or(|entries| entries.len() != len)
-        {
-            return Err(format!("バックアップの {key} が不正です"));
-        }
+    if let Some(value) = settings.get("quicklinks").filter(|value| !value.is_null())
+        && value
+            .as_array()
+            .is_none_or(|entries| entries.len() != parsed.quicklinks.len())
+    {
+        return Err("バックアップの quicklinks が不正です".to_owned());
+    }
+    if let Some(value) = settings.get("commands").filter(|value| !value.is_null())
+        && value.as_array().is_none_or(|entries| {
+            entries
+                .iter()
+                .enumerate()
+                .any(|(index, value)| parse_personal_command(index, value).is_none())
+        })
+    {
+        return Err("バックアップの commands が不正です".to_owned());
     }
     Ok(())
 }
@@ -2108,6 +2475,120 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_settings_create_a_profile_once() {
+        let root = crate::tests::temp_root("new-settings");
+        let paths = FridayPaths::from_root(&root);
+        let loaded = LoadedSettings::load(&paths);
+        assert!(loaded.created);
+        assert!(!loaded.parse_failed);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.path, paths.settings_json());
+        assert_eq!(loaded.registered_folders.len(), 1);
+        assert_eq!(loaded.registered_folders[0].path, root.to_string_lossy());
+        assert_eq!(loaded.registered_folders[0].max_depth, 6);
+        assert_eq!(loaded.quicklinks.len(), 1);
+        assert_eq!(loaded.quicklinks[0].name, "Friday 設定ファイル");
+        assert_eq!(loaded.quicklinks[0].path, loaded.path.to_string_lossy());
+        assert_eq!(loaded.quicklinks[0].alias, "settings");
+        let bytes = fs::read(&loaded.path).unwrap();
+        let reloaded = LoadedSettings::load(&paths);
+        assert!(!reloaded.created);
+        assert_eq!(reloaded.settings, loaded.settings);
+        assert_eq!(reloaded.raw, loaded.raw);
+        assert_eq!(fs::read(&loaded.path).unwrap(), bytes);
+        assert_eq!(
+            create_settings(&loaded.path, &Map::new())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&loaded.path).unwrap(), bytes);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wrong_typed_settings_keep_defaults_and_block_saving() {
+        let root = crate::tests::temp_root("wrong-settings-types");
+        let paths = FridayPaths::from_root(&root);
+        for (json, location) in [
+            (
+                serde_json::json!({"hotkey":42,"theme":"Light","futureKey":7}),
+                "settings.hotkey",
+            ),
+            (serde_json::json!({"notes":false}), "settings.notes"),
+            (
+                serde_json::json!({"notes":{"taskInbox":[]}}),
+                "settings.notes.taskInbox",
+            ),
+            (
+                serde_json::json!({"commands":[{"name":"Test","file":false}]}),
+                "settings.commands[0].file",
+            ),
+        ] {
+            let bytes = serde_json::to_vec(&json).unwrap();
+            write_atomic(&paths.settings_json(), &bytes).unwrap();
+            let mut loaded = LoadedSettings::load(&paths);
+            assert!(!loaded.created);
+            assert!(loaded.parse_failed);
+            assert!(loaded.warning.as_ref().unwrap().contains(location));
+            assert_eq!(loaded.settings.theme, ThemeMode::Dark);
+            assert_eq!(loaded.settings.palette_hotkey, "Alt+Space");
+            assert_eq!(Value::Object(loaded.raw.clone()), json);
+            let snapshot = loaded.settings.clone();
+            assert_eq!(
+                loaded.save(&paths, &snapshot).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&loaded.path).unwrap(), bytes);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn empty_task_inboxes_use_the_default() {
+        let root = crate::tests::temp_root("empty-task-inbox");
+        let paths = FridayPaths::from_root(&root);
+        for inbox in [Value::Null, Value::from(""), Value::from(" \t\u{3000}")] {
+            let json = serde_json::json!({"notes":{"taskInbox":inbox,"future":false}});
+            write_atomic(&paths.settings_json(), &serde_json::to_vec(&json).unwrap()).unwrap();
+            let mut loaded = LoadedSettings::load(&paths);
+            assert_eq!(loaded.settings.notes_task_inbox, "タスク");
+            let snapshot = loaded.settings.clone();
+            loaded.save(&paths, &snapshot).unwrap();
+            assert_eq!(loaded.raw["notes"]["future"], false);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn personal_commands_keep_the_first_exact_name() {
+        let root = crate::tests::temp_root("personal-command-names");
+        let paths = FridayPaths::from_root(&root);
+        let json = serde_json::json!({"commands":[
+            {"name":"same","file":""},
+            {"name":"same","file":"first.exe"},
+            {"name":"same","file":"second.exe"},
+            {"name":"Same","file":"case.exe"},
+            {"name":" same ","file":"spacing.exe"},
+            {"name":"other","file":"disabled.exe","enabled":false},
+            {"name":"other","file":"enabled.exe"},
+        ]});
+        write_atomic(&paths.settings_json(), &serde_json::to_vec(&json).unwrap()).unwrap();
+        let loaded = LoadedSettings::load(&paths);
+        assert_eq!(
+            loaded
+                .commands
+                .iter()
+                .filter(|cmd| cmd.enabled)
+                .map(|cmd| cmd.command.as_str())
+                .collect::<Vec<_>>(),
+            ["first.exe", "case.exe", "spacing.exe", "enabled.exe"]
+        );
+        assert_eq!(loaded.raw["commands"], json["commands"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unreadable_usage_is_set_aside_and_bad_rows_dropped() {
         let paths = FridayPaths::from_root(crate::tests::temp_root("usage-aside"));
         write_atomic(&paths.usage_json(), b"{broken").unwrap();
@@ -2211,7 +2692,7 @@ mod tests {
         let paths = FridayPaths::from_root(crate::tests::temp_root("shared-files"));
         write_atomic(
             &paths.settings_json(),
-            br#"{"sharedDefinitionFiles":[" W:\\a.json ","",7],"loadSharedDefinitions":false}"#,
+            br#"{"sharedDefinitionFiles":[" W:\\a.json ","",null],"loadSharedDefinitions":false}"#,
         )
         .unwrap();
         let mut loaded = LoadedSettings::load(&paths);
@@ -2234,7 +2715,7 @@ mod tests {
         let paths = FridayPaths::from_root(crate::tests::temp_root("applications"));
         write_atomic(
             &paths.settings_json(),
-            r#"{"applications":{"hidden":["app:a","app:a"],"aliases":{"app:b":[" b ","B",""],"app:c":"x"},"future":1}}"#.as_bytes(),
+            r#"{"applications":{"hidden":["app:a","app:a"],"aliases":{"app:b":[" b ","B",""],"app:c":null},"future":1}}"#.as_bytes(),
         )
         .unwrap();
         let mut loaded = LoadedSettings::load(&paths);

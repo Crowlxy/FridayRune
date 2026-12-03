@@ -60,6 +60,7 @@ use window_switcher::{hide_switcher_on_ui, open_switcher};
 #[cfg(windows)]
 mod activation;
 mod notes_window;
+mod notice;
 mod shared_backend;
 mod window_switcher;
 
@@ -945,6 +946,7 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     let mut dirty = (s.window_visible && s.step_animations(now, tx)) | s.poll_notes(now, tx);
     if s.poll_backend() {
         dirty = true;
+        notify_update_staged(s);
     }
     quit_if_requested(s);
     if route_palette_window_switch(s) {
@@ -2628,6 +2630,7 @@ fn register_shortcuts(
     }
 
     write_hotkey_diag_log(&log_lines);
+    notify_shortcut_failures(&failed.join("、"));
 
     #[cfg(feature = "bench")]
     trace::record(
@@ -2654,6 +2657,104 @@ fn register_shortcuts(
             (None, _) => format!("表示（競合: {}）", failed.join(", ")),
         };
         tray.set_menu(build_tray_menu(&menu_label));
+    }
+}
+
+/// C# startup notices, in its order: an unreadable `settings.json`, then setup (`--installed`)
+/// or an update, then a newly created `settings.json`.
+fn startup_notice() {
+    let Some(handle) = WINDOW_BRIDGE
+        .get()
+        .and_then(|b| b.app_handle.lock().ok().and_then(|h| h.clone()))
+    else {
+        return;
+    };
+    handle.update(|s, _| {
+        let settings = s.backend.take_settings_notice();
+        if let Some((warning, true)) = &settings {
+            notice::show("Friday 設定", warning, notice::NoticeKind::Warning, None);
+            return;
+        }
+        let args: Vec<_> = std::env::args_os().collect();
+        let version = env!("CARGO_PKG_VERSION");
+        if args.iter().any(|a| a == friday_backend::INSTALLED_ARG) {
+            // C# opens the first-run guide here; it is held (DEC-0026), so say where Friday is.
+            notice::show(
+                "インストールしました",
+                &format!("Friday {version} をインストールしました。スタートメニューから起動できます。"),
+                notice::NoticeKind::Done,
+                None,
+            );
+        } else if args.iter().any(|a| a == friday_backend::AFTER_UPDATE_ARG) {
+            notice::show(
+                "更新しました",
+                &format!("Friday を {version} にしました。"),
+                notice::NoticeKind::Done,
+                None,
+            );
+        } else if let Some((created, false)) = settings {
+            notice::show("Friday", &created, notice::NoticeKind::Info, None);
+        }
+    });
+}
+
+/// C# startup notice 「Friday 設定」 when a shortcut could not be registered: once per distinct
+/// set of failures (re-registering after a settings change repeats nothing).
+fn notify_shortcut_failures(failed: &str) {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    if *last == failed {
+        return;
+    }
+    *last = failed.to_owned();
+    if !failed.is_empty() {
+        notice::show(
+            "Friday 設定",
+            &format!(
+                "ショートカット {failed} を登録できません。ほかのアプリが使っている可能性があります。設定で変更できます。"
+            ),
+            notice::NoticeKind::Warning,
+            None,
+        );
+    }
+}
+
+/// The notice's 「再起動して更新」 (C# `RestartToUpdate`): launches the staged version and quits.
+fn restart_to_update_from_notice() {
+    let Some(handle) = WINDOW_BRIDGE
+        .get()
+        .and_then(|b| b.app_handle.lock().ok().and_then(|h| h.clone()))
+    else {
+        return;
+    };
+    handle.update(|s, tx| match s.backend.restart_into_update() {
+        Ok(()) => tx.quit(),
+        Err(error) => notice::show("Friday", &error, notice::NoticeKind::Error, None),
+    });
+}
+
+/// C# `UpdateService.Staged`: a newly staged version shows 「再起動して更新」 once.
+fn notify_update_staged(s: &FridayUiState) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    let ready = s.backend.update_status().ready_version;
+    let Ok(mut last) = LAST.lock() else {
+        return;
+    };
+    if *last == ready {
+        return;
+    }
+    last.clone_from(&ready);
+    if let Some(version) = ready {
+        notice::show(
+            "新しいバージョンを用意しました",
+            &format!(
+                "{version} に切り替えるには再起動します。いま再起動しなくても、次に Friday を起動したときに切り替わります。"
+            ),
+            notice::NoticeKind::Update,
+            Some(("再起動して更新", notice::NoticeAction::RestartToUpdate)),
+        );
     }
 }
 
@@ -3282,6 +3383,10 @@ fn main() {
     #[cfg(target_os = "windows")]
     rune::set_app_icon_resource(1);
 
+    if !headless {
+        notice::register(&mut app);
+        startup_notice();
+    }
     app.window_options(options).run();
     // 「アンインストール」 chose to delete the data: do it now that the stores are closed (C#
     // `AppUninstaller.Finish` after `Application.Start`).

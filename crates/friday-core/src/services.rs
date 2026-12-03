@@ -354,6 +354,12 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// Sets the default AI provider id (e.g. `"claude"`, `"codex"`, `"ollama"`) and persists.
     fn set_ai_default_provider(&mut self, _provider_id: &str) {}
 
+    /// The startup notice about `settings.json`, once: `(message, is_warning)` when it could not
+    /// be read (C# `loaded.Warning`) or was just created (C# `loaded.Created`).
+    fn take_settings_notice(&mut self) -> Option<(String, bool)> {
+        None
+    }
+
     /// 「既定のモデル」 choices (C# `AiModelChoices.For`); the first one is 自動.
     fn ai_model_choices(&self) -> Vec<AiModelChoice> {
         Vec::new()

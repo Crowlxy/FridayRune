@@ -18,6 +18,8 @@ use crate::update_manifest::{
 
 pub(super) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AFTER_UPDATE_ARG: &str = "--after-update";
+/// The installed version was started by setup (C# `AppInstaller.InstalledArgument`).
+pub const INSTALLED_ARG: &str = "--installed";
 const REPARSE_POINT: u32 = 0x400;
 const FILE_MISMATCH: &str = "friday.exe の内容が release.json と一致しません";
 
@@ -243,7 +245,7 @@ pub fn install_current() -> Result<PathBuf, String> {
 
 /// Starts the installed version (it shows itself; this process then exits).
 pub fn launch_installed(directory: &Path) -> Result<(), String> {
-    launch_version(directory, &[])
+    launch_version(directory, &[OsString::from(INSTALLED_ARG)])
 }
 
 pub(super) fn maintain_installation(start_with_windows: bool) {

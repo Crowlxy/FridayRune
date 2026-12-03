@@ -266,3 +266,9 @@
 
 - OS のアニメーション効果オフで、ウィンドウの動き・パレットのばね・ノートの空表示の瞬きを止める。方針は DEC-0028。
 - 検証: `friday-ui` 223 件 PASS（4 通りの組み合わせのテストを追加）、`cargo clippy -p friday-ui --lib --tests` 警告なし。Windows の設定を実際に切り替えての確認はしていない。
+
+## 2026-12-03 — パリティ監査 M24・M25・M29
+
+- M24: 右下の通知（ショートカット登録の失敗、更新の用意・完了、インストール、設定ファイルの作成・警告）。方針は DEC-0029。
+- M25・M29: 設定ファイルの初回作成、型の合わない値で既定値起動と保存拒否、空の `taskInbox`、重複した個人コマンド。方針は DEC-0030。
+- 検証: `friday-core` 62、`friday-backend` 151 + 3 ignored、`friday-ui` 223、`friday-app` 8 件 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。debug 版を一時データフォルダで起動し、通知が右下に出てパスが折り返すこと、`friday.log` に書かれることを確認。

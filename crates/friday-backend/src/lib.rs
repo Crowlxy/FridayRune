@@ -56,7 +56,7 @@ pub mod win32;
 
 #[cfg(windows)]
 pub use update_install::{
-    AFTER_UPDATE_ARG, make_release_manifest, needs_setup, try_handoff_to_newer,
+    AFTER_UPDATE_ARG, INSTALLED_ARG, make_release_manifest, needs_setup, try_handoff_to_newer,
 };
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -220,6 +220,8 @@ pub struct RealBackend {
     #[cfg(windows)]
     updates: update::UpdateService,
     last_start_with_windows: bool,
+    /// The startup settings notice (C# `loaded.Warning` / `loaded.Created`), taken once.
+    settings_notice: Option<(String, bool)>,
     wake: Option<Wake>,
     wake_lookup: Option<Wake>,
     wake_preview: Option<Wake>,
@@ -292,6 +294,14 @@ impl RealBackend {
     fn start_inner(paths: FridayPaths, background_index: bool, wake: Option<Wake>) -> Self {
         let recovery = storage::recover_backup_import(&paths);
         let mut loaded_settings = LoadedSettings::load(&paths);
+        let settings_notice = match (&loaded_settings.warning, loaded_settings.created) {
+            (Some(warning), _) => Some((warning.clone(), true)),
+            (None, true) => Some((
+                format!("設定ファイルを作成しました: {}", loaded_settings.path.display()),
+                false,
+            )),
+            (None, false) => None,
+        };
         if let Err(error) = recovery {
             loaded_settings.parse_failed = true;
             crate::log_warn!("Friday backup recovery: {error}");
@@ -446,6 +456,7 @@ impl RealBackend {
             #[cfg(windows)]
             updates,
             last_start_with_windows,
+            settings_notice,
             wake,
             wake_lookup,
             wake_preview,
@@ -3883,6 +3894,10 @@ impl FridayBackend for RealBackend {
         self.persist_ai_settings(settings);
     }
 
+    fn take_settings_notice(&mut self) -> Option<(String, bool)> {
+        self.settings_notice.take()
+    }
+
     fn ai_model_choices(&self) -> Vec<AiModelChoice> {
         let listed = self.ai_models.listed.lock().map(|m| m.clone()).unwrap_or_default();
         self.loaded_settings
@@ -4772,6 +4787,7 @@ mod tests {
     fn imports_backups_adding_only_what_is_missing_and_rejects_bad_files() {
         let root = temp_root("backup-import");
         let paths = FridayPaths::from_root(&root);
+        write_atomic(&paths.settings_json(), b"{}").unwrap();
         let mut backend = RealBackend::start_in(paths.clone(), false);
         let all = BackupCategory::ALL.to_vec();
         let native = root.join("source.fridaybackup");
@@ -5680,6 +5696,7 @@ mod tests {
     fn registered_folders_persist_and_rescan_updates_index_and_snapshot() {
         let root = temp_root("registered-folders");
         let paths = FridayPaths::from_root(&root);
+        write_atomic(&paths.settings_json(), b"{}").unwrap();
         let folder = root.join("Desktop");
         fs::create_dir(&folder).unwrap();
         let first = folder.join("first.txt");
@@ -5757,6 +5774,7 @@ mod tests {
         let retained = root.join("retained");
         fs::create_dir(&folder).unwrap();
         fs::create_dir(&retained).unwrap();
+        write_atomic(&FridayPaths::from_root(&root).settings_json(), b"{}").unwrap();
         let mut backend = RealBackend::start_in(FridayPaths::from_root(&root), true);
         wait_until(|| !backend.index_status().scanning);
         backend
