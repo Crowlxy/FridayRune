@@ -981,8 +981,17 @@ pub const POP_TO_ROOT: [(&str, u32); 6] = [
 ];
 
 /// 「保存期間」 options and their `clipboard_retention_days` (0 = 無期限).
-/// 「最大件数」 choices (C# accepts 100 to 10,000; 1,000 by default).
-pub const CLIP_MAX_ITEMS: [u32; 5] = [100, 500, 1000, 5000, 10_000];
+/// 「最大件数」 choices (C# `ClipboardMaxItemsChoices`; the file accepts 100 to 10,000, 1,000 by default).
+pub const CLIP_MAX_ITEMS: [u32; 4] = [100, 500, 1000, 5000];
+
+/// Index of the [`CLIP_MAX_ITEMS`] choice nearest to `value` (C# `NearestMaxItems`).
+pub fn nearest_clip_max_items(value: u32) -> usize {
+    CLIP_MAX_ITEMS
+        .iter()
+        .enumerate()
+        .min_by_key(|(_, choice)| choice.abs_diff(value))
+        .map_or(0, |(i, _)| i)
+}
 
 pub const CLIP_RETENTION: [(&str, u32); 5] = [
     ("1 日", 1),

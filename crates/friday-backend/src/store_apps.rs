@@ -41,6 +41,75 @@ pub fn enumerate() -> Vec<StoreApp> {
     }
 }
 
+/// Argument that makes `friday.exe` print the packaged apps and exit ([`run_child_if_requested`]).
+pub const CHILD_FLAG: &str = "--friday-list-store-apps";
+
+/// Lists packaged apps in a short-lived child process (`friday.exe` with [`CHILD_FLAG`]).
+///
+/// Walking `shell:AppsFolder` loads shell extensions that keep about 4 MiB of commit, 160
+/// handles and 4 threads in the process for good. The resident tray process stays at its
+/// v0.2.2 footprint when a child does it. Falls back to listing here when no child can run.
+pub fn enumerate_isolated() -> Vec<StoreApp> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::env::current_exe().and_then(|exe| {
+            Command::new(exe)
+                .arg(CHILD_FLAG)
+                .env_remove("FRIDAY_BENCH_LOG")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+        });
+        match output {
+            Ok(out) if out.status.success() => {
+                parse_child_output(&String::from_utf8_lossy(&out.stdout))
+            }
+            _ => enumerate(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// In the child process started by [`enumerate_isolated`]: prints one `aumid\tname` line per
+/// app and returns `true` (the caller exits). Returns `false` for a normal start.
+pub fn run_child_if_requested() -> bool {
+    use std::io::Write;
+
+    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(CHILD_FLAG)) {
+        return false;
+    }
+    let clean = |s: &str| s.replace(['\t', '\r', '\n'], " ");
+    let mut text = String::new();
+    for app in enumerate() {
+        text.push_str(&clean(&app.aumid));
+        text.push('\t');
+        text.push_str(&clean(&app.name));
+        text.push('\n');
+    }
+    let _ = std::io::stdout().write_all(text.as_bytes());
+    let _ = std::io::stdout().flush();
+    true
+}
+
+fn parse_child_output(text: &str) -> Vec<StoreApp> {
+    text.lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(aumid, name)| is_packaged_aumid(aumid) && !name.trim().is_empty())
+        .map(|(aumid, name)| StoreApp {
+            name: name.to_owned(),
+            aumid: aumid.to_owned(),
+        })
+        .collect()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::collections::HashSet;
@@ -242,6 +311,20 @@ mod tests {
         assert!(!is_packaged_aumid("Microsoft.Windows.Explorer"));
         assert!(!is_packaged_aumid("C:\\tools\\a!b.exe"));
         assert!(!is_packaged_aumid("Family_hash!"));
+    }
+
+    #[test]
+    fn reads_the_child_process_listing() {
+        let apps = parse_child_output(
+            "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\t電卓\r\nnot-an-app\tX\nFam_h!A\t \nbroken\n",
+        );
+        assert_eq!(
+            apps,
+            [StoreApp {
+                name: "電卓".to_owned(),
+                aumid: "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_owned(),
+            }]
+        );
     }
 
     /// Lists the real Applications folder (run by hand: depends on this PC).

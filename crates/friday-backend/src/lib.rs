@@ -204,8 +204,16 @@ pub struct RealBackend {
     snippet_library: Vec<SnippetEntry>,
     /// Commands and snippets from `sharedDefinitionFiles` (H9).
     shared_defs: shared_defs::SharedDefinitions,
-    /// `loadSharedDefinitions` and the file list `shared_defs` was read with.
+    /// `loadSharedDefinitions` and the file list `shared_defs` was (or is being) read with.
     shared_defs_key: (bool, Vec<String>),
+    /// Files read by the worker thread, tagged with the `shared_generation` they were read for.
+    shared_loaded: Arc<Mutex<Option<(u64, shared_defs::SharedDefinitions)>>>,
+    /// Bumped on every load, so a slow read of an older file list is dropped (C# generation).
+    shared_generation: u64,
+    /// A worker thread is reading the shared files.
+    shared_loading: bool,
+    /// Settings › アプリ rows, sorted; dropped when the catalog is rebuilt.
+    app_rows_cache: Mutex<Option<Vec<(String, String)>>>,
     /// Approved shared Commands (`approved-commands.json`).
     approvals: shared_defs::ApprovalStore,
     notes_root: PathBuf,
@@ -260,9 +268,9 @@ impl RealBackend {
         let tile_tabs = load_tiles(&paths);
         let tiles_read_only = tiles_file_unreadable(&paths);
         let snippets = load_snippets(&paths);
-        let shared_defs_key = shared_key(&loaded_settings);
-        let shared = load_shared(&shared_defs_key);
-        let snippet_library = shared_defs::merge_snippets(&snippets, &shared.snippets);
+        // Shared files can sit on a slow network share: they load after start (C# `Task.Run`).
+        let shared = shared_defs::SharedDefinitions::default();
+        let snippet_library = snippets.clone();
         let approvals =
             shared_defs::ApprovalStore::load(paths.local.join("approved-commands.json"));
         let mut clipboard = ClipboardStore::open(paths.clipboard_db());
@@ -410,7 +418,11 @@ impl RealBackend {
             snippets,
             snippet_library,
             shared_defs: shared,
-            shared_defs_key,
+            shared_defs_key: (false, Vec::new()),
+            shared_loaded: Arc::new(Mutex::new(None)),
+            shared_generation: 0,
+            shared_loading: false,
+            app_rows_cache: Mutex::new(None),
             approvals,
             notes_root,
             notes,
@@ -427,6 +439,9 @@ impl RealBackend {
             window_actions: Default::default(),
         };
         backend.sync_raw_input();
+        if backend.start_shared_load(shared_key(&backend.loaded_settings)) {
+            backend.rebuild_manual_catalog();
+        }
         // External edits of settings.json apply live (C# `SettingsFileWatcher`): one thread
         // blocked in `ReadDirectoryChangesW`, only for the real app (it has a wake hook).
         #[cfg(windows)]
@@ -479,7 +494,7 @@ impl RealBackend {
         let _ = std::thread::Builder::new()
             .name("friday-store-apps".into())
             .spawn(move || {
-                let listed = store_apps::enumerate();
+                let listed = store_apps::enumerate_isolated();
                 if let Ok(mut slot) = apps.lock() {
                     *slot = Some(listed);
                 }
@@ -501,14 +516,77 @@ impl RealBackend {
         if key == self.shared_defs_key {
             return false;
         }
-        self.shared_defs = load_shared(&key);
-        self.shared_defs_key = key;
+        self.start_shared_load(key)
+    }
+
+    /// Loads the shared files for `key` (C# `ReloadSharedDefinitionsAsync`): the old shared
+    /// items go at once and a worker thread reads the files, merged by `poll_background`.
+    /// Without a wake hook (tests) the files are read here. Returns whether the shared items
+    /// changed now, so the catalog needs a rebuild.
+    fn start_shared_load(&mut self, key: (bool, Vec<String>)) -> bool {
+        self.shared_generation += 1;
+        self.shared_defs_key = key.clone();
+        self.shared_loading = false;
+        let had_items = !self.shared_defs.commands.is_empty()
+            || !self.shared_defs.snippets.is_empty()
+            || !self.shared_defs.warnings.is_empty();
+        if !key.0 || key.1.is_empty() {
+            self.shared_defs = shared_defs::SharedDefinitions::default();
+            self.refresh_snippet_library();
+            return had_items;
+        }
+        let Some(wake) = self.wake.clone() else {
+            self.shared_defs = load_shared(&key);
+            self.refresh_snippet_library();
+            return true;
+        };
+        self.shared_defs = shared_defs::SharedDefinitions::default();
         self.refresh_snippet_library();
+        self.shared_loading = true;
+        let (slot, generation) = (Arc::clone(&self.shared_loaded), self.shared_generation);
+        let spawned = std::thread::Builder::new()
+            .name("friday-shared-defs".into())
+            .spawn(move || {
+                let defs = load_shared(&key);
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some((generation, defs));
+                }
+                wake();
+            });
+        if spawned.is_err() {
+            self.shared_loading = false;
+            self.shared_defs = load_shared(&self.shared_defs_key);
+            self.refresh_snippet_library();
+            return true;
+        }
+        had_items
+    }
+
+    /// Merges shared files read by the worker thread. Returns whether they arrived.
+    fn take_loaded_shared(&mut self) -> bool {
+        let loaded = self
+            .shared_loaded
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        let Some((generation, defs)) = loaded else {
+            return false;
+        };
+        if generation != self.shared_generation {
+            return false;
+        }
+        self.shared_loading = false;
+        self.shared_defs = defs;
+        self.refresh_snippet_library();
+        self.rebuild_manual_catalog();
         true
     }
 
     fn rebuild_manual_catalog(&mut self) {
         self.built_app_prefs = app_prefs(&self.loaded_settings);
+        if let Ok(mut rows) = self.app_rows_cache.lock() {
+            *rows = None;
+        }
         let store = self.store_apps.lock().ok().and_then(|apps| apps.clone());
         let catalog = build_manual_catalog_with(
             &self.loaded_settings,
@@ -2778,6 +2856,16 @@ impl ActionService for RealBackend {
                 // Shared Commands (C# `LaunchAsync` + `CommandApprovalStore`): the first run and
                 // any change to the command line ask before running.
                 if target.0.starts_with("cmd:shared:")
+                    && (!self.manual_items.contains_key(&target.0)
+                        || !self.shared_defs.commands.iter().any(|c| c.id == target.0))
+                {
+                    // A stale id (the file changed or was removed) never falls through to
+                    // `shell_open`, which would bypass the approval.
+                    return ActionResult::Error {
+                        message: "この共有 Command は見つかりません".to_owned(),
+                    };
+                }
+                if target.0.starts_with("cmd:shared:")
                     && self.manual_items.contains_key(&target.0)
                     && let Some(command) = self
                         .shared_defs
@@ -2942,6 +3030,9 @@ impl FridayBackend for RealBackend {
         let mut changed = self.background_dirty.swap(false, Ordering::AcqRel);
         if self.store_apps_ready.swap(false, Ordering::AcqRel) {
             self.rebuild_manual_catalog();
+            changed = true;
+        }
+        if self.take_loaded_shared() {
             changed = true;
         }
         if self.clipboard.poll_system_clipboard(
@@ -3222,6 +3313,10 @@ impl FridayBackend for RealBackend {
         .collect()
     }
 
+    fn shared_definitions_loading(&self) -> bool {
+        self.shared_loading
+    }
+
     fn shared_definitions_status(&self) -> (usize, usize, Vec<String>) {
         (
             self.shared_defs.commands.len(),
@@ -3231,13 +3326,20 @@ impl FridayBackend for RealBackend {
     }
 
     fn reload_shared_definitions(&mut self) {
-        self.shared_defs_key = shared_key(&self.loaded_settings);
-        self.shared_defs = load_shared(&self.shared_defs_key);
-        self.refresh_snippet_library();
+        self.start_shared_load(shared_key(&self.loaded_settings));
         self.rebuild_manual_catalog();
     }
 
     fn application_rows(&self) -> Vec<(String, String)> {
+        // The Apps page asks on every rebuild; the sorted list only changes with the catalog.
+        if let Some(rows) = self
+            .app_rows_cache
+            .lock()
+            .ok()
+            .and_then(|rows| rows.clone())
+        {
+            return rows;
+        }
         let store = self.store_apps.lock().ok().and_then(|apps| apps.clone());
         let mut rows: Vec<(String, String)> =
             listed_apps(&self.shortcut_apps, store.as_deref().unwrap_or_default())
@@ -3249,6 +3351,9 @@ impl FridayBackend for RealBackend {
                 .cmp(&b.1.to_lowercase())
                 .then_with(|| a.0.cmp(&b.0))
         });
+        if let Ok(mut cache) = self.app_rows_cache.lock() {
+            *cache = Some(rows.clone());
+        }
         rows
     }
 
@@ -4798,6 +4903,62 @@ mod tests {
         backend.notify_settings_changed().unwrap();
         assert!(!backend.manual_items.contains_key(&id));
         assert_eq!(backend.search_snippets("署名").len(), 1);
+        drop(backend);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn shared_definitions_load_on_a_worker_thread_and_drop_stale_reads() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = temp_root("shared-async");
+        let paths = FridayPaths::from_root(&root);
+        let team = root.join("team.json");
+        fs::write(
+            &team,
+            r#"{"commands":[{"name":"Deploy","file":"deploy.exe"}]}"#,
+        )
+        .unwrap();
+        write_atomic(
+            &paths.settings_json(),
+            serde_json::json!({ "sharedDefinitionFiles": [team.to_string_lossy()] })
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+        let (wake, events) = mpsc::channel();
+        let mut backend = RealBackend::start_inner(
+            paths,
+            false,
+            Some(Arc::new(move || {
+                let _ = wake.send(());
+            })),
+        );
+        let id = format!("cmd:shared:{}:Deploy", team.to_string_lossy());
+        assert!(backend.shared_definitions_loading());
+        assert!(
+            !backend.manual_items.contains_key(&id),
+            "not read on the UI thread"
+        );
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(backend.poll_background());
+        assert!(!backend.shared_definitions_loading());
+        assert_eq!(backend.shared_definitions_status().0, 1);
+        assert!(backend.manual_items.contains_key(&id));
+
+        // A read started before the list changed is dropped.
+        backend.reload_shared_definitions();
+        backend.settings_mut().shared_definition_files.clear();
+        backend.notify_settings_changed().unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        backend.poll_background();
+        assert_eq!(backend.shared_definitions_status().0, 0);
+        assert!(!backend.manual_items.contains_key(&id));
+        assert!(matches!(
+            backend.execute("open", &ItemId(id), false),
+            ActionResult::Error { .. }
+        ));
         drop(backend);
         fs::remove_dir_all(root).ok();
     }

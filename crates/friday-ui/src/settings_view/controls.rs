@@ -708,10 +708,12 @@ fn shared_file_rows(s: &FridayUiState, t: &FridayTheme) -> El {
 /// The note on approval is C#'s text under the switch.
 fn shared_status_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     let (commands, snippets, warnings) = s.backend.shared_definitions_status();
-    let summary = if s.backend.settings().shared_definitions_enabled {
-        format!("Commands {commands} 件・スニペット {snippets} 件")
-    } else {
+    let summary = if !s.backend.settings().shared_definitions_enabled {
         "共有定義は無効です".to_owned()
+    } else if s.backend.shared_definitions_loading() {
+        "読み込んでいます…".to_owned()
+    } else {
+        format!("Commands {commands} 件・スニペット {snippets} 件")
     };
     let mut list = col().key("shared-status").w_full().child(
         entry_row(
@@ -1613,7 +1615,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             )
         }
         Custom::ClipMaxItems => {
-            let max = st.clipboard_max_items;
+            let max =
+                catalog::CLIP_MAX_ITEMS[catalog::nearest_clip_max_items(st.clipboard_max_items)];
             combo(
                 key.to_owned(),
                 &format!("{} 件", fmt_thousands(max)),
@@ -1621,10 +1624,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 |s: &mut FridayUiState| {
                     let opts = &catalog::CLIP_MAX_ITEMS;
                     let cur = s.backend.settings().clipboard_max_items;
-                    let i = opts
-                        .iter()
-                        .position(|v| *v == cur)
-                        .map_or(2, |i| (i + 1) % opts.len());
+                    let i = (catalog::nearest_clip_max_items(cur) + 1) % opts.len();
                     s.backend.settings_mut().clipboard_max_items = opts[i];
                     s.notify_settings_changed();
                 },

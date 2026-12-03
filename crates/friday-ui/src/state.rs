@@ -3310,7 +3310,9 @@ impl FridayUiState {
     pub fn reload_shared_definitions(&mut self) {
         self.backend.reload_shared_definitions();
         let (commands, snippets, warnings) = self.backend.shared_definitions_status();
-        if warnings.is_empty() {
+        if self.backend.shared_definitions_loading() {
+            self.set_hud("共有定義を読み込んでいます…".to_owned(), false);
+        } else if warnings.is_empty() {
             self.set_hud(
                 format!("Commands {commands} 件・スニペット {snippets} 件を読み込みました"),
                 false,

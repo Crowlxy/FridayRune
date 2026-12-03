@@ -900,16 +900,14 @@ impl LoadedSettings {
                 obj.insert("aliases".to_owned(), Value::Object(aliases));
             }
         }
-        // C# writes `"browser": null` for Windows' default; untouched files stay without the key.
+        // C# serializes with `WhenWritingNull`: Windows' default browser leaves no key.
         match &s.browser {
             Some(key) => {
                 self.raw
                     .insert("browser".to_owned(), Value::String(key.clone()));
             }
             None => {
-                if self.raw.contains_key("browser") {
-                    self.raw.insert("browser".to_owned(), Value::Null);
-                }
+                self.raw.remove("browser");
             }
         }
         self.window_gap = s.window_gap.clamp(0, 32);
@@ -2188,8 +2186,8 @@ mod tests {
         loaded.save(&paths, &settings).unwrap();
         let saved = LoadedSettings::load(&paths);
         assert!(
-            saved.raw["browser"].is_null(),
-            "C# writes null for the default"
+            saved.raw.get("browser").is_none(),
+            "C# omits the key for the default"
         );
         assert_eq!(saved.settings.browser, None);
         assert_eq!(saved.settings.fallbacks_order, ["ai", "web"]);

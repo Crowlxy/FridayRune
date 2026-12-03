@@ -429,6 +429,11 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         (0, 0, Vec::new())
     }
 
+    /// The shared files are being read in the background (the status is not final yet).
+    fn shared_definitions_loading(&self) -> bool {
+        false
+    }
+
     /// Settings › 共有定義 「再読み込み」: reads the shared files again.
     fn reload_shared_definitions(&mut self) {}
 

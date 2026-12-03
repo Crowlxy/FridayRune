@@ -681,6 +681,10 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow().shared_definitions_status()
     }
 
+    fn shared_definitions_loading(&self) -> bool {
+        self.hub.backend.borrow().shared_definitions_loading()
+    }
+
     fn reload_shared_definitions(&mut self) {
         self.hub.backend.borrow_mut().reload_shared_definitions();
     }

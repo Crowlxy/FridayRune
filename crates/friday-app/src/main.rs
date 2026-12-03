@@ -2613,6 +2613,10 @@ fn scene_first_empty_tile(s: &FridayUiState) -> usize {
 }
 
 fn main() {
+    // Child started by the Store app scan: print the list and exit (no window, no lock).
+    if friday_backend::store_apps::run_child_if_requested() {
+        return;
+    }
     #[cfg(feature = "bench")]
     bench::start();
     let headless = rune::is_headless();
