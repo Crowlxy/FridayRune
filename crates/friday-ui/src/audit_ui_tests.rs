@@ -3768,3 +3768,63 @@ fn ai_actions_ask_waits_for_a_question_and_empty_reads_say_so() {
             .is_some_and(|(m, e)| m == "対象の文がありません" && e)
     );
 }
+
+#[test]
+fn snippet_actions_edit_duplicate_and_create_in_settings() {
+    let mut ui = Ui::new();
+    // Personal: 「スニペットを編集」 fills the form and saves under the same ID.
+    ui.run(|s| {
+        s.run_action("snippet-edit", &ItemId::from("snip:thx"), false);
+    });
+    assert_eq!(ui.state().active_window, FridayWindowKind::Settings);
+    assert_eq!(ui.state().settings_tab, SettingsCategory::Snippets);
+    assert_eq!(
+        ui.state().settings_form_edit,
+        Some(ItemId::from("snip:thx"))
+    );
+    let name = ui.state().settings_form_fields[0].text.clone();
+    assert!(!name.is_empty());
+    ui.run(|s| s.settings_form_fields[2] = rune::TextEdit::new("新しい本文"));
+    ui.run(|s| {
+        s.submit_settings_form();
+    });
+    assert!(ui.logged(&format!("save-snippet snip:thx {name}")));
+    assert_eq!(ui.hud(), Some((format!("「{name}」を保存しました"), false)));
+
+    // Shared: only 「個人用に複製」, which saves a new personal 「…（コピー）」.
+    ui.run(|s| {
+        s.run_action("snippet-edit", &ItemId::from("snip:sig"), false);
+    });
+    assert!(
+        ui.state().settings_form.is_none(),
+        "a shared one is not edited"
+    );
+    ui.run(|s| {
+        s.run_action(
+            "snippet-duplicate",
+            &ItemId::from("snippet:snip:sig"),
+            false,
+        );
+    });
+    assert!(ui.state().settings_form_edit.is_none());
+    assert!(
+        ui.state().settings_form_fields[0]
+            .text
+            .ends_with("（コピー）")
+    );
+    ui.take_log();
+    ui.run(|s| {
+        s.submit_settings_form();
+    });
+    assert!(ui.logged("save-snippet snip:user-"), "a new ID");
+
+    // Launcher 「スニペットを作成」: an empty form.
+    ui.run(|s| {
+        s.run_action("open", &ItemId::from("friday:snippet-create"), false);
+    });
+    assert_eq!(
+        ui.state().settings_form,
+        Some(crate::state::SettingsFormKind::Snippet)
+    );
+    assert!(ui.state().settings_form_fields[0].text.is_empty());
+}

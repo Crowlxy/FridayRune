@@ -304,6 +304,8 @@ pub struct FridayUiState {
     pub folder_input: TextEdit,
     /// Settings › Quicklinks / Commands / スニペット inline 「〜を追加…」 form (`None` = closed).
     pub settings_form: Option<SettingsFormKind>,
+    /// The snippet the open form edits (`None`: the form adds a new one).
+    pub settings_form_edit: Option<ItemId>,
     /// Field drafts of `settings_form` (meaning per kind, see [`SettingsFormKind::fields`]).
     pub settings_form_fields: [TextEdit; 3],
     /// Settings › クリップボード 「除外」 add field (`KeePass.exe` or a title pattern).
@@ -592,6 +594,7 @@ impl FridayUiState {
             folder_input_open: false,
             folder_input: TextEdit::new(""),
             settings_form: None,
+            settings_form_edit: None,
             settings_form_fields: [TextEdit::new(""), TextEdit::new(""), TextEdit::new("")],
             backup_export: BackupCategory::ALL
                 .into_iter()
@@ -2906,6 +2909,12 @@ impl FridayUiState {
     /// Runs `action_id` on `target`. Returns `true` on success. Launching items, revealing in
     /// Explorer, pasting, and copying in Clipboard / Snippets dismiss the palette on success, as Friday does.
     pub fn run_action(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> bool {
+        // Launcher 「スニペットを作成」 (C# `SnippetScreen.CreateCommandId`).
+        let action_id = if action_id == "open" && target.0 == "friday:snippet-create" {
+            "snippet-create"
+        } else {
+            action_id
+        };
         let window_command = action_id == "open"
             && (target.0.starts_with("friday:window:") || target.0.starts_with("win:"));
         if action_id == "open" {
@@ -2935,6 +2944,24 @@ impl FridayUiState {
             "open-ai-settings" => {
                 self.popover_open = false;
                 self.open_settings_tab(SettingsCategory::Ai);
+                return true;
+            }
+            // Snippet actions (C# `OpenSnippetActions`) and 「スニペットを作成」.
+            "snippet-edit" | "snippet-duplicate" => {
+                self.popover_open = false;
+                let id = ItemId(
+                    target
+                        .0
+                        .strip_prefix("snippet:")
+                        .unwrap_or(&target.0)
+                        .to_owned(),
+                );
+                self.open_snippet_editor(Some(&id), action_id == "snippet-duplicate");
+                return true;
+            }
+            "snippet-create" => {
+                self.popover_open = false;
+                self.open_snippet_editor(None, false);
                 return true;
             }
             // Clipboard history 「AI で…」 (C# `ShowClipboardAiActionsAsync`).
@@ -3581,6 +3608,7 @@ impl FridayUiState {
 
     /// Opens (or closes, when already open) the inline 「〜を追加…」 form of `kind`.
     pub fn toggle_settings_form(&mut self, kind: SettingsFormKind) {
+        self.settings_form_edit = None;
         if self.settings_form == Some(kind) {
             self.settings_form = None;
             return;
@@ -3642,19 +3670,20 @@ impl FridayUiState {
                     })
             }
             SettingsFormKind::Snippet => {
-                let taken: Vec<String> = self
-                    .backend
-                    .search_snippets("")
-                    .into_iter()
-                    .map(|s| s.id.0)
-                    .collect();
+                let snippets = self.backend.search_snippets("");
+                let edited = self
+                    .settings_form_edit
+                    .as_ref()
+                    .and_then(|id| snippets.iter().find(|s| &s.id == id && !s.shared));
+                let taken: Vec<String> = snippets.iter().map(|s| s.id.0.clone()).collect();
                 self.backend.save_snippet(SnippetEntry {
-                    id: ItemId(unique_id("snip:user-", &taken)),
+                    id: edited
+                        .map_or_else(|| ItemId(unique_id("snip:user-", &taken)), |s| s.id.clone()),
                     name: v[0].clone(),
                     keyword: (!v[1].is_empty()).then(|| v[1].clone()),
                     template: v[2].clone(),
                     shared: false,
-                    enabled: true,
+                    enabled: edited.is_none_or(|s| s.enabled),
                     arguments: Vec::new(),
                 })
             }
@@ -3665,7 +3694,12 @@ impl FridayUiState {
                 for f in &mut self.settings_form_fields {
                     f.clear();
                 }
-                self.set_hud(format!("「{}」を追加しました", v[0]), false);
+                let verb = if self.settings_form_edit.take().is_some() {
+                    "保存"
+                } else {
+                    "追加"
+                };
+                self.set_hud(format!("「{}」を{verb}しました", v[0]), false);
                 self.refresh_results();
                 true
             }
@@ -3674,6 +3708,54 @@ impl FridayUiState {
                 false
             }
         }
+    }
+
+    /// Opens Settings › スニペット with the form filled from snippet `id` (C# `EditSnippet` /
+    /// `DuplicateSnippet`): editing keeps its ID; a duplicate of a shared one becomes a new
+    /// personal snippet 「名前（コピー）」; `None` starts an empty one. The palette hides.
+    pub fn open_snippet_editor(&mut self, id: Option<&ItemId>, duplicate: bool) {
+        let snippet = id.and_then(|id| {
+            self.backend
+                .search_snippets("")
+                .into_iter()
+                .find(|s| &s.id == id)
+        });
+        match (&snippet, duplicate) {
+            (None, _) if id.is_some() => return,
+            (Some(s), false) if s.shared => return,
+            (Some(s), true) if !s.shared => return,
+            _ => {}
+        }
+        if self.active_window == FridayWindowKind::Palette {
+            self.hide_requested = true;
+        }
+        self.open_settings_tab(SettingsCategory::Snippets);
+        self.settings_form = Some(SettingsFormKind::Snippet);
+        let values = snippet.as_ref().map_or_else(
+            || [String::new(), String::new(), String::new()],
+            |s| {
+                [
+                    if duplicate {
+                        format!("{}（コピー）", s.name)
+                    } else {
+                        s.name.clone()
+                    },
+                    s.keyword.clone().unwrap_or_default(),
+                    s.template.clone(),
+                ]
+            },
+        );
+        for (field, value) in self.settings_form_fields.iter_mut().zip(values) {
+            *field = TextEdit::new(&value);
+        }
+        if let Some(first) = self.settings_form_fields.first_mut() {
+            first.focused = true;
+        }
+        self.settings_form_edit = if duplicate {
+            None
+        } else {
+            snippet.map(|s| s.id)
+        };
     }
 
     /// Settings › Quicklinks: enables / disables a Quicklink (persisted with `save_quicklink`).

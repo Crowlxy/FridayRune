@@ -511,6 +511,10 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         None
     }
 
+    /// Before a hidden palette shows: reads the remembered window's selection for snippets
+    /// that use `{selection}` (C# `ShowPalette` + `SelectionCapture`), with a short head start.
+    fn capture_selection_for_snippets(&mut self) {}
+
     /// Whether the remembered paste target is still window `hwnd` of process `pid` (AI Actions
     /// replace only the selection they read: C# `ReplaceAiSelectionAsync`).
     fn paste_target_matches(&self, _hwnd: isize, _pid: u32) -> bool {

@@ -1161,6 +1161,9 @@ fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) 
     store_palette_zoom(s);
     s.backend.remember_foreground_window();
     let was_visible = s.window_visible;
+    if !was_visible {
+        s.backend.capture_selection_for_snippets();
+    }
     s.window_visible = true;
     #[cfg(feature = "bench")]
     trace::record("window_open_called", Detail::None);

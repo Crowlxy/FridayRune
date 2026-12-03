@@ -219,6 +219,10 @@ pub struct RealBackend {
     app_rows_cache: Mutex<Option<Vec<(String, String)>>>,
     /// Approved shared Commands (`approved-commands.json`).
     approvals: shared_defs::ApprovalStore,
+    /// Some enabled snippet uses `{selection}` (C# `_hasSelectionSnippets`).
+    has_selection_snippets: bool,
+    /// The selection read when the palette last opened, for `{selection}`.
+    selection_prefetch: Option<selection::Prefetch>,
     notes_root: PathBuf,
     notes: Vec<NoteDocument>,
     tasks: Vec<TaskEntry>,
@@ -435,6 +439,8 @@ impl RealBackend {
             shared_loading: false,
             app_rows_cache: Mutex::new(None),
             approvals,
+            has_selection_snippets: false,
+            selection_prefetch: None,
             notes_root,
             notes,
             tasks,
@@ -517,6 +523,10 @@ impl RealBackend {
     fn refresh_snippet_library(&mut self) {
         self.snippet_library =
             shared_defs::merge_snippets(&self.snippets, &self.shared_defs.snippets);
+        let library: Vec<_> = self.snippet_library.iter().map(snippet_ref).collect();
+        self.has_selection_snippets = library.iter().any(|snippet| {
+            snippet.enabled && friday_core::template::snippet_uses_selection(snippet, &library)
+        });
         self.sync_raw_input();
     }
 
@@ -1660,6 +1670,28 @@ fn build_manual_catalog_with(
     // Snippets (C# `SnippetItems`, `snippets.showInLauncher`): Enter pastes, like the Snippets
     // screen; arguments are filled inline.
     if snippets_in_launcher(loaded) {
+        insert(
+            SearchItem {
+                id: ItemId::from("friday:snippet-create"),
+                kind: ItemKind::Command,
+                title: "スニペットを作成".to_owned(),
+                location: None,
+                target_path: String::new(),
+                section: "Commands".to_owned(),
+                icon: IconHint::Glyph {
+                    codepoint: '\u{F2F0}',
+                    tone: Some(TileTone::Green),
+                },
+                pinned: false,
+                primary_action_label: "スニペットを作成".to_owned(),
+                match_ranges: Vec::new(),
+                arguments: Vec::new(),
+                opens_mode: None,
+                opens_window: None,
+            },
+            CoreItemKind::Command,
+            Vec::new(),
+        );
         for snippet in snippets.iter().filter(|s| s.enabled) {
             let mut title = match snippet.keyword.as_deref().map(str::trim) {
                 Some(keyword) if !keyword.is_empty() => format!("{} ({keyword})", snippet.name),
@@ -2266,6 +2298,37 @@ impl ActionService for RealBackend {
                     label: "展開してコピー".to_owned(),
                     glyph: '\u{F32C}',
                     shortcut: vec!["Ctrl".to_owned(), "↵".to_owned()],
+                    destructive: false,
+                    requires_confirm: false,
+                    separator_before: false,
+                },
+                // C# `OpenSnippetActions`: edit a personal one, duplicate a shared one, create.
+                if self.snippet_library.iter().any(|s| &s.id == id && s.shared) {
+                    ActionEntry {
+                        id: "snippet-duplicate".to_owned(),
+                        label: "個人用に複製".to_owned(),
+                        glyph: '\u{F32C}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    }
+                } else {
+                    ActionEntry {
+                        id: "snippet-edit".to_owned(),
+                        label: "スニペットを編集".to_owned(),
+                        glyph: '\u{F3DE}',
+                        shortcut: vec![],
+                        destructive: false,
+                        requires_confirm: false,
+                        separator_before: true,
+                    }
+                },
+                ActionEntry {
+                    id: "snippet-create".to_owned(),
+                    label: "スニペットを作成".to_owned(),
+                    glyph: '\u{F10A}',
+                    shortcut: vec![],
                     destructive: false,
                     requires_confirm: false,
                     separator_before: false,
@@ -3925,6 +3988,26 @@ impl FridayBackend for RealBackend {
         self.last_foreground.as_ref().map(|(_, name)| name.clone())
     }
 
+    fn capture_selection_for_snippets(&mut self) {
+        self.selection_prefetch = None;
+        if !self.loaded_settings.settings.snippets_enabled || !self.has_selection_snippets {
+            return;
+        }
+        // Not Friday's own windows (Notes): their provider answers on this thread.
+        let Some(hwnd) = self
+            .last_foreground
+            .as_ref()
+            .map(|(hwnd, _)| *hwnd)
+            .filter(|hwnd| win32::window_process_id(*hwnd) != Some(std::process::id()))
+        else {
+            return;
+        };
+        self.selection_prefetch = selection::Prefetch::start(hwnd);
+        if let Some(read) = &self.selection_prefetch {
+            read.head_start(selection::SHOW_HEAD_START);
+        }
+    }
+
     fn paste_target_matches(&self, hwnd: isize, pid: u32) -> bool {
         self.last_foreground
             .as_ref()
@@ -3949,7 +4032,15 @@ impl FridayBackend for RealBackend {
             } else {
                 Vec::new()
             },
-            selection: String::new(),
+            // Read when the palette opened (C# `SnippetSelection.ReadAsync`), waited for once.
+            selection: if friday_core::template::snippet_uses_selection(&target, &lib) {
+                self.selection_prefetch
+                    .as_ref()
+                    .map(|read| read.text(selection::SNIPPET_TIMEOUT))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            },
             now: win32::local_date_time(),
             locale: "ja-JP".to_owned(),
             fixed_uuid: None,

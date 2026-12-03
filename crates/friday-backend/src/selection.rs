@@ -73,6 +73,80 @@ pub fn read_isolated(hwnd: isize, budget: Duration) -> Option<String> {
     }
 }
 
+/// C# `SnippetSelection.QueryTimeout`: how long a snippet waits for the selection.
+pub const SNIPPET_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// C# `SnippetSelection.ShowWait`: the head start the read gets before the palette shows (once
+/// Friday is in front the focused element is Friday's).
+pub const SHOW_HEAD_START: Duration = Duration::from_millis(15);
+
+enum PrefetchState {
+    Pending,
+    Done(Option<String>),
+    /// A snippet stopped waiting: later expansions use no selection right away.
+    Abandoned,
+}
+
+/// The selection read in-process on a short-lived thread when the palette opens, for snippets
+/// that use `{selection}` (C# `SelectionCapture`). Only users with such snippets start it, so
+/// UI Automation is loaded only for them.
+pub struct Prefetch {
+    state: std::sync::Arc<(std::sync::Mutex<PrefetchState>, std::sync::Condvar)>,
+}
+
+impl Prefetch {
+    /// Starts reading `hwnd`'s selection. `None` when no thread could start.
+    pub fn start(hwnd: isize) -> Option<Self> {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let state = Arc::new((Mutex::new(PrefetchState::Pending), Condvar::new()));
+        let shared = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("friday-snippet-selection".into())
+            .spawn(move || {
+                let text = read(hwnd, SNIPPET_TIMEOUT);
+                let (lock, ready) = &*shared;
+                if let Ok(mut state) = lock.lock()
+                    && matches!(*state, PrefetchState::Pending)
+                {
+                    *state = PrefetchState::Done(text);
+                }
+                ready.notify_all();
+            })
+            .ok()?;
+        Some(Self { state })
+    }
+
+    /// Waits up to `wait` for the read to finish (the head start before showing).
+    pub fn head_start(&self, wait: Duration) {
+        let (lock, ready) = &*self.state;
+        if let Ok(state) = lock.lock() {
+            let _ = ready.wait_timeout_while(state, wait, |s| matches!(s, PrefetchState::Pending));
+        }
+    }
+
+    /// The selected text, waiting up to `timeout` the first time; empty when none was read.
+    pub fn text(&self, timeout: Duration) -> String {
+        let (lock, ready) = &*self.state;
+        let Ok(state) = lock.lock() else {
+            return String::new();
+        };
+        let Ok((mut state, _)) =
+            ready.wait_timeout_while(state, timeout, |s| matches!(s, PrefetchState::Pending))
+        else {
+            return String::new();
+        };
+        match &*state {
+            PrefetchState::Done(text) => text.clone().unwrap_or_default(),
+            PrefetchState::Pending => {
+                *state = PrefetchState::Abandoned;
+                String::new()
+            }
+            PrefetchState::Abandoned => String::new(),
+        }
+    }
+}
+
 /// In the child started by [`read_isolated`]: prints the selection as UTF-8 and returns
 /// `true` (the caller exits). Returns `false` for a normal start.
 pub fn run_child_if_requested() -> bool {
@@ -303,5 +377,20 @@ mod imp {
         }
         let text = String::from_utf16_lossy(&text);
         (!text.is_empty()).then_some(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_of_no_window_gives_no_selection_without_waiting_twice() {
+        let read = Prefetch::start(0).expect("thread");
+        read.head_start(SHOW_HEAD_START);
+        let started = Instant::now();
+        assert_eq!(read.text(SNIPPET_TIMEOUT), "");
+        assert_eq!(read.text(SNIPPET_TIMEOUT), "");
+        assert!(started.elapsed() < SNIPPET_TIMEOUT * 2);
     }
 }

@@ -752,6 +752,13 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow().paste_target_name()
     }
 
+    fn capture_selection_for_snippets(&mut self) {
+        self.hub
+            .backend
+            .borrow_mut()
+            .capture_selection_for_snippets();
+    }
+
     fn paste_target_matches(&self, hwnd: isize, pid: u32) -> bool {
         self.hub.backend.borrow().paste_target_matches(hwnd, pid)
     }
