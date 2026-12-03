@@ -285,6 +285,7 @@ pub struct SnippetRef {
     pub text: String,
     pub keyword: Option<String>,
     pub enabled: bool,
+    pub show_confirmation: bool,
     pub is_shared: bool,
 }
 
@@ -1479,6 +1480,7 @@ mod tests {
             text: text.to_owned(),
             keyword: None,
             enabled: true,
+            show_confirmation: false,
             is_shared: false,
         }
     }
@@ -1602,6 +1604,7 @@ mod tests {
             text: r#"{argument name=部署 options="営業,, 開発 , " default=開発}"#.to_owned(),
             keyword: None,
             enabled: true,
+            show_confirmation: false,
             is_shared: false,
         };
         let outer =

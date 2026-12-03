@@ -2722,6 +2722,25 @@ impl ActionService for RealBackend {
         }
     }
 
+    fn paste_expanded_snippet(&mut self, snippet: &SnippetEntry, text: &ItemId) -> ActionResult {
+        let keyword_paste = snippet.show_confirmation
+            && self.pending_keyword.is_some_and(|(hwnd, count)| {
+                count > 0
+                    && self
+                        .last_foreground
+                        .as_ref()
+                        .is_some_and(|(target, _)| *target == hwnd)
+            });
+        let result = self.execute("paste_snippet", text, false);
+        if keyword_paste && matches!(result, ActionResult::Success { .. }) {
+            #[cfg(windows)]
+            if let Some(raw) = &self.raw_input {
+                raw.confirm_keyword(snippet.name.clone());
+            }
+        }
+        result
+    }
+
     fn execute(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> ActionResult {
         // Window Switcher activation (`hwnd:<num>`).
         if let Some(hwnd_str) = target.0.strip_prefix("hwnd:")
@@ -3752,6 +3771,17 @@ impl FridayBackend for RealBackend {
         }
     }
 
+    fn take_keyword_confirmation(&mut self) -> Option<String> {
+        #[cfg(windows)]
+        {
+            self.raw_input.as_ref()?.take_keyword_confirmation()
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
     fn reset_palette_positions(&mut self) -> Result<String, String> {
         self.clear_palette_positions()
             .map_err(|error| format!("パレットの位置をリセットできません: {error}"))?;
@@ -4402,6 +4432,7 @@ fn snippet_ref(entry: &SnippetEntry) -> friday_core::template::SnippetRef {
         text: entry.template.clone(),
         keyword: entry.keyword.clone(),
         enabled: entry.enabled,
+        show_confirmation: entry.show_confirmation,
         is_shared: entry.shared,
     }
 }
@@ -4705,6 +4736,7 @@ mod tests {
                 template: "World".to_owned(),
                 shared: false,
                 enabled: true,
+                show_confirmation: false,
                 arguments: Vec::new(),
             })
             .unwrap();
@@ -4892,6 +4924,34 @@ mod tests {
             assert_eq!(snippets[0].keyword.as_deref(), Some("hello"));
             assert!(!snippets[0].enabled);
         }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snippet_confirmation_round_trips_and_preserves_unknown_keys() {
+        let root = temp_root("snippet-confirmation");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(
+            &paths.snippets_json(),
+            br#"{"snippets":[
+                {"id":"on","name":"On","text":"one","showConfirmation":true,"futureKey":42},
+                {"id":"default","name":"Default","text":"two"}
+            ],"futureFileKey":"keep"}"#,
+        )
+        .unwrap();
+        let mut snippets = load_snippets(&paths);
+        assert!(snippets[0].show_confirmation);
+        assert!(!snippets[1].show_confirmation);
+        snippets[0].show_confirmation = false;
+        snippets[1].show_confirmation = true;
+        save_snippets(&paths, &snippets).unwrap();
+
+        let saved = read_json(paths.snippets_json());
+        assert_eq!(saved["snippets"][0]["showConfirmation"], false);
+        assert_eq!(saved["snippets"][1]["showConfirmation"], true);
+        assert_eq!(saved["snippets"][0]["futureKey"], 42);
+        assert_eq!(saved["futureFileKey"], "keep");
+        assert_eq!(load_snippets(&paths), snippets);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5491,6 +5551,11 @@ mod tests {
     fn snippets_are_launcher_items_while_show_in_launcher_is_on() {
         let root = temp_root("snippet-launcher");
         let paths = FridayPaths::from_root(&root);
+        write_atomic(
+            &paths.settings_json(),
+            br#"{"snippets":{"enabled":true,"showInLauncher":true}}"#,
+        )
+        .unwrap();
         write_atomic(
             &paths.snippets_json(),
             r#"{"snippets":[{"id":"sig","name":"署名テンプレート","text":"山田","keyword":";sig"}]}"#

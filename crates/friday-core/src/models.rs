@@ -294,6 +294,8 @@ pub struct SnippetEntry {
     pub template: String,
     pub shared: bool,
     pub enabled: bool,
+    #[serde(default, rename = "showConfirmation")]
+    pub show_confirmation: bool,
     pub arguments: Vec<ArgumentSpec>,
 }
 

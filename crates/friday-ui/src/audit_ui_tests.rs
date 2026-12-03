@@ -370,8 +370,8 @@ impl FridayBackend for Spy {
     }
     fn save_snippet(&mut self, entry: SnippetEntry) -> Result<(), String> {
         self.push(format!(
-            "save-snippet {} {} {:?} {}",
-            entry.id.0, entry.name, entry.keyword, entry.template
+            "save-snippet {} {} {:?} {} confirmation={}",
+            entry.id.0, entry.name, entry.keyword, entry.template, entry.show_confirmation
         ));
         Ok(())
     }
@@ -3842,10 +3842,15 @@ fn snippet_actions_edit_duplicate_and_create_in_settings() {
     let name = ui.state().settings_form_fields[0].text.clone();
     assert!(!name.is_empty());
     ui.run(|s| s.settings_form_fields[2] = rune::TextEdit::new("新しい本文"));
+    assert!(!ui.state().snippet_form_show_confirmation);
+    ui.click("settings-form-snippet-confirmation-switch");
+    assert!(ui.state().snippet_form_show_confirmation);
     ui.run(|s| {
         s.submit_settings_form();
     });
-    assert!(ui.logged(&format!("save-snippet snip:thx {name}")));
+    assert!(ui.logged(&format!(
+        "save-snippet snip:thx {name} Some(\";thx\") 新しい本文 confirmation=true"
+    )));
     assert_eq!(ui.hud(), Some((format!("「{name}」を保存しました"), false)));
 
     // Shared: only 「個人用に複製」, which saves a new personal 「…（コピー）」.

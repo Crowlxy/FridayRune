@@ -311,6 +311,7 @@ pub struct FridayUiState {
     pub settings_form: Option<SettingsFormKind>,
     /// The snippet the open form edits (`None`: the form adds a new one).
     pub settings_form_edit: Option<ItemId>,
+    pub snippet_form_show_confirmation: bool,
     /// Field drafts of `settings_form` (meaning per kind, see [`SettingsFormKind::fields`]).
     pub settings_form_fields: [TextEdit; 3],
     /// Settings › クリップボード 「除外」 add field (`KeePass.exe` or a title pattern).
@@ -610,6 +611,7 @@ impl FridayUiState {
             folder_input: TextEdit::new(""),
             settings_form: None,
             settings_form_edit: None,
+            snippet_form_show_confirmation: false,
             settings_form_fields: [TextEdit::new(""), TextEdit::new(""), TextEdit::new("")],
             backup_export: BackupCategory::ALL
                 .into_iter()
@@ -3024,7 +3026,8 @@ impl FridayUiState {
         } else {
             "paste_snippet"
         };
-        if self.run_action(action, &ItemId(text), false) {
+        if self.run_action_with_snippet(action, &ItemId(text), false, (!copy_only).then_some(&snip))
+        {
             self.clear_arguments();
         }
     }
@@ -3032,6 +3035,16 @@ impl FridayUiState {
     /// Runs `action_id` on `target`. Returns `true` on success. Launching items, revealing in
     /// Explorer, pasting, and copying in Clipboard / Snippets dismiss the palette on success, as Friday does.
     pub fn run_action(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> bool {
+        self.run_action_with_snippet(action_id, target, confirmed, None)
+    }
+
+    fn run_action_with_snippet(
+        &mut self,
+        action_id: &str,
+        target: &ItemId,
+        confirmed: bool,
+        snippet: Option<&SnippetEntry>,
+    ) -> bool {
         // Launcher 「スニペットを作成」 (C# `SnippetScreen.CreateCommandId`).
         let action_id = if action_id == "open" && target.0 == "friday:snippet-create" {
             "snippet-create"
@@ -3159,7 +3172,11 @@ impl FridayUiState {
             self.popover_open = false;
             return done;
         }
-        match self.backend.execute(action_id, target, confirmed) {
+        let result = match snippet {
+            Some(snippet) => self.backend.paste_expanded_snippet(snippet, target),
+            None => self.backend.execute(action_id, target, confirmed),
+        };
+        match result {
             ActionResult::Success { notice } => {
                 self.popover_open = false;
                 self.confirm_dialog = None;
@@ -3797,6 +3814,7 @@ impl FridayUiState {
     /// Opens (or closes, when already open) the inline 「〜を追加…」 form of `kind`.
     pub fn toggle_settings_form(&mut self, kind: SettingsFormKind) {
         self.settings_form_edit = None;
+        self.snippet_form_show_confirmation = false;
         if self.settings_form == Some(kind) {
             self.settings_form = None;
             return;
@@ -3872,6 +3890,7 @@ impl FridayUiState {
                     template: v[2].clone(),
                     shared: false,
                     enabled: edited.is_none_or(|s| s.enabled),
+                    show_confirmation: self.snippet_form_show_confirmation,
                     arguments: Vec::new(),
                 })
             }
@@ -3919,6 +3938,7 @@ impl FridayUiState {
         }
         self.open_settings_tab(SettingsCategory::Snippets);
         self.settings_form = Some(SettingsFormKind::Snippet);
+        self.snippet_form_show_confirmation = snippet.as_ref().is_some_and(|s| s.show_confirmation);
         let values = snippet.as_ref().map_or_else(
             || [String::new(), String::new(), String::new()],
             |s| {

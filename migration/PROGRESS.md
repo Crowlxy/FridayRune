@@ -272,3 +272,9 @@
 - M24: 右下の通知（ショートカット登録の失敗、更新の用意・完了、インストール、設定ファイルの作成・警告）。方針は DEC-0029。
 - M25・M29: 設定ファイルの初回作成、型の合わない値で既定値起動と保存拒否、空の `taskInbox`、重複した個人コマンド。方針は DEC-0030。
 - 検証: `friday-core` 62、`friday-backend` 151 + 3 ignored、`friday-ui` 223、`friday-app` 8 件 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。debug 版を一時データフォルダで起動し、通知が右下に出てパスが折り返すこと、`friday.log` に書かれることを確認。
+
+## 2026-12-03 — パリティ監査 M6（展開の通知）・M26・M27・M28
+
+- M6: スニペットの「挿入時に通知する」と、キーワード展開後の短い通知（DEC-0023 の保留を解除）。
+- M26: 検索エンジンを C# の名前で書く（`Yahoo` → `YahooJapan`）。M27: 初回の settings.json に C# の既定値。M28: 7e78925 で対応済み。方針は DEC-0031。
+- 検証: `friday-core` 62、`friday-backend` 153 + 3 ignored、`friday-ui` 223、`friday-app` 8 件 PASS。`cargo clippy --workspace --lib --tests --bins` 警告なし。通知の実機表示は確認していない。

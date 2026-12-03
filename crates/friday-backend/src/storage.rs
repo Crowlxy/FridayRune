@@ -133,6 +133,14 @@ impl LoadedSettings {
             }],
             "commands": [],
             "sharedDefinitionFiles": [],
+            // C# `CreateDefault` values where the Rust defaults differ (audit M27, DEC-0031). The
+            // background material and `startWithWindows` keep the Rust defaults (DEC-0005; C# setup
+            // turns start-up on by default).
+            "theme": "System",
+            "acrylicDensity": 50,
+            "snippets": {"enabled": false},
+            "calculator": {"thousandsSeparator": false},
+            "ai": {"enabled": false},
         });
         let mut defaults =
             Self::from_raw(serde_json::from_value(raw).expect("settings object"), false);
@@ -460,7 +468,7 @@ impl LoadedSettings {
             .get("webSearch")
             .and_then(|v| v.get("engine"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .map(canonical_search_engine)
             .unwrap_or("Google")
             .to_owned();
 
@@ -2184,6 +2192,8 @@ struct SnippetDisk {
     shared: bool,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(default, rename = "showConfirmation")]
+    show_confirmation: bool,
 }
 
 fn default_true() -> bool {
@@ -2218,6 +2228,7 @@ pub fn load_snippets(paths: &FridayPaths) -> Vec<SnippetEntry> {
                 template,
                 shared: s.shared,
                 enabled: s.enabled,
+                show_confirmation: s.show_confirmation,
                 arguments,
             }
         })
@@ -2269,6 +2280,7 @@ pub fn save_snippets(paths: &FridayPaths, entries: &[SnippetEntry]) -> Result<()
             }
             item["shared"] = Value::Bool(entry.shared);
             item["enabled"] = Value::Bool(entry.enabled);
+            item["showConfirmation"] = Value::Bool(entry.show_confirmation);
             item
         })
         .collect();
@@ -2490,6 +2502,13 @@ mod tests {
         assert_eq!(loaded.quicklinks[0].name, "Friday 設定ファイル");
         assert_eq!(loaded.quicklinks[0].path, loaded.path.to_string_lossy());
         assert_eq!(loaded.quicklinks[0].alias, "settings");
+        // C# `CreateDefault` values (audit M27).
+        assert_eq!(loaded.settings.theme, ThemeMode::System);
+        assert_eq!(loaded.settings.acrylic_opacity, 50.0);
+        assert!(!loaded.settings.snippets_enabled);
+        assert!(!loaded.settings.calculator_grouping);
+        assert!(!loaded.settings.ai_enabled);
+        assert!(loaded.settings.start_with_windows);
         let bytes = fs::read(&loaded.path).unwrap();
         let reloaded = LoadedSettings::load(&paths);
         assert!(!reloaded.created);
@@ -3021,5 +3040,32 @@ mod tests {
         assert!(name.ends_with(".md") && name.encode_utf16().count() <= 200);
         assert!(std::path::Path::new(&note.id).is_file());
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// C# `SearchEngine` names (audit M26). C# rejects the whole settings file on an engine name it
+/// does not know, so the older Rust value `Yahoo` becomes `YahooJapan` and anything unknown becomes
+/// `Google` before it can be written back.
+pub(crate) fn canonical_search_engine(engine: &str) -> &'static str {
+    match engine.trim().to_ascii_lowercase().as_str() {
+        "bing" => "Bing",
+        "duckduckgo" | "ddg" => "DuckDuckGo",
+        "yahoo" | "yahoojapan" => "YahooJapan",
+        "custom" => "Custom",
+        _ => "Google",
+    }
+}
+
+#[cfg(test)]
+mod search_engine_tests {
+    use super::canonical_search_engine;
+
+    #[test]
+    fn engines_are_written_with_csharp_names() {
+        assert_eq!(canonical_search_engine("Yahoo"), "YahooJapan");
+        assert_eq!(canonical_search_engine("yahoojapan"), "YahooJapan");
+        assert_eq!(canonical_search_engine("duckduckgo"), "DuckDuckGo");
+        assert_eq!(canonical_search_engine("Custom"), "Custom");
+        assert_eq!(canonical_search_engine("Baidu"), "Google");
     }
 }

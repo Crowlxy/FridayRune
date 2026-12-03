@@ -228,6 +228,13 @@ impl ActionService for SharedBackendProxy {
         self.hub.backend.borrow().actions_for(mode, id)
     }
 
+    fn paste_expanded_snippet(&mut self, snippet: &SnippetEntry, text: &ItemId) -> ActionResult {
+        self.hub
+            .backend
+            .borrow_mut()
+            .paste_expanded_snippet(snippet, text)
+    }
+
     fn execute(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> ActionResult {
         self.hub
             .backend
@@ -525,6 +532,10 @@ impl FridayBackend for SharedBackendProxy {
 
     fn poll_keyword_prompt(&mut self) -> Option<ItemId> {
         self.hub.backend.borrow_mut().poll_keyword_prompt()
+    }
+
+    fn take_keyword_confirmation(&mut self) -> Option<String> {
+        self.hub.backend.borrow_mut().take_keyword_confirmation()
     }
 
     fn reset_palette_positions(&mut self) -> Result<String, String> {

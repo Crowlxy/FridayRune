@@ -776,6 +776,7 @@ pub fn parse_placeholders(template: &str) -> Vec<ArgumentSpec> {
         text: template.to_owned(),
         keyword: None,
         enabled: true,
+        show_confirmation: false,
         is_shared: false,
     };
     let snippet_args = friday_core::template::snippet_arguments(&snippet_ref, &[]);

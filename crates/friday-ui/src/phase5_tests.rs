@@ -630,7 +630,7 @@ fn clipboard_search_backup_and_about_hooks() {
     let cat = SettingsCategory::Fallbacks;
     ui.settings(cat);
     let engine = format!("{}-control", row_key(cat, "検索エンジン"));
-    for want in ["Bing", "DuckDuckGo", "Yahoo", "Google"] {
+    for want in ["Bing", "DuckDuckGo", "YahooJapan", "Google"] {
         ui.click(&engine);
         assert_eq!(ui.state().backend.settings().web_search_engine, want);
     }

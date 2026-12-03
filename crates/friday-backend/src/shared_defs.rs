@@ -123,6 +123,10 @@ fn load_file(path: &str, out: &mut SharedDefinitions) {
                 .get("enabled")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
+            show_confirmation: entry
+                .get("showConfirmation")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         });
     }
 
@@ -296,7 +300,7 @@ mod tests {
         std::fs::write(
             &file,
             r#"{"commands":[{"name":"Build","file":"tool.exe","args":"--all"},null,{"name":""},{"name":"Build","file":"x"}],
-               "snippets":[{"name":"署名","text":"山田 {date}","keyword":";sig"},{"text":"no name"},{"name":"署名","id":"name:署名"}]}"#,
+               "snippets":[{"name":"署名","text":"山田 {date}","keyword":";sig","showConfirmation":true},{"text":"no name"},{"name":"署名","id":"name:署名"}]}"#,
         )
         .unwrap();
         let path = file.to_string_lossy().into_owned();
@@ -310,6 +314,8 @@ mod tests {
         assert_eq!(build.id, format!("cmd:shared:{path}:Build"));
         assert_eq!(build.command_line(), "tool.exe --all");
         assert_eq!(defs.snippets.len(), 3);
+        assert!(defs.snippets[0].show_confirmation);
+        assert!(!defs.snippets[1].show_confirmation);
         assert!(
             defs.snippets
                 .iter()
@@ -354,6 +360,7 @@ mod tests {
             template: String::new(),
             shared,
             enabled: !shared || id != "off",
+            show_confirmation: false,
             arguments: Vec::new(),
         };
         let merged = merge_snippets(

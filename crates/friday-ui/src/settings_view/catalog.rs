@@ -1021,8 +1021,15 @@ pub const CLIP_RETENTION: [(&str, u32); 5] = [
     ("無期限", 0),
 ];
 
-/// 「検索エンジン」 options stored verbatim in `web_search_engine`.
-pub const SEARCH_ENGINES: [&str; 4] = ["Google", "Bing", "DuckDuckGo", "Yahoo"];
+/// 「検索エンジン」 options: the C# `SearchEngine` name stored in `web_search_engine`, and its label
+/// (audit M26: C# cannot read any other name). `Custom` is shown when set, but the cycle skips it:
+/// its URL is edited in settings.json.
+pub const SEARCH_ENGINES: [(&str, &str); 4] = [
+    ("Google", "Google"),
+    ("Bing", "Bing"),
+    ("DuckDuckGo", "DuckDuckGo"),
+    ("YahooJapan", "Yahoo! JAPAN"),
+];
 
 // ── Search ──────────────────────────────────────────────────────────────────
 

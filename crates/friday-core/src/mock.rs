@@ -605,6 +605,7 @@ impl MockBackend {
                 template: "お世話になっております。\n本日はお時間をいただき、ありがとうございました。".to_owned(),
                 shared: false,
                 enabled: true,
+                show_confirmation: false,
                 arguments: Vec::new(),
             },
             SnippetEntry {
@@ -614,6 +615,7 @@ impl MockBackend {
                 template: "件名: {件名} のご案内\n日時: {date} 14:00〜15:00\n場所: {会議室}\nよろしくお願いいたします。".to_owned(),
                 shared: false,
                 enabled: true,
+                show_confirmation: false,
                 arguments: vec![
                     ArgumentSpec {
                         name: "件名".to_owned(),
@@ -636,6 +638,7 @@ impl MockBackend {
                 template: "――――――――――――――――――――\n株式会社サンプル 営業部\n山田 太郎\nMail: yamada@example.com\n――――――――――――――――――――".to_owned(),
                 shared: true,
                 enabled: true,
+                show_confirmation: false,
                 arguments: Vec::new(),
             },
             SnippetEntry {
@@ -645,6 +648,7 @@ impl MockBackend {
                 template: "いつも大変お世話になっております。\n{月}分の請求書を添付にてお送りいたします。".to_owned(),
                 shared: true,
                 enabled: true,
+                show_confirmation: false,
                 arguments: Vec::new(),
             },
         ];
@@ -1973,6 +1977,7 @@ impl FridayBackend for MockBackend {
             text: s.template.clone(),
             keyword: s.keyword.clone(),
             enabled: true,
+            show_confirmation: s.show_confirmation,
             is_shared: s.shared,
         };
         let lib: Vec<crate::template::SnippetRef> = self.snippets.iter().map(to_ref).collect();

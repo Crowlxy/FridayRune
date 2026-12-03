@@ -62,6 +62,7 @@ mod activation;
 mod notes_window;
 mod notice;
 mod shared_backend;
+mod snippet_toast;
 mod window_switcher;
 
 use shared_backend::SharedBackendHub;
@@ -978,6 +979,10 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         if st.tile_launcher_enabled && st.tile_desktop_double_click {
             open_tiles_window_on_ui(Some((cx, cy)), true);
         }
+    }
+
+    if let Some(name) = s.backend.take_keyword_confirmation() {
+        snippet_toast::show(&name, s.backend.settings());
     }
 
     // A typed keyword whose snippet asks for arguments (C# `PromptKeywordArguments`): ask in the
@@ -3385,6 +3390,7 @@ fn main() {
 
     if !headless {
         notice::register(&mut app);
+        snippet_toast::register(&mut app);
         startup_notice();
     }
     app.window_options(options).run();

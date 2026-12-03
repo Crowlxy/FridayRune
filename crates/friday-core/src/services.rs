@@ -52,6 +52,11 @@ pub trait PreviewService {
 pub trait ActionService {
     fn actions_for(&self, mode: PaletteMode, id: &ItemId) -> Vec<ActionEntry>;
     fn execute(&mut self, action_id: &str, target: &ItemId, confirmed: bool) -> ActionResult;
+
+    /// Pastes an expanded snippet and makes its identity available for keyword confirmation.
+    fn paste_expanded_snippet(&mut self, _snippet: &SnippetEntry, text: &ItemId) -> ActionResult {
+        self.execute("paste_snippet", text, false)
+    }
 }
 
 /// Settings, Notes, Tiles, Switcher, and AI workspace state contract.
@@ -263,6 +268,11 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// `PromptKeywordArguments`). Returns the snippet to select in the Snippets palette; the next
     /// paste into the same window first deletes the keyword.
     fn poll_keyword_prompt(&mut self) -> Option<ItemId> {
+        None
+    }
+
+    /// Drains a successful keyword expansion's requested confirmation after a backend wake.
+    fn take_keyword_confirmation(&mut self) -> Option<String> {
         None
     }
 

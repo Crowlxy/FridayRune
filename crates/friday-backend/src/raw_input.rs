@@ -325,6 +325,7 @@ mod platform {
         desktop_enabled_at: i64,
         desktop_click: Option<desktop::Press>,
         keyword_prompt: Option<KeywordPrompt>,
+        keyword_confirmation: Option<String>,
     }
 
     struct Shared {
@@ -353,6 +354,7 @@ mod platform {
                     desktop_enabled_at: desktop::tick() as i64,
                     desktop_click: None,
                     keyword_prompt: None,
+                    keyword_confirmation: None,
                 }),
                 triggered: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
@@ -449,6 +451,22 @@ mod platform {
             let prompt = self.shared.state.lock().unwrap().keyword_prompt.take()?;
             // SAFETY: Read-only query of the current foreground window.
             (unsafe { GetForegroundWindow() } == prompt.target).then_some(prompt)
+        }
+
+        pub(crate) fn confirm_keyword(&self, name: String) {
+            self.shared.state.lock().unwrap().keyword_confirmation = Some(name);
+            if let Some(wake) = &self.shared.wake {
+                wake();
+            }
+        }
+
+        pub(crate) fn take_keyword_confirmation(&self) -> Option<String> {
+            self.shared
+                .state
+                .lock()
+                .unwrap()
+                .keyword_confirmation
+                .take()
         }
 
         pub(crate) fn take_desktop_click(&self) -> Option<(i32, i32)> {
@@ -1064,15 +1082,22 @@ mod platform {
         if expanded.text.is_empty() || !still_focused() {
             return;
         }
-        let state = shared.state.lock().unwrap();
+        let mut state = shared.state.lock().unwrap();
         if !Arc::ptr_eq(&state.binding, binding) {
             return;
         }
         let Ok(sequence) = win32::write_clipboard_text_private(&expanded.text) else {
             return;
         };
-        if still_focused() {
-            let _ = win32::replace_keyword_checked(delete_count, sequence);
+        if still_focused()
+            && win32::replace_keyword_checked(delete_count, sequence).is_ok()
+            && snippet.show_confirmation
+        {
+            state.keyword_confirmation = Some(snippet.name.clone());
+            drop(state);
+            if let Some(wake) = &shared.wake {
+                wake();
+            }
         }
     }
 

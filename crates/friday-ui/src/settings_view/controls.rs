@@ -1217,6 +1217,23 @@ fn add_form_row(
                 )),
         );
     }
+    if kind == SettingsFormKind::Snippet {
+        form = form.child(
+            entry_row(
+                "settings-form-snippet-confirmation".to_owned(),
+                "挿入時に通知する",
+                "挿入後に短い通知を表示します。",
+                t,
+            )
+            .child(toggle_switch(
+                "settings-form-snippet-confirmation-switch",
+                "挿入時に通知する",
+                s.snippet_form_show_confirmation,
+                t,
+                |s| s.snippet_form_show_confirmation = !s.snippet_form_show_confirmation,
+            )),
+        );
+    }
     form = form.child(
         row()
             .w_full()
@@ -1752,18 +1769,22 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             )
         }
         Custom::SearchEngine => {
-            let label = catalog::SEARCH_ENGINES
-                .iter()
-                .find(|e| e.eq_ignore_ascii_case(&st.web_search_engine))
-                .map_or_else(|| st.web_search_engine.clone(), |e| (*e).to_owned());
+            let label = if st.web_search_engine.eq_ignore_ascii_case("Custom") {
+                "カスタム".to_owned()
+            } else {
+                catalog::SEARCH_ENGINES
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(&st.web_search_engine))
+                    .map_or_else(|| st.web_search_engine.clone(), |(_, label)| (*label).to_owned())
+            };
             combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
                 let opts = &catalog::SEARCH_ENGINES;
                 let cur = s.backend.settings().web_search_engine.clone();
                 let i = opts
                     .iter()
-                    .position(|e| e.eq_ignore_ascii_case(&cur))
+                    .position(|(id, _)| id.eq_ignore_ascii_case(&cur))
                     .map_or(0, |i| (i + 1) % opts.len());
-                s.backend.settings_mut().web_search_engine = opts[i].to_owned();
+                s.backend.settings_mut().web_search_engine = opts[i].0.to_owned();
                 s.notify_settings_changed();
             })
         }
