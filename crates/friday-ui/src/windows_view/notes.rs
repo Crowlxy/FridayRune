@@ -7,7 +7,6 @@ use rune::{
 };
 
 use super::surface_window;
-use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{FridayUiState, NoteFormat};
@@ -58,6 +57,11 @@ const LIST: [(&str, &str, &str, NoteFormat); 3] = [
     ),
 ];
 
+/// Side inset of the centred header title: the right cluster is the toolbar pill
+/// (3 × 28 buttons + 2 × 2 gaps + 2 × 4 padding + 2 border = 98), a 4 gap, the 28 close button
+/// and a 12 margin (142), plus 8 breathing room, mirrored on the left so the title stays centred.
+const HEADER_TITLE_INSET: f32 = 150.0;
+
 const HEADINGS: [(u8, &str); 4] = [
     (1, "見出し 1"),
     (2, "見出し 2"),
@@ -69,50 +73,45 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
     let [width, height] = cx
         .layout_size("notes-root")
         .unwrap_or([s.note_window_width, s.note_window_height]);
-    let toolbar = float(
-        row().key("notes-toolbar").gap(2.0).padding(4.0),
-        "notes-toolbar-glass",
-        18.0,
-        t,
-    )
-    .role("toolbar")
-    .label("ノートの操作")
-    .child(note_button(
-        "note-new",
-        glyphs::ADD,
-        "新しいノート  Ctrl+N",
-        t.text_secondary,
-        28.0,
-        t,
-        |s, tx| {
-            s.new_note();
-            s.focus_note_editor(tx);
-        },
-    ))
-    .child(note_button(
-        "note-browse",
-        glyphs::NOTES_BROWSE,
-        "ノートを選ぶ  Ctrl+P",
-        t.text_secondary,
-        28.0,
-        t,
-        |s, tx| {
-            if s.note_switcher_open {
-                s.close_note_switcher(tx)
-            } else {
-                s.open_note_switcher(tx)
-            }
-        },
-    ))
-    .child(note_button(
-        "note-folder",
-        glyphs::FOLDER,
-        "ノートのフォルダを開く  Ctrl+O",
-        t.text_secondary,
-        28.0,
-        t,
-        |s, _| s.open_notes_folder(),
-    ));
+    let toolbar = float(row().key("notes-toolbar").gap(2.0).padding(4.0), 18.0, t)
+        .role("toolbar")
+        .label("ノートの操作")
+        .child(note_button(
+            "note-new",
+            glyphs::ADD,
+            "新しいノート  Ctrl+N",
+            t.text_secondary,
+            28.0,
+            t,
+            |s, tx| {
+                s.new_note();
+                s.focus_note_editor(tx);
+            },
+        ))
+        .child(note_button(
+            "note-browse",
+            glyphs::NOTES_BROWSE,
+            "ノートを選ぶ  Ctrl+P",
+            t.text_secondary,
+            28.0,
+            t,
+            |s, tx| {
+                if s.note_switcher_open {
+                    s.close_note_switcher(tx)
+                } else {
+                    s.open_note_switcher(tx)
+                }
+            },
+        ))
+        .child(note_button(
+            "note-folder",
+            glyphs::FOLDER,
+            "ノートのフォルダを開く  Ctrl+O",
+            t.text_secondary,
+            28.0,
+            t,
+            |s, _| s.open_notes_folder(),
+        ));
 
     let title = s.active_note_display_title();
     let header = el()
@@ -122,7 +121,12 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
         .window_drag()
         .child(
             row()
-                .pin(Some(120.0), Some(0.0), Some(120.0), Some(0.0))
+                .pin(
+                    Some(HEADER_TITLE_INSET),
+                    Some(0.0),
+                    Some(HEADER_TITLE_INSET),
+                    Some(0.0),
+                )
                 .center()
                 .child(
                     text(title)
@@ -190,7 +194,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
         root = root.child(trash_dialog(s, t));
     }
     if let Some(h) = &s.hud {
-        root = root.child(crate::palette::overlays::hud_toast(h, false, t));
+        root = root.child(crate::palette::overlays::hud_toast_on(h, false, false, t));
     }
     root
 }
@@ -399,7 +403,7 @@ fn empty_editor(eyes: u8, t: &FridayTheme) -> El {
                 .font(row_text())
                 .color(t.text_secondary),
         )
-        .child(float(row().padding(4.0), "note-empty-glass", 18.0, t).child(action))
+        .child(float(row().padding(4.0), 18.0, t).child(action))
 }
 
 fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
@@ -426,7 +430,6 @@ fn footer(s: &FridayUiState, width: f32, t: &FridayTheme) -> El {
             .padding(4.0)
             .gap(6.0)
             .center_y(),
-        "notes-format-bar-glass",
         18.0,
         t,
     )
@@ -540,7 +543,6 @@ fn heading_menu(s: &FridayUiState, t: &FridayTheme) -> El {
             .w(220.0)
             .padding(6.0)
             .gap(2.0),
-        "notes-heading-glass",
         12.0,
         t,
     )
@@ -594,7 +596,6 @@ fn find_bar(s: &FridayUiState, t: &FridayTheme) -> El {
             .pr(4.0)
             .gap(6.0)
             .center_y(),
-        "notes-find-glass",
         12.0,
         t,
     )
@@ -728,16 +729,11 @@ fn note_switcher(s: &FridayUiState, height: f32, t: &FridayTheme) -> El {
         .pin(Some(0.0), Some(top), Some(0.0), None)
         .center()
         .child(
-            float(
-                col().key("note-switcher").w(300.0),
-                "notes-switcher-glass",
-                12.0,
-                t,
-            )
-            .role("dialog")
-            .label("ノートを選ぶ")
-            .child(search)
-            .child(body),
+            float(col().key("note-switcher").w(300.0), 12.0, t)
+                .role("dialog")
+                .label("ノートを選ぶ")
+                .child(search)
+                .child(body),
         )
 }
 
@@ -855,7 +851,6 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
                     .w(360.0)
                     .padding(18.0)
                     .gap(12.0),
-                "note-trash-glass",
                 18.0,
                 t,
             )
@@ -863,8 +858,9 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
             .label("ごみ箱へ移す")
             .child(
                 row()
+                    .w_full()
                     .gap(8.0)
-                    .center_y()
+                    .items_start()
                     .child(glyph(
                         glyphs::TRASH,
                         16.0,
@@ -872,13 +868,17 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
                     ))
                     .child(
                         text(format!("「{title}」をごみ箱へ移しますか？"))
+                            .grow(1.0)
                             .min_w(0.0)
+                            .wrap()
                             .font(typo::row_title_bold())
                             .color(t.text_primary),
                     ),
             )
             .child(
                 text("ごみ箱から元に戻せます。")
+                    .w_full()
+                    .wrap()
                     .font(row_text())
                     .color(t.text_secondary),
             )
@@ -900,11 +900,16 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
         )
 }
 
-fn float(base: El, key: &str, radius: f32, t: &FridayTheme) -> El {
+/// Floating Notes surface (toolbar, find bar, menus, switcher, dialog). The Notes window renders
+/// on the CPU with no compositor (DEC-0010: 0 B VRAM), where a glass effect slot paints nothing
+/// and the editor text would show through. C# falls back to `FloatAcrylicFallbackColor` when its
+/// Acrylic cannot draw; this uses the opaque menu surface the same way.
+fn float(base: El, radius: f32, t: &FridayTheme) -> El {
     base.radius(radius)
+        .continuous_corners()
+        .fill(t.menu_surface.alpha(1.0))
         .border(1.0, t.card_stroke)
         .no_window_drag()
-        .child(glass_layer(key, Glass::Regular, radius, t, 0.0))
 }
 
 fn note_button(

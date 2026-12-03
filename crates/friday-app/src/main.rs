@@ -1269,6 +1269,11 @@ fn make_settings_window(
             min_size: Some((680.0, 480.0)),
             ..Default::default()
         })
+        // Borderless + resizable: drop the OS caption again on every native (re)creation.
+        .on_window(|_window| {
+            #[cfg(windows)]
+            activation::refresh_frame(_window);
+        })
         .init(move || {
             let mut state =
                 FridayUiState::for_window(Box::new(hub_init.proxy()), FridayWindowKind::Settings);

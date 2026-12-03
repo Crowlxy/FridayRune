@@ -455,7 +455,7 @@ pub fn popover_shell(key: &str, width: f32, t: &FridayTheme, content: El) -> El 
             .w(width)
             .no_window_drag(),
         format!("{key}-glass"),
-        crate::glass::Glass::Thick,
+        crate::glass::Glass::Menu,
         dim::RADIUS_POPOVER,
         t,
         0.0,

@@ -259,7 +259,7 @@ pub fn arg_choices(s: &FridayUiState, i: usize, t: &FridayTheme) -> El {
             .pin(Some(left), Some(dim::HEADER_HEIGHT - 12.0), None, None)
             .no_window_drag(),
         "arg-choices-glass",
-        Glass::Thick,
+        Glass::Menu,
         dim::RADIUS_CARD,
         t,
         0.0,
@@ -533,7 +533,7 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
                 .w(290.0)
                 .no_window_drag(),
             "confirm-dialog-glass",
-            Glass::Thick,
+            Glass::Menu,
             dim::RADIUS_POPOVER,
             t,
             0.0,
@@ -616,6 +616,12 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
 
 /// HUD (`文言 + 成功のグリフ 16`, padding 14×8, max width 420) bottom-center above the footer (ADR-0192).
 pub fn hud_toast(hud: &HudNotice, compact: bool, t: &FridayTheme) -> El {
+    hud_toast_on(hud, compact, true, t)
+}
+
+/// The HUD toast; `glass = false` draws it on the opaque menu surface for windows without a
+/// glass compositor (Notes renders on the CPU, where a glass slot paints nothing).
+pub fn hud_toast_on(hud: &HudNotice, compact: bool, glass: bool, t: &FridayTheme) -> El {
     let icon = if hud.is_error {
         glyphs::DANGER
     } else {
@@ -638,29 +644,39 @@ pub fn hud_toast(hud: &HudNotice, compact: bool, t: &FridayTheme) -> El {
         .max_w(420.0)
         .no_window_drag()
         .on_press(|s: &mut FridayUiState| s.clear_hud());
-    el().key("hud-wrap")
-        .pin(Some(0.0), None, Some(0.0), Some(bottom))
-        .center()
-        .child(glass_surface(
+    let content = row()
+        .px(14.0)
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(hud.message.as_str())
+                .shrink()
+                .min_w(0.0)
+                .truncate()
+                .font(typo::row_title())
+                .color(t.text_primary),
+        )
+        .child(glyph(icon, 16.0, color));
+    let surface = if glass {
+        glass_surface(
             pill,
             "hud-toast-glass",
             Glass::Regular,
             dim::RADIUS_HUD,
             t,
             0.0,
-            row()
-                .px(14.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(hud.message.as_str())
-                        .shrink()
-                        .min_w(0.0)
-                        .truncate()
-                        .font(typo::row_title())
-                        .color(t.text_primary),
-                )
-                .child(glyph(icon, 16.0, color)),
-        ))
+            content,
+        )
+    } else {
+        pill.radius(dim::RADIUS_HUD)
+            .continuous_corners()
+            .fill(t.menu_surface.alpha(1.0))
+            .border(1.0, t.card_stroke)
+            .child(content)
+    };
+    el().key("hud-wrap")
+        .pin(Some(0.0), None, Some(0.0), Some(bottom))
+        .center()
+        .child(surface)
 }

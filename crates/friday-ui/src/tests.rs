@@ -669,7 +669,8 @@ fn cards_pills_and_toolbars_are_regular_glass() {
         s.open_window(FridayWindowKind::Notes);
     });
     ui.settle();
-    assert!(glass_marks_inside(&ui, "notes-toolbar").contains(&MARK_GLASS_REGULAR));
+    // Notes renders on the CPU without a glass compositor: its floats are opaque, not glass.
+    assert!(glass_marks_inside(&ui, "notes-toolbar").is_empty());
 
     ui.with(|s| s.open_window(FridayWindowKind::TileLauncher));
     ui.settle();

@@ -1308,7 +1308,7 @@ fn menu_panel(key: &str, label: &str, width: f32, t: &FridayTheme, items: El) ->
             .w(width)
             .no_window_drag(),
         format!("{key}-glass"),
-        Glass::Thick,
+        Glass::Menu,
         dim::RADIUS_POPOVER,
         t,
         0.0,
@@ -1448,6 +1448,19 @@ fn overflow_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                     )),
             )),
         );
+    }
+    // C# `MenuButton.Flyout` may extend past the window; a Rune panel cannot, so on short tile
+    // windows (e.g. 4×2 small, 198 px) the rows scroll instead of being cut off at the bottom.
+    let (_, win_h) = current_window_dip(s);
+    let rows_h = menu_row_offset(TileMenuItem::ALL.len(), 2) - dim::POPOVER_INSET;
+    let room = win_h - (TITLEBAR_HEIGHT + TAB_HEIGHT) - 6.0 - 2.0 * dim::POPOVER_INSET;
+    if rows_h > room {
+        items = col()
+            .key("tiles-menu-scroll")
+            .w_full()
+            .h(room.max(56.0))
+            .scroll(ScrollSpec::default())
+            .child(items.w_full());
     }
     panels.push(menu_panel(
         "tiles-menu-popover",
@@ -1707,7 +1720,7 @@ fn dialog_layer(
                 .w(card_w)
                 .no_window_drag(),
             format!("{key}-glass"),
-            Glass::Thick,
+            Glass::Menu,
             DIALOG_RADIUS,
             t,
             0.0,

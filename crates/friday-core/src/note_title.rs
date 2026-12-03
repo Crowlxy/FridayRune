@@ -295,88 +295,98 @@ fn strip_inline_markers(input: &str) -> String {
     visible
 }
 
+/// Port of C# `NoteInlineScanner.ScanInto` (`NoteMarkdown.cs`): inline code → link → bare URL →
+/// emphasis / strikethrough, with backslash escapes skipped. `_` never opens or closes inside a
+/// word (`foo_bar_baz` stays literal), and a delimiter run longer than the span keeps its extra
+/// leading marks as text. Bare URLs are skipped whole so `_` / `*` inside them stay literal.
 fn scan_note_inlines(input: &str, offset: usize, depth: u8, out: &mut Vec<NoteInline>) {
     if depth == 24 {
         return;
     }
-    let mut index = 0;
-    while let Some(ch) = input[index..].chars().next() {
-        if let Some((kind, content, end)) = inline_at(input, index, ch) {
-            let inner = &input[content.clone()];
-            let inner_offset = offset + content.start;
-            out.push(NoteInline {
-                kind,
-                outer: offset + index..offset + end,
-                content: inner_offset..offset + content.end,
-            });
-            if kind != NoteInlineKind::Code {
-                scan_note_inlines(inner, inner_offset, depth + 1, out);
-            }
-            index = end;
-        } else {
-            index += ch.len_utf8();
+    let b = input.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\\' && i + 1 < b.len() {
+            i += 1 + char_len_at(input, i + 1);
+            continue;
         }
-    }
-}
-
-fn inline_at(
-    input: &str,
-    index: usize,
-    ch: char,
-) -> Option<(NoteInlineKind, std::ops::Range<usize>, usize)> {
-    use NoteInlineKind::*;
-    match ch {
-        '`' => {
-            let count = input[index..].bytes().take_while(|&b| b == b'`').count();
-            let start = index + count;
-            let close = start + find_closing_backticks(&input[start..], count)?;
-            let inner = &input[start..close];
-            let trim = usize::from(
-                inner.len() >= 2
-                    && inner.starts_with(' ')
-                    && inner.ends_with(' ')
-                    && !inner.bytes().all(|b| b == b' '),
-            );
-            Some((Code, start + trim..close - trim, close + count))
-        }
-        '[' => {
-            let (label, end) = parse_inline_link(input, index)?;
-            Some((Link, index + 1..index + 1 + label.len(), end))
-        }
-        '~' => {
-            let inner = input[index..].strip_prefix("~~")?;
-            let close = inner.find("~~").filter(|&i| i > 0)? + index + 2;
-            Some((Strike, index + 2..close, close + 2))
-        }
-        '*' | '_' => {
-            let pattern = if ch == '*' { "***" } else { "___" };
-            let run = input[index..]
-                .bytes()
-                .take_while(|&b| b == ch as u8)
-                .count()
-                .min(3);
-            (1..=run).rev().find_map(|width| {
-                let start = index + width;
-                let close = start + find_closing_delim(&input[start..], &pattern[..width])?;
-                let inner = &input[start..close];
-                if inner.is_empty() || inner.starts_with(' ') || inner.ends_with(' ') {
-                    return None;
+        if c == b'`' {
+            let run = run_len(b, i, b'`');
+            match find_backticks(b, i + run, run) {
+                Some(close) => {
+                    out.push(NoteInline {
+                        kind: NoteInlineKind::Code,
+                        outer: offset + i..offset + close + run,
+                        content: offset + i + run..offset + close,
+                    });
+                    i = close + run;
                 }
-                let kind = [Italic, Bold, BoldItalic][width - 1];
-                Some((kind, start..close, close + width))
-            })
+                None => i += run,
+            }
+            continue;
         }
-        _ => None,
+        if c == b'['
+            && let Some((close_bracket, end)) = parse_inline_link(b, i)
+        {
+            out.push(NoteInline {
+                kind: NoteInlineKind::Link,
+                outer: offset + i..offset + end,
+                content: offset + i + 1..offset + close_bracket,
+            });
+            scan_note_inlines(&input[i + 1..close_bracket], offset + i + 1, depth + 1, out);
+            i = end;
+            continue;
+        }
+        if matches!(c, b'h' | b'H')
+            && (i == 0 || !prev_char(input, i).is_some_and(char::is_alphanumeric))
+            && let Some(end) = autolink_end(input, i)
+        {
+            i = end;
+            continue;
+        }
+        if matches!(c, b'*' | b'_' | b'~') {
+            if let Some((kind, outer, content)) = delimited(input, i) {
+                out.push(NoteInline {
+                    kind,
+                    outer: offset + outer.start..offset + outer.end,
+                    content: offset + content.start..offset + content.end,
+                });
+                scan_note_inlines(
+                    &input[content.clone()],
+                    offset + content.start,
+                    depth + 1,
+                    out,
+                );
+                i = outer.end;
+            } else {
+                i += run_len(b, i, c);
+            }
+            continue;
+        }
+        i += char_len_at(input, i);
     }
 }
 
-fn find_closing_backticks(s: &str, count: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            let run = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            if run == count {
+fn run_len(b: &[u8], from: usize, c: u8) -> usize {
+    b[from..].iter().take_while(|&&x| x == c).count()
+}
+
+fn char_len_at(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(1, char::len_utf8)
+}
+
+fn prev_char(s: &str, i: usize) -> Option<char> {
+    s[..i].chars().next_back()
+}
+
+/// Start of the next backtick run exactly `width` long at or after `from`.
+fn find_backticks(b: &[u8], from: usize, width: usize) -> Option<usize> {
+    let mut i = from;
+    while i < b.len() {
+        if b[i] == b'`' {
+            let run = run_len(b, i, b'`');
+            if run == width {
                 return Some(i);
             }
             i += run;
@@ -387,42 +397,182 @@ fn find_closing_backticks(s: &str, count: usize) -> Option<usize> {
     None
 }
 
-fn find_closing_delim(s: &str, pat: &str) -> Option<usize> {
-    let mut search_from = 0usize;
-    while let Some(pos) = s[search_from..].find(pat) {
-        let abs = search_from + pos;
-        let before = if abs > 0 {
-            Some(s.as_bytes()[abs - 1])
-        } else {
-            None
-        };
-        let after = s.as_bytes().get(abs + pat.len()).copied();
-        let d = pat.as_bytes()[0];
-        if before != Some(d) && after != Some(d) {
-            return Some(abs);
+/// `[label](url)`: the label's `]` may only be escaped, the `(` pairs with its balanced `)`, and
+/// the url holds no space or tab. Returns the label's `]` and the end past `)`.
+fn parse_inline_link(b: &[u8], open: usize) -> Option<(usize, usize)> {
+    let mut i = open + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'[' | b']' => break,
+            _ => i += 1,
         }
-        search_from = abs + 1;
+    }
+    if i + 1 >= b.len() || b[i] != b']' || b[i + 1] != b'(' {
+        return None;
+    }
+    let close_bracket = i;
+    let mut level = 0usize;
+    let mut j = i + 1;
+    while j < b.len() {
+        match b[j] {
+            b' ' | b'\t' => return None,
+            b'(' => level += 1,
+            b')' => {
+                level -= 1;
+                if level == 0 {
+                    return Some((close_bracket, j + 1));
+                }
+            }
+            _ => {}
+        }
+        j += 1;
     }
     None
 }
 
-fn parse_inline_link(input: &str, start: usize) -> Option<(&str, usize)> {
-    let rest = &input[start + 1..];
-    let close_bracket = rest.find(']')?;
-    let after_bracket = &rest[close_bracket + 1..];
-    if !after_bracket.starts_with('(') {
+/// End of a bare `http://` / `https://` URL at `at`: stops at whitespace, `<>"` and wide
+/// Japanese punctuation, then drops trailing punctuation and an unpaired `)`.
+fn autolink_end(s: &str, at: usize) -> Option<usize> {
+    let rest = &s.as_bytes()[at..];
+    let scheme = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else {
+        return None;
+    };
+    let body = at + scheme;
+    let mut j = body;
+    for ch in s[body..].chars() {
+        if ch.is_whitespace()
+            || matches!(
+                ch,
+                '<' | '>' | '"' | '、' | '。' | '「' | '」' | '（' | '）' | '　' | '，' | '．'
+            )
+        {
+            break;
+        }
+        j += ch.len_utf8();
+    }
+    let b = s.as_bytes();
+    while j > body
+        && matches!(
+            b[j - 1],
+            b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'*' | b'_' | b'~'
+        )
+    {
+        j -= 1;
+    }
+    let count = |c: u8| b[at..j].iter().filter(|&&x| x == c).count();
+    if j > body && b[j - 1] == b')' && count(b'(') < count(b')') {
+        j -= 1;
+    }
+    (j > body).then_some(j)
+}
+
+type Span = std::ops::Range<usize>;
+
+/// `*` / `_` emphasis (1–3 marks) and `~~` strikethrough. The mark after the opener and the one
+/// before the closer are not whitespace; `_` does not open or close inside a word. A closer with
+/// the same width wins, else a wider one.
+fn delimited(s: &str, at: usize) -> Option<(NoteInlineKind, Span, Span)> {
+    use NoteInlineKind::*;
+    let b = s.as_bytes();
+    let c = b[at];
+    let run = run_len(b, at, c);
+    let n = if c == b'~' {
+        if run != 2 {
+            return None;
+        }
+        2
+    } else {
+        run.min(3)
+    };
+    let open = at + run - n;
+    let after = at + run;
+    if after >= b.len() || s[after..].chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
-    let url_part = &after_bracket[1..];
-    let close_paren = url_part.find(')')?;
-    let label = &rest[..close_bracket];
-    let end = start + 1 + close_bracket + 1 + 1 + close_paren + 1;
-    Some((label, end))
+    if c == b'_' && prev_char(s, at).is_some_and(char::is_alphanumeric) {
+        return None;
+    }
+    let close = closer(s, after, c, n, true).or_else(|| closer(s, after, c, n, false))?;
+    let kind = match (c, n) {
+        (b'~', _) => Strike,
+        (_, 1) => Italic,
+        (_, 2) => Bold,
+        _ => BoldItalic,
+    };
+    Some((kind, open..close + n, open + n..close))
+}
+
+/// First closing run of `c` at or after `from` (escapes and code spans skipped whole).
+fn closer(s: &str, from: usize, c: u8, width: usize, exact: bool) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = from;
+    while i < b.len() {
+        let ch = b[i];
+        if ch == b'\\' {
+            i += 1 + if i + 1 < b.len() {
+                char_len_at(s, i + 1)
+            } else {
+                0
+            };
+        } else if ch == b'`' {
+            let run = run_len(b, i, b'`');
+            i = find_backticks(b, i + run, run).map_or(i + run, |close| close + run);
+        } else if ch == c {
+            let run = run_len(b, i, c);
+            let fits = if exact { run == width } else { run >= width };
+            let closes = i > 0
+                && !prev_char(s, i).is_some_and(char::is_whitespace)
+                && (c != b'_'
+                    || !s[i + run..]
+                        .chars()
+                        .next()
+                        .is_some_and(char::is_alphanumeric));
+            if fits && closes {
+                return Some(i);
+            }
+            i += run;
+        } else {
+            i += char_len_at(s, i);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_intraword_underscores_escapes_and_url_marks() {
+        // C# NoteInlineScanner parity (audit M30 / M3).
+        assert_eq!(
+            first_visible_note_line("foo_bar_baz").as_deref(),
+            Some("foo_bar_baz")
+        );
+        assert_eq!(
+            first_visible_note_line("./x/**/*.json").as_deref(),
+            Some("./x/**/*.json")
+        );
+        assert_eq!(
+            first_visible_note_line(r"\*not em\*").as_deref(),
+            Some(r"\*not em\*")
+        );
+        assert_eq!(first_visible_note_line("[a](p_(q))").as_deref(), Some("a"));
+        assert_eq!(
+            first_visible_note_line("see https://x.io/a_b_c and _em_").as_deref(),
+            Some("see https://x.io/a_b_c and em")
+        );
+        assert!(note_inlines("browser_download_url=x; created_at=y").is_empty());
+        let inl = note_inlines("**bold** and _it_");
+        assert_eq!(inl.len(), 2);
+        assert_eq!(inl[0].kind, NoteInlineKind::Bold);
+        assert_eq!(inl[1].kind, NoteInlineKind::Italic);
+    }
 
     #[test]
     fn recognizes_unnamed_titles() {

@@ -287,6 +287,11 @@ fn build(
         .on_window(|window| {
             restore_bounds(window, true);
             #[cfg(windows)]
+            activation::refresh_frame(window);
+            // A recreated native window starts titled "Notes": let the next poll set the note's
+            // title on it again.
+            LIFETIME.with(|life| life.borrow_mut().title.clear());
+            #[cfg(windows)]
             if let Some(hwnd) = activation::raw_hwnd(window) {
                 win32::register_pasteable_own_window(hwnd);
             }

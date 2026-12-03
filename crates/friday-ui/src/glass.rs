@@ -25,13 +25,17 @@ pub enum Glass {
     Thick,
     /// Ultra-clear optical lens over vivid content (active segments, close pills).
     Clear,
+    /// Menus and in-window confirm dialogs: THICK optics with a dense frost, the Liquid Glass
+    /// counterpart of C# `MenuGlassBrush` / `DialogSurfaceBrush` (Acrylic tint 0.9 / 0.7), which
+    /// exist so rows and tiles behind a menu never read through its text (ADR-0056 / ADR-0175).
+    Menu,
 }
 
 impl Glass {
     pub const fn mark(self) -> u32 {
         match self {
             Self::Regular => MARK_GLASS_REGULAR,
-            Self::Thick => MARK_GLASS_THICK,
+            Self::Thick | Self::Menu => MARK_GLASS_THICK,
             Self::Clear => MARK_GLASS_CLEAR,
         }
     }
@@ -47,6 +51,8 @@ impl Glass {
             (Self::Regular, true) => 0.05,
             (Self::Regular, false) => 0.05,
             (Self::Clear, _) => 0.0,
+            (Self::Menu, true) => 0.62,
+            (Self::Menu, false) => 0.58,
         }
     }
 }

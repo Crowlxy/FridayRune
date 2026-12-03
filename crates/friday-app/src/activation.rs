@@ -116,6 +116,7 @@ const SWP_NOSIZE: u32 = 0x0001;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_FRAMECHANGED: u32 = 0x0020;
 const SW_RESTORE: i32 = 9;
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 const MDT_EFFECTIVE_DPI: i32 = 0;
@@ -489,6 +490,30 @@ pub(super) fn set_window_bounds(window: &WindowHandle, x: i32, y: i32, width: i3
     // changing z-order / activation is safe.
     unsafe {
         SetWindowPos(hwnd, 0, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Makes Windows ask the window for its frame again (`SWP_FRAMECHANGED`). A borderless,
+/// resizable window keeps `WS_CAPTION` and removes it in winit's `WM_NCCALCSIZE`; when the native
+/// window is created again after `release_gpu_when_closed` (Notes / Settings reopened), the frame
+/// can stay computed from the creation pass and the OS title bar shows. Recomputing it once
+/// after creation drops the caption without moving, resizing or activating the window.
+pub(super) fn refresh_frame(window: &WindowHandle) {
+    let Some(hwnd) = raw_hwnd(window) else {
+        return;
+    };
+    // SAFETY: `hwnd` is a live window owned by this UI thread; a frame-only `SetWindowPos`
+    // keeps position, size, z-order and activation.
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
     }
 }
 
