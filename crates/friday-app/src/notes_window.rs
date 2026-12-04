@@ -387,17 +387,19 @@ fn poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         save(s, s.window_visible);
     }
     #[cfg(windows)]
-    UI_WINDOWS.with(|cell| {
-        if let Some((_, window)) = cell.borrow().notes.as_ref() {
-            LIFETIME.with(|life| {
-                let mut life = life.borrow_mut();
-                let title = s.active_note_display_title();
-                if life.title != title {
-                    activation::set_notes_title(window, &title);
-                    life.title = title;
-                }
-            });
-        }
-    });
+    if s.window_visible {
+        UI_WINDOWS.with(|cell| {
+            if let Some((_, window)) = cell.borrow().notes.as_ref() {
+                LIFETIME.with(|life| {
+                    let mut life = life.borrow_mut();
+                    let title = s.active_note_display_title();
+                    if life.title != title {
+                        activation::set_notes_title(window, &title);
+                        life.title = title;
+                    }
+                });
+            }
+        });
+    }
     changed
 }

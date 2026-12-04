@@ -168,6 +168,7 @@ fn preview_ready_refreshes_preview_without_re_running_search() {
         file_searches: Rc<Cell<usize>>,
         previews: Rc<Cell<usize>>,
         preview_ready: Rc<Cell<bool>>,
+        background_ready: Rc<Cell<bool>>,
     }
 
     impl SearchService for CountingPreviewBackend {
@@ -247,6 +248,10 @@ fn preview_ready_refreshes_preview_without_re_running_search() {
         }
     }
     impl FridayBackend for CountingPreviewBackend {
+        fn poll_background(&mut self) -> bool {
+            self.background_ready.replace(false)
+        }
+
         fn poll_preview_ready(&mut self) -> bool {
             self.preview_ready.replace(false)
         }
@@ -255,11 +260,13 @@ fn preview_ready_refreshes_preview_without_re_running_search() {
     let file_searches = Rc::new(Cell::new(0));
     let previews = Rc::new(Cell::new(0));
     let preview_ready = Rc::new(Cell::new(false));
+    let background_ready = Rc::new(Cell::new(false));
     let backend = CountingPreviewBackend {
         inner: MockBackend::new(),
         file_searches: Rc::clone(&file_searches),
         previews: Rc::clone(&previews),
         preview_ready: Rc::clone(&preview_ready),
+        background_ready: Rc::clone(&background_ready),
     };
     let mut state = FridayUiState::with_backend(Box::new(backend));
     state.push_mode(PaletteMode::FileSearch);
@@ -278,4 +285,19 @@ fn preview_ready_refreshes_preview_without_re_running_search() {
         previews_before + 1,
         "async preview completion should refresh only the preview pane"
     );
+
+    state.window_visible = false;
+    state.release_idle_caches();
+    preview_ready.set(true);
+    background_ready.set(true);
+    assert!(!state.poll_backend());
+    assert!(state.search_page.items.is_empty());
+    assert_eq!(file_searches.get(), searches_before);
+    assert_eq!(previews.get(), previews_before + 1);
+
+    state.window_visible = true;
+    assert!(state.poll_backend());
+    assert_eq!(file_searches.get(), searches_before + 1);
+    assert_eq!(previews.get(), previews_before + 2);
+    assert!(!state.poll_backend());
 }

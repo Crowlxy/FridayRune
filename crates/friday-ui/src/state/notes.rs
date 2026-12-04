@@ -457,12 +457,12 @@ impl FridayUiState {
         if self.active_window != FridayWindowKind::Notes {
             return false;
         }
-        let mut changed = self.poll_note_empty_motion(now, tx);
+        let mut changed = self.window_visible && self.poll_note_empty_motion(now, tx);
         if self.note_save_due.is_some_and(|due| now >= due) && !self.note_editor.is_composing() {
             self.commit_note();
             changed = true;
         }
-        if self.note_search_due.is_some_and(|due| now >= due) {
+        if self.window_visible && self.note_search_due.is_some_and(|due| now >= due) {
             self.note_search_due = None;
             if self.note_switcher_open {
                 self.update_note_rows();

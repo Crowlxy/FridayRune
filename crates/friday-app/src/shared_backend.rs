@@ -3,7 +3,7 @@
 //! search index, one SQLite clipboard store, one filesystem watcher, one icon/thumbnail cache,
 //! and one Raw Input service with zero data duplication.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -31,8 +31,8 @@ pub struct SharedBackendHub {
     position_reset_rev: Arc<AtomicU64>,
     notes_rev: AtomicU64,
     tiles_rev: AtomicU64,
-    switcher_rev: AtomicU64,
     ai_rev: AtomicU64,
+    update_rev: AtomicU64,
     on_change: RefCell<HashMap<FridayWindowKind, Box<dyn Fn()>>>,
 }
 
@@ -44,14 +44,18 @@ impl SharedBackendHub {
             position_reset_rev: Arc::new(AtomicU64::new(0)),
             notes_rev: AtomicU64::new(1),
             tiles_rev: AtomicU64::new(1),
-            switcher_rev: AtomicU64::new(1),
             ai_rev: AtomicU64::new(1),
+            update_rev: AtomicU64::new(1),
             on_change: RefCell::new(HashMap::new()),
         })
     }
 
     pub fn ensure_raw_input_registered(&self) {
         self.backend.borrow_mut().ensure_raw_input_registered();
+    }
+
+    pub fn release_idle_caches(&self) {
+        self.backend.borrow_mut().release_idle_caches();
     }
 
     pub fn set_waker(&self, kind: FridayWindowKind, waker: impl Fn() + 'static) {
@@ -109,35 +113,34 @@ impl SharedBackendHub {
             hub: Rc::clone(self),
             settings_cache: guard.settings().clone(),
             settings_rev: self.settings_rev.load(Ordering::Acquire),
-            notes_cache: guard.notes().to_vec(),
+            notes_cache: OnceCell::new(),
             notes_rev: self.notes_rev.load(Ordering::Acquire),
-            tiles_cache: guard.tile_tabs().to_vec(),
+            tiles_cache: OnceCell::new(),
             tiles_rev: self.tiles_rev.load(Ordering::Acquire),
-            switcher_cache: guard.switcher_windows().to_vec(),
-            switcher_rev: self.switcher_rev.load(Ordering::Acquire),
-            ai_cache: guard.ai_turns().to_vec(),
+            switcher_cache: Vec::new(),
+            ai_cache: OnceCell::new(),
             ai_rev: self.ai_rev.load(Ordering::Acquire),
+            update_rev: self.update_rev.load(Ordering::Acquire),
         }
     }
 }
 
 /// Per-window [`FridayBackend`] adapter backed by a single [`SharedBackendHub`].
 ///
-/// Local read-only mirrors (`settings_cache`, `notes_cache`, `tiles_cache`, `switcher_cache`,
-/// `ai_cache`) satisfy `&self` borrow signatures safely without `unsafe` and synchronize
-/// whenever another window bumps a revision counter.
+/// The mirrors satisfy borrowed read APIs. Notes, tiles, and AI populate on first use,
+/// invalidate on revision changes, and are dropped when the window goes idle.
 pub struct SharedBackendProxy {
     hub: Rc<SharedBackendHub>,
     settings_cache: FridaySettings,
     settings_rev: u64,
-    notes_cache: Vec<NoteDocument>,
+    notes_cache: OnceCell<Vec<NoteDocument>>,
     notes_rev: u64,
-    tiles_cache: Vec<TileTab>,
+    tiles_cache: OnceCell<Vec<TileTab>>,
     tiles_rev: u64,
     switcher_cache: Vec<SwitcherWindowItem>,
-    switcher_rev: u64,
-    ai_cache: Vec<AiTurn>,
+    ai_cache: OnceCell<Vec<AiTurn>>,
     ai_rev: u64,
+    update_rev: u64,
 }
 
 impl SharedBackendProxy {
@@ -145,12 +148,10 @@ impl SharedBackendProxy {
         let s_rev = self.hub.settings_rev.load(Ordering::Acquire);
         let n_rev = self.hub.notes_rev.load(Ordering::Acquire);
         let t_rev = self.hub.tiles_rev.load(Ordering::Acquire);
-        let w_rev = self.hub.switcher_rev.load(Ordering::Acquire);
         let a_rev = self.hub.ai_rev.load(Ordering::Acquire);
         if s_rev == self.settings_rev
             && n_rev == self.notes_rev
             && t_rev == self.tiles_rev
-            && w_rev == self.switcher_rev
             && a_rev == self.ai_rev
         {
             return false;
@@ -161,19 +162,15 @@ impl SharedBackendProxy {
             self.settings_rev = s_rev;
         }
         if n_rev != self.notes_rev {
-            self.notes_cache = guard.notes().to_vec();
+            self.notes_cache.take();
             self.notes_rev = n_rev;
         }
         if t_rev != self.tiles_rev {
-            self.tiles_cache = guard.tile_tabs().to_vec();
+            self.tiles_cache.take();
             self.tiles_rev = t_rev;
         }
-        if w_rev != self.switcher_rev {
-            self.switcher_cache = guard.switcher_windows().to_vec();
-            self.switcher_rev = w_rev;
-        }
         if a_rev != self.ai_rev {
-            self.ai_cache = guard.ai_turns().to_vec();
+            self.ai_cache.take();
             self.ai_rev = a_rev;
         }
         true
@@ -261,19 +258,23 @@ impl WorkspaceService for SharedBackendProxy {
     }
 
     fn notes(&self) -> &[NoteDocument] {
-        &self.notes_cache
+        self.notes_cache
+            .get_or_init(|| self.hub.backend.borrow().notes().to_vec())
     }
 
     fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
-        &mut self.notes_cache
+        self.notes();
+        self.notes_cache.get_mut().unwrap()
     }
 
     fn tile_tabs(&self) -> &[TileTab] {
-        &self.tiles_cache
+        self.tiles_cache
+            .get_or_init(|| self.hub.backend.borrow().tile_tabs().to_vec())
     }
 
     fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-        &mut self.tiles_cache
+        self.tile_tabs();
+        self.tiles_cache.get_mut().unwrap()
     }
 
     fn switcher_windows(&self) -> &[SwitcherWindowItem] {
@@ -281,14 +282,15 @@ impl WorkspaceService for SharedBackendProxy {
     }
 
     fn ai_turns(&self) -> &[AiTurn] {
-        &self.ai_cache
+        self.ai_cache
+            .get_or_init(|| self.hub.backend.borrow().ai_turns().to_vec())
     }
 
     fn ask_ai(&mut self, prompt: &str) {
         {
             let mut guard = self.hub.backend.borrow_mut();
             guard.ask_ai(prompt);
-            self.ai_cache = guard.ai_turns().to_vec();
+            self.ai_cache.take();
         }
         self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
@@ -305,7 +307,7 @@ impl WorkspaceService for SharedBackendProxy {
         let ok = {
             let mut guard = self.hub.backend.borrow_mut();
             let res = guard.toggle_task_completed(id);
-            self.notes_cache = guard.notes().to_vec();
+            self.notes_cache.take();
             res
         };
         self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
@@ -322,7 +324,7 @@ impl SharedBackendProxy {
         let result = {
             let mut backend = self.hub.backend.borrow_mut();
             let result = operation(&mut backend);
-            self.notes_cache = backend.notes().to_vec();
+            self.notes_cache.take();
             result
         };
         if result.is_ok() {
@@ -342,7 +344,7 @@ impl FridayBackend for SharedBackendProxy {
             let reloaded = guard.take_settings_reloaded();
             if reloaded {
                 self.settings_cache = guard.settings().clone();
-                self.notes_cache = guard.notes().to_vec();
+                self.notes_cache.take();
             }
             reloaded
         };
@@ -356,7 +358,7 @@ impl FridayBackend for SharedBackendProxy {
             let mut guard = self.hub.backend.borrow_mut();
             let b = guard.poll_background();
             if b {
-                self.ai_cache = guard.ai_turns().to_vec();
+                self.ai_cache.take();
                 self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
             }
             b
@@ -391,7 +393,7 @@ impl FridayBackend for SharedBackendProxy {
             let res = guard.notify_settings_changed();
             self.settings_cache = guard.settings().clone();
             if changed_folder && res.is_ok() {
-                self.notes_cache = guard.notes().to_vec();
+                self.notes_cache.take();
                 self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
             }
             res
@@ -404,9 +406,10 @@ impl FridayBackend for SharedBackendProxy {
     fn notify_note_saved(&mut self, index: usize) -> Result<(), String> {
         let result = {
             let mut guard = self.hub.backend.borrow_mut();
-            *guard.notes_mut() = self.notes_cache.clone();
+            if let Some(notes) = self.notes_cache.take() {
+                *guard.notes_mut() = notes;
+            }
             let res = guard.notify_note_saved(index);
-            self.notes_cache = guard.notes().to_vec();
             res
         };
         self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
@@ -447,9 +450,10 @@ impl FridayBackend for SharedBackendProxy {
     fn notify_tiles_changed(&mut self) -> Result<(), String> {
         let result = {
             let mut guard = self.hub.backend.borrow_mut();
-            *guard.tile_tabs_mut() = self.tiles_cache.clone();
+            if let Some(tiles) = self.tiles_cache.take() {
+                *guard.tile_tabs_mut() = tiles;
+            }
             let result = guard.notify_tiles_changed();
-            self.tiles_cache = guard.tile_tabs().to_vec();
             result
         };
         self.tiles_rev = self.hub.tiles_rev.fetch_add(1, Ordering::AcqRel) + 1;
@@ -466,18 +470,14 @@ impl FridayBackend for SharedBackendProxy {
     }
 
     fn refresh_switcher_windows(&mut self) {
-        {
-            let mut guard = self.hub.backend.borrow_mut();
-            guard.refresh_switcher_windows();
-            self.switcher_cache = guard.switcher_windows().to_vec();
-        }
-        self.switcher_rev = self.hub.switcher_rev.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut guard = self.hub.backend.borrow_mut();
+        guard.refresh_switcher_windows();
+        self.switcher_cache = guard.switcher_windows().to_vec();
     }
 
     fn clear_switcher_windows(&mut self) {
         self.hub.backend.borrow_mut().clear_switcher_windows();
         self.switcher_cache = Vec::new();
-        self.switcher_rev = self.hub.switcher_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
 
     fn take_window_activation(&mut self) -> Option<isize> {
@@ -523,11 +523,12 @@ impl FridayBackend for SharedBackendProxy {
     /// The backend change flag is consumed once; wake every window so all of them re-read
     /// `update_status()` (shared across Settings and any other open view).
     fn poll_update(&mut self) -> bool {
-        let changed = self.hub.backend.borrow_mut().poll_update();
-        if changed {
+        if self.hub.backend.borrow_mut().poll_update() {
+            self.hub.update_rev.fetch_add(1, Ordering::AcqRel);
             self.hub.wake_all();
         }
-        changed
+        let revision = self.hub.update_rev.load(Ordering::Acquire);
+        std::mem::replace(&mut self.update_rev, revision) != revision
     }
 
     fn poll_raw_input_tile_trigger(&mut self) -> bool {
@@ -560,7 +561,11 @@ impl FridayBackend for SharedBackendProxy {
     }
 
     fn release_idle_caches(&mut self) {
-        self.hub.backend.borrow_mut().release_idle_caches();
+        self.switcher_cache = Vec::new();
+        self.notes_cache.take();
+        self.tiles_cache.take();
+        self.ai_cache.take();
+        self.hub.backend.borrow_mut().release_view_caches();
     }
 
     fn index_status_hint(&self) -> Option<String> {
@@ -667,7 +672,7 @@ impl FridayBackend for SharedBackendProxy {
         {
             let mut guard = self.hub.backend.borrow_mut();
             guard.ask_ai_with_provider(provider, prompt);
-            self.ai_cache = guard.ai_turns().to_vec();
+            self.ai_cache.take();
         }
         self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
@@ -676,7 +681,7 @@ impl FridayBackend for SharedBackendProxy {
         {
             let mut guard = self.hub.backend.borrow_mut();
             guard.clear_ai_conversation();
-            self.ai_cache = guard.ai_turns().to_vec();
+            self.ai_cache.take();
         }
         self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
@@ -739,8 +744,8 @@ impl FridayBackend for SharedBackendProxy {
             let mut guard = self.hub.backend.borrow_mut();
             let r = guard.import_backup(categories);
             self.settings_cache = guard.settings().clone();
-            self.tiles_cache = guard.tile_tabs().to_vec();
-            self.notes_cache = guard.notes().to_vec();
+            self.tiles_cache.take();
+            self.notes_cache.take();
             r
         };
         // Every window shows settings, tiles or notes that the import may have added to.

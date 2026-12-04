@@ -250,7 +250,7 @@ impl WindowFrame<'_> {
         l.damage.reset();
         #[cfg(target_os = "windows")]
         l.native.slot.reconfigured(ok);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if ok { l.note_surface_configured(); }
         ok
     }
@@ -562,6 +562,8 @@ impl FrameHost for WindowFrame<'_> {
         };
         #[cfg(target_os = "macos")]
         l.restore_hidden_drawable();
+        #[cfg(target_os = "windows")]
+        l.restore_hidden_drawable(gpu);
         let Some(surface) = l.surface.as_ref() else { return Acquire::Missed(Missed::Unconfigured) };
         let frame = {
             let _acquire = StageGuard::enter(FrameStage::Acquire);

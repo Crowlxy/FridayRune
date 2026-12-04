@@ -479,7 +479,7 @@ pub struct DirNode {
 }
 
 /// 走査中だけ持つ名前の連続領域。項目ごとの文字列確保を残さない。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CrawlChildren {
     names: Box<str>,
     ends: Box<[(u32, ItemKind)]>,
@@ -594,7 +594,59 @@ pub struct SnapshotDir {
     pub parent: u32,
     pub suffix: Box<str>,
     pub mtime: i64,
-    pub children: Vec<(Box<str>, ItemKind)>,
+    #[serde(with = "snapshot_children")]
+    pub children: CrawlChildren,
+}
+
+// Preserve FSN2's length-prefixed sequence of (name, kind) while borrowing the decoded names
+// directly from the postcard input and packing them into one arena per directory.
+mod snapshot_children {
+    use super::{CrawlChildren, CrawlChildrenBuilder, ItemKind};
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::borrow::Cow;
+
+    #[derive(Deserialize)]
+    struct Child<'a>(#[serde(borrow)] Cow<'a, str>, ItemKind);
+
+    pub fn serialize<S: Serializer>(
+        children: &CrawlChildren,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(Some(children.len()))?;
+        for child in children.iter() {
+            seq.serialize_element(&child)?;
+        }
+        seq.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<CrawlChildren, D::Error> {
+        struct ChildrenVisitor;
+
+        impl<'de> Visitor<'de> for ChildrenVisitor {
+            type Value = CrawlChildren;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a sequence of snapshot children")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut children = CrawlChildrenBuilder::default();
+                while let Some(Child(name, kind)) = seq.next_element()? {
+                    if name.len() > u32::MAX as usize - children.names.len() {
+                        return Err(serde::de::Error::custom("snapshot names exceed 4 GiB"));
+                    }
+                    children.push(&name, kind);
+                }
+                Ok(children.finish())
+            }
+        }
+
+        deserializer.deserialize_seq(ChildrenVisitor)
+    }
 }
 
 /// 1 ソース分のスナップショット。
@@ -1110,11 +1162,8 @@ impl PreparedItems {
         prepared
     }
 
-    /// スナップショットの 1 ソース分から作る。表が壊れていれば None。
-    fn from_snapshot_source(source: SnapshotSource) -> Option<Self> {
-        if !source.is_consistent() {
-            return None;
-        }
+    /// 検証済みのスナップショットの 1 ソース分から作る。
+    fn from_snapshot_source(source: SnapshotSource) -> Self {
         let mut prepared = Self::empty();
         prepared.root = source.root;
         prepared.fingerprint = source.fingerprint;
@@ -1134,11 +1183,8 @@ impl PreparedItems {
 
         if total >= 4096 {
             const CHUNK_DIRS: usize = 256;
-            let mut dir_children: Vec<Vec<(Box<str>, ItemKind)>> =
-                Vec::with_capacity(source.dirs.len());
-            for node in source.dirs {
+            for node in &source.dirs {
                 prepared.dirs.push(node.parent, node.mtime, &node.suffix);
-                dir_children.push(node.children);
             }
             struct PreparedChunk {
                 entries: Vec<Entry>,
@@ -1146,25 +1192,23 @@ impl PreparedItems {
                 alias_start: Vec<u32>,
                 texts: String,
             }
-            let chunks: Vec<PreparedChunk> = dir_children
+            let chunks: Vec<PreparedChunk> = source
+                .dirs
                 .par_chunks(CHUNK_DIRS)
                 .enumerate()
                 .map(|(chunk_idx, dirs_slice)| {
                     let dir_base = (chunk_idx * CHUNK_DIRS) as u32;
-                    let chunk_items: usize = dirs_slice.iter().map(Vec::len).sum();
-                    let chunk_leaf_bytes: usize = dirs_slice
-                        .iter()
-                        .flat_map(|c| c.iter())
-                        .map(|(leaf, _)| leaf.len())
-                        .sum();
+                    let chunk_items: usize = dirs_slice.iter().map(|dir| dir.children.len()).sum();
+                    let chunk_leaf_bytes: usize =
+                        dirs_slice.iter().map(|dir| dir.children.name_bytes()).sum();
                     let mut entries = Vec::with_capacity(chunk_items);
-                    let mut alias_flat = Vec::with_capacity(chunk_items * 2);
+                    let mut alias_flat = Vec::with_capacity(chunk_items + chunk_items / 4);
                     let mut alias_start = Vec::with_capacity(chunk_items + 1);
                     alias_start.push(0u32);
-                    let mut texts = String::with_capacity(chunk_leaf_bytes * 2);
-                    for (local_dir, children) in dirs_slice.iter().enumerate() {
+                    let mut texts = String::with_capacity(chunk_leaf_bytes + chunk_leaf_bytes / 2);
+                    for (local_dir, node) in dirs_slice.iter().enumerate() {
                         let dir = dir_base + local_dir as u32;
-                        for (leaf, kind) in children {
+                        for (leaf, kind) in node.children.iter() {
                             let leaf_off = place(&mut texts, leaf);
                             push_aliases(
                                 &mut alias_flat,
@@ -1172,7 +1216,7 @@ impl PreparedItems {
                                 &mut texts,
                                 leaf_off,
                                 leaf,
-                                *kind,
+                                kind,
                                 leaf,
                                 "",
                                 Vec::new(),
@@ -1182,7 +1226,7 @@ impl PreparedItems {
                                 leaf_len: leaf.len() as u32,
                                 dir,
                                 source: 0,
-                                kind: *kind,
+                                kind,
                             });
                         }
                     }
@@ -1194,6 +1238,7 @@ impl PreparedItems {
                     }
                 })
                 .collect();
+            drop(source.dirs);
             let total_aliases: usize = chunks.iter().map(|c| c.alias_flat.len()).sum();
             let total_texts: usize = chunks.iter().map(|c| c.texts.len()).sum();
             prepared.alias_flat.reserve_exact(total_aliases);
@@ -1219,13 +1264,12 @@ impl PreparedItems {
                 prepared.texts.push_str(&chunk.texts);
             }
         } else {
-            prepared
-                .texts
-                .reserve_exact(leaf_bytes(source.dirs.iter().flat_map(|d| d.children.iter())) * 2);
+            let leaf_bytes: usize = source.dirs.iter().map(|d| d.children.name_bytes()).sum();
+            prepared.texts.reserve_exact(leaf_bytes * 2);
             for (dir, node) in source.dirs.into_iter().enumerate() {
                 prepared.dirs.push(node.parent, node.mtime, &node.suffix);
-                for (leaf, kind) in node.children {
-                    prepared.push_scanned(dir as u32, &leaf, kind);
+                for (leaf, kind) in node.children.iter() {
+                    prepared.push_scanned(dir as u32, leaf, kind);
                 }
             }
         }
@@ -1235,7 +1279,7 @@ impl PreparedItems {
         prepared.texts.shrink_to(prepared.texts.len() + TEXT_SLACK);
         prepared.dirs.shrink_to_fit();
         prepared.dir_ids = HashMap::new();
-        Some(prepared)
+        prepared
     }
 
     /// 走査で見つけた項目を足す。種別はファイルかフォルダで、パスは命名に使わない
@@ -1332,11 +1376,6 @@ fn text_block(entry: &Entry, aliases: &[PackedAlias]) -> (usize, usize) {
         .map(PackedAlias::end)
         .fold(start + entry.leaf_len as usize, usize::max);
     (start, end)
-}
-
-/// 名前の長さ（バイト）の合計。文字列領域の見積もりに使う。
-fn leaf_bytes<'a>(children: impl Iterator<Item = &'a (Box<str>, ItemKind)>) -> usize {
-    children.map(|(leaf, _)| leaf.len()).sum()
 }
 
 /// 走査の結果を、ロックの外で投入の形に直したもの（エイリアスの組み立ては件数に比例して重い）。
@@ -1542,7 +1581,8 @@ impl Index {
         let scope = scope.trim_end_matches(['\\', '/']);
         let mut path = String::new();
         let positions = self.content_positions.get_or_init(|| {
-            self.entries
+            let mut positions: Vec<u32> = self
+                .entries
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
@@ -1552,7 +1592,9 @@ impl Index {
                         && crate::content::supports(entry.leaf(&self.texts))
                 })
                 .map(|(pos, _)| pos as u32)
-                .collect()
+                .collect();
+            positions.shrink_to_fit();
+            positions
         });
         for &pos in positions {
             let pos = pos as usize;
@@ -2246,8 +2288,10 @@ impl Index {
         let len = self.entries.len();
         if self.entries.capacity() > len + len / 4 {
             self.entries.shrink_to_fit();
-            self.alias_flat.shrink_to_fit();
             self.alias_start.shrink_to_fit();
+        }
+        if self.alias_flat.capacity() > self.alias_flat.len() + self.alias_flat.len() / 4 {
+            self.alias_flat.shrink_to_fit();
         }
         if self.texts.capacity() > self.texts.len() + self.texts.len() / 4 {
             // 小さい索引でも最初の差分の取り込み用の余裕を落とさない。
@@ -2263,6 +2307,9 @@ impl Index {
             self.rebuild_by_id();
         } else {
             self.patch_by_id(&moved_to, old_len);
+        }
+        if self.by_id.capacity() > self.by_id.len() + self.by_id.len() / 4 {
+            self.by_id.shrink_to_fit();
         }
         #[cfg(feature = "profile")]
         drop(id_span);
@@ -2797,16 +2844,24 @@ impl Index {
 
     /// 手動ソース以外の項目をスナップショットにする。
     pub fn to_snapshot(&self) -> Snapshot {
-        type Children = Vec<(Box<str>, ItemKind)>;
-        let mut children: Vec<Vec<Children>> = self
+        let mut children: Vec<Vec<CrawlChildrenBuilder>> = self
             .sources
             .iter()
-            .map(|s| vec![Vec::new(); s.dirs.len()])
+            .map(|source| {
+                if source.name == SOURCE_MANUAL {
+                    Vec::new()
+                } else {
+                    (0..source.dirs.len())
+                        .map(|_| CrawlChildrenBuilder::default())
+                        .collect()
+                }
+            })
             .collect();
         for entry in &self.entries {
-            if !entry.is_detached() {
-                children[entry.source as usize][entry.dir as usize]
-                    .push((entry.leaf(&self.texts).into(), entry.kind));
+            if !entry.is_detached()
+                && let Some(dir) = children[entry.source as usize].get_mut(entry.dir as usize)
+            {
+                dir.push(entry.leaf(&self.texts), entry.kind);
             }
         }
         let sources = self
@@ -2832,7 +2887,7 @@ impl Index {
                         parent: info.parent,
                         suffix: data.dirs.suffix(idx).into(),
                         mtime: info.mtime,
-                        children,
+                        children: children.finish(),
                     })
                     .collect(),
                 detached: data.detached.clone(),
@@ -2844,24 +2899,17 @@ impl Index {
     /// スナップショットの各ソースを差し替える。戻り値は取り込んだ件数。
     /// 表が壊れているソースは取り込まない（呼び出し側が走査し直す）。
     pub fn load_snapshot(&mut self, snapshot: Snapshot) -> usize {
-        let prepared_sources: Vec<(String, PreparedItems)> = crate::measure!(
-            25,
-            snapshot
-                .sources
-                .into_par_iter()
-                .filter(|source| source.name != SOURCE_MANUAL)
-                .filter_map(|source| {
-                    let name = source.name.clone();
-                    PreparedItems::from_snapshot_source(source).map(|p| (name, p))
-                })
-                .collect()
-        );
-        let total_sources = prepared_sources.len();
+        let mut sources = snapshot
+            .sources
+            .into_iter()
+            .filter(|source| source.name != SOURCE_MANUAL && source.is_consistent())
+            .peekable();
         let mut n = 0;
-        for (idx, (name, prepared)) in prepared_sources.into_iter().enumerate() {
+        while let Some(mut source) = sources.next() {
+            let name = std::mem::take(&mut source.name);
+            let prepared = crate::measure!(25, PreparedItems::from_snapshot_source(source));
             n += prepared.len();
-            let is_last = idx + 1 == total_sources;
-            self.replace_source_prepared_inner(&name, prepared, is_last);
+            self.replace_source_prepared_inner(&name, prepared, sources.peek().is_none());
         }
         // Release transient over-allocation after bulk snapshot load.
         self.entries.shrink_to_fit();
@@ -2870,6 +2918,26 @@ impl Index {
         self.by_id.shrink_to_fit();
         self.texts.shrink_to(self.texts.len() + TEXT_SLACK);
         n
+    }
+
+    /// Drops lazily built content positions and returns excess allocation capacity at rest.
+    pub fn trim_idle(&mut self) {
+        self.content_positions.take();
+        if self.entries.capacity() > self.entries.len() + self.entries.len() / 8 {
+            self.entries.shrink_to_fit();
+        }
+        if self.alias_flat.capacity() > self.alias_flat.len() + self.alias_flat.len() / 8 {
+            self.alias_flat.shrink_to_fit();
+        }
+        if self.alias_start.capacity() > self.alias_start.len() + self.alias_start.len() / 8 {
+            self.alias_start.shrink_to_fit();
+        }
+        if self.by_id.capacity() > self.by_id.len() + self.by_id.len() / 8 {
+            self.by_id.shrink_to_fit();
+        }
+        if self.texts.capacity() > self.texts.len() + TEXT_SLACK * 2 {
+            self.texts.shrink_to(self.texts.len() + TEXT_SLACK);
+        }
     }
 
     /// 登録フォルダ由来の項目のうち、`keep` に無いフォルダのものを捨てる。戻り値は捨てた件数。
@@ -3417,6 +3485,9 @@ mod tests {
                 .1
         );
         let md = crate::query::parse("needle ext:md");
+        assert_eq!(index.content_candidates(&md, "").iter().count(), 1);
+        index.trim_idle();
+        assert!(index.content_positions.get().is_none());
         assert_eq!(index.content_candidates(&md, "").iter().count(), 1);
         index.replace_within(
             r"C:\data",

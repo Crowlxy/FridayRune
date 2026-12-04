@@ -105,6 +105,7 @@ pub(in crate::window) struct Native {
 #[cfg(target_os = "windows")]
 #[derive(Default)]
 pub(in crate::window) struct Native {
+    pub(in crate::window) hidden_drawable: super::HiddenDrawable,
     /// Holds a window that's just been shown off screen until its frame lands.
     pub(in crate::window) cloak: crate::platform::win32::Cloak,
     /// The frame without a title bar a window with `App::titlebar` has.

@@ -218,7 +218,7 @@ impl Win {
         // semaphore and count; only a failed configure drops the swap chain.
         #[cfg(target_os = "windows")]
         self.native.slot.reconfigured(configured.is_ok());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if configured.is_ok() { self.note_surface_configured(); }
         if let Err(error) = configured {
             eprintln!("rune: a window's surface refused its new size: {error}");
@@ -346,7 +346,42 @@ impl Win {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn shrink_hidden_drawable(&mut self, gpu: Option<&Gpu>) {
+        let Some(gpu) = gpu.filter(|gpu| !gpu.is_lost()) else { return };
+        if !self.surface_ok || (self.config.width, self.config.height) == (1, 1) {
+            return;
+        }
+        if self.native.hidden_drawable.step(super::HiddenDrawableEvent::Hide).into_iter().next().is_some() {
+            let mut tiny = self.config.clone();
+            tiny.width = 1;
+            tiny.height = 1;
+            self.configure_hidden_drawable(gpu, &tiny);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(in crate::window) fn restore_hidden_drawable(&mut self, gpu: &Gpu) {
+        if self.native.hidden_drawable.step(super::HiddenDrawableEvent::Wake).into_iter().next().is_some() {
+            self.configure_hidden_drawable(gpu, &self.config.clone());
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn configure_hidden_drawable(&mut self, gpu: &Gpu, config: &wgpu::SurfaceConfiguration) {
+        let Some(surface) = &self.surface else { return };
+        let configured = super::configure(surface, gpu, config);
+        self.native.slot.reconfigured(configured.is_ok());
+        self.native.dxgi_present.reset();
+        self.damage.reset();
+        if let Err(error) = configured {
+            eprintln!("rune: a window's drawable could not change size: {error}");
+            self.surface_ok = false;
+            self.note_surface_configured();
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(in crate::window) fn note_surface_configured(&mut self) {
         let _ = self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured);
     }

@@ -3326,6 +3326,21 @@ fn note_stamp(path: &Path) -> Option<friday_core::notes::NoteStamp> {
     friday_core::notes::NoteStamp::from_metadata(&fs::metadata(path).ok()?)
 }
 
+impl RealBackend {
+    /// Releases lookup and image caches when a view hides.
+    pub fn release_view_caches(&mut self) {
+        // A later paste must not delete the keyword from a previous palette invocation.
+        self.pending_keyword = None;
+        self.preview.clear();
+        self.clipboard_preview.clear();
+        self.browse.clear();
+        self.content_search.clear();
+        self.content_cache.clear();
+        self.thumbnails.clear();
+        self.icons.trim_idle();
+    }
+}
+
 impl FridayBackend for RealBackend {
     #[cfg(windows)]
     fn update_status(&self) -> friday_core::models::UpdateStatus {
@@ -3809,17 +3824,13 @@ impl FridayBackend for RealBackend {
     }
 
     fn release_idle_caches(&mut self) {
-        // C# `HidePalette`: a palette opened from a keyword and closed forgets the keyword, so a
-        // later paste into the same window does not delete unrelated characters.
-        self.pending_keyword = None;
-        // Lookups drop their owned results, and the content cache replaces its backing map.
-        self.preview.clear();
-        self.clipboard_preview.clear();
-        self.browse.clear();
-        self.content_search.clear();
-        self.content_cache.clear();
-        self.thumbnails.clear();
-        self.icons.trim_idle();
+        self.release_view_caches();
+        self.clipboard.release_idle_caches();
+        self.opened_backup = None;
+        // A background index reader or writer must not stall the UI thread on hide.
+        if let Ok(mut index) = self.index.try_write() {
+            index.trim_idle();
+        }
     }
 
     fn local_today(&self) -> friday_core::note_editing::Date {

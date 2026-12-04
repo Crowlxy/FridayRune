@@ -154,6 +154,8 @@ pub(crate) use surface::{configure_then, damage};
 pub(crate) use surface::native::Prime;
 #[cfg(target_os = "macos")]
 pub(crate) use surface::{HiddenDrawable, HiddenDrawableEffect, HiddenDrawableEvent};
+#[cfg(target_os = "windows")]
+pub(crate) use surface::HiddenDrawable;
 #[cfg(test)]
 pub(crate) use surface::{
     ConfigureErrorKind, classify_scope_error,

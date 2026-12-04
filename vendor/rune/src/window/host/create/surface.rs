@@ -128,6 +128,8 @@ impl Host {
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        w.note_surface_configured();
         w.alpha = alpha;
         w.damage.reset();
         #[cfg(target_os = "windows")]
@@ -145,7 +147,6 @@ impl Host {
         {
             w.native.present = present;
             w.native.prime.stop();
-            w.note_surface_configured();
         }
         *self.gpu_pool.borrow_mut() = Arc::downgrade(&gpu);
         crate::render::surface_gpu(&gpu);
@@ -192,6 +193,7 @@ impl Host {
         w.surface = Some(surface);
         w.config = config;
         w.surface_ok = true;
+        w.note_surface_configured();
         w.presented = None;
         w.damage.reset();
         w.native.slot.reset();

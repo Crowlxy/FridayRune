@@ -64,6 +64,12 @@ impl Uploads {
         self.held_paint = None;
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn give_back_instances(&mut self) {
+        self.forget_instances();
+        self.instances = Vec::new();
+    }
+
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }

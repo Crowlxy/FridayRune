@@ -1,11 +1,8 @@
-//! Shrinking a hidden macOS `CAMetalLayer`'s `drawableSize` to 1×1 so Core Animation releases
-//! unused full-size drawables from its pool while the window or overlay is hidden, and restoring
-//! its configured pixel size before the next show or draw.
+//! Shrinks hidden Metal drawables and Windows window swap chains to 1×1 until the next draw.
 
 use crate::machine::Effects;
 
-/// Whether a surface's `CAMetalLayer.drawableSize` currently matches its configured size or has
-/// been shrunk to `1×1` while hidden.
+/// Whether a drawable matches its configured size or has been shrunk while hidden.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum HiddenDrawable {
     /// `drawableSize` matches the surface's configured `(width, height)`.
@@ -26,7 +23,7 @@ pub(crate) enum HiddenDrawableEvent {
     Configured,
 }
 
-/// Action the caller must apply to the underlying `CAMetalLayer`.
+/// Action the caller must apply to the underlying drawable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HiddenDrawableEffect {
     /// Set `CAMetalLayer.drawableSize` to `1×1`.
@@ -57,7 +54,7 @@ impl HiddenDrawable {
         }
     }
 
-    /// Whether a hidden window should shrink its `CAMetalLayer.drawableSize` to `1×1`.
+    /// Whether a hidden window should shrink its drawable to `1×1`.
     /// Launchers keep rendering hidden frames and reveal cached pixels without redrawing,
     /// and `release_gpu_when_closed` drops the surface altogether.
     pub(crate) const fn should_shrink_window(launcher: bool, release_gpu: bool) -> bool {
@@ -67,6 +64,7 @@ impl HiddenDrawable {
     /// Whether a hidden overlay should shrink its `CAMetalLayer.drawableSize` to `1×1`.
     /// Only once fully hidden (`!drawing`, after any exit fade finishes) and when keeping
     /// the surface alive (`!release_now`).
+    #[cfg(any(test, target_os = "macos"))]
     pub(crate) const fn should_shrink_overlay(drawing: bool, release_now: bool) -> bool {
         !drawing && !release_now
     }

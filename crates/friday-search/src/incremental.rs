@@ -1,12 +1,11 @@
 //! ディレクトリの更新時刻で、一覧を読み直す場所を選ぶ（ADR-0066）。
 
-use crate::crawler::{CrawlOptions, DEFAULT_EXCLUDED_DIR_NAMES};
+use crate::crawler::{CrawlOptions, DEFAULT_EXCLUDED_DIR_NAMES, crawl_pool};
 use crate::index::{
     CrawlChildren, CrawlChildrenBuilder, DirNode, ItemKind, NO_PARENT, NO_PREV, PrevTree,
 };
 use rayon::prelude::*;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default)]
@@ -99,14 +98,7 @@ pub fn crawl_directories(
     prev: Option<&PrevTree>,
     now: SystemTime,
 ) -> DirectoryCrawl {
-    static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
-        rayon::ThreadPoolBuilder::new()
-            .thread_name(|i| format!("friday-crawl-{i}"))
-            .start_handler(|_| crate::crawler::lower_thread_priority())
-            .build()
-            .ok()
-    });
+    let pool = crawl_pool();
     let before = now
         .duration_since(UNIX_EPOCH)
         .ok()

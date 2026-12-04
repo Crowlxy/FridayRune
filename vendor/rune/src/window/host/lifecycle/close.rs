@@ -195,6 +195,10 @@ impl Host {
             if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu) {
                 w.shrink_hidden_drawable();
             }
+            #[cfg(target_os = "windows")]
+            if crate::window::HiddenDrawable::should_shrink_window(launcher, self.release_gpu) {
+                w.shrink_hidden_drawable(self.gpu.as_ref().map(|(gpu, _)| &**gpu));
+            }
             self.reset_frame_presented();
         }
     }

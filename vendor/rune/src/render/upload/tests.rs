@@ -460,7 +460,9 @@ fn give_back_drops_freed_image_pages_at_rest_and_all_pages_when_hidden_and_wakes
 
     // Hidden / covered (Host::give_back(true)): every image texture (and scratch layer target) drops.
     rt.images.rest();
+    assert!(renderer.uploads.instances.capacity() > 0);
     renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+    assert_eq!(renderer.uploads.instances.capacity(), 0);
     gpu.queue.submit(std::iter::empty());
     gpu.device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
     renderer.trim_uploads();

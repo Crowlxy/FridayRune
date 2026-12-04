@@ -389,6 +389,7 @@ impl Host {
         w.damage.reset();
         #[cfg(target_os = "windows")]
         {
+            w.note_surface_configured();
             let nvidia = self.gpu.as_ref().is_some_and(|(gpu, _)| {
                 crate::window::win32::handover::vrr_guard(gpu.adapter.get_info().vendor)
             });

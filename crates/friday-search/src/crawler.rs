@@ -82,17 +82,25 @@ pub(crate) fn lower_thread_priority() {}
 /// jwalk の既定は rayon の共有プールで、走査の間ずっとワーカーを抱える。検索（ranking の並列処理）も同じプールを使うので、
 /// 共有フォルダの長い走査の間は検索が待たされ、逆にプールが 1 秒埋まっていると走査が始められず空の結果になる（全件が消える）。
 /// 別のプールにして両方を避ける。作れなければ共有プールに戻す。
-fn parallelism() -> Parallelism {
+pub(crate) fn crawl_pool() -> Option<&'static Arc<ThreadPool>> {
     static POOL: OnceLock<Option<Arc<ThreadPool>>> = OnceLock::new();
-    let pool = POOL.get_or_init(|| {
+    POOL.get_or_init(|| {
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
         rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
             .thread_name(|i| format!("friday-crawl-{i}"))
             .start_handler(|_| lower_thread_priority())
             .build()
             .ok()
             .map(Arc::new)
-    });
-    match pool {
+    })
+    .as_ref()
+}
+
+fn parallelism() -> Parallelism {
+    match crawl_pool() {
         Some(pool) => Parallelism::RayonExistingPool {
             pool: Arc::clone(pool),
             busy_timeout: None,

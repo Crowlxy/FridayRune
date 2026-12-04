@@ -143,23 +143,24 @@ impl IconTextureCache {
 
     /// Drops the least recently used entries until at most `keep` remain.
     pub fn trim_to(&mut self, keep: usize) {
-        if self.entries.len() <= keep {
-            return;
+        if self.entries.len() > keep {
+            let mut by_use: Vec<(u64, u64)> = self
+                .entries
+                .iter()
+                .map(|(id, (_, used))| (*used, *id))
+                .collect();
+            by_use.sort_unstable_by(|a, b| b.cmp(a));
+            for (_, id) in by_use.into_iter().skip(keep) {
+                self.entries.remove(&id);
+            }
         }
-        let mut by_use: Vec<(u64, u64)> = self
-            .entries
-            .iter()
-            .map(|(id, (_, used))| (*used, *id))
-            .collect();
-        by_use.sort_unstable_by(|a, b| b.cmp(a));
-        for (_, id) in by_use.into_iter().skip(keep) {
-            self.entries.remove(&id);
-        }
+        self.entries.shrink_to_fit();
     }
 
     /// Drops every texture.
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.entries.shrink_to_fit();
     }
     /// The cached handle for `bitmap`, uploading it on a miss (evicting the least recently used
     /// entry past [`ICON_CACHE_CAPACITY`]). `None` for an empty or malformed bitmap.
@@ -502,6 +503,8 @@ pub struct FridayUiState {
     pub thumbnail_cache: RefCell<IconTextureCache>,
     /// Set once `release_idle_caches` ran for the current hidden period.
     pub idle_caches_released: bool,
+    needs_refresh_on_show: bool,
+    backend_update_pending: bool,
 }
 
 /// What the Launcher's flat rows depend on: results generation, item / fallback counts,
@@ -549,11 +552,6 @@ impl FridayUiState {
         let window_gap_input = TextEdit::new(backend.settings().window_gap.to_string());
         let mut query = TextEdit::new("");
         query.focused = true;
-        let initial_note_body = backend
-            .notes()
-            .first()
-            .map(|n| n.body.clone())
-            .unwrap_or_default();
         let notes_inbox_edit = TextEdit::new(backend.settings().notes_task_inbox.clone());
         Self {
             backend,
@@ -634,14 +632,14 @@ impl FridayUiState {
             backup_result: Vec::new(),
             snippets_disabled_here: Vec::new(),
             active_note_idx: 0,
-            note_editor: TextEdit::new(initial_note_body.clone()),
+            note_editor: TextEdit::new(""),
             note_find_open: false,
             note_find_query: TextEdit::new(""),
             note_toolbar_open: false,
             note_switcher_open: false,
             note_dirty: false,
             note_active_id: None,
-            note_original: initial_note_body,
+            note_original: String::new(),
             note_stamp: None,
             note_save_due: None,
             note_switcher_query: TextEdit::new(""),
@@ -734,64 +732,88 @@ impl FridayUiState {
                 THUMBNAIL_CACHE_CAPACITY,
             )),
             idle_caches_released: false,
+            needs_refresh_on_show: false,
+            backend_update_pending: false,
         }
     }
 
     /// Polls background backend updates (index load completion, clipboard changes) and refreshes UI.
     pub fn poll_backend(&mut self) -> bool {
-        // All windows hidden: drop transient textures once per hide (they reload on show).
-        if self.window_visible {
-            self.idle_caches_released = false;
-        } else if !self.idle_caches_released {
+        if !self.window_visible && (!self.idle_caches_released || !self.needs_refresh_on_show) {
             self.release_idle_caches();
-            self.idle_caches_released = true;
         }
-        let mut dirty = false;
-        if self.backend.poll_background() {
-            if self.active_window == FridayWindowKind::Notes {
-                self.sync_note_buffer();
-            }
-            self.refresh_results();
-            dirty = true;
-        }
-        // Async file/clipboard preview completion only updates the preview pane — never re-runs
-        // the full index search.
-        if self.backend.poll_preview_ready() {
-            self.refresh_preview();
-            dirty = true;
-        }
-        // Update check / staging progressed (Settings › 情報 status line): repaint only.
-        if self.backend.poll_update() {
-            dirty = true;
-        }
+        let background = self.backend.poll_background();
+        let preview = self.backend.poll_preview_ready();
+        let update = self.backend.poll_update();
+        self.backend_update_pending |= update;
         let ai_models = self.backend.ai_models_revision();
-        if ai_models != self.ai_models_seen {
-            self.ai_models_seen = ai_models;
-            dirty = true;
+        let models_changed = ai_models != self.ai_models_seen;
+        self.ai_models_seen = ai_models;
+        let textures = self.backend.poll_icons_ready() | self.backend.poll_thumbnails_ready();
+        if !self.window_visible {
+            self.needs_refresh_on_show |= background || preview;
+            return false;
         }
-        // Newly extracted icons only need a repaint: never re-run the search for them.
-        if self.backend.poll_icons_ready() {
+        self.needs_refresh_on_show |= background;
+        let refreshed = self.restore_visible_caches();
+        // An async preview alone never re-runs a search.
+        if preview && !refreshed && self.active_window == FridayWindowKind::Palette {
+            self.refresh_preview();
+        }
+        if textures {
             self.icon_epoch = self.icon_epoch.wrapping_add(1);
-            dirty = true;
         }
-        // A captured window thumbnail landed: repaint only.
-        if self.backend.poll_thumbnails_ready() {
-            self.icon_epoch = self.icon_epoch.wrapping_add(1);
-            dirty = true;
+        refreshed || preview || update || models_changed || textures
+    }
+
+    pub fn take_backend_update(&mut self) -> bool {
+        std::mem::take(&mut self.backend_update_pending)
+    }
+
+    /// Restores dropped data before the first visible frame.
+    pub fn restore_visible_caches(&mut self) -> bool {
+        self.idle_caches_released = false;
+        if !std::mem::take(&mut self.needs_refresh_on_show) {
+            return false;
         }
-        dirty
+        match self.active_window {
+            FridayWindowKind::Palette => self.refresh_results(),
+            FridayWindowKind::Notes => self.sync_note_buffer(),
+            _ => {}
+        }
+        true
     }
 
     /// Frees transient textures while every Friday window is hidden: preview images and window
     /// thumbnails are dropped, the icon cache keeps only its 64 most recent icons, and the
     /// backend shrinks its own caches.
     pub fn release_idle_caches(&mut self) {
+        if self.idle_caches_released && self.needs_refresh_on_show {
+            return;
+        }
+        self.idle_caches_released = true;
+        self.needs_refresh_on_show = true;
         self.preview_image_cache.borrow_mut().clear();
         self.thumbnail_cache.borrow_mut().clear();
         self.icon_cache
             .borrow_mut()
             .trim_to(IDLE_ICON_CACHE_CAPACITY);
         self.launcher_rows_cache.borrow_mut().take();
+        self.preview = empty_preview();
+        self.search_page.items = Vec::new();
+        self.search_page.fallbacks = Vec::new();
+        self.search_page.status_notice = None;
+        self.search_page.total_count = 0;
+        self.clipboard_items = Vec::new();
+        self.snippet_items = Vec::new();
+        self.task_items = Vec::new();
+        self.popover_open = false;
+        self.popover_actions = Vec::new();
+        if self.backup_opened.is_some() {
+            self.close_backup();
+        }
+        self.backup_preview = Vec::new();
+        self.backup_result = Vec::new();
         self.backend.release_idle_caches();
     }
 
@@ -851,11 +873,10 @@ impl FridayUiState {
     /// Returns and clears any pending hide request (triggered by Esc at root or item launch).
     pub fn take_hide_request(&mut self) -> bool {
         let hide = std::mem::take(&mut self.hide_requested);
-        if hide && !self.idle_caches_released {
+        if hide {
             // The host hides every window on this request: free transient textures now rather
             // than on the next hidden poll.
             self.release_idle_caches();
-            self.idle_caches_released = true;
         }
         hide
     }
@@ -1448,6 +1469,7 @@ impl FridayUiState {
     }
 
     pub fn refresh_results(&mut self) {
+        self.needs_refresh_on_show = false;
         self.generation += 1;
         let q = self.query.text.clone();
         #[cfg(feature = "bench")]

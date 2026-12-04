@@ -109,10 +109,18 @@ fn trim_working_set_now() -> i32 {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn K32EmptyWorkingSet(h_process: isize) -> i32;
+        fn GetProcessHeap() -> isize;
+        fn HeapCompact(heap: isize, flags: u32) -> usize;
     }
-    // SAFETY: `-1isize` is the documented Win32 pseudo-handle returned by `GetCurrentProcess()`
-    // with `PROCESS_ALL_ACCESS`; `K32EmptyWorkingSet` trims only our own process's working set.
-    unsafe { K32EmptyWorkingSet(-1) }
+    // SAFETY: GetProcessHeap returns our process's heap or null. Flags of zero preserve heap
+    // serialization, and -1 is the current-process pseudo-handle for K32EmptyWorkingSet.
+    unsafe {
+        let heap = GetProcessHeap();
+        if heap != 0 {
+            HeapCompact(heap, 0);
+        }
+        K32EmptyWorkingSet(-1)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -208,6 +216,11 @@ fn maybe_trim_working_set(force_startup: bool, _reason: &'static str) {
     if bridge.headless || native_window_visible(bridge) || any_secondary_visible() {
         return;
     }
+    UI_WINDOWS.with(|cell| {
+        if let Some(hub) = &cell.borrow().hub {
+            hub.release_idle_caches();
+        }
+    });
     #[cfg(feature = "bench")]
     if bridge.disable_ws_trim {
         return;
@@ -963,8 +976,8 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
         trace::record("hidden_poll", Detail::None);
     }
     let mut dirty = s.window_visible && (s.step_animations(now, tx) | s.poll_notes(now, tx));
-    if s.poll_backend() {
-        dirty = true;
+    dirty |= s.poll_backend();
+    if s.take_backend_update() {
         notify_update_staged(s);
     }
     quit_if_requested(s);
@@ -1081,21 +1094,18 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     }
 
     // One-shot startup or post-hide working-set trim once the native HWND is confirmed hidden.
-    if !s.window_visible
-        && s.backend.index_status_hint().is_none()
-        && !native_window_visible(bridge)
-    {
+    if !s.window_visible && !native_window_visible(bridge) {
         if let Ok(mut done) = bridge.startup_trim_done.lock()
             && !*done
         {
-            if bridge.started_at.elapsed() >= STARTUP_TRIM_DELAY {
+            let elapsed = bridge.started_at.elapsed();
+            if elapsed < STARTUP_TRIM_DELAY {
+                tx.wake_after((STARTUP_TRIM_DELAY - elapsed).max(Duration::from_millis(25)));
+            } else if !s.backend.index_status().scanning {
                 *done = true;
                 drop(done);
                 bridge.pending_hide_trim.store(false, Ordering::Relaxed);
                 maybe_trim_working_set(true, "startup");
-            } else {
-                let remaining = STARTUP_TRIM_DELAY.saturating_sub(bridge.started_at.elapsed());
-                tx.wake_after(remaining.max(Duration::from_millis(25)));
             }
         } else if bridge.pending_hide_trim.swap(false, Ordering::Relaxed) {
             maybe_trim_working_set(false, "hide");
@@ -1120,6 +1130,7 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
     #[cfg(feature = "bench")]
     bench::visibility(visible, "rune_visibility");
     if visible {
+        s.restore_visible_caches();
         if let Some(bridge) = WINDOW_BRIDGE.get() {
             bridge.pending_hide_trim.store(false, Ordering::Relaxed);
             if bridge.activate_on_show.swap(false, Ordering::Relaxed) {
@@ -1139,9 +1150,7 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
         {
             *hidden = Some(Instant::now());
         }
-        if s.backend.index_status_hint().is_none()
-            && let Some(bridge) = WINDOW_BRIDGE.get()
-        {
+        if let Some(bridge) = WINDOW_BRIDGE.get() {
             if bridge.startup_trim_done.lock().is_ok_and(|done| *done) {
                 // Defer 60 ms so Win32 `ShowWindow(SW_HIDE)` clears `WS_VISIBLE` before trimming.
                 bridge.pending_hide_trim.store(true, Ordering::Relaxed);
@@ -1222,6 +1231,7 @@ fn show_from_shortcut(s: &mut FridayUiState, handle: &AppHandle<FridayUiState>) 
         s.backend.capture_selection_for_snippets();
     }
     s.window_visible = true;
+    s.restore_visible_caches();
     #[cfg(feature = "bench")]
     trace::record("window_open_called", Detail::None);
     if let Some(bridge) = WINDOW_BRIDGE.get() {

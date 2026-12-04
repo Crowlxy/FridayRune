@@ -410,7 +410,20 @@ impl ClipboardStore {
         }
         let before = self.entries.len();
         self.entries.retain(|e| e.pinned);
+        self.older
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         before.saturating_sub(self.entries.len())
+    }
+
+    pub fn release_idle_caches(&mut self) {
+        let older = self.older.get_mut().unwrap_or_else(|e| e.into_inner());
+        older.clear();
+        older.shrink_to_fit();
+        if let Some(conn) = &self.conn {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
     }
 
     /// Filters clipboard items by query and type filter.
@@ -924,8 +937,26 @@ mod tests {
         let old = ItemId::from("old");
         store.search("古い", ClipboardTypeFilter::All);
         assert_eq!(store.entry(&old).unwrap().full_text, "古い見積 100%");
+        store.release_idle_caches();
+        assert!(store.entry(&old).is_none());
+        assert_eq!(store.search("古い", ClipboardTypeFilter::All).len(), 1);
         assert!(store.toggle_pin(&old));
         assert!(store.entries().iter().any(|e| e.id == old && e.pinned));
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn clear_unpinned_invalidates_older_lookup_results() {
+        let root = crate::tests::temp_root("clipboard-clear-older");
+        let mut store = ClipboardStore::open(root.join("clipboard.db"));
+        store.record_text("cached".into(), "app".into());
+        let item = store.entries.pop().unwrap();
+        let id = item.id.clone();
+        store.older.get_mut().unwrap().push(item);
+        assert!(store.entry(&id).is_some());
+        store.clear_unpinned();
+        assert!(store.entry(&id).is_none());
         drop(store);
         let _ = fs::remove_dir_all(root);
     }
