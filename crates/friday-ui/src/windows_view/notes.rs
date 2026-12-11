@@ -234,7 +234,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
 
 /// Whether the open format bar is too wide for the window and wraps to two rows.
 fn format_bar_wraps(s: &FridayUiState, width: f32) -> bool {
-    let digits = s.note_editor.text.encode_utf16().count().to_string().len();
+    let digits = s.note_utf16_len().to_string().len();
     s.note_toolbar_open && s.note_toolbar_available() && width < 455.0 + digits as f32 * 7.0
 }
 
@@ -243,7 +243,10 @@ fn editor(s: &FridayUiState, wraps: bool, t: &FridayTheme) -> El {
     // line can scroll clear of it and the caret is revealed above it.
     let under_bar = if wraps { WRAPPED_BAR_RISE } else { 0.0 };
     let (spans, strikes, line_fills) = if s.backend.settings().notes_render_markdown {
-        markdown_spans(&s.note_editor.text, s.note_editor.range(), t)
+        s.note_markdown_cached(
+            (t.dark, t.text_tertiary, t.text_secondary),
+            |source, range| markdown_spans(source, range, t),
+        )
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
@@ -461,7 +464,7 @@ fn empty_editor(eyes: u8, t: &FridayTheme) -> El {
 }
 
 fn footer(s: &FridayUiState, wraps: bool, t: &FridayTheme) -> El {
-    let count = s.note_editor.text.encode_utf16().count().to_string();
+    let count = s.note_utf16_len().to_string();
     let grouped = count
         .as_bytes()
         .rchunks(3)

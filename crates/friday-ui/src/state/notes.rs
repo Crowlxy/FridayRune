@@ -7,6 +7,60 @@ use friday_search::text::{find_all, fold_unit};
 
 use super::*;
 
+/// Colors the markdown spans depend on, so a theme switch invalidates the span cache.
+pub(crate) type NoteThemeKey = (bool, rune::Color, rune::Color);
+
+/// Spans, strike-throughs and line fills the Notes editor draws over the text.
+pub(crate) type NoteMarkdown = (
+    Vec<rune::Span>,
+    Vec<(usize, usize, Option<rune::Color>)>,
+    Vec<rune::LineFill>,
+);
+
+/// Per-frame derived data of the open note, behind a `RefCell` because views read `&state`.
+/// `sync` drops everything when the text changed (cheap `len` + 64-bit hash check).
+#[derive(Default)]
+pub(crate) struct NoteViewCache {
+    text_key: Option<(usize, u64)>,
+    utf16_len: usize,
+    formatting: Option<((usize, usize), note_editing::LineFormatting)>,
+    spans: Option<((usize, usize), NoteThemeKey, NoteMarkdown)>,
+}
+
+impl NoteViewCache {
+    fn sync(&mut self, ed: &TextEdit) {
+        let key = (ed.text.len(), fast_hash(&ed.text));
+        if self.text_key != Some(key) {
+            self.text_key = Some(key);
+            self.utf16_len = note_editing::utf16_len(&ed.text);
+            self.formatting = None;
+            self.spans = None;
+        }
+    }
+}
+
+/// 64-bit multiply-rotate hash over 8-byte words; only a cache key, not for security.
+fn fast_hash(text: &str) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut hash = 0u64;
+    let (words, rest) = text.as_bytes().as_chunks::<8>();
+    for word in words {
+        hash = (hash.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(K);
+    }
+    for &byte in rest {
+        hash = (hash.rotate_left(5) ^ u64::from(byte)).wrapping_mul(K);
+    }
+    hash
+}
+
+fn compute_line_formatting(ed: &TextEdit) -> note_editing::LineFormatting {
+    let (a, b) = ed.range();
+    let units: Vec<u16> = ed.text.encode_utf16().collect();
+    let start = note_editing::utf16_len(&ed.text[..a]);
+    let end = note_editing::utf16_len(&ed.text[..b]);
+    note_editing::line_formatting(&units, start, end - start)
+}
+
 impl FridayUiState {
     pub fn set_notes_folder(&mut self, folder: String) {
         if self.backend.settings().notes_folder != folder {
@@ -201,13 +255,49 @@ impl FridayUiState {
         self.focus_note_editor(tx);
     }
 
+    /// Line formatting at the selection. Cached per `(text, selection)`: a frame asks for it once
+    /// per format button, and the whole-document parse (fences need the full text) only reruns
+    /// when the text or the selection changed.
     fn note_line_formatting(&self) -> note_editing::LineFormatting {
-        let ed = &self.note_editor;
-        let (a, b) = ed.range();
-        let units: Vec<u16> = ed.text.encode_utf16().collect();
-        let start = note_editing::utf16_len(&ed.text[..a]);
-        let end = note_editing::utf16_len(&ed.text[..b]);
-        note_editing::line_formatting(&units, start, end - start)
+        let mut cache = self.note_view_cache.borrow_mut();
+        cache.sync(&self.note_editor);
+        let range = self.note_editor.range();
+        if let Some((cached, formatting)) = cache.formatting
+            && cached == range
+        {
+            return formatting;
+        }
+        let formatting = compute_line_formatting(&self.note_editor);
+        cache.formatting = Some((range, formatting));
+        formatting
+    }
+
+    /// UTF-16 length of the open note, cached until the text changes.
+    pub fn note_utf16_len(&self) -> usize {
+        let mut cache = self.note_view_cache.borrow_mut();
+        cache.sync(&self.note_editor);
+        cache.utf16_len
+    }
+
+    /// Markdown spans for the open note, rebuilt only when the text, the selection or the theme
+    /// key changed (hover and repaint rebuilds reuse the last result).
+    pub(crate) fn note_markdown_cached(
+        &self,
+        theme_key: NoteThemeKey,
+        build: impl FnOnce(&str, (usize, usize)) -> NoteMarkdown,
+    ) -> NoteMarkdown {
+        let mut cache = self.note_view_cache.borrow_mut();
+        cache.sync(&self.note_editor);
+        let range = self.note_editor.range();
+        if let Some((key_range, key_theme, spans)) = &cache.spans
+            && *key_range == range
+            && *key_theme == theme_key
+        {
+            return spans.clone();
+        }
+        let spans = build(&self.note_editor.text, range);
+        cache.spans = Some((range, theme_key, spans.clone()));
+        spans
     }
 
     pub fn note_heading_level(&self) -> u8 {

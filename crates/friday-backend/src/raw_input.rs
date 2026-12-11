@@ -1133,8 +1133,9 @@ mod platform {
         if expanded.text.is_empty() || !still_focused() {
             return;
         }
-        let mut state = shared.state.lock().unwrap();
-        if !Arc::ptr_eq(&state.binding, binding) {
+        // The state lock is only held for the binding check: writing the clipboard and sending the
+        // Backspace + Ctrl+V batches sleep between batches, and the raw-input thread needs the lock.
+        if !Arc::ptr_eq(&shared.state.lock().unwrap().binding, binding) {
             return;
         }
         let Ok(sequence) = win32::write_clipboard_text_private(&expanded.text) else {
@@ -1144,6 +1145,10 @@ mod platform {
             && win32::replace_keyword_checked(delete_count, sequence).is_ok()
             && snippet.show_confirmation
         {
+            let mut state = shared.state.lock().unwrap();
+            if !Arc::ptr_eq(&state.binding, binding) {
+                return;
+            }
             state.keyword_confirmation = Some(snippet.name.clone());
             drop(state);
             if let Some(wake) = &shared.wake {

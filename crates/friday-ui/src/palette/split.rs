@@ -14,6 +14,7 @@ use rune::{
 
 use super::rows::{
     self, ListRow, empty_row, list_row, render_icon, render_item_icon, section_header,
+    split_row_key,
 };
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
@@ -144,7 +145,10 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
     left = left.child(section_header(&header, true, t));
     let theme = *t;
     let count = s.search_page.items.len();
-    let selected_key = (count > 0).then(|| format!("row-{}", s.selected));
+    let selected_key = (count > 0)
+        .then(|| s.search_page.items.get(s.selected))
+        .flatten()
+        .map(|item| file_row_key(&item.id.0));
     let vlist = col()
         .key("file-virtual-rows")
         .w_full()
@@ -152,7 +156,10 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
         .virtual_rows(
             count,
             dim::ROW_HEIGHT,
-            |_s: &FridayUiState, idx| format!("row-{idx}").into(),
+            |s: &FridayUiState, idx| match s.search_page.items.get(idx) {
+                Some(item) => file_row_key(&item.id.0).into(),
+                None => format!("row-missing-{idx}").into(),
+            },
             move |s: &FridayUiState, idx| {
                 let Some(item) = s.search_page.items.get(idx) else {
                     return el();
@@ -164,6 +171,7 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
                     .filter(|p| !p.is_empty());
                 list_row(
                     ListRow {
+                        id: &item.id.0,
                         title: &item.title,
                         prefix,
                         ranges: &item.match_ranges,
@@ -183,11 +191,16 @@ fn file_list(mut left: El, s: &FridayUiState, t: &FridayTheme) -> El {
                 )
             },
         )
-        // Keys are index-based: they change only with the result set, never with the selection.
+        // Keys are item ids: they change only with the result set, never with the selection.
         .virtual_rows_version(s.generation)
         .virtual_overscan(0.5, 0.25)
         .virtual_selected_row(selected_key.as_deref());
     left.child(vlist)
+}
+
+/// Virtual-row key of a File Search row, from the item's stable id.
+fn file_row_key(id: &str) -> String {
+    format!("row-{id}")
 }
 
 /// One entry of the flat Clipboard list: a date-group header or a clip row.
@@ -232,6 +245,8 @@ fn clipboard_list(left: El, s: &FridayUiState, t: &FridayTheme) -> El {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         descs.hash(&mut h);
+        // Row keys are item ids: a reorder or refill with the same layout rekeys.
+        s.clipboard_items.iter().for_each(|c| c.id.0.hash(&mut h));
         h.finish()
     };
     let theme = *t;
@@ -245,8 +260,11 @@ fn clipboard_list(left: El, s: &FridayUiState, t: &FridayTheme) -> El {
             .virtual_rows(
                 descs.len(),
                 dim::ROW_HEIGHT,
-                move |_s: &FridayUiState, i| match key_descs.get(i) {
-                    Some(ClipRowDesc::Row(idx)) => format!("split-row-{idx}").into(),
+                move |s: &FridayUiState, i| match key_descs.get(i) {
+                    Some(ClipRowDesc::Row(idx)) => match s.clipboard_items.get(*idx) {
+                        Some(entry) => split_row_key(&entry.id.0).into(),
+                        None => format!("split-row-missing-{idx}").into(),
+                    },
                     _ => format!("clip-section-{i}").into(),
                 },
                 move |s: &FridayUiState, i| match descs.get(i) {
@@ -290,6 +308,7 @@ fn clipboard_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
     });
     list_row(
         ListRow {
+            id: &entry.id.0,
             title: &entry.title,
             prefix: None,
             ranges: &[],
@@ -304,6 +323,13 @@ fn clipboard_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
 
 fn snippet_list(left: El, s: &FridayUiState, t: &FridayTheme) -> El {
     let theme = *t;
+    // Row keys are snippet ids: a reorder or refill with the same count rekeys.
+    let snippet_version = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.snippet_items.iter().for_each(|c| c.id.0.hash(&mut h));
+        h.finish()
+    };
     let selected_key = s.selected_row_key().map(|(_, k)| k);
     left.child(section_header("スニペット", true, t)).child(
         col()
@@ -313,10 +339,13 @@ fn snippet_list(left: El, s: &FridayUiState, t: &FridayTheme) -> El {
             .virtual_rows(
                 s.snippet_items.len(),
                 dim::ROW_HEIGHT,
-                |_s: &FridayUiState, i| format!("split-row-{i}").into(),
+                |s: &FridayUiState, i| match s.snippet_items.get(i) {
+                    Some(snip) => split_row_key(&snip.id.0).into(),
+                    None => format!("split-row-missing-{i}").into(),
+                },
                 move |s: &FridayUiState, i| snippet_row(s, i, &theme),
             )
-            .virtual_rows_version(s.snippet_items.len())
+            .virtual_rows_version(snippet_version)
             .virtual_overscan(0.5, 0.25)
             .virtual_selected_row(selected_key.as_deref()),
     )
@@ -343,6 +372,7 @@ fn snippet_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
     };
     list_row(
         ListRow {
+            id: &snip.id.0,
             title: &snip.name,
             prefix: None,
             ranges: &[],

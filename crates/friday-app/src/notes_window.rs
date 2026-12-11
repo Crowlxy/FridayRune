@@ -12,6 +12,9 @@ use super::*;
 struct NotesLifetime {
     saved: NotesWindowState,
     title: String,
+    /// Window a switch chord (Ctrl+, / Alt+1..5) asked for: opened once Notes has saved and
+    /// hidden (M2).
+    switch_to: Option<FridayWindowKind>,
     #[cfg(windows)]
     previous: isize,
 }
@@ -66,7 +69,9 @@ pub(super) fn open(action: Option<NoteOpenAction>, toggle: bool) {
         remember_foreground();
         let saved = FridayPaths::resolve().load_notes_window_state();
         LIFETIME.with(|l| l.borrow_mut().saved = saved.clone());
-        let (spec, app) = build(&hub, saved.formatting_bar_expanded);
+        let seq = reg.next_seq();
+        let (spec, app) = build(&hub, seq, saved.formatting_bar_expanded);
+        reg.notes_seq = seq;
         let window = rune::open_window(spec);
         let wake = app.clone();
         hub.set_waker(FridayWindowKind::Notes, move || {
@@ -257,14 +262,24 @@ fn restore_bounds(_: &WindowHandle, _: bool) {}
 
 fn build(
     hub: &Rc<SharedBackendHub>,
+    seq: u64,
     formatting_bar_expanded: bool,
 ) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
-    let hub = Rc::clone(hub);
+    let backend = instance_backend(hub, seq);
     let spec = AppSpec::<FridayUiState> {
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
         poll: Some(poll),
-        on_key: Some(|s, ev, tx| s.handle_key(ev, tx)),
+        on_key: Some(|s, ev, tx| {
+            let handled = s.handle_key(ev, tx);
+            // `poll` hides Notes once the note is saved, then opens what the chord named.
+            if let Some(target) = window_switch_target(ev, s.active_window, FridayWindowKind::Notes)
+            {
+                LIFETIME.with(|life| life.borrow_mut().switch_to = Some(target));
+                tx.request_poll();
+            }
+            handled
+        }),
         ..AppSpec::new(
             "Notes",
             (dim::NOTES_WIDTH, dim::NOTES_HEIGHT),
@@ -302,6 +317,14 @@ fn build(
             }
         })
         .on_visibility(|s, visible, _| {
+            if !is_registered_instance(FridayWindowKind::Notes, s) {
+                // A replaced Notes window closing late: the registry belongs to the newer one.
+                if !visible {
+                    s.window_visible = false;
+                    s.release_idle_caches();
+                }
+                return;
+            }
             let was_visible = UI_WINDOWS.with(|cell| {
                 let mut reg = cell.borrow_mut();
                 let previous = std::mem::replace(&mut reg.notes_visible, visible);
@@ -322,8 +345,7 @@ fn build(
             true
         })
         .init(move || {
-            let mut state =
-                FridayUiState::for_window(Box::new(hub.proxy()), FridayWindowKind::Notes);
+            let mut state = FridayUiState::for_window(backend, FridayWindowKind::Notes);
             state.note_toolbar_open = formatting_bar_expanded;
             state
         })
@@ -349,6 +371,7 @@ fn build(
             s.commit_note_if_open();
             win32::register_pasteable_own_window(0);
             on_secondary_closed(FridayWindowKind::Notes, s);
+            LIFETIME.with(|life| life.borrow_mut().switch_to = None);
         })
         .on_quit(|s, _| {
             s.commit_note_if_open();
@@ -366,20 +389,28 @@ fn poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
     let hide_requested = s.take_hide_request();
     if s.active_window != FridayWindowKind::Notes || hide_requested {
         s.active_window = FridayWindowKind::Notes;
+        // Taken either way: a chord whose save failed must not fire on some later hide.
+        let switch_to = LIFETIME.with(|life| life.borrow_mut().switch_to.take());
         if s.commit_note() {
             save(s, true);
             s.window_visible = false;
             UI_WINDOWS.with(|cell| {
                 if let Some((app, window)) = cell.borrow().notes.as_ref() {
+                    // Going to another Friday window: no detour through the previous app.
                     #[cfg(windows)]
-                    LIFETIME.with(|life| {
-                        activation::restore_notes_foreground(window, life.borrow().previous)
-                    });
+                    if switch_to.is_none() {
+                        LIFETIME.with(|life| {
+                            activation::restore_notes_foreground(window, life.borrow().previous)
+                        });
+                    }
                     #[cfg(not(windows))]
                     let _ = window;
                     app.hide();
                 }
             });
+            if let Some(target) = switch_to {
+                open_window_target_on_ui(target);
+            }
             return true;
         }
     }

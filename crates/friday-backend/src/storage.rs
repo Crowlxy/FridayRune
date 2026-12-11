@@ -101,22 +101,32 @@ impl LoadedSettings {
             }
             result => result,
         };
-        let mut settings = match loaded.and_then(|text| {
-            serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{FEFF}'))
-                .map_err(io::Error::from)
-        }) {
-            Ok(raw) => match settings_type_error(&raw) {
-                Some(error) => {
-                    let mut defaults = Self::load_failed(error);
-                    defaults.raw = raw;
-                    defaults
-                }
-                None => Self::from_raw(raw, false),
-            },
-            Err(error) => Self::load_failed(error),
-        };
-        settings.path = path;
-        settings
+        match loaded {
+            Ok(text) => Self::from_disk_text(&path, &text),
+            Err(error) => {
+                let mut failed = Self::load_failed(error);
+                failed.path = path;
+                failed
+            }
+        }
+    }
+
+    /// Parses and validates the contents from one read of the settings file.
+    pub(crate) fn from_disk_text(path: &Path, text: &str) -> Self {
+        let mut loaded =
+            match serde_json::from_str::<Map<String, Value>>(text.trim_start_matches('\u{FEFF}')) {
+                Ok(raw) => match settings_type_error(&raw) {
+                    Some(error) => {
+                        let mut failed = Self::load_failed(error);
+                        failed.raw = raw;
+                        failed
+                    }
+                    None => Self::from_raw(raw, false),
+                },
+                Err(error) => Self::load_failed(error),
+            };
+        loaded.path = path.to_owned();
+        loaded
     }
 
     fn first_run_defaults(paths: &FridayPaths, path: &Path) -> Self {

@@ -58,6 +58,69 @@ fn performance_counter_us() -> u64 {
     0
 }
 
+/// Appends one line per process heap (`HeapSummary`: allocated / committed bytes) to the file named
+/// by `FRIDAY_BENCH_HEAP_LOG`, to tell Rust-heap retention from driver / GPU commit.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn log_heaps(label: &str) {
+    use std::io::Write;
+    #[repr(C)]
+    struct HeapSummary {
+        cb: u32,
+        allocated: usize,
+        committed: usize,
+        reserved: usize,
+        max_reserve: usize,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetProcessHeaps(count: u32, heaps: *mut isize) -> u32;
+        fn HeapSummary(heap: isize, flags: u32, summary: *mut HeapSummary) -> i32;
+    }
+    let Some(path) = env::var_os("FRIDAY_BENCH_HEAP_LOG").filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let mut heaps = [0isize; 64];
+    // SAFETY: `heaps` is a writable buffer of 64 handles, matching the count passed.
+    let n = unsafe { GetProcessHeaps(heaps.len() as u32, heaps.as_mut_ptr()) } as usize;
+    let mut line = label.to_owned();
+    let (mut allocated, mut committed) = (0usize, 0usize);
+    for &heap in heaps.iter().take(n.min(heaps.len())) {
+        let mut summary = HeapSummary {
+            cb: size_of::<HeapSummary>() as u32,
+            allocated: 0,
+            committed: 0,
+            reserved: 0,
+            max_reserve: 0,
+        };
+        // SAFETY: `heap` came from `GetProcessHeaps`; `summary.cb` is initialised as required.
+        if unsafe { HeapSummary(heap, 0, &mut summary) } != 0 {
+            allocated += summary.allocated;
+            committed += summary.committed;
+            line.push_str(&format!(
+                " | {heap:#x} alloc={:.1} commit={:.1}",
+                summary.allocated as f64 / 1048576.0,
+                summary.committed as f64 / 1048576.0
+            ));
+        }
+    }
+    line.push_str(&format!(
+        " | TOTAL heaps={n} alloc={:.1} commit={:.1}\n",
+        allocated as f64 / 1048576.0,
+        committed as f64 / 1048576.0
+    ));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(not(windows))]
+fn log_heaps(_label: &str) {}
+
 pub fn configure_exit(handle: &AppHandle<FridayUiState>) {
     if let Some(ms) = env::var("FRIDAY_BENCH_EXIT_AFTER_MS")
         .ok()
@@ -79,7 +142,10 @@ pub fn configure_exit(handle: &AppHandle<FridayUiState>) {
                     handle.quit();
                     break;
                 }
-                if cmd == "open-launcher" {
+                if let Some(label) = cmd.strip_prefix("heap ") {
+                    let label = label.to_owned();
+                    handle.update_urgent(move |_s, _tx| log_heaps(&label));
+                } else if cmd == "open-launcher" {
                     let h = handle.clone();
                     handle.update_urgent(move |s, tx| {
                         s.open_window(FridayWindowKind::Palette);
@@ -133,6 +199,18 @@ pub fn configure_exit(handle: &AppHandle<FridayUiState>) {
                 } else if cmd == "close-settings" {
                     handle.update_urgent(move |_s, _tx| {
                         crate::close_secondary_on_ui(FridayWindowKind::Settings);
+                    });
+                } else if cmd == "esc notes" {
+                    // What Esc does in Notes: save, then hide (the window and its state stay).
+                    handle.update_urgent(move |_s, _tx| {
+                        crate::UI_WINDOWS.with(|cell| {
+                            if let Some((app, _)) = cell.borrow().notes.as_ref() {
+                                app.update(|state, tx| {
+                                    state.close_notes();
+                                    tx.request_poll();
+                                });
+                            }
+                        });
                     });
                 } else if cmd == "toast" {
                     handle.update_urgent(move |s, _tx| {

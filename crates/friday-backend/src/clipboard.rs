@@ -20,6 +20,7 @@ pub struct ClipboardStore {
     db_path: PathBuf,
     conn: Option<Connection>,
     entries: Vec<ClipboardEntry>,
+    search_text: Vec<[Option<String>; 3]>,
     /// Items older than the loaded [`LOADED_ITEMS`] that the last search found in the database.
     /// Kept so the found rows can be previewed, pasted, pinned, or deleted.
     older: std::sync::Mutex<Vec<ClipboardEntry>>,
@@ -35,6 +36,7 @@ impl ClipboardStore {
             db_path,
             conn,
             entries: Vec::new(),
+            search_text: Vec::new(),
             older: std::sync::Mutex::new(Vec::new()),
             last_seq: win32::clipboard_sequence_number(),
             #[cfg(windows)]
@@ -371,50 +373,89 @@ impl ClipboardStore {
 
     /// Toggles pin state in SQLite and returns the new pinned status.
     pub fn toggle_pin(&mut self, id: &ItemId) -> bool {
-        let Some(entry) = self.entry(id) else {
-            return false;
-        };
-        let pinned = !entry.pinned;
+        self.try_toggle_pin(id).unwrap_or(false)
+    }
+
+    pub(crate) fn try_toggle_pin(&mut self, id: &ItemId) -> Result<bool, String> {
+        let tx = self
+            .connection()?
+            .unchecked_transaction()
+            .map_err(history_write_error)?;
+        let updated = tx.execute(
+            "UPDATE items SET pinned_at = CASE WHEN pinned_at IS NULL THEN ?1 END WHERE id = ?2",
+            params![now_unix() as f64, &id.0],
+        ).map_err(history_write_error)?;
+        if updated == 0 {
+            return Err("ピン留め対象が見つかりません".to_owned());
+        }
+        let pinned = tx
+            .query_row(
+                "SELECT pinned_at IS NOT NULL FROM items WHERE id = ?1",
+                [&id.0],
+                |row| row.get(0),
+            )
+            .map_err(history_write_error)?;
+        let entries = Self::load_entries(&tx).map_err(history_write_error)?;
+        tx.commit().map_err(history_write_error)?;
         self.older
-            .lock()
+            .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|e| &e.id != id);
-        if let Some(conn) = &self.conn {
-            let pinned_val: Option<f64> = pinned.then_some(now_unix() as f64);
-            let _ = conn.execute(
-                "UPDATE items SET pinned_at = ?1 WHERE id = ?2",
-                params![pinned_val, &id.0],
-            );
-        }
-        self.reload_from_db();
-        pinned
+        self.replace_entries(entries);
+        Ok(pinned)
     }
 
     /// Removes one clipboard item by id.
     pub fn delete_item(&mut self, id: &ItemId) -> bool {
-        if let Some(conn) = &self.conn {
-            let _ = conn.execute("DELETE FROM items WHERE id = ?1", params![&id.0]);
+        self.try_delete_item(id).is_ok()
+    }
+
+    pub(crate) fn try_delete_item(&mut self, id: &ItemId) -> Result<(), String> {
+        let removed = self
+            .connection()?
+            .execute("DELETE FROM items WHERE id = ?1", params![&id.0])
+            .map_err(history_write_error)?;
+        if removed == 0 {
+            return Err("削除対象が見つかりません".to_owned());
         }
-        let before = self.entries.len();
-        self.entries.retain(|e| &e.id != id);
-        let mut older = self.older.lock().unwrap_or_else(|e| e.into_inner());
-        let older_before = older.len();
-        older.retain(|e| &e.id != id);
-        self.entries.len() != before || older.len() != older_before
+        if let Some(position) = self.entries.iter().position(|e| &e.id == id) {
+            self.entries.remove(position);
+            self.search_text.remove(position);
+            self.reload_from_db();
+        }
+        self.older
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| &e.id != id);
+        Ok(())
     }
 
     /// Removes all non-pinned clipboard items from SQLite and returns the number removed.
     pub fn clear_unpinned(&mut self) -> usize {
-        if let Some(conn) = &self.conn {
-            let _ = conn.execute("DELETE FROM items WHERE pinned_at IS NULL", []);
+        self.try_clear_unpinned().unwrap_or(0)
+    }
+
+    pub(crate) fn try_clear_unpinned(&mut self) -> Result<usize, String> {
+        let removed = self
+            .connection()?
+            .execute("DELETE FROM items WHERE pinned_at IS NULL", [])
+            .map_err(history_write_error)?;
+        if removed > 0 {
+            let pins = self.entries.partition_point(|entry| entry.pinned);
+            self.entries.truncate(pins);
+            self.search_text.truncate(pins);
+            self.older
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|e| e.pinned);
         }
-        let before = self.entries.len();
-        self.entries.retain(|e| e.pinned);
-        self.older
-            .get_mut()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        before.saturating_sub(self.entries.len())
+        Ok(removed)
+    }
+
+    fn connection(&self) -> Result<&Connection, String> {
+        self.conn
+            .as_ref()
+            .ok_or_else(|| "クリップボード履歴のデータベースを開けません".to_owned())
     }
 
     pub fn release_idle_caches(&mut self) {
@@ -432,20 +473,21 @@ impl ClipboardStore {
         let mut out: Vec<ClipboardEntry> = self
             .entries
             .iter()
-            .filter(|e| filter == ClipboardTypeFilter::All || e.kind == filter)
-            .filter(|e| {
-                if q.is_empty() {
-                    return true;
-                }
-                e.title.to_lowercase().contains(&q)
-                    || e.full_text.to_lowercase().contains(&q)
-                    || e.source_app.to_lowercase().contains(&q)
+            .zip(&self.search_text)
+            .filter(|(e, text)| {
+                (filter == ClipboardTypeFilter::All || e.kind == filter)
+                    && (q.is_empty()
+                        || text
+                            .iter()
+                            .zip([&e.title, &e.full_text, &e.source_app])
+                            .any(|(lowercase, original)| {
+                                lowercase.as_deref().unwrap_or(original).contains(&q)
+                            }))
             })
-            .cloned()
+            .map(|(entry, _)| entry.clone())
             .collect();
-        // C# searches the whole database: with more items than are loaded, older matches
-        // follow (up to C# `SearchLimit`, 200, in all).
-        if !q.is_empty() && self.entries.len() >= LOADED_ITEMS && out.len() < SEARCH_LIMIT {
+        // C# searches the whole database. Older matches follow the cached ones.
+        if !q.is_empty() && out.len() < SEARCH_LIMIT {
             let older = self.search_older(&q, filter, SEARCH_LIMIT - out.len());
             out.extend(older.iter().cloned());
             *self.older.lock().unwrap_or_else(|e| e.into_inner()) = older;
@@ -480,8 +522,12 @@ impl ClipboardStore {
         ) else {
             return Vec::new();
         };
-        let loaded: std::collections::HashSet<&str> =
-            self.entries.iter().map(|e| e.id.0.as_str()).collect();
+        let loaded: std::collections::HashSet<&str> = self
+            .entries
+            .iter()
+            .filter(|e| !e.pinned)
+            .map(|e| e.id.0.as_str())
+            .collect();
         let now = clock();
         let Ok(rows) = stmt.query_map(params![pattern], read_row) else {
             return Vec::new();
@@ -495,23 +541,62 @@ impl ClipboardStore {
     }
 
     fn reload_from_db(&mut self) {
-        let Some(conn) = &self.conn else {
-            return;
-        };
-        let now = clock();
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT id, kind, COALESCE(text, ''), created_at, COALESCE(source_app, ''), pinned_at \
-             FROM items \
-             ORDER BY (pinned_at IS NOT NULL) DESC, COALESCE(pinned_at, created_at) DESC, created_at DESC \
-             LIMIT ?1",
-        ) else {
-            return;
-        };
-        let Ok(rows) = stmt.query_map([LOADED_ITEMS], read_row) else {
-            return;
-        };
-        self.entries = rows.flatten().map(|row| entry_from_row(row, now)).collect();
+        if let Some(conn) = &self.conn
+            && let Ok(entries) = Self::load_entries(conn)
+        {
+            self.replace_entries(entries);
+        }
     }
+
+    fn load_entries(conn: &Connection) -> rusqlite::Result<Vec<ClipboardEntry>> {
+        let mut stmt = conn.prepare(
+            "SELECT id, kind, COALESCE(text, ''), created_at, COALESCE(source_app, ''), pinned_at
+             FROM items WHERE pinned_at IS NOT NULL
+             UNION ALL
+             SELECT * FROM (
+                 SELECT id, kind, COALESCE(text, ''), created_at, COALESCE(source_app, ''), pinned_at
+                 FROM items WHERE pinned_at IS NULL ORDER BY created_at DESC, rowid DESC LIMIT ?1
+             )",
+        )?;
+        let mut rows = collect_readable_rows(stmt.query_map([LOADED_ITEMS], read_row)?)?;
+        rows.sort_by(|a, b| {
+            b.5.is_some()
+                .cmp(&a.5.is_some())
+                .then_with(|| b.5.unwrap_or(b.3).total_cmp(&a.5.unwrap_or(a.3)))
+                .then_with(|| b.3.total_cmp(&a.3))
+        });
+        let now = clock();
+        Ok(rows
+            .into_iter()
+            .map(|row| entry_from_row(row, now))
+            .collect())
+    }
+
+    fn replace_entries(&mut self, entries: Vec<ClipboardEntry>) {
+        self.search_text = entries
+            .iter()
+            .map(|entry| {
+                [
+                    lowercase_for_search(&entry.title),
+                    lowercase_for_search(&entry.full_text),
+                    lowercase_for_search(&entry.source_app),
+                ]
+            })
+            .collect();
+        self.entries = entries;
+    }
+}
+
+fn lowercase_for_search(text: &str) -> Option<String> {
+    if text.is_ascii() && !text.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return None;
+    }
+    let lower = text.to_lowercase();
+    (lower != text).then_some(lower)
+}
+
+fn history_write_error(error: rusqlite::Error) -> String {
+    format!("クリップボード履歴を更新できません: {error}")
 }
 
 /// A `created_at` above every item, also one stored earlier within the same second, so the
@@ -547,6 +632,38 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRow> {
         row.get(4)?,
         row.get(5)?,
     ))
+}
+
+/// Whether `error` comes from decoding one row's values (a text in a `REAL` column, a `NULL`
+/// timestamp, invalid UTF-8) rather than from the database itself (lock, I/O, corruption).
+fn is_malformed_row(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::Utf8Error(..)
+            | rusqlite::Error::InvalidColumnIndex(..)
+            | rusqlite::Error::InvalidColumnName(..)
+    )
+}
+
+/// Collects decoded rows. A row that cannot be decoded is logged and skipped so one bad record
+/// does not hide the whole history; database-level errors still fail the load.
+fn collect_readable_rows(
+    rows: impl Iterator<Item = rusqlite::Result<ItemRow>>,
+) -> rusqlite::Result<Vec<ItemRow>> {
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            Ok(row) => out.push(row),
+            Err(error) if is_malformed_row(&error) => {
+                crate::log_warn!("clipboard: skipped a malformed history row: {error}");
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(out)
 }
 
 /// `(now, local UTC offset, first day of the week with 0 = Sunday)` for the date headings.
@@ -605,7 +722,13 @@ fn open_or_create(path: &Path) -> rusqlite::Result<Connection> {
         let _ = fs::create_dir_all(parent);
     }
     let conn = Connection::open(path)?;
-    let _ = conn.busy_timeout(std::time::Duration::from_millis(250));
+    conn.busy_timeout(std::time::Duration::from_millis(250))?;
+    conn.execute_batch(
+        "PRAGMA auto_vacuum=INCREMENTAL;
+         PRAGMA journal_mode=WAL;
+         PRAGMA synchronous=NORMAL;
+         PRAGMA cache_size=-512;",
+    )?;
     // Ensure schema exists on fresh installations (100% compatible with Old Friday's schema).
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS items(
@@ -944,6 +1067,115 @@ mod tests {
         assert!(store.entries().iter().any(|e| e.id == old && e.pinned));
         drop(store);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_malformed_row_is_skipped_instead_of_hiding_the_whole_history() {
+        let root = crate::tests::temp_root("clipboard-malformed-row");
+        let mut store = ClipboardStore::open(root.join("clipboard.db"));
+        {
+            let conn = store.conn.as_ref().unwrap();
+            for (id, created_at) in [
+                ("good-1", "10"),
+                ("bad", "'not a number'"),
+                ("good-2", "20"),
+            ] {
+                conn.execute(
+                    &format!(
+                        "INSERT INTO items(id, kind, text, created_at) VALUES ('{id}', 'text', '{id}', {created_at})"
+                    ),
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        store.reload_from_db();
+        let ids: Vec<_> = store.entries().iter().map(|e| e.id.0.as_str()).collect();
+        assert_eq!(ids, ["good-2", "good-1"], "the bad row alone is skipped");
+        // Pinning another row still works with the bad row in the table.
+        assert_eq!(store.try_toggle_pin(&ItemId::from("good-1")), Ok(true));
+        assert!(
+            store
+                .entries()
+                .iter()
+                .any(|e| e.id.0 == "good-1" && e.pinned)
+        );
+
+        // Database-level errors are not swallowed.
+        let busy = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        );
+        assert!(collect_readable_rows(std::iter::once(Err(busy))).is_err());
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pins_do_not_consume_the_unpinned_cache_and_failed_writes_leave_it_intact() {
+        let root = crate::tests::temp_root("clipboard-write-failure");
+        let mut store = ClipboardStore::open(root.join("clipboard.db"));
+        let conn = store.conn.as_mut().unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..=LOADED_ITEMS {
+            tx.execute(
+                "INSERT INTO items(id, kind, text, created_at, pinned_at)
+                 VALUES (?1, 'text', 'pinned', ?2, ?2)",
+                params![format!("p{i}"), i as i64 + 1],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO items(id, kind, text, created_at) VALUES ('new', 'text', 'ÄB', 1)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        store.reload_from_db();
+        assert_eq!(
+            store.entries().iter().filter(|entry| entry.pinned).count(),
+            LOADED_ITEMS + 1
+        );
+        assert_eq!(store.search("äb", ClipboardTypeFilter::All).len(), 1);
+
+        let id = ItemId::from("new");
+        let conn = store.conn.as_ref().unwrap();
+        for (pragma, expected) in [("synchronous", 1), ("cache_size", -512), ("auto_vacuum", 2)] {
+            let actual: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(actual, expected, "{pragma}");
+        }
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal, "wal");
+        conn.execute_batch("PRAGMA query_only=ON;").unwrap();
+        assert!(store.try_toggle_pin(&id).is_err());
+        assert!(store.try_delete_item(&id).is_err());
+        assert!(store.try_clear_unpinned().is_err());
+        assert_eq!(store.search("äb", ClipboardTypeFilter::All).len(), 1);
+        assert!(!store.entry(&id).unwrap().pinned);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn older_search_still_runs_with_a_short_cache() {
+        let root = crate::tests::temp_root("clipboard-short-cache");
+        let mut store = ClipboardStore::open(root.join("clipboard.db"));
+        store.record_text("cached".into(), "app".into());
+        store.conn.as_ref().unwrap().execute(
+            "INSERT INTO items(id, kind, text, created_at) VALUES ('older', 'text', 'fallback', 1)",
+            [],
+        ).unwrap();
+        assert_eq!(store.entries().len(), 1);
+        assert_eq!(
+            store.search("fallback", ClipboardTypeFilter::All)[0].id.0,
+            "older"
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

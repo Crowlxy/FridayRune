@@ -47,22 +47,46 @@ pub fn read_isolated(hwnd: isize, budget: Duration) -> Option<String> {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .ok()?;
-        // The child's own budget is the same; this one also covers its start.
+        const MAX_SELECTION_BYTES: u64 = 4 * 1024 * 1024;
+        let stdout = child.stdout.take().expect("piped selection stdout");
+        let (send, reader) = std::sync::mpsc::channel();
+        if std::thread::Builder::new()
+            .name("friday-selection-stdout".into())
+            .spawn(move || {
+                let mut bytes = Vec::new();
+                let result = stdout.take(MAX_SELECTION_BYTES + 1).read_to_end(&mut bytes);
+                let _ = send.send(result.map(|_| bytes));
+            })
+            .is_err()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+
+        // The child's own budget is the same; this one also covers its start and stdout.
         let deadline = started + budget + Duration::from_millis(400);
         loop {
             match child.try_wait() {
                 Ok(Some(status)) if status.success() => break,
-                Ok(Some(_)) | Err(_) => return None,
-                Ok(None) if Instant::now() >= deadline => {
+                Ok(Some(_)) => return None,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(None) | Err(_) => {
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
-        let mut bytes = Vec::new();
-        child.stdout.take()?.read_to_end(&mut bytes).ok()?;
+        let bytes = reader
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()?
+            .ok()?;
+        if bytes.len() as u64 > MAX_SELECTION_BYTES {
+            return None;
+        }
         let text = String::from_utf8(bytes).ok()?;
         (!text.is_empty()).then_some(text)
     }

@@ -23,7 +23,9 @@ const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = u32::MAX;
 const MAX_ROOTS_PER_THREAD: usize = 63;
 const DEBOUNCE: Duration = Duration::from_millis(300);
-const CHANGE_FILTER: u32 = 0x1 | 0x2 | 0x10; // File name, directory name, last write.
+const RETRY_INITIAL: Duration = Duration::from_millis(250);
+const RETRY_MAX: Duration = Duration::from_secs(30);
+const CHANGE_FILTER: u32 = 0x1 | 0x2 | 0x4 | 0x10; // File name, directory name, attributes, last write.
 const BUFFER_WORDS: usize = 64 * 1024 / size_of::<u32>();
 const MAX_PENDING_PATHS: usize = 4096;
 
@@ -109,13 +111,14 @@ impl DirectoryWatcher {
         count: Arc<AtomicUsize>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        Self::start_with_work(folders, index, count, Arc::new(wake), Arc::default())
+        Self::start_with_work(folders, index, count, None, Arc::new(wake), Arc::default())
     }
 
     pub(crate) fn start_with_work(
         folders: &[RegisteredFolder],
         index: Arc<RwLock<Index>>,
         count: Arc<AtomicUsize>,
+        revision: Option<Arc<AtomicUsize>>,
         wake: Wake,
         work: Arc<IndexWork>,
     ) -> io::Result<Self> {
@@ -125,18 +128,33 @@ impl DirectoryWatcher {
             work,
             workers: Vec::new(),
         };
-        let mut sources: Vec<_> = folders.iter().filter_map(Source::local).collect();
-        sources.sort_by_key(|source| source.absolute.components().count());
-        let mut roots: Vec<Watch> = Vec::new();
-        for source in sources {
-            if let Some(root) = roots
-                .iter_mut()
-                .find(|root| within(&source.absolute.to_string_lossy(), &root.scope))
+        let mut sources: Vec<_> = folders
+            .iter()
+            .filter_map(|folder| Source::local_path(folder).map(|path| (folder, path)))
+            .collect();
+        sources.sort_by_key(|(_, path)| path.components().count());
+        let mut roots: Vec<WatchSlot> = Vec::new();
+        for (folder, path) in sources {
+            let source = Source::open(folder, &path);
+            if let Ok(source) = &source
+                && let Some(slot) = roots.iter_mut().find(|slot| {
+                    slot.watch.as_ref().is_some_and(|watch| {
+                        within(&source.absolute.to_string_lossy(), &watch.scope)
+                    })
+                })
             {
-                root.sources.push(source);
-            } else if let Ok(root) = Watch::open(source) {
-                roots.push(root);
+                slot.watch.as_mut().unwrap().sources.push(source.clone());
+                slot.nested.push(source.clone());
+                continue;
             }
+            let watch = source.and_then(Watch::open).ok();
+            roots.push(WatchSlot {
+                root: folder.clone(),
+                nested: Vec::new(),
+                watch,
+                retry_at: Instant::now() + RETRY_INITIAL,
+                retry_delay: RETRY_INITIAL,
+            });
         }
         let mut roots = roots.into_iter();
         loop {
@@ -149,11 +167,22 @@ impl DirectoryWatcher {
             let work = Arc::clone(&watcher.work);
             let index = Arc::clone(&index);
             let count = Arc::clone(&count);
+            let revision = revision.clone();
             let wake = Arc::clone(&wake);
             watcher.workers.push(
                 thread::Builder::new()
                     .name("friday-directory-watcher".to_owned())
-                    .spawn(move || run(group, shutdown, &stopping, &work, &index, &count, &wake))?,
+                    .spawn(move || {
+                        run(
+                            group,
+                            shutdown,
+                            &stopping,
+                            &work,
+                            &index,
+                            (&count, revision.as_deref()),
+                            &wake,
+                        )
+                    })?,
             );
         }
         Ok(watcher)
@@ -171,6 +200,7 @@ impl Drop for DirectoryWatcher {
     }
 }
 
+#[derive(Clone)]
 struct Source {
     folder: RegisteredFolder,
     absolute: PathBuf,
@@ -178,7 +208,7 @@ struct Source {
 }
 
 impl Source {
-    fn local(folder: &RegisteredFolder) -> Option<Self> {
+    fn local_path(folder: &RegisteredFolder) -> Option<PathBuf> {
         let path = std::path::absolute(&folder.path).ok()?;
         // Reject UNC and mapped network drives before touching the filesystem.
         let Component::Prefix(prefix) = path.components().next()? else {
@@ -192,15 +222,22 @@ impl Source {
         if unsafe { GetDriveTypeW(drive.as_ptr()) } == 4 {
             return None;
         }
-        let absolute = path.canonicalize().ok()?;
+        Some(path)
+    }
+
+    fn open(folder: &RegisteredFolder, path: &Path) -> io::Result<Self> {
+        let absolute = path.canonicalize()?;
         if !matches!(
             absolute.components().next(),
             Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
         ) || !absolute.is_dir()
         {
-            return None;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a local directory",
+            ));
         }
-        Some(Self {
+        Ok(Self {
             folder: folder.clone(),
             absolute,
             options: CrawlOptions {
@@ -340,7 +377,12 @@ impl Watch {
         }
     }
 
-    fn apply(&mut self, index: &RwLock<Index>, count: &AtomicUsize, stopping: &AtomicBool) -> bool {
+    fn apply(
+        &mut self,
+        index: &RwLock<Index>,
+        (count, revision): (&AtomicUsize, Option<&AtomicUsize>),
+        stopping: &AtomicBool,
+    ) -> bool {
         let changes = std::mem::take(&mut self.changes);
         let overflow = std::mem::take(&mut self.overflow);
         let mut changed = false;
@@ -393,16 +435,33 @@ impl Watch {
                 break;
             }
             let len = items.len();
+            // The public watch callback reports visible changes. The backend also
+            // invalidates content results for an edit to a file already in the index.
+            let identities = revision.is_none().then(|| {
+                items
+                    .iter()
+                    .map(|item| (item.id().to_owned(), item.kind))
+                    .collect::<Vec<_>>()
+            });
+            let prepared = PreparedItems::new(items);
             let Ok(mut index) = index.write() else {
                 continue;
             };
-            let has_new_item = items.iter().any(|item| {
-                index
-                    .position_of(item.id())
-                    .is_none_or(|pos| index.kind_at(pos) != item.kind)
+            if stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let has_new_item = identities.is_none_or(|items| {
+                items.iter().any(|(id, kind)| {
+                    index
+                        .position_of(id)
+                        .is_none_or(|pos| index.kind_at(pos) != *kind)
+                })
             });
-            let removed = index.replace_within(name, &scopes, PreparedItems::new(items));
+            let removed = index.replace_within(name, &scopes, prepared);
             count.store(index.len(), Ordering::Relaxed);
+            if let Some(revision) = revision {
+                revision.fetch_add(1, Ordering::Release);
+            }
             changed |= has_new_item || removed != len;
         }
         changed
@@ -465,44 +524,90 @@ fn read_names(mut data: &[u8], changes: &mut HashSet<PathBuf>) -> bool {
     false
 }
 
+struct WatchSlot {
+    watch: Option<Watch>,
+    root: RegisteredFolder,
+    nested: Vec<Source>,
+    retry_at: Instant,
+    retry_delay: Duration,
+}
+
+impl WatchSlot {
+    fn reopen(&self) -> Option<Watch> {
+        let path = Source::local_path(&self.root)?;
+        let mut watch = Watch::open(Source::open(&self.root, &path).ok()?).ok()?;
+        // Use the last known scope for a nested directory that is absent during
+        // recovery. The enclosing watch will notice when it reappears.
+        watch.sources.extend(self.nested.iter().map(|source| {
+            Source::local_path(&source.folder)
+                .and_then(|path| Source::open(&source.folder, &path).ok())
+                .unwrap_or_else(|| source.clone())
+        }));
+        watch.overflow = true;
+        Some(watch)
+    }
+}
+
 fn run(
-    mut watches: Vec<Watch>,
+    mut slots: Vec<WatchSlot>,
     shutdown: isize,
     stopping: &AtomicBool,
     work: &Arc<IndexWork>,
     index: &RwLock<Index>,
-    count: &AtomicUsize,
+    counters: (&AtomicUsize, Option<&AtomicUsize>),
     wake: &Wake,
 ) {
     let mut deadline: Option<Instant> = None;
     while !stopping.load(Ordering::Acquire) {
+        let now = Instant::now();
+        for slot in &mut slots {
+            if slot.watch.is_none() && now >= slot.retry_at {
+                slot.watch = slot.reopen();
+                if slot.watch.is_some() {
+                    slot.retry_delay = RETRY_INITIAL;
+                    deadline.get_or_insert_with(|| Instant::now() + DEBOUNCE);
+                } else {
+                    slot.retry_delay = (slot.retry_delay * 2).min(RETRY_MAX);
+                    slot.retry_at = Instant::now() + slot.retry_delay;
+                }
+            }
+        }
         if deadline.is_some_and(|at| Instant::now() >= at) {
             let Some(guard) = work.acquire(Some(stopping)) else {
                 break;
             };
             let mut changed = false;
-            for watch in &mut watches {
-                changed |= watch.apply(index, count, stopping);
+            for slot in &mut slots {
+                if let Some(watch) = &mut slot.watch {
+                    changed |= watch.apply(index, counters, stopping);
+                    if !watch.armed {
+                        slot.watch = None;
+                        slot.retry_at = Instant::now() + slot.retry_delay;
+                    }
+                }
             }
             drop(guard);
             if changed && !stopping.load(Ordering::Acquire) {
                 wake();
             }
-            watches.retain(|watch| watch.armed);
             deadline = None;
-            if watches.is_empty() {
-                break;
-            }
         }
         let mut handles = vec![shutdown];
         let mut active = Vec::new();
-        for watch in &mut watches {
-            if watch.armed {
-                handles.push(watch.event.0);
-                active.push(watch);
+        let mut next_wake = deadline;
+        for slot in &mut slots {
+            match &mut slot.watch {
+                Some(watch) if watch.armed => {
+                    handles.push(watch.event.0);
+                    active.push(watch);
+                }
+                None => {
+                    next_wake = Some(next_wake.map_or(slot.retry_at, |at| at.min(slot.retry_at)));
+                }
+                Some(_) => {}
             }
         }
-        let timeout = deadline.map_or(INFINITE, |at| {
+        let timeout = next_wake.map_or(INFINITE, |at| {
             at.saturating_duration_since(Instant::now()).as_millis() as u32 + 1
         });
         // SAFETY: All handles stay valid during this wait. Shutdown at index 0
@@ -530,6 +635,37 @@ mod tests {
 
     use super::*;
     use crate::tests::temp_root;
+
+    #[test]
+    fn a_missing_root_is_retried_and_reconciled() {
+        let root = temp_root("watcher-retry");
+        let watched = root.join("missing");
+        let folder = RegisteredFolder {
+            path: watched.to_string_lossy().into_owned(),
+            max_depth: 0,
+        };
+        let index = Arc::new(RwLock::new(Index::new()));
+        let (send, events) = mpsc::channel();
+        let watcher =
+            DirectoryWatcher::start(&[folder], index.clone(), Arc::default(), move || {
+                let _ = send.send(());
+            })
+            .unwrap();
+
+        fs::create_dir(&watched).unwrap();
+        let file = watched.join("during-gap.txt");
+        fs::write(&file, "new").unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .position_of(&file.to_string_lossy())
+                .is_some()
+        );
+        drop(watcher);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn real_notifications_update_index_and_shutdown_promptly() {

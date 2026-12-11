@@ -12,6 +12,8 @@ use friday_core::settings::{DarkPalette, FridaySettings, LightPalette, ThemeMode
 use friday_ui::tokens::{FridayTheme, dim, fixed};
 use friday_ui::{FridayUiState, glyphs, widgets::glyph};
 
+use crate::deadline_timer::DeadlineTimer;
+
 #[derive(Default)]
 struct Toast {
     message: String,
@@ -23,6 +25,21 @@ struct Toast {
 }
 
 static HANDLE: OnceLock<OverlayHandle<Toast>> = OnceLock::new();
+/// The toast's one timer thread (audit M03): every expansion moves its deadline.
+static HIDE_TIMER: DeadlineTimer = DeadlineTimer::new("friday-snippet-toast", hide_if_current);
+
+fn hide_if_current(generation: u64) {
+    let Some(handle) = HANDLE.get() else {
+        return;
+    };
+    let hide = handle.clone();
+    handle.update_if(move |s, _| {
+        if s.generation == generation {
+            hide.hide();
+        }
+        false
+    });
+}
 
 pub fn register(app: &mut App<FridayUiState>) {
     let spec = OverlaySpec {
@@ -68,18 +85,7 @@ pub fn show(name: &str, settings: &FridaySettings) {
         // Resolve the cursor's display again even when replacing a visible toast.
         timer.set_display(DisplayTarget::UnderPointer);
         timer.show();
-        let _ = std::thread::Builder::new()
-            .name("friday-snippet-toast".to_owned())
-            .spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
-                let hide = timer.clone();
-                timer.update_if(move |s, _| {
-                    if s.generation == generation {
-                        hide.hide();
-                    }
-                    false
-                });
-            });
+        HIDE_TIMER.schedule(Duration::from_millis(1500), generation);
     });
 }
 

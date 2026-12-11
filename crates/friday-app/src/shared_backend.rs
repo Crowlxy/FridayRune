@@ -3,7 +3,7 @@
 //! search index, one SQLite clipboard store, one filesystem watcher, one icon/thumbnail cache,
 //! and one Raw Input service with zero data duplication.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use friday_backend::RealBackend;
 use friday_core::models::{
-    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, BackupCategory,
-    BackupOpened, BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
-    CustomCommandEntry, FileTypeFilter, FridayWindowKind, IconBitmap, IndexStatus, ItemId,
-    ItemKind, NoteDocument, PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry,
-    SwitcherWindowItem, TaskEntry, TileSize, TileTab,
+    ActionEntry, AiModelChoice, AiProviderDetail, AiProviderSummary, AiTurn, AiTurnStatus,
+    BackupCategory, BackupOpened, BackupPreviewSection, BackupResultLine, ClipboardEntry,
+    ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter, FridayWindowKind, IconBitmap,
+    IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewData, QuicklinkEntry,
+    SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileSize, TileTab,
 };
 use friday_core::placement::PalettePosition;
 use friday_core::services::{
@@ -33,20 +33,66 @@ pub struct SharedBackendHub {
     tiles_rev: AtomicU64,
     ai_rev: AtomicU64,
     update_rev: AtomicU64,
+    /// [`ai_fingerprint`] of the shared turns when `ai_rev` last moved: background polls that
+    /// changed only the clipboard, apps or shared definitions leave AI mirrors alone (H2).
+    ai_fingerprint: Cell<u64>,
     on_change: RefCell<HashMap<FridayWindowKind, Box<dyn Fn()>>>,
+    /// Whether the Palette is on screen. A notes-only change skips the hidden Palette (M02):
+    /// it dropped its notes mirror on hide and re-reads it when shown.
+    palette_visible: RefCell<Option<Box<dyn Fn() -> bool>>>,
+}
+
+/// Change marker for the shared AI conversation (FNV-1a over every turn's text, lengths and
+/// status), so a same-length replacement of an answer is noticed too.
+fn ai_fingerprint(turns: &[AiTurn]) -> u64 {
+    fn mix(hash: &mut u64, value: u64) {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    fn mix_text(hash: &mut u64, value: &str) {
+        mix(hash, value.len() as u64);
+        for byte in value.bytes() {
+            mix(hash, u64::from(byte));
+        }
+    }
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    mix(&mut hash, turns.len() as u64);
+    for turn in turns {
+        mix_text(&mut hash, &turn.question);
+        mix_text(&mut hash, &turn.answer_markdown);
+        mix_text(&mut hash, &turn.provider);
+        mix(
+            &mut hash,
+            match turn.status {
+                AiTurnStatus::Sending => 1,
+                AiTurnStatus::Streaming => 2,
+                AiTurnStatus::Done => 3,
+                AiTurnStatus::Stopped => 4,
+                AiTurnStatus::Error => 5,
+            },
+        );
+    }
+    hash
+}
+
+/// Whether a settings change moves what the notes mirrors hold (the folder or the feature).
+fn notes_settings_changed(before: &FridaySettings, after: &FridaySettings) -> bool {
+    before.notes_folder != after.notes_folder || before.notes_enabled != after.notes_enabled
 }
 
 impl SharedBackendHub {
     pub fn new(backend: RealBackend) -> Rc<Self> {
         Rc::new(Self {
-            backend: RefCell::new(backend),
             settings_rev: Arc::new(AtomicU64::new(1)),
             position_reset_rev: Arc::new(AtomicU64::new(0)),
             notes_rev: AtomicU64::new(1),
             tiles_rev: AtomicU64::new(1),
             ai_rev: AtomicU64::new(1),
             update_rev: AtomicU64::new(1),
+            ai_fingerprint: Cell::new(ai_fingerprint(backend.ai_turns())),
+            backend: RefCell::new(backend),
             on_change: RefCell::new(HashMap::new()),
+            palette_visible: RefCell::new(None),
         })
     }
 
@@ -69,6 +115,36 @@ impl SharedBackendHub {
     pub fn wake_all(&self) {
         for w in self.on_change.borrow().values() {
             w();
+        }
+    }
+
+    /// Lets notes-only wakes skip the Palette while it is hidden.
+    pub fn set_palette_visibility_probe(&self, visible: impl Fn() -> bool + 'static) {
+        *self.palette_visible.borrow_mut() = Some(Box::new(visible));
+    }
+
+    /// Wakes every window for a notes-only change, except a hidden Palette (M02): Notes
+    /// auto-save no longer runs the hidden Palette's poll every few seconds.
+    pub fn wake_for_notes(&self) {
+        let palette_hidden = self
+            .palette_visible
+            .borrow()
+            .as_ref()
+            .is_some_and(|visible| !visible());
+        for (kind, w) in self.on_change.borrow().iter() {
+            if !(palette_hidden && *kind == FridayWindowKind::Palette) {
+                w();
+            }
+        }
+    }
+
+    /// Bumps `ai_rev` only when the shared AI turns actually changed. Returns the revision.
+    fn note_ai_turns(&self, turns: &[AiTurn]) -> u64 {
+        let fingerprint = ai_fingerprint(turns);
+        if self.ai_fingerprint.replace(fingerprint) == fingerprint {
+            self.ai_rev.load(Ordering::Acquire)
+        } else {
+            self.ai_rev.fetch_add(1, Ordering::AcqRel) + 1
         }
     }
 
@@ -291,6 +367,9 @@ impl WorkspaceService for SharedBackendProxy {
             let mut guard = self.hub.backend.borrow_mut();
             guard.ask_ai(prompt);
             self.ai_cache.take();
+            self.hub
+                .ai_fingerprint
+                .set(ai_fingerprint(guard.ai_turns()));
         }
         self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
@@ -311,7 +390,7 @@ impl WorkspaceService for SharedBackendProxy {
             res
         };
         self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
-        self.hub.wake_all();
+        self.hub.wake_for_notes();
         ok
     }
 }
@@ -329,7 +408,7 @@ impl SharedBackendProxy {
         };
         if result.is_ok() {
             self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
-            self.hub.wake_all();
+            self.hub.wake_for_notes();
         }
         result
     }
@@ -342,15 +421,24 @@ impl FridayBackend for SharedBackendProxy {
         let reloaded = {
             let mut guard = self.hub.backend.borrow_mut();
             let reloaded = guard.take_settings_reloaded();
+            // Only a new notes folder or feature switch makes the notes mirrors stale (H2).
+            // `sync_mirrors` just ran, so the mirror still holds the settings from before the
+            // reload: no clone on this per-poll path.
+            let notes_moved =
+                reloaded && notes_settings_changed(&self.settings_cache, guard.settings());
             if reloaded {
                 self.settings_cache = guard.settings().clone();
+            }
+            if notes_moved {
                 self.notes_cache.take();
             }
-            reloaded
+            reloaded.then_some(notes_moved)
         };
-        if reloaded {
+        if let Some(notes_moved) = reloaded {
             self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
-            self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            if notes_moved {
+                self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
+            }
             self.hub.wake_all();
             changed = true;
         }
@@ -358,8 +446,12 @@ impl FridayBackend for SharedBackendProxy {
             let mut guard = self.hub.backend.borrow_mut();
             let b = guard.poll_background();
             if b {
-                self.ai_cache.take();
-                self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
+                // Clipboard, app and shared-definition updates leave the AI conversation alone.
+                let a_rev = self.hub.note_ai_turns(guard.ai_turns());
+                if a_rev != self.ai_rev {
+                    self.ai_cache.take();
+                    self.ai_rev = a_rev;
+                }
             }
             b
         };
@@ -385,18 +477,27 @@ impl FridayBackend for SharedBackendProxy {
             .resolve_icon(kind, target_path, target_px)
     }
 
+    /// Persists first (B08): only a saved change reaches the shared settings, this window's
+    /// mirror and the other windows. On a failed save this window keeps the edit it shows (the
+    /// error HUD names the failure), the backend keeps what is on disk, and nothing is woken.
     fn notify_settings_changed(&mut self) -> Result<(), String> {
         let result = {
             let mut guard = self.hub.backend.borrow_mut();
-            let changed_folder = guard.settings().notes_folder != self.settings_cache.notes_folder;
+            let before = guard.settings().clone();
             *guard.settings_mut() = self.settings_cache.clone();
-            let res = guard.notify_settings_changed();
+            let result = guard.notify_settings_changed();
+            // The backend drops its draft either way; what it reports now is what is on disk.
+            // A save that succeeded but failed to apply still has to reach every window.
+            let persisted = result.is_ok() || *guard.settings() != before;
+            if !persisted {
+                return result;
+            }
             self.settings_cache = guard.settings().clone();
-            if changed_folder && res.is_ok() {
+            if notes_settings_changed(&before, &self.settings_cache) {
                 self.notes_cache.take();
                 self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
             }
-            res
+            result
         };
         self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.hub.wake_all();
@@ -409,11 +510,10 @@ impl FridayBackend for SharedBackendProxy {
             if let Some(notes) = self.notes_cache.take() {
                 *guard.notes_mut() = notes;
             }
-            let res = guard.notify_note_saved(index);
-            res
+            guard.notify_note_saved(index)
         };
         self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
-        self.hub.wake_all();
+        self.hub.wake_for_notes();
         result
     }
 
@@ -453,8 +553,7 @@ impl FridayBackend for SharedBackendProxy {
             if let Some(tiles) = self.tiles_cache.take() {
                 *guard.tile_tabs_mut() = tiles;
             }
-            let result = guard.notify_tiles_changed();
-            result
+            guard.notify_tiles_changed()
         };
         self.tiles_rev = self.hub.tiles_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.hub.wake_all();
@@ -665,7 +764,15 @@ impl FridayBackend for SharedBackendProxy {
     }
 
     fn stop_ai(&mut self) {
-        self.hub.backend.borrow_mut().stop_ai();
+        {
+            let mut guard = self.hub.backend.borrow_mut();
+            guard.stop_ai();
+            self.ai_cache.take();
+            self.hub
+                .ai_fingerprint
+                .set(ai_fingerprint(guard.ai_turns()));
+        }
+        self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
 
     fn ask_ai_with_provider(&mut self, provider: Option<&str>, prompt: &str) {
@@ -673,6 +780,9 @@ impl FridayBackend for SharedBackendProxy {
             let mut guard = self.hub.backend.borrow_mut();
             guard.ask_ai_with_provider(provider, prompt);
             self.ai_cache.take();
+            self.hub
+                .ai_fingerprint
+                .set(ai_fingerprint(guard.ai_turns()));
         }
         self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
@@ -682,6 +792,9 @@ impl FridayBackend for SharedBackendProxy {
             let mut guard = self.hub.backend.borrow_mut();
             guard.clear_ai_conversation();
             self.ai_cache.take();
+            self.hub
+                .ai_fingerprint
+                .set(ai_fingerprint(guard.ai_turns()));
         }
         self.ai_rev = self.hub.ai_rev.fetch_add(1, Ordering::AcqRel) + 1;
     }
@@ -864,5 +977,96 @@ impl FridayBackend for SharedBackendProxy {
 
     fn notes_folder_label(&self) -> String {
         self.hub.backend.borrow().notes_folder_label()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turn(answer: &str, status: AiTurnStatus) -> AiTurn {
+        AiTurn {
+            question: "q".to_owned(),
+            answer_markdown: answer.to_owned(),
+            provider: "p".to_owned(),
+            status,
+        }
+    }
+
+    #[test]
+    fn ai_fingerprint_moves_only_when_the_conversation_does() {
+        let mut turns = vec![turn("a", AiTurnStatus::Streaming)];
+        let streaming = ai_fingerprint(&turns);
+        assert_eq!(ai_fingerprint(&turns.clone()), streaming);
+        turns[0].answer_markdown.push_str("bc");
+        let longer = ai_fingerprint(&turns);
+        assert_ne!(longer, streaming);
+        turns[0].status = AiTurnStatus::Done;
+        assert_ne!(ai_fingerprint(&turns), longer);
+        let done = ai_fingerprint(&turns);
+        turns.push(turn("", AiTurnStatus::Sending));
+        assert_ne!(ai_fingerprint(&turns), done);
+        assert_ne!(ai_fingerprint(&[]), done);
+        // Same lengths and status, different text.
+        let same_len = vec![turn("xyz", AiTurnStatus::Done)];
+        let other = vec![turn("abc", AiTurnStatus::Done)];
+        assert_ne!(ai_fingerprint(&same_len), ai_fingerprint(&other));
+    }
+
+    #[test]
+    fn stop_ai_drops_the_cached_turns_and_advances_the_ai_revision() {
+        let root = std::env::temp_dir().join(format!(
+            "friday-app-test-stop-ai-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let backend =
+            RealBackend::start_in(friday_backend::paths::FridayPaths::from_root(&root), false);
+        let hub = SharedBackendHub::new(backend);
+        let mut proxy = hub.proxy();
+        // Fill the mirror with a (stale) Streaming turn, as the view would hold mid-answer.
+        proxy
+            .ai_cache
+            .set(vec![turn("partial", AiTurnStatus::Streaming)])
+            .unwrap();
+        let rev_before = proxy.ai_rev;
+        let hub_rev_before = hub.ai_rev.load(Ordering::Acquire);
+
+        proxy.stop_ai();
+
+        assert!(
+            proxy.ai_cache.get().is_none(),
+            "stop_ai must drop the mirror"
+        );
+        assert!(proxy.ai_rev > rev_before);
+        assert_eq!(proxy.ai_rev, hub.ai_rev.load(Ordering::Acquire));
+        assert!(hub.ai_rev.load(Ordering::Acquire) > hub_rev_before);
+        assert!(
+            proxy
+                .ai_turns()
+                .iter()
+                .all(|t| !matches!(t.status, AiTurnStatus::Streaming | AiTurnStatus::Sending))
+        );
+        drop(proxy);
+        drop(hub);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn only_the_notes_folder_or_switch_invalidates_notes_mirrors() {
+        let before = FridaySettings::default();
+        let mut after = before.clone();
+        after.palette_hotkey = "Ctrl+Space".to_owned();
+        after.clipboard_enabled = !before.clipboard_enabled;
+        assert!(!notes_settings_changed(&before, &after));
+        after.notes_folder = "D:/notes".to_owned();
+        assert!(notes_settings_changed(&before, &after));
+        let mut toggled = before.clone();
+        toggled.notes_enabled = !before.notes_enabled;
+        assert!(notes_settings_changed(&before, &toggled));
     }
 }

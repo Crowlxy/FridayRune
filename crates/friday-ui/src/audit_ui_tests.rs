@@ -717,7 +717,7 @@ fn clipboard_snippet_and_task_lists_build_only_mounted_rows() {
     assert!(ui.has("clip-section-0"), "pinned header leads");
     ui.select_and_reveal(199);
     ui.settle();
-    assert!(ui.has("split-row-199"));
+    assert!(ui.has("split-row-clip-199"));
 
     ui.run(|s| {
         s.push_mode(PaletteMode::Snippets);
@@ -919,8 +919,8 @@ fn ctrl_e_opens_the_selected_launcher_editor() {
     ui.settle();
     assert_eq!(ui.state().settings_tab, SettingsCategory::Applications);
     assert_eq!(ui.state().app_filter.text, "Visual Studio Code");
-    assert!(ui.has("app-0"));
-    assert!(!ui.has("app-1"));
+    assert!(ui.has("app-app:code.lnk"));
+    assert!(!ui.has("app-store:Calc_8w!App"));
 
     ui.run(|s| {
         s.open_window(FridayWindowKind::Palette);
@@ -2039,26 +2039,26 @@ fn fallbacks_reorder_hide_and_pick_a_browser() {
 fn apps_hide_alias_filter_and_reload() {
     let mut ui = settings_ui();
     open_settings(&mut ui, SettingsCategory::Applications);
-    assert!(ui.has("app-0"));
-    assert!(ui.has("app-1"));
-    ui.click("app-1-switch");
+    assert!(ui.has("app-app:code.lnk"));
+    assert!(ui.has("app-store:Calc_8w!App"));
+    ui.click("app-store:Calc_8w!App-switch");
     assert_eq!(
         ui.state().backend.settings().applications_hidden,
         ["store:Calc_8w!App"]
     );
-    ui.click("app-0-alias");
-    assert!(ui.has("app-0-alias-input-box"));
+    ui.click("app-app:code.lnk-alias");
+    assert!(ui.has("app-app:code.lnk-alias-input-box"));
     ui.run(|s| s.app_alias_input = rune::TextEdit::new("code、vs, code"));
-    ui.click("app-0-alias-save");
+    ui.click("app-app:code.lnk-alias-save");
     assert_eq!(
         ui.state().backend.settings().applications_aliases["app:code.lnk"],
         ["code", "vs"]
     );
-    assert!(!ui.has("app-0-alias-input-box"));
+    assert!(!ui.has("app-app:code.lnk-alias-input-box"));
     ui.run(|s| s.app_filter = rune::TextEdit::new("VS"));
     ui.settle();
     assert!(
-        ui.has("app-0") && !ui.has("app-1"),
+        ui.has("app-app:code.lnk") && !ui.has("app-store:Calc_8w!App"),
         "alias matches the filter"
     );
     ui.run(|s| s.app_filter = rune::TextEdit::new("zzz"));
@@ -2087,8 +2087,94 @@ fn apps_page_with_many_apps_rebuilds_quickly() {
     ui.frame();
     let elapsed = started.elapsed();
     eprintln!("apps page frame after toggle (400 apps): {elapsed:?}");
-    assert!(ui.has("app-399"));
+    // Virtualized: the first app is mounted, the 400th is not, and only a window of rows exists.
+    assert!(ui.has("app-app:0.lnk"));
+    assert!(!ui.has("app-app:399.lnk"));
+    assert!(
+        ui.count_prefix("app-app:") < 120,
+        "only mounted rows are built"
+    );
     assert!(elapsed.as_millis() < 1500, "{elapsed:?}");
+}
+
+/// App rows are keyed by app id, so filtering never hands one app another's row (and its hover
+/// or animation state), and the filter text only narrows the mounted rows.
+#[test]
+fn app_rows_keep_stable_keys_while_filtering() {
+    let mut ui = Ui::with(Opts {
+        size: Some((
+            crate::tokens::dim::SETTINGS_WIDTH,
+            crate::tokens::dim::SETTINGS_HEIGHT,
+        )),
+        apps: 40,
+        ..Opts::default()
+    });
+    open_settings(&mut ui, SettingsCategory::Applications);
+    assert!(ui.has("app-app:7.lnk-switch"));
+    ui.run(|s| s.app_filter = rune::TextEdit::new("007"));
+    ui.settle();
+    assert!(
+        ui.has("app-app:7.lnk-switch"),
+        "same key before and after the filter"
+    );
+    assert!(!ui.has("app-app:8.lnk"));
+    assert_eq!(ui.state().app_list_cache.borrow().shown_len(), 1);
+    ui.run(|s| s.app_filter = rune::TextEdit::new(""));
+    ui.settle();
+    assert!(ui.has("app-app:8.lnk"));
+    assert_eq!(ui.state().app_list_cache.borrow().shown_len(), 40);
+}
+
+/// The Notes view caches its per-text work: format detection, UTF-16 length and markdown spans
+/// are recomputed only when the text, the selection or the theme changes.
+#[test]
+fn note_view_cache_invalidates_on_text_selection_and_theme() {
+    let mut ui = settings_ui();
+    ui.run(|s| {
+        s.note_editor = rune::TextEdit::new("# Title\nplain\n```\ncode\n```\n日本語");
+        let ed = &mut s.note_editor;
+        ed.set_selection(2, 2);
+        assert_eq!(s.note_heading_level(), 1, "caret in the heading line");
+        assert!(!s.note_format_active(NoteFormat::CodeBlock));
+        let code = s.note_editor.text.find("code").unwrap();
+        s.note_editor.set_selection(code, code);
+        assert_eq!(
+            s.note_heading_level(),
+            0,
+            "selection change refreshes the cache"
+        );
+        assert!(s.note_format_active(NoteFormat::CodeBlock));
+        // A text change with the same selection drops the cached formatting.
+        s.note_editor = rune::TextEdit::new("## Title\n");
+        s.note_editor.set_selection(2, 2);
+        assert_eq!(s.note_heading_level(), 2);
+        assert!(!s.note_format_active(NoteFormat::CodeBlock));
+        assert_eq!(s.note_utf16_len(), 9);
+        s.note_editor = rune::TextEdit::new("日本語😀");
+        assert_eq!(
+            s.note_utf16_len(),
+            5,
+            "UTF-16 units, surrogate pair counted twice"
+        );
+
+        let builds = std::cell::Cell::new(0);
+        let build = |_: &str, _: (usize, usize)| {
+            builds.set(builds.get() + 1);
+            (Vec::new(), Vec::new(), Vec::new())
+        };
+        let key = (false, rune::Color::BLACK, rune::Color::WHITE);
+        s.note_markdown_cached(key, build);
+        s.note_markdown_cached(key, build);
+        assert_eq!(builds.get(), 1, "a repeat frame reuses the spans");
+        s.note_editor.set_selection(1, 2);
+        s.note_markdown_cached(key, build);
+        assert_eq!(builds.get(), 2, "selection change rebuilds (active line)");
+        s.note_markdown_cached((true, rune::Color::BLACK, rune::Color::WHITE), build);
+        assert_eq!(builds.get(), 3, "theme change rebuilds");
+        s.note_editor = rune::TextEdit::new("changed");
+        s.note_markdown_cached((true, rune::Color::BLACK, rune::Color::WHITE), build);
+        assert_eq!(builds.get(), 4, "text change rebuilds");
+    });
 }
 
 #[test]

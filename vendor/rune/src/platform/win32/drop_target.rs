@@ -602,6 +602,10 @@ fn http_url_text(text: &str) -> Option<&str> {
         .then_some(text)
 }
 
+/// Largest URL-format payload read from a drag (8 KiB: 4096 UTF-16 units). The terminating NUL
+/// must fall inside it, so a longer payload reads as "no URL" rather than a truncated one.
+const MAX_URL_FORMAT_BYTES: usize = 8 * 1024;
+
 fn read_url_format(data: &IDataObject, cf_format: u16, wide: bool) -> Option<String> {
     use windows_sys::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
@@ -623,6 +627,10 @@ fn read_url_format(data: &IDataObject, cf_format: u16, wide: bool) -> Option<Str
             if ptr.is_null() {
                 None
             } else {
+                // Only the first MAX_URL_FORMAT_BYTES matter: a longer string without its NUL
+                // inside them is no URL, and reading megabytes of dragged text would stall the
+                // UI thread on every drag over the window.
+                let size = size.min(MAX_URL_FORMAT_BYTES);
                 let text = if size <= isize::MAX as usize {
                     let bytes = std::slice::from_raw_parts(ptr, size);
                     if wide {

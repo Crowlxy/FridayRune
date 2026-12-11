@@ -973,7 +973,11 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                 EffectPhase::Backdrop(encoder) => {
                     used_backdrops[index] = true;
                     gpu.bind_backdrop(device, backdrop, index, site.srgb_blend);
-                    // The view is pooled, but Rune copies new painter-order pixels into it.
+                    // The view is pooled, but Rune copies new painter-order pixels into it. Every
+                    // slot sees its own painter-order snapshot (content drawn after the previous
+                    // glass slot is part of it) and `EffectSite` carries no "unchanged since the
+                    // last slot" signal, so the pyramid is rebuilt per slot: reusing it would blur
+                    // stale pixels behind later slots.
                     gpu.build_pyramid_from_backdrop(encoder, index);
                 }
                 EffectPhase::Draw(pass) => {

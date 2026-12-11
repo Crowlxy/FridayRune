@@ -1322,7 +1322,7 @@ fn launcher_content_query_searches_file_text_without_leaving_the_launcher() {
     assert!(!matches.is_empty(), "content matches highlighted");
     assert_eq!(
         ui.state().selected_row_key(),
-        Some(("split-left", "row-0".to_owned())),
+        Some(("split-left", "row-f:report_sep".to_owned())),
         "keyboard reveal targets the split list"
     );
     // No type filter button: the Launcher search is always 「すべての種類」 (C# FilterButton).

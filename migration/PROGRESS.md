@@ -335,3 +335,33 @@
 - Windows では保持ウィンドウのスワップチェーンを非表示時に縮め、描画再開前に実寸へ戻す。休止時のヒープ圧縮と Rune の CPU インスタンスバッファ解放を追加した。
 - MinGW-w64 環境で対象 4 クレートのテスト 585 件成功（既存の除外 3 件）。ワークスペースのチェックと friday-app の release チェックも成功。旧 FSN2 の固定見本で再エンコード結果のバイト一致を確認した。
 - Rune のウィンドウ・アップロード関連テストは 542 件成功（除外 1 件）。上流ワークスペースに vendored ソースを重ね、隔離コピーの既存 Wayland テストに Windows 用の分岐を補って実行した。
+
+## 2026-12-11 — 二次ウィンドウの寿命と通知タイマー（Wave 2: friday-app / vendor/rune）
+- M2（切り替えショートカットで指定先を開く）、M3（ウィンドウ番号による閉じる処理の競合防止）、M4（ショートカット記録中のグローバルショートカット解除）、M6（Switcher を外から隠したときの後始末）、B08 / H2 / M02（設定保存失敗時の扱い、AI・Notes のキャッシュ分離、隠れたパレットを起こさない）、M03（通知タイマーの再利用）、L4（ドラッグ URL の読み取り上限）、項目8（縮小のクールダウン後の再試行）。詳細は `DECISIONS.md`。
+- 検証: `cargo test -p friday-app` 14/14 合格（追加 5 件）、`cargo clippy --workspace --lib --bins --tests -- -D warnings` 0、`cargo check -p friday-app --features bench` 0。実機での操作確認はまだしていない。
+
+## 2026-12-11 — 外部アプリへの貼り付けの修正
+
+- クリップボード書き込みのシーケンス番号を `CloseClipboard` 後に読むようにした（貼り付けが毎回中止されていた）。貼り付けを UI スレッドから `friday-paste` ワーカーへ移し、修飾キーは待ったうえで離す、Alt+Enter はワーカー完了後に前面へ戻す。詳細は `DECISIONS.md`。
+- 検証: 実クリップボードで書き込み後の番号の一致を確認（一時テスト、削除済み）。`cargo test --workspace` 成功（追加 11 件）、`cargo clippy --workspace --lib --bins --tests -- -D warnings` 0。メモ帳などへの実機の貼り付け操作はまだ確認していない。
+
+## 2026-12-11 — 二次ウィンドウを閉じた後の Private Commit
+
+- 原因を調べた。増分は NT ヒープではなく GPU / ドライバーが `VirtualAlloc` したメモリ（WC ブロックと GpuShr）で、一度デバイスができると約 163 MiB の下限が残る。デバイスを持たないトレイ状態は約 48 MiB。詳細と数値は `DECISIONS.md`。
+- 変更: Switcher を非表示 60 秒後に閉じる（`idle_close.rs`、再表示・再 hide との競合は世代カウンターで防ぐ）、hide 後の作業セット縮小を 1.5 秒遅らせる、bench に `heap` と `esc notes` を追加。
+- 結果（3 回の中央値、hide +100 秒）: Alt+Tab のみ 185.3 → 157.1 MiB、フル操作 265.9 → 253.7 MiB（Private WS 23.9 → 13.3 MiB）。トレイ・全部開いた状態・hide +5 秒は変化なし。ハンドルとスレッドも同程度。
+- 検証: `cargo test --workspace` 全件合格、`cargo clippy --workspace --lib --bins --tests -- -D warnings` 0、`cargo clippy -p friday-app --features bench --bins --tests -- -D warnings` 0。
+- 未実施: パレットのデバイスを長時間アイドルで破棄する案（約 480 ms の再表示コスト）は判断待ち。Switcher 再オープンの初回描画時間は未計測。
+
+## 2026-12-11 — 全面バグ修正・メモリ/速度最適化・実機貼り付け検証・3エージェント最終監査
+
+- **Wave 1（Search / Backend / UI）**:
+  - `friday-search`: 一時 FS エラーでの誤削除防止（`crawler.rs`）、削除ディレクトリ行の `DirTable` 自動圧縮（256行超かつ25%超）、`replace_within` の対象ソース限定高速化。
+  - `friday-backend`: AI ターン ID＋世代照合＆ストリーム合流（`ai.rs`）、FSN2 復元後のバックグラウンド差分照合、`content:` リビジョン無効化、バックアップ 50 MiB 読み書き統一、クリップボード SQLite PRAGMA（WAL / `NORMAL` / `cache_size=-512` / `INCREMENTAL`）・削除/ピン DB 検証・ピン別枠化・小文字キャッシュ、監視ルート自動復帰＆ロック外 `PreparedItems` 準備、設定保存原子化、選択テキスト並列読み取り、ノートタスク差分更新、アイコン上限 512→192、`FRIDAY_DATA_DIR` 時のセットアップ抑止。
+  - `friday-ui`: `NoteViewCache`（`markdown_spans`・UTF-16 長・行書式キャッシュ）、Settings › アプリ仮想化＆`AppListCache`＆安定キー、アイコン上限 512→192、`preview_synced` 重複解消、安定行キー（`row-{id}` / `split-row-{id}`）。
+- **実機 QA（Codex 6.1 Terra）**:
+  - 隔離 WinForms テスト入力欄にて、クリップボード `Enter` 貼り付け（`FRIDAY_PASTE_ALPHA_111` 実貼り付け＋パレット非表示＋フォーカス復帰）、`Alt+Enter` 開いたまま貼り付け（`FRIDAY_PASTE_BETA_222` 実貼り付け＋パレット前面維持）、Notes⇔Settings (`Ctrl+,`) 遷移、全 6 ホットキー登録を確認。
+- **3 エージェント最終監査（Codex 6.2 Sol High / Claude Opus 5.5 Med / Gemini 4 Neon High）＆最終修正**:
+  - `SharedBackendProxy::stop_ai` のキャッシュ／`ai_rev` 無効化、AI fingerprint 本文 FNV-1a ハッシュ化。
+  - `begin_paste_in_place` の `paste_in_place_verify_at` クリア、`INSTANCE_SEQS` 遅延フック保護（`is_live_registered`）、`pending_hide_trim` の `Instant` 期限化、`DeadlineTimer` の panic Drop ガード。
+  - watcher 復帰フォルダの `content:` 走査ルート確立、`Index::content_candidates` 重複フォルダ排除、SQLite 不正 1 行スキップ、Right Alt / Win キーの `KEYEVENTF_EXTENDEDKEY` 解放、キーワード展開中の `raw_input` ロック解放、pre-import バックアップのステージング検証、`icons.rs` コメント更新。

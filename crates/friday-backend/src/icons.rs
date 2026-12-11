@@ -2,7 +2,7 @@
 //!
 //! Design goals (matching Friday ADR-0023 while keeping tray idle CPU at 0.000%):
 //! - **Zero UI / search blocking**: `resolve()` returns immediately from the bounded cache
-//!   (`512` entries) or enqueues background extraction and returns `None` so rows paint their
+//!   (`192` entries) or enqueues background extraction and returns `None` so rows paint their
 //!   crisp vector fallback instantly.
 //! - **Lazy COM STA worker**: the worker thread is spawned only on the first icon request and
 //!   parks on a `Condvar` when idle (zero periodic timers, zero startup overhead).
@@ -28,7 +28,7 @@ use std::thread::{self, JoinHandle};
 use friday_core::models::{IconBitmap, ItemKind};
 
 /// Bounded icon cache capacity (matches Old Friday `IconCache.CacheCapacity`).
-const CACHE_CAPACITY: usize = 512;
+const CACHE_CAPACITY: usize = 192;
 
 /// Maximum pending background extraction jobs. Excess oldest jobs are dropped so currently
 /// visible rows always win during rapid typing or scrolling.

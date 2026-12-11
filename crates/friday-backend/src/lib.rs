@@ -25,6 +25,7 @@ pub mod culture_order;
 mod direct_path;
 pub mod file_picker;
 pub mod icons;
+pub mod paste;
 pub mod paths;
 pub mod preview;
 mod preview_text;
@@ -83,10 +84,10 @@ use friday_core::services::{
 use friday_core::settings::{ClipboardAction, ClipboardChord, FridaySettings};
 use friday_search::content::{ContentCache, search_cached as content_search_cached};
 use friday_search::crawler::CrawlOptions;
-use friday_search::incremental::{crawl_directories, fingerprint};
+use friday_search::incremental::{cache_allowed, crawl_directories, fingerprint};
 use friday_search::index::{
-    Index, Item as SearchCoreItem, ItemKind as CoreItemKind, NO_PARENT, PreparedCrawl,
-    PreparedItems, SOURCE_MANUAL, Snapshot, UsageRecord,
+    Index, Item as SearchCoreItem, ItemKind as CoreItemKind, PreparedCrawl, PreparedItems,
+    SOURCE_MANUAL, Snapshot, UsageRecord,
 };
 use friday_search::learning::LearningRecord;
 use friday_search::ranking::{RankingParams, search as core_search};
@@ -165,7 +166,7 @@ struct ContentSearchKey {
     query: String,
     filter: FileTypeFilter,
     folder_scope: String,
-    index_epoch: usize,
+    index_revision: usize,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -182,6 +183,7 @@ pub struct RealBackend {
     background_index: bool,
     paths: FridayPaths,
     loaded_settings: LoadedSettings,
+    settings_draft: Option<FridaySettings>,
     index: Arc<RwLock<Index>>,
     content_cache: Arc<ContentCache>,
     content_search: CancellableLookup<ContentSearchKey, Vec<friday_search::ranking::Hit>>,
@@ -189,6 +191,7 @@ pub struct RealBackend {
     index_scanning: Arc<AtomicBool>,
     index_work: Arc<IndexWork>,
     index_epoch: Arc<AtomicUsize>,
+    index_revision: Arc<AtomicUsize>,
     background_dirty: Arc<AtomicBool>,
     /// Raised by `settings_watch` when `settings.json` changes on disk (S-01).
     settings_file_changed: Arc<AtomicBool>,
@@ -428,6 +431,7 @@ impl RealBackend {
             background_index,
             paths,
             loaded_settings,
+            settings_draft: None,
             index,
             content_cache,
             content_search,
@@ -435,6 +439,7 @@ impl RealBackend {
             index_scanning,
             index_work,
             index_epoch,
+            index_revision: Arc::default(),
             background_dirty,
             settings_file_changed: Arc::new(AtomicBool::new(false)),
             opened_backup: None,
@@ -528,6 +533,7 @@ impl RealBackend {
             let ready_bg = Arc::clone(&backend.index_ready);
             let count_bg = Arc::clone(&backend.indexed_count);
             let epoch = Arc::clone(&backend.index_epoch);
+            let revision = Arc::clone(&backend.index_revision);
             let paths_bg = backend.paths.clone();
             let folders = backend.loaded_settings.registered_folders.clone();
             let wake_bg = backend.index_wake();
@@ -535,7 +541,18 @@ impl RealBackend {
                 .name("friday-index-loader".to_owned())
                 .spawn(move || {
                     let targets = index_targets(&paths_bg, &folders);
-                    load_or_crawl_index(&idx_bg, &paths_bg, &targets, &count_bg, (&epoch, 0));
+                    load_or_crawl_index(
+                        &idx_bg,
+                        &paths_bg,
+                        &targets,
+                        IndexUpdate {
+                            count: &count_bg,
+                            revision: &revision,
+                            epoch: &epoch,
+                            expected: 0,
+                        },
+                        wake_bg.as_ref(),
+                    );
                     ready_bg.store(true, Ordering::Release);
                     drop(guard);
                     wake_bg();
@@ -671,6 +688,7 @@ impl RealBackend {
             PreparedItems::with_aliases(catalog.core_items),
         );
         self.indexed_count.store(index.len(), Ordering::Relaxed);
+        self.index_revision.fetch_add(1, Ordering::Release);
         self.manual_items = catalog.items;
         self.manual_order = catalog.order;
     }
@@ -863,9 +881,10 @@ impl RealBackend {
         if self.background_index {
             drop(self.watcher.take());
             self.watcher = watcher::DirectoryWatcher::start_with_work(
-                &self.loaded_settings.registered_folders,
+                &index_targets(&self.paths, &self.loaded_settings.registered_folders),
                 Arc::clone(&self.index),
                 Arc::clone(&self.indexed_count),
+                Some(Arc::clone(&self.index_revision)),
                 self.index_wake(),
                 Arc::clone(&self.index_work),
             )
@@ -882,6 +901,7 @@ impl RealBackend {
         let count = Arc::clone(&self.indexed_count);
         let work = Arc::clone(&self.index_work);
         let epoch = Arc::clone(&self.index_epoch);
+        let revision = Arc::clone(&self.index_revision);
         let expected = epoch.load(Ordering::Acquire);
         let wake = self.index_wake();
         let paths = self.paths.clone();
@@ -893,27 +913,31 @@ impl RealBackend {
                 if epoch.load(Ordering::Acquire) != expected {
                     return;
                 }
-                let targets = if reconfigured {
-                    folders
-                } else {
-                    index_targets(&paths, &folders)
-                };
+                let targets = index_targets(&paths, &folders);
                 let keep = targets
                     .iter()
                     .map(|folder| folder.path.clone())
                     .collect::<Vec<_>>();
                 if let Ok(mut idx) = index.write()
                     && epoch.load(Ordering::Relaxed) == expected
+                    && idx.retain_folders(&keep) > 0
                 {
-                    idx.retain_folders(&keep);
                     count.store(idx.len(), Ordering::Relaxed);
+                    revision.fetch_add(1, Ordering::Release);
                 }
-                crawl_index_targets(&index, &targets, &count, (&epoch, expected));
-                persist_index_snapshot(&index, &paths, (&epoch, expected));
+                let update = IndexUpdate {
+                    count: &count,
+                    revision: &revision,
+                    epoch: &epoch,
+                    expected,
+                };
+                crawl_index_targets(&index, &targets, &update, false);
+                persist_index_snapshot(&index, &paths, &update);
                 // Reconfiguration advances the epoch under the same index lock.
                 let finished = if let Ok(_index) = index.read()
                     && epoch.load(Ordering::Relaxed) == expected
                 {
+                    revision.fetch_add(1, Ordering::Release);
                     scanning.store(false, Ordering::Release);
                     true
                 } else {
@@ -940,6 +964,7 @@ impl RealBackend {
             if let Some(path) = removed {
                 idx.replace_source(path, Vec::new());
                 self.indexed_count.store(idx.len(), Ordering::Relaxed);
+                self.index_revision.fetch_add(1, Ordering::Release);
             }
         }
         self.restart_watcher();
@@ -1386,7 +1411,6 @@ fn index_targets(paths: &FridayPaths, folders: &[RegisteredFolder]) -> Vec<Regis
         .home
         .iter()
         .flat_map(|home| ["Desktop", "Documents", "Downloads"].map(|sub| home.join(sub)))
-        .filter(|path| path.is_dir())
         .map(|path| RegisteredFolder {
             path: path.to_string_lossy().into_owned(),
             max_depth: 4,
@@ -1394,20 +1418,32 @@ fn index_targets(paths: &FridayPaths, folders: &[RegisteredFolder]) -> Vec<Regis
         .collect()
 }
 
+struct IndexUpdate<'a> {
+    count: &'a AtomicUsize,
+    revision: &'a AtomicUsize,
+    epoch: &'a AtomicUsize,
+    expected: usize,
+}
+
+impl IndexUpdate<'_> {
+    fn current(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) == self.expected
+    }
+
+    fn publish(&self, index: &Index) {
+        self.count.store(index.len(), Ordering::Relaxed);
+        self.revision.fetch_add(1, Ordering::Release);
+    }
+}
+
 fn load_or_crawl_index(
     index_lock: &RwLock<Index>,
     paths: &FridayPaths,
     targets: &[RegisteredFolder],
-    count: &AtomicUsize,
-    (epoch, expected): (&AtomicUsize, usize),
+    update: IndexUpdate<'_>,
+    wake: impl FnOnce(),
 ) {
-    let snap_path = paths.snapshot_bin();
-    let mut to_crawl = targets.to_vec();
-    let mut upgrade_snapshot = false;
-    #[cfg(feature = "bench")]
-    let mut snapshot_items = 0;
-
-    let bytes = fs::read(&snap_path);
+    let bytes = fs::read(paths.snapshot_bin());
     #[cfg(feature = "bench")]
     bench::record("snapshot_read_end", Detail::Success { ok: bytes.is_ok() });
 
@@ -1422,60 +1458,117 @@ fn load_or_crawl_index(
         );
         decoded.ok()
     });
-    if let Some(snapshot) = decoded
-        && let Ok(mut idx) = index_lock.write()
-        && epoch.load(Ordering::Relaxed) == expected
-    {
-        let keep = targets.iter().map(|f| f.path.clone()).collect::<Vec<_>>();
-        let legacy_roots: HashSet<_> = snapshot
-            .sources
+    #[cfg(feature = "bench")]
+    let mut snapshot_items = 0;
+    let mut restored = false;
+    if let Some(mut snapshot) = decoded {
+        let keep: HashSet<_> = targets
             .iter()
-            .filter(|source| source.root == NO_PARENT)
-            .map(|source| source.name.to_lowercase())
+            .map(|folder| folder.path.to_lowercase())
             .collect();
-        upgrade_snapshot = keep
-            .iter()
-            .any(|folder| legacy_roots.contains(&folder.to_lowercase()));
-        let loaded = idx.load_snapshot(snapshot);
-        let n = loaded.saturating_sub(idx.retain_folders(&keep));
-        count.store(idx.len(), Ordering::Relaxed);
-        #[cfg(feature = "bench")]
-        {
-            snapshot_items = n;
-            bench::record("snapshot_build_end", Detail::Count { items: n });
-        }
-        if n > 0 {
-            // Older snapshots do not have the directory roots used by content_candidates.
-            to_crawl.retain(|folder| legacy_roots.contains(&folder.path.to_lowercase()));
+        snapshot
+            .sources
+            .retain(|source| keep.contains(&source.name.to_lowercase()));
+        if let Some(_snapshot_count) = publish_restored_index(index_lock, snapshot, &update) {
+            restored = true;
+            #[cfg(feature = "bench")]
+            {
+                snapshot_items = _snapshot_count;
+                bench::record(
+                    "snapshot_build_end",
+                    Detail::Count {
+                        items: snapshot_items,
+                    },
+                );
+            }
         }
     }
+    if restored {
+        wake();
+    }
 
-    let crawled = crawl_index_targets(index_lock, &to_crawl, count, (epoch, expected));
-    if upgrade_snapshot && crawled {
-        persist_index_snapshot(index_lock, paths, (epoch, expected));
+    // The index keeps restore metadata only for accepted sources. crawl_plan checks
+    // each source's fingerprint (including depth) and falls back to a full scan
+    // for absent, discarded, legacy, or incompatible sources.
+    if crawl_index_targets(index_lock, targets, &update, restored) {
+        persist_index_snapshot(index_lock, paths, &update);
     }
 
     #[cfg(feature = "bench")]
     bench::record(
         "index_ready",
         Detail::Index {
-            items: count.load(Ordering::Relaxed),
+            items: update.count.load(Ordering::Relaxed),
             snapshot_items,
         },
     );
 }
 
-fn persist_index_snapshot(
-    index: &RwLock<Index>,
-    paths: &FridayPaths,
-    (epoch, expected): (&AtomicUsize, usize),
-) {
+fn publish_restored_index(
+    index_lock: &RwLock<Index>,
+    snapshot: Snapshot,
+    update: &IndexUpdate<'_>,
+) -> Option<usize> {
+    use friday_search::relevance::Role;
+
+    // IndexWork excludes file writers during startup, so the live index contains
+    // just the manual catalog. Capture it again if it changes during preparation.
+    let prepare_manual = || {
+        let (manual, revision) = {
+            let index = index_lock.read().ok()?;
+            let manual = (0..index.len())
+                .map(|position| {
+                    let aliases = index
+                        .aliases_of(position)
+                        .iter()
+                        .filter(|alias| alias.role() == Role::UserAlias)
+                        .map(|alias| alias.text(index.alias_texts()).to_owned())
+                        .collect();
+                    (index.item_at(position), aliases)
+                })
+                .collect::<Vec<_>>();
+            (manual, update.revision.load(Ordering::Acquire))
+        };
+        Some((PreparedItems::with_aliases(manual), revision))
+    };
+
+    if !update.current() {
+        return None;
+    }
+    let (manual, mut revision) = prepare_manual()?;
+    let mut restored = Index::new();
+    restored.replace_source_prepared(SOURCE_MANUAL, manual);
+    let loaded = restored.load_snapshot(snapshot);
+
+    loop {
+        let mut index = index_lock.write().ok()?;
+        if !update.current() {
+            return None;
+        }
+        if revision == update.revision.load(Ordering::Acquire) {
+            restored.import_usage(index.export_usage());
+            restored.import_learning(index.export_learning().to_vec());
+            *index = restored;
+            update.publish(&index);
+            return Some(loaded);
+        }
+        drop(index);
+        let manual;
+        (manual, revision) = prepare_manual()?;
+        restored.replace_source_prepared(SOURCE_MANUAL, manual);
+    }
+}
+
+fn persist_index_snapshot(index: &RwLock<Index>, paths: &FridayPaths, update: &IndexUpdate<'_>) {
     let bytes = index.read().ok().and_then(|idx| {
-        (epoch.load(Ordering::Relaxed) == expected)
+        update
+            .current()
             .then(|| idx.to_snapshot().encode().ok())
             .flatten()
     });
-    if let Some(bytes) = bytes {
+    if let Some(bytes) = bytes
+        && update.current()
+    {
         let _ = write_atomic(&paths.snapshot_bin(), &bytes);
     }
 }
@@ -1483,14 +1576,14 @@ fn persist_index_snapshot(
 fn crawl_index_targets(
     index_lock: &RwLock<Index>,
     targets: &[RegisteredFolder],
-    count: &AtomicUsize,
-    (epoch, expected): (&AtomicUsize, usize),
+    update: &IndexUpdate<'_>,
+    reconcile_restored: bool,
 ) -> bool {
     // An explicit rescan reads the full directory tree, including on filesystems with stale mtimes.
     let fresh = Index::new();
     let mut applied = false;
     for folder in targets {
-        if epoch.load(Ordering::Acquire) != expected {
+        if !update.current() {
             break;
         }
         let opts = CrawlOptions {
@@ -1498,20 +1591,34 @@ fn crawl_index_targets(
             ..Default::default()
         };
         let now = now_unix();
-        let plan = fresh.crawl_plan(&folder.path, now, fingerprint(&opts));
-        let crawled = crawl_directories(
-            Path::new(&folder.path),
-            &opts,
-            plan.prev(),
-            std::time::SystemTime::now(),
-        );
+        let fingerprint = fingerprint(&opts);
+        let plan = if reconcile_restored && cache_allowed(&folder.path) {
+            let Ok(index) = index_lock.read() else { break };
+            index.crawl_plan(&folder.path, now, fingerprint)
+        } else {
+            fresh.crawl_plan(&folder.path, now, fingerprint)
+        };
+        let path = Path::new(&folder.path);
+        let crawled = crawl_directories(path, &opts, plan.prev(), std::time::SystemTime::now());
+        let missing = crawled.root_unreadable
+            && fs::metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
         if !crawled.root_unreadable {
             let prepared = PreparedCrawl::new(crawled.dirs, &plan, now);
             if let Ok(mut idx) = index_lock.write()
-                && epoch.load(Ordering::Relaxed) == expected
+                && update.current()
                 && idx.apply_crawl(&folder.path, prepared).is_ok()
             {
-                count.store(idx.len(), Ordering::Relaxed);
+                update.publish(&idx);
+                applied = true;
+            }
+        } else if missing
+            && let Ok(mut idx) = index_lock.write()
+            && update.current()
+        {
+            let before = idx.len();
+            idx.replace_source(&folder.path, Vec::new());
+            if idx.len() != before {
+                update.publish(&idx);
                 applied = true;
             }
         }
@@ -1996,7 +2103,7 @@ impl SearchService for RealBackend {
                 query: content_query.to_owned(),
                 filter,
                 folder_scope: folder_scope.unwrap_or_default().trim().to_owned(),
-                index_epoch: self.index_epoch.load(Ordering::Acquire),
+                index_revision: self.index_revision.load(Ordering::Acquire),
             };
             let matched = if let Some(wake) = &self.wake_lookup {
                 match self.content_search.get(key, wake) {
@@ -3088,27 +3195,22 @@ impl ActionService for RealBackend {
                 },
                 Err(message) => ActionResult::Error { message },
             },
-            "pin" => {
-                let pinned = self.toggle_pin_clipboard(target);
-                ActionResult::Success {
+            "pin" => match self.clipboard.try_toggle_pin(target) {
+                Ok(pinned) => ActionResult::Success {
                     notice: if pinned {
                         "ピン留めしました".to_owned()
                     } else {
                         "ピン留めを解除しました".to_owned()
                     },
-                }
-            }
-            "delete-clip" => {
-                if self.clipboard.delete_item(target) {
-                    ActionResult::Success {
-                        notice: "クリップボード履歴から削除しました".to_owned(),
-                    }
-                } else {
-                    ActionResult::Error {
-                        message: "削除対象が見つかりません".to_owned(),
-                    }
-                }
-            }
+                },
+                Err(message) => ActionResult::Error { message },
+            },
+            "delete-clip" => match self.clipboard.try_delete_item(target) {
+                Ok(()) => ActionResult::Success {
+                    notice: "クリップボード履歴から削除しました".to_owned(),
+                },
+                Err(message) => ActionResult::Error { message },
+            },
             "favorite" => {
                 let fav = self.toggle_favorite_item(target);
                 ActionResult::Success {
@@ -3263,11 +3365,14 @@ impl ActionService for RealBackend {
 
 impl WorkspaceService for RealBackend {
     fn settings(&self) -> &FridaySettings {
-        &self.loaded_settings.settings
+        self.settings_draft
+            .as_ref()
+            .unwrap_or(&self.loaded_settings.settings)
     }
 
     fn settings_mut(&mut self) -> &mut FridaySettings {
-        &mut self.loaded_settings.settings
+        self.settings_draft
+            .get_or_insert_with(|| self.loaded_settings.settings.clone())
     }
 
     fn notes(&self) -> &[NoteDocument] {
@@ -3405,14 +3510,11 @@ impl FridayBackend for RealBackend {
     }
 
     fn notify_settings_changed(&mut self) -> Result<(), String> {
-        let snapshot = self.loaded_settings.settings.clone();
-        let notes_were_enabled = self
-            .loaded_settings
-            .raw
-            .get("notes")
-            .and_then(|notes| notes.get("enabled"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or_default();
+        let snapshot = self
+            .settings_draft
+            .take()
+            .unwrap_or_else(|| self.loaded_settings.settings.clone());
+        let notes_were_enabled = self.loaded_settings.settings.notes_enabled;
         self.loaded_settings
             .save(&self.paths, &snapshot)
             .map_err(|error| format!("設定を保存できません: {error}"))?;
@@ -3512,7 +3614,10 @@ impl FridayBackend for RealBackend {
                 stamp: note_stamp(&saved),
             },
         );
-        self.tasks = extract_tasks(&self.notes);
+        self.tasks
+            .retain(|task| task.note_id != id && task.note_id != saved_id);
+        self.tasks
+            .splice(..0, extract_tasks(&self.notes[..if aside { 2 } else { 1 }]));
         let notice = aside.then(|| format!(
             "「{title}」はほかで書き換えられていたため、上書きせずに「{saved_title}」として保存しました。"
         ));
@@ -3897,17 +4002,15 @@ impl FridayBackend for RealBackend {
         {
             return Err("そのフォルダはすでに登録されています".to_owned());
         }
-        self.loaded_settings
-            .registered_folders
-            .push(RegisteredFolder {
-                path: trimmed.to_owned(),
-                max_depth: 6,
-            });
-        let snapshot = self.loaded_settings.settings.clone();
-        if let Err(error) = self.loaded_settings.save(&self.paths, &snapshot) {
-            self.loaded_settings.registered_folders.pop();
-            return Err(error.to_string());
-        }
+        let mut next = self.loaded_settings.clone();
+        next.registered_folders.push(RegisteredFolder {
+            path: trimmed.to_owned(),
+            max_depth: 6,
+        });
+        let snapshot = next.settings.clone();
+        next.save(&self.paths, &snapshot)
+            .map_err(|error| error.to_string())?;
+        self.loaded_settings = next;
         self.registered_folders_changed(None)?;
         Ok(format!("「{trimmed}」を検索フォルダに追加しました"))
     }
@@ -3921,14 +4024,12 @@ impl FridayBackend for RealBackend {
         else {
             return Err("削除対象のフォルダが見つかりません".to_owned());
         };
-        let removed = self.loaded_settings.registered_folders.remove(position);
-        let snapshot = self.loaded_settings.settings.clone();
-        if let Err(error) = self.loaded_settings.save(&self.paths, &snapshot) {
-            self.loaded_settings
-                .registered_folders
-                .insert(position, removed);
-            return Err(error.to_string());
-        }
+        let mut next = self.loaded_settings.clone();
+        let removed = next.registered_folders.remove(position);
+        let snapshot = next.settings.clone();
+        next.save(&self.paths, &snapshot)
+            .map_err(|error| error.to_string())?;
+        self.loaded_settings = next;
         self.registered_folders_changed(Some(&removed.path))?;
         Ok(format!("「{}」を検索フォルダから削除しました", path.trim()))
     }
@@ -4085,8 +4186,7 @@ impl FridayBackend for RealBackend {
     }
 
     fn clear_ai_conversation(&mut self) {
-        self.ai_runner.stop(&mut self.ai_turns);
-        self.ai_turns.clear();
+        self.ai_runner.clear(&mut self.ai_turns);
     }
 
     fn forget_recent(&mut self, id: &ItemId) -> Result<(), String> {
@@ -4132,7 +4232,7 @@ impl FridayBackend for RealBackend {
     }
 
     fn clear_clipboard_history(&mut self) -> Result<String, String> {
-        let removed = self.clipboard.clear_unpinned();
+        let removed = self.clipboard.try_clear_unpinned()?;
         Ok(format!("ピン留め以外の履歴 {removed} 件を削除しました"))
     }
 
@@ -4650,6 +4750,7 @@ impl RealBackend {
     /// Makes `loaded` the current settings and applies what depends on them (notes folder,
     /// manual catalog, registered folders). Shared by backup import and the external-edit reload.
     fn adopt_settings(&mut self, loaded: LoadedSettings) -> Result<(), String> {
+        self.settings_draft = None;
         let previous = std::mem::replace(&mut self.loaded_settings, loaded);
         let root = notes_dir(&self.paths, &self.loaded_settings.settings.notes_folder);
         if root != self.notes_root
@@ -4686,28 +4787,20 @@ impl RealBackend {
         if !self.settings_file_changed.swap(false, Ordering::AcqRel) {
             return false;
         }
-        let Ok(text) = fs::read_to_string(self.paths.settings_json()) else {
+        let path = self.paths.settings_json();
+        let Ok(text) = fs::read_to_string(&path) else {
             // Missing or still being written: the next notification looks again.
             return false;
         };
-        let raw = match serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
-            text.trim_start_matches('\u{FEFF}'),
-        ) {
-            Ok(raw) => raw,
-            Err(error) => {
-                if !self.loaded_settings.parse_failed {
-                    crate::log_warn!(
-                        "Friday: settings.json を読み取れません（{error}）。直るまで上書きしません"
-                    );
-                    self.loaded_settings.parse_failed = true;
-                }
-                return false;
-            }
-        };
-        if raw == self.loaded_settings.raw && !self.loaded_settings.parse_failed {
+        let loaded = LoadedSettings::from_disk_text(&path, &text);
+        if loaded.parse_failed {
+            self.loaded_settings.parse_failed = true;
             return false;
         }
-        if let Err(error) = self.adopt_settings(LoadedSettings::load(&self.paths)) {
+        if loaded.raw == self.loaded_settings.raw && !self.loaded_settings.parse_failed {
+            return false;
+        }
+        if let Err(error) = self.adopt_settings(loaded) {
             crate::log_warn!("Friday: 外部で変わった設定を反映できません: {error}");
         }
         true
@@ -5120,6 +5213,34 @@ mod tests {
             friday_core::settings::ThemeMode::Dark
         );
         assert!(backend.notify_settings_changed().is_ok());
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn failed_settings_save_and_invalid_external_edit_keep_committed_settings() {
+        let root = temp_root("settings-save-failure");
+        let paths = FridayPaths::from_root(&root);
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let original_notes = backend.settings().notes_enabled;
+        let path = paths.settings_json();
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        backend.settings_mut().notes_enabled = !original_notes;
+        assert_eq!(
+            backend.loaded_settings.settings.notes_enabled,
+            original_notes
+        );
+        assert!(backend.notify_settings_changed().is_err());
+        assert_eq!(backend.settings().notes_enabled, original_notes);
+
+        fs::remove_dir(&path).unwrap();
+        write_atomic(&path, br#"{"notes":{"enabled":[]}}"#).unwrap();
+        backend.settings_file_changed.store(true, Ordering::Release);
+        assert!(!backend.reload_settings_if_changed());
+        assert_eq!(backend.settings().notes_enabled, original_notes);
+        assert!(backend.loaded_settings.parse_failed);
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
@@ -5870,7 +5991,7 @@ mod tests {
         let root = temp_root("registered-folders");
         let paths = FridayPaths::from_root(&root);
         write_atomic(&paths.settings_json(), b"{}").unwrap();
-        let folder = root.join("Desktop");
+        let folder = root.join("registered");
         fs::create_dir(&folder).unwrap();
         let first = folder.join("first.txt");
         let second = folder.join("second.txt");
@@ -6404,7 +6525,7 @@ mod tests {
             )],
         );
         let snapshot = legacy.to_snapshot();
-        assert_eq!(snapshot.sources[0].root, NO_PARENT);
+        assert_eq!(snapshot.sources[0].root, friday_search::index::NO_PARENT);
         write_atomic(&paths.snapshot_bin(), &snapshot.encode().unwrap()).unwrap();
 
         let backend = RealBackend::start_in(paths.clone(), false);
@@ -6412,11 +6533,19 @@ mod tests {
             &backend.index,
             &paths,
             &[folder],
-            &backend.indexed_count,
-            (&backend.index_epoch, 0),
+            IndexUpdate {
+                count: &backend.indexed_count,
+                revision: &backend.index_revision,
+                epoch: &backend.index_epoch,
+                expected: 0,
+            },
+            || {},
         );
         let updated_snapshot = Snapshot::decode(&fs::read(paths.snapshot_bin()).unwrap()).unwrap();
-        assert_ne!(updated_snapshot.sources[0].root, NO_PARENT);
+        assert_ne!(
+            updated_snapshot.sources[0].root,
+            friday_search::index::NO_PARENT
+        );
         assert!(
             core_search(
                 &backend.index().read().unwrap(),
@@ -6464,6 +6593,113 @@ mod tests {
     }
 
     #[test]
+    fn modern_snapshot_publishes_first_and_reconciles_each_registered_source() {
+        let root = temp_root("modern-snapshot-reconcile");
+        let paths = FridayPaths::from_root(&root);
+        let restored = root.join("restored");
+        let depth_changed = root.join("depth-changed");
+        let new_source = root.join("new-source");
+        fs::create_dir(&restored).unwrap();
+        fs::create_dir_all(depth_changed.join("nested")).unwrap();
+        fs::create_dir(&new_source).unwrap();
+        let old = restored.join("old.txt");
+        let replacement = restored.join("replacement.txt");
+        let new_file = new_source.join("new.txt");
+        let deeper = depth_changed.join("nested").join("deeper.txt");
+        fs::write(&old, "needle").unwrap();
+        fs::write(&deeper, "needle").unwrap();
+        let mut targets = [
+            RegisteredFolder {
+                path: restored.to_string_lossy().into_owned(),
+                max_depth: 0,
+            },
+            RegisteredFolder {
+                path: depth_changed.to_string_lossy().into_owned(),
+                max_depth: 0,
+            },
+            RegisteredFolder {
+                path: new_source.to_string_lossy().into_owned(),
+                max_depth: 0,
+            },
+        ];
+        let mut initial = Index::new();
+        for folder in &targets[..2] {
+            let options = CrawlOptions {
+                max_depth: folder.max_depth,
+                ..Default::default()
+            };
+            let now = now_unix();
+            let plan = initial.crawl_plan(&folder.path, now, fingerprint(&options));
+            // Give the fixture trustworthy directory mtimes without sleeping in the test.
+            let crawled = crawl_directories(
+                Path::new(&folder.path),
+                &options,
+                None,
+                std::time::SystemTime::now() + std::time::Duration::from_secs(5),
+            );
+            initial
+                .apply_crawl(&folder.path, PreparedCrawl::new(crawled.dirs, &plan, now))
+                .unwrap();
+        }
+        let snapshot = initial.to_snapshot().encode().unwrap();
+        assert!(snapshot.starts_with(friday_search::index::SNAPSHOT_MAGIC));
+        write_atomic(&paths.snapshot_bin(), &snapshot).unwrap();
+
+        let backend = RealBackend::start_in(paths.clone(), false);
+        fs::remove_file(&old).unwrap();
+        fs::write(&replacement, "needle").unwrap();
+        fs::write(&new_file, "needle").unwrap();
+        targets[1].max_depth = 1;
+        let has = |file: &Path| {
+            backend
+                .index
+                .read()
+                .unwrap()
+                .position_of(&file.to_string_lossy())
+                .is_some()
+        };
+        load_or_crawl_index(
+            &backend.index,
+            &paths,
+            &targets,
+            IndexUpdate {
+                count: &backend.indexed_count,
+                revision: &backend.index_revision,
+                epoch: &backend.index_epoch,
+                expected: 0,
+            },
+            || {
+                assert!(has(&old));
+                assert!(!has(&new_file));
+                assert_eq!(backend.index_revision.load(Ordering::Acquire), 1);
+            },
+        );
+        assert!(!has(&old));
+        assert!(has(&replacement));
+        assert!(has(&new_file));
+        assert!(has(&deeper));
+        assert!(backend.index_revision.load(Ordering::Acquire) > 1);
+        assert_eq!(backend.index_epoch.load(Ordering::Acquire), 0);
+        let saved = Snapshot::decode(&fs::read(paths.snapshot_bin()).unwrap()).unwrap();
+        let unchanged = saved
+            .sources
+            .iter()
+            .find(|source| source.name == targets[0].path)
+            .unwrap();
+        let changed = saved
+            .sources
+            .iter()
+            .find(|source| source.name == targets[1].path)
+            .unwrap();
+        if cache_allowed(&targets[0].path) {
+            assert_eq!(unchanged.incremental_runs, 1);
+        }
+        assert_eq!(changed.incremental_runs, 0);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn content_search_uses_the_launcher_prefix_and_returns_200_indexed_matches() {
         let root = temp_root("content-parity-limit");
         let paths = FridayPaths::from_root(root.join("profile"));
@@ -6482,8 +6718,13 @@ mod tests {
             &backend.index,
             &paths,
             &[registered],
-            &backend.indexed_count,
-            (&backend.index_epoch, 0),
+            IndexUpdate {
+                count: &backend.indexed_count,
+                revision: &backend.index_revision,
+                epoch: &backend.index_epoch,
+                expected: 0,
+            },
+            || {},
         );
         let page = backend.search_launcher(1, "  CoNtEnT:\"納品 予定日\" ext:txt", false);
         assert_eq!(page.total_count, 200);
@@ -6667,6 +6908,33 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn default_root_content_results_are_invalidated_after_a_watcher_edit() {
+        let root = temp_root("default-root-content-revision");
+        let paths = FridayPaths::from_root(&root);
+        let desktop = root.join("Desktop");
+        fs::create_dir(&desktop).unwrap();
+        write_atomic(&paths.settings_json(), b"{}").unwrap();
+        let file = desktop.join("note.txt");
+        fs::write(&file, "unique needle").unwrap();
+        let backend = RealBackend::start_inner(paths, true, Some(Arc::new(|| {})));
+        wait_until(|| !backend.index_status().scanning);
+        let search = || backend.search_files(1, "content:needle", FileTypeFilter::All, None);
+        wait_until(|| search().total_count == 1);
+        let revision = backend.index_revision.load(Ordering::Acquire);
+
+        fs::write(&file, "the file has different contents now").unwrap();
+        wait_until(|| backend.index_revision.load(Ordering::Acquire) != revision);
+        wait_until(|| {
+            let page = search();
+            page.status != SearchStatus::LoadingContent && page.total_count == 0
+        });
+        assert_eq!(backend.index_epoch.load(Ordering::Acquire), 0);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn async_content_search_returns_loading_skeleton_immediately_and_wakes_on_completion() {
         let root = temp_root("async-content");
@@ -6689,8 +6957,13 @@ mod tests {
             &backend.index,
             &paths,
             &[folder],
-            &backend.indexed_count,
-            (&backend.index_epoch, 0),
+            IndexUpdate {
+                count: &backend.indexed_count,
+                revision: &backend.index_revision,
+                epoch: &backend.index_epoch,
+                expected: 0,
+            },
+            || {},
         );
 
         let pending = backend.search_files(1, "content:98,765", FileTypeFilter::All, None);

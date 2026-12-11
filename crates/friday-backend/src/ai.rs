@@ -503,15 +503,62 @@ impl AiConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TurnKey {
+    generation: u64,
+    turn_id: u64,
+}
+
 struct TurnUpdate {
-    turn_index: usize,
     answer_markdown: String,
     status: AiTurnStatus,
 }
 
+fn is_in_flight(status: AiTurnStatus) -> bool {
+    matches!(status, AiTurnStatus::Sending | AiTurnStatus::Streaming)
+}
+
+// Only one worker owns the mailbox. Switching turns revokes the old worker's key,
+// so even workers that are slow to cancel cannot add queued updates.
+#[derive(Default)]
+struct TurnMailbox {
+    key: Option<TurnKey>,
+    pending: Option<TurnUpdate>,
+    terminal: bool,
+}
+
+impl TurnMailbox {
+    fn begin(&mut self, key: TurnKey) {
+        *self = Self {
+            key: Some(key),
+            ..Self::default()
+        };
+    }
+
+    fn publish(&mut self, key: TurnKey, answer: &str, status: AiTurnStatus) -> bool {
+        if self.key != Some(key) || self.terminal {
+            return false;
+        }
+        if let Some(update) = &mut self.pending {
+            update.answer_markdown.clear();
+            update.answer_markdown.push_str(answer);
+            update.status = status;
+        } else {
+            self.pending = Some(TurnUpdate {
+                answer_markdown: answer.to_owned(),
+                status,
+            });
+        }
+        self.terminal = !is_in_flight(status);
+        true
+    }
+}
+
 /// Manages asynchronous streaming AI requests and cancellation.
 pub struct AiRunner {
-    pending_updates: Arc<Mutex<Vec<TurnUpdate>>>,
+    mailbox: Arc<Mutex<TurnMailbox>>,
+    generation: u64,
+    turn_id: u64,
     cancel: Arc<AtomicBool>,
     wake: Option<Wake>,
 }
@@ -519,7 +566,9 @@ pub struct AiRunner {
 impl AiRunner {
     pub fn new(wake: Option<Wake>) -> Self {
         Self {
-            pending_updates: Arc::new(Mutex::new(Vec::new())),
+            mailbox: Arc::default(),
+            generation: 0,
+            turn_id: 0,
             cancel: Arc::new(AtomicBool::new(false)),
             wake,
         }
@@ -539,6 +588,11 @@ impl AiRunner {
         }
         // Cancel any previous in-flight turn before starting a new one.
         self.stop(turns);
+        self.turn_id += 1;
+        let key = TurnKey {
+            generation: self.generation,
+            turn_id: self.turn_id,
+        };
 
         let (explicit_provider, prompt) = split_provider_mention(trimmed);
         let provider = explicit_provider
@@ -577,8 +631,6 @@ impl AiRunner {
             return;
         }
 
-        let turn_index = turns.len();
-
         // Browser-backed providers open immediately in the system browser (matching Friday `AiBrowserHandoff`).
         if matches!(provider.as_str(), "chatgpt" | "copilot" | "gemini") {
             let url = browser_ai_url(&provider);
@@ -601,6 +653,7 @@ impl AiRunner {
             return;
         }
 
+        let prompt_owned = prompt_for(turns, prompt);
         turns.push(AiTurn {
             question: prompt.to_owned(),
             answer_markdown: String::new(),
@@ -610,24 +663,21 @@ impl AiRunner {
 
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel = Arc::clone(&cancel);
-        let updates = Arc::clone(&self.pending_updates);
+        self.mailbox.lock().unwrap().begin(key);
+        let mailbox = Arc::clone(&self.mailbox);
         let wake = self.wake.clone();
         let cfg_clone = cfg.clone();
-        // C# `PromptFor`: a follow-up carries the conversation so far.
-        let prompt_owned = prompt_for(&turns[..turn_index], prompt);
 
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("friday-ai-worker".to_owned())
             .spawn(move || {
                 let publish = |answer: &str, status: AiTurnStatus| {
-                    if let Ok(mut list) = updates.lock() {
-                        list.push(TurnUpdate {
-                            turn_index,
-                            answer_markdown: answer.to_owned(),
-                            status,
-                        });
-                    }
-                    if let Some(ref w) = wake {
+                    let should_wake = {
+                        let mut mailbox = mailbox.lock().unwrap();
+                        let was_empty = mailbox.pending.is_none();
+                        mailbox.publish(key, answer, status) && was_empty
+                    };
+                    if should_wake && let Some(ref w) = wake {
                         w();
                     }
                 };
@@ -663,42 +713,57 @@ impl AiRunner {
                         AiTurnStatus::Error,
                     ),
                 }
-            });
+            })
+            .is_err()
+        {
+            self.mailbox.lock().unwrap().publish(
+                key,
+                "AI の処理を開始できませんでした。",
+                AiTurnStatus::Error,
+            );
+            self.poll_updates(turns);
+        }
     }
 
-    /// Cancels any active AI generation and marks streaming turns as stopped.
+    /// Cancels the active AI generation and marks the streaming turn as stopped.
     pub fn stop(&mut self, turns: &mut [AiTurn]) {
         self.cancel.store(true, Ordering::Release);
-        for turn in turns.iter_mut() {
-            if matches!(turn.status, AiTurnStatus::Sending | AiTurnStatus::Streaming) {
+        let update = {
+            let mut mailbox = self.mailbox.lock().unwrap();
+            std::mem::take(&mut *mailbox).pending
+        };
+        if let Some(turn) = turns.last_mut() {
+            Self::apply_update(turn, update);
+            if is_in_flight(turn.status) {
                 turn.status = AiTurnStatus::Stopped;
             }
         }
     }
 
-    /// Applies queued streaming chunks to `turns`. Returns `true` when UI should redraw.
+    /// Clears the conversation and invalidates updates from every prior generation.
+    pub fn clear(&mut self, turns: &mut Vec<AiTurn>) {
+        self.stop(turns);
+        self.generation += 1;
+        turns.clear();
+    }
+
+    /// Applies the latest update for the active turn. Returns whether the UI should redraw.
     pub fn poll_updates(&mut self, turns: &mut [AiTurn]) -> bool {
-        let drained = {
-            let Ok(mut list) = self.pending_updates.lock() else {
-                return false;
-            };
-            if list.is_empty() {
-                return false;
-            }
-            std::mem::take(&mut *list)
-        };
-        let mut changed = false;
-        for u in drained {
-            if let Some(turn) = turns.get_mut(u.turn_index) {
-                if turn.status == AiTurnStatus::Stopped && u.status != AiTurnStatus::Stopped {
-                    continue;
-                }
-                turn.answer_markdown = u.answer_markdown;
-                turn.status = u.status;
-                changed = true;
-            }
+        let update = self.mailbox.lock().unwrap().pending.take();
+        turns
+            .last_mut()
+            .is_some_and(|turn| Self::apply_update(turn, update))
+    }
+
+    fn apply_update(turn: &mut AiTurn, update: Option<TurnUpdate>) -> bool {
+        if let Some(update) = update
+            && is_in_flight(turn.status)
+        {
+            turn.answer_markdown = update.answer_markdown;
+            turn.status = update.status;
+            return true;
         }
-        changed
+        false
     }
 }
 
@@ -1766,6 +1831,45 @@ mod tests {
             provider: "Claude".to_owned(),
             status,
         }
+    }
+
+    #[test]
+    fn late_updates_are_ignored_after_clear_and_pending_updates_coalesce() {
+        let mut runner = AiRunner::new(None);
+        let old = TurnKey {
+            generation: runner.generation,
+            turn_id: 1,
+        };
+        runner.turn_id = old.turn_id;
+        runner.mailbox.lock().unwrap().begin(old);
+        let mut turns = vec![turn("old", "", AiTurnStatus::Sending)];
+        runner.clear(&mut turns);
+
+        let current = TurnKey {
+            generation: runner.generation,
+            turn_id: 2,
+        };
+        runner.mailbox.lock().unwrap().begin(current);
+        turns.push(turn("new", "", AiTurnStatus::Sending));
+        {
+            let mut mailbox = runner.mailbox.lock().unwrap();
+            assert!(!mailbox.publish(old, "late", AiTurnStatus::Streaming));
+            assert!(!mailbox.publish(old, "late stop", AiTurnStatus::Stopped));
+            assert!(!mailbox.publish(old, "late completion", AiTurnStatus::Done));
+            assert!(mailbox.publish(current, "partial", AiTurnStatus::Streaming));
+            assert!(mailbox.publish(current, "latest", AiTurnStatus::Streaming));
+        }
+        assert!(runner.poll_updates(&mut turns));
+        assert_eq!(turns[0].answer_markdown, "latest");
+        assert!(!runner.poll_updates(&mut turns));
+        {
+            let mut mailbox = runner.mailbox.lock().unwrap();
+            assert!(mailbox.publish(current, "final", AiTurnStatus::Done));
+            assert!(!mailbox.publish(current, "late stream", AiTurnStatus::Streaming));
+        }
+        assert!(runner.poll_updates(&mut turns));
+        assert_eq!(turns[0].status, AiTurnStatus::Done);
+        assert_eq!(turns[0].answer_markdown, "final");
     }
 
     #[test]

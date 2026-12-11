@@ -215,6 +215,9 @@ pub(super) fn all_version_directories(root: &Path) -> Vec<PathBuf> {
 /// not an installed version (C# `AppInstaller.NeedsSetup`). A development build has no
 /// `release.json`, so `cargo run` never asks. Only two file checks: no folder scan.
 pub fn needs_setup() -> bool {
+    if env::var_os("FRIDAY_DATA_DIR").is_some() {
+        return false;
+    }
     let Ok(exe) = env::current_exe() else {
         return false;
     };

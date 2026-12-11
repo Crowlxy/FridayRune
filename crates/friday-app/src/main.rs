@@ -20,7 +20,7 @@
 #![deny(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -37,6 +37,7 @@ use friday_core::placement::{
     PaletteSnap, SNAP_DISTANCE_DIP, ScreenPoint, anchor_in_work_area, center_y, is_restorable,
     offset_in_work_area, palette_home, snap_palette,
 };
+use friday_core::services::FridayBackend;
 use friday_core::settings::{
     DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
 };
@@ -51,14 +52,16 @@ use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, notes_view, palette_view, root_view, settings_view, tiles_view};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, KeyEvent, Mods, Shortcut, ShortcutId,
-    Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions, WindowSpec,
-    WindowsWindowOptions,
+    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, Key, KeyEvent, Mods, Shortcut,
+    ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
+    WindowSpec, WindowsWindowOptions,
 };
 use window_switcher::{hide_switcher_on_ui, open_switcher};
 
 #[cfg(windows)]
 mod activation;
+mod deadline_timer;
+mod idle_close;
 mod notes_window;
 mod notice;
 mod shared_backend;
@@ -141,12 +144,98 @@ struct OpenSecondaryWindows {
     release_switcher_glass: Option<Box<dyn Fn()>>,
     /// Answer channel of the Tile Launcher's OS picker while it is showing.
     tile_pick_answer: Option<TilePickAnswer>,
+    /// Last instance sequence handed out (M3): monotonic across every secondary kind.
+    last_seq: u64,
+    /// Instance sequence of the window in each slot (0 = none).
+    settings_seq: u64,
+    notes_seq: u64,
+    tiles_seq: u64,
+    switcher_seq: u64,
+}
+
+impl OpenSecondaryWindows {
+    fn next_seq(&mut self) -> u64 {
+        self.last_seq += 1;
+        self.last_seq
+    }
+
+    fn seq_mut(&mut self, kind: FridayWindowKind) -> Option<&mut u64> {
+        match kind {
+            FridayWindowKind::Settings => Some(&mut self.settings_seq),
+            FridayWindowKind::Notes => Some(&mut self.notes_seq),
+            FridayWindowKind::TileLauncher => Some(&mut self.tiles_seq),
+            FridayWindowKind::WindowSwitcher => Some(&mut self.switcher_seq),
+            FridayWindowKind::Palette => None,
+        }
+    }
+
+    fn seq(&self, kind: FridayWindowKind) -> u64 {
+        match kind {
+            FridayWindowKind::Settings => self.settings_seq,
+            FridayWindowKind::Notes => self.notes_seq,
+            FridayWindowKind::TileLauncher => self.tiles_seq,
+            FridayWindowKind::WindowSwitcher => self.switcher_seq,
+            FridayWindowKind::Palette => 0,
+        }
+    }
 }
 
 thread_local! {
     /// UI-thread registry of lazily spawned secondary native windows.
     /// Zero secondary `FridayUiState` / `Runtime` / GPU objects exist at startup!
     static UI_WINDOWS: RefCell<OpenSecondaryWindows> = RefCell::new(OpenSecondaryWindows::default());
+    /// Instance sequence of each secondary window's state, keyed by the address of its backend
+    /// proxy (stable and unique while the state lives). Rune's close hooks are plain `fn`s, so
+    /// this is how a closing window tells which registry entry is its own (M3).
+    static INSTANCE_SEQS: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::new());
+}
+
+fn backend_key(backend: &dyn FridayBackend) -> usize {
+    std::ptr::from_ref(backend).cast::<()>() as usize
+}
+
+/// A backend proxy for a new secondary window instance numbered `seq`.
+fn instance_backend(hub: &Rc<SharedBackendHub>, seq: u64) -> Box<dyn FridayBackend> {
+    let backend: Box<dyn FridayBackend> = Box::new(hub.proxy());
+    INSTANCE_SEQS.with(|seqs| seqs.borrow_mut().insert(backend_key(&*backend), seq));
+    backend
+}
+
+fn instance_seq(s: &FridayUiState) -> Option<u64> {
+    INSTANCE_SEQS.with(|seqs| seqs.borrow().get(&backend_key(&*s.backend)).copied())
+}
+
+/// Whether a window whose state carries `instance` still owns the registry slot numbered
+/// `registered`. A state without a number (built outside the registry) keeps the old behaviour.
+fn owns_secondary_slot(registered: u64, instance: Option<u64>) -> bool {
+    instance.is_none_or(|instance| instance == registered)
+}
+
+/// Whether a live window numbered `instance` is the one the registry holds in a slot numbered
+/// `registered`. Unlike [`owns_secondary_slot`], a state without a number is not the owner:
+/// after `on_close` dropped its number, a late hook must not act for a newer window.
+fn is_live_registered(registered: u64, instance: Option<u64>) -> bool {
+    instance.is_some_and(|instance| instance == registered)
+}
+
+/// Whether `s` is the window the registry currently holds for `kind`.
+fn is_registered_instance(kind: FridayWindowKind, s: &FridayUiState) -> bool {
+    let instance = instance_seq(s);
+    UI_WINDOWS.with(|cell| {
+        cell.try_borrow()
+            .is_ok_and(|reg| is_live_registered(reg.seq(kind), instance))
+    })
+}
+
+/// Whether a newer window of `kind` took the registry slot since `s` began closing.
+fn replaced_by_newer_instance(kind: FridayWindowKind, s: &FridayUiState) -> bool {
+    let instance = instance_seq(s);
+    UI_WINDOWS.with(|cell| {
+        cell.try_borrow().is_ok_and(|reg| {
+            let registered = reg.seq(kind);
+            registered != 0 && !owns_secondary_slot(registered, instance)
+        })
+    })
 }
 
 struct LiveWindowBridge {
@@ -172,7 +261,8 @@ struct LiveWindowBridge {
     had_shortcut_conflict: AtomicBool,
     last_window_size: Mutex<(f32, f32)>,
     startup_trim_done: Mutex<bool>,
-    pending_hide_trim: AtomicBool,
+    /// When the deferred post-hide trim is due. Polls before then leave it pending.
+    pending_hide_trim: Mutex<Option<Instant>>,
     last_trim_at: Mutex<Option<Instant>>,
     last_shown_at: Mutex<Option<Instant>>,
     last_hidden_at: Mutex<Option<Instant>>,
@@ -199,6 +289,10 @@ struct LiveWindowBridge {
     tiles_last_grid: Mutex<Option<(usize, usize, TileSize)>>,
     tiles_pointer_leave: Mutex<PointerLeaveTracker>,
     switcher_shown_at: Mutex<Option<Instant>>,
+    /// Global shortcuts are unregistered while Settings records a chord (M4).
+    hotkeys_suspended: AtomicBool,
+    /// Settings lost the focus since it last had it (recording then gives the chords back).
+    settings_focus_lost: AtomicBool,
 }
 
 static WINDOW_BRIDGE: OnceLock<LiveWindowBridge> = OnceLock::new();
@@ -207,6 +301,18 @@ fn any_secondary_visible() -> bool {
     WINDOW_BRIDGE
         .get()
         .is_some_and(|b| b.secondary_open_count.load(Ordering::Relaxed) > 0)
+}
+
+/// Schedules (or with `None` cancels) the deferred post-hide trim. A pending trim keeps the
+/// later due time, so a Palette hide (+60 ms) cannot pull forward the wait for a closing
+/// secondary window to release its resources (+1.5 s).
+fn set_pending_hide_trim(bridge: &LiveWindowBridge, due: Option<Instant>) {
+    if let Ok(mut slot) = bridge.pending_hide_trim.lock() {
+        *slot = match (*slot, due) {
+            (Some(pending), Some(due)) => Some(pending.max(due)),
+            (_, due) => due,
+        };
+    }
 }
 
 fn maybe_trim_working_set(force_startup: bool, _reason: &'static str) {
@@ -227,7 +333,19 @@ fn maybe_trim_working_set(force_startup: bool, _reason: &'static str) {
     }
     let now = Instant::now();
     if let Ok(mut last) = bridge.last_trim_at.lock() {
-        if !force_startup && last.is_some_and(|t| now.duration_since(t) < TRIM_COOLDOWN) {
+        if !force_startup
+            && let Some(wait) = last.and_then(|t| TRIM_COOLDOWN.checked_sub(now.duration_since(t)))
+            && !wait.is_zero()
+        {
+            // Too soon after the last trim: trim once the cooldown ends instead of never, so a
+            // secondary window closed right after a palette hide still gives its pages back.
+            set_pending_hide_trim(bridge, Some(now + wait));
+            if let Some(handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone()) {
+                handle.update_if(move |_, tx| {
+                    tx.wake_after(wait);
+                    false
+                });
+            }
             return;
         }
         *last = Some(now);
@@ -284,8 +402,32 @@ fn mark_palette_hidden(s: &mut FridayUiState) {
     }
 }
 
+/// Delay before the palette takes the foreground back after a paste in place (C#
+/// `PasteInPlaceAsync`: `await SendPasteAsync`, then `Task.Delay(150)`).
+const PASTE_IN_PLACE_RETURN: Duration = Duration::from_millis(150);
+/// How often to look again while the paste worker is still waiting or sending keys.
+const PASTE_IN_PLACE_POLL: Duration = Duration::from_millis(15);
+
+/// When the palette may take the foreground back once its first deadline came: `None` now,
+/// `Some(at)` later. Never while the paste worker still waits for Alt to be let go or sends
+/// Ctrl+V (taking the foreground then would paste into the palette or not at all), and not until
+/// [`PASTE_IN_PLACE_RETURN`] after it finished.
+fn paste_in_place_return_at(
+    now: Instant,
+    paste_in_flight: bool,
+    paste_finished_at: Option<Instant>,
+) -> Option<Instant> {
+    if paste_in_flight {
+        return Some(now + PASTE_IN_PLACE_POLL);
+    }
+    paste_finished_at
+        .map(|done| done + PASTE_IN_PLACE_RETURN)
+        .filter(|&at| at > now)
+}
+
 /// Alt+Enter 「開いたまま貼り付け」 hand-off (C# `PasteInPlaceAsync`): the paste moved the
-/// foreground to the target app; keep the palette shown and take the foreground back in 150 ms.
+/// foreground to the target app; keep the palette shown and take the foreground back 150 ms
+/// after the paste worker is done (see [`paste_in_place_return_at`]).
 fn begin_paste_in_place(tx: &mut Tx) {
     let Some(bridge) = WINDOW_BRIDGE.get() else {
         return;
@@ -295,9 +437,13 @@ fn begin_paste_in_place(tx: &mut Tx) {
         *until = Some(now + Duration::from_millis(1_000));
     }
     if let Ok(mut at) = bridge.paste_in_place_reactivate_at.lock() {
-        *at = Some(now + Duration::from_millis(150));
+        *at = Some(now + PASTE_IN_PLACE_RETURN);
     }
-    tx.wake_after(Duration::from_millis(150));
+    // A verify left over from an earlier Alt+Enter must not hide the palette mid-paste.
+    if let Ok(mut at) = bridge.paste_in_place_verify_at.lock() {
+        *at = None;
+    }
+    tx.wake_after(PASTE_IN_PLACE_RETURN);
 }
 
 fn pasting_in_place(s: &FridayUiState) -> bool {
@@ -334,13 +480,31 @@ fn take_due(slot: &Mutex<Option<Instant>>, now: Instant, tx: &mut Tx) -> bool {
 fn step_paste_in_place(s: &mut FridayUiState, bridge: &LiveWindowBridge, tx: &mut Tx) {
     let now = Instant::now();
     if take_due(&bridge.paste_in_place_reactivate_at, now, tx) {
-        if s.window_visible {
-            activate_live_window(bridge);
+        match paste_in_place_return_at(
+            now,
+            friday_backend::paste::in_flight(),
+            friday_backend::paste::last_finished_at(),
+        ) {
+            Some(at) => {
+                // Still pasting: look again later, and keep ignoring the focus loss until then.
+                if let Ok(mut until) = bridge.paste_in_place_until.lock() {
+                    *until = Some(at + Duration::from_millis(1_000));
+                }
+                if let Ok(mut slot) = bridge.paste_in_place_reactivate_at.lock() {
+                    *slot = Some(at);
+                }
+                tx.wake_after(at - now);
+            }
+            None => {
+                if s.window_visible {
+                    activate_live_window(bridge);
+                }
+                if let Ok(mut at) = bridge.paste_in_place_verify_at.lock() {
+                    *at = Some(now + Duration::from_millis(300));
+                }
+                tx.wake_after(Duration::from_millis(300));
+            }
         }
-        if let Ok(mut at) = bridge.paste_in_place_verify_at.lock() {
-            *at = Some(now + Duration::from_millis(300));
-        }
-        tx.wake_after(Duration::from_millis(300));
     }
     if take_due(&bridge.paste_in_place_verify_at, now, tx) {
         if let Ok(mut until) = bridge.paste_in_place_until.lock() {
@@ -780,8 +944,13 @@ fn open_independent_window_on_ui(
                     win_h.focus();
                     return;
                 }
-                let (spec, app_h) = make_settings_window(&hub, settings_tab, editor);
+                let seq = reg.next_seq();
+                let (spec, app_h) = make_settings_window(&hub, seq, settings_tab, editor);
+                reg.settings_seq = seq;
                 let win_h = rune::open_window(spec);
+                if let Some(bridge) = WINDOW_BRIDGE.get() {
+                    bridge.settings_focus_lost.store(false, Ordering::Relaxed);
+                }
                 let w = app_h.clone();
                 hub.set_waker(FridayWindowKind::Settings, move || {
                     if w.is_visible() {
@@ -819,6 +988,11 @@ fn close_secondary_on_ui(kind: FridayWindowKind) {
             FridayWindowKind::WindowSwitcher => None,
             FridayWindowKind::Palette => None,
         };
+        // The closing instance no longer owns the slot: its late `on_close` leaves a window
+        // opened in the meantime alone (M3).
+        if let Some(seq) = reg.seq_mut(kind) {
+            *seq = 0;
+        }
         if let Some(hub) = reg.hub.as_ref() {
             hub.remove_waker(kind);
         }
@@ -827,6 +1001,9 @@ fn close_secondary_on_ui(kind: FridayWindowKind) {
             app_h.close();
         }
     });
+    if kind == FridayWindowKind::Settings {
+        resume_shortcuts_after_recording();
+    }
 }
 
 fn open_tiles_window_on_ui(cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
@@ -848,7 +1025,9 @@ fn open_tiles_window_on_ui(cursor_hint: Option<(i32, i32)>, at_cursor: bool) {
             return;
         }
         reset_tiles_pointer_leave();
-        let (spec, app_h) = make_tiles_window(&hub, cursor_hint, at_cursor);
+        let seq = reg.next_seq();
+        let (spec, app_h) = make_tiles_window(&hub, seq, cursor_hint, at_cursor);
+        reg.tiles_seq = seq;
         let win_h = rune::open_window(spec);
         app_h.update(|_, tx| tx.request_poll());
         let w = app_h.clone();
@@ -1104,10 +1283,10 @@ fn on_poll(s: &mut FridayUiState, now: f64, tx: &mut Tx) -> bool {
             } else if !s.backend.index_status().scanning {
                 *done = true;
                 drop(done);
-                bridge.pending_hide_trim.store(false, Ordering::Relaxed);
+                set_pending_hide_trim(bridge, None);
                 maybe_trim_working_set(true, "startup");
             }
-        } else if bridge.pending_hide_trim.swap(false, Ordering::Relaxed) {
+        } else if take_due(&bridge.pending_hide_trim, Instant::now(), tx) {
             maybe_trim_working_set(false, "hide");
         }
     }
@@ -1132,7 +1311,7 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
     if visible {
         s.restore_visible_caches();
         if let Some(bridge) = WINDOW_BRIDGE.get() {
-            bridge.pending_hide_trim.store(false, Ordering::Relaxed);
+            set_pending_hide_trim(bridge, None);
             if bridge.activate_on_show.swap(false, Ordering::Relaxed) {
                 activate_live_window(bridge);
             }
@@ -1153,8 +1332,9 @@ fn on_visibility(s: &mut FridayUiState, visible: bool, tx: &mut Tx) {
         if let Some(bridge) = WINDOW_BRIDGE.get() {
             if bridge.startup_trim_done.lock().is_ok_and(|done| *done) {
                 // Defer 60 ms so Win32 `ShowWindow(SW_HIDE)` clears `WS_VISIBLE` before trimming.
-                bridge.pending_hide_trim.store(true, Ordering::Relaxed);
-                tx.wake_after(Duration::from_millis(60));
+                let delay = Duration::from_millis(60);
+                set_pending_hide_trim(bridge, Some(Instant::now() + delay));
+                tx.wake_after(delay);
             } else {
                 tx.request_poll();
             }
@@ -1272,11 +1452,23 @@ fn on_reopen(s: &mut FridayUiState, _has_visible: bool, tx: &mut Tx) -> bool {
 // Lazily spawned independent secondary native windows
 // ---------------------------------------------------------------------------
 
-fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) {
+/// A secondary window closed. Only the instance that still owns its registry slot clears it,
+/// drops the waker and lowers the open count (M3): the late close of a window that was already
+/// replaced by a newer one only releases its own caches. Returns `false` for such a replaced
+/// window (a window whose slot was already emptied by `close_secondary_on_ui` returns `true`).
+fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) -> bool {
     s.window_visible = false;
     s.release_idle_caches();
+    let replaced = replaced_by_newer_instance(kind, s);
+    let instance = INSTANCE_SEQS.with(|seqs| seqs.borrow_mut().remove(&backend_key(&*s.backend)));
     UI_WINDOWS.with(|cell| {
         let mut reg = cell.borrow_mut();
+        if !owns_secondary_slot(reg.seq(kind), instance) {
+            return;
+        }
+        if let Some(seq) = reg.seq_mut(kind) {
+            *seq = 0;
+        }
         match kind {
             FridayWindowKind::Settings => reg.settings = None,
             FridayWindowKind::Notes => {
@@ -1296,17 +1488,29 @@ fn on_secondary_closed(kind: FridayWindowKind, s: &mut FridayUiState) {
         }
         sync_secondary_count(&reg);
     });
+    if kind == FridayWindowKind::Settings && !replaced {
+        resume_shortcuts_after_recording();
+    }
+    // Every close may have left nothing on screen: release caches and trim (item 8).
     trim_after_secondary_hide();
+    !replaced
 }
 
+/// Rune releases a secondary window's native window, GPU resources and host after its
+/// visibility / close hook, on a later event-loop turn. Compacting the heap and trimming the
+/// working set before that would measure the window as still alive, so the trim waits for it.
+const SECONDARY_TRIM_SETTLE: Duration = Duration::from_millis(1500);
+
 fn trim_after_secondary_hide() {
-    if let Some(handle) = WINDOW_BRIDGE
-        .get()
-        .and_then(|bridge| bridge.app_handle.lock().ok()?.clone())
+    if let Some(bridge) = WINDOW_BRIDGE.get()
+        && let Some(handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone())
     {
-        // Rune releases the native window and its GPU resources after the visibility/close hook.
-        handle.update_if(|_, _| {
-            maybe_trim_working_set(false, "secondary_close");
+        handle.update_if(|_, tx| {
+            if let Some(bridge) = WINDOW_BRIDGE.get() {
+                // The palette's poll runs the trim (and the idle-cache release) once it is due.
+                set_pending_hide_trim(bridge, Some(Instant::now() + SECONDARY_TRIM_SETTLE));
+            }
+            tx.wake_after(SECONDARY_TRIM_SETTLE);
             false
         });
     }
@@ -1399,10 +1603,11 @@ fn poll_shared_file_pick(s: &mut FridayUiState) -> bool {
 
 fn make_settings_window(
     hub: &Rc<SharedBackendHub>,
+    seq: u64,
     initial_tab: Option<SettingsCategory>,
     editor: Option<SettingsEditor>,
 ) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
-    let hub_init = Rc::clone(hub);
+    let backend = instance_backend(hub, seq);
     let spec = AppSpec::<FridayUiState> {
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
@@ -1412,6 +1617,7 @@ fn make_settings_window(
                 | notes_window::poll_folder_settings(s)
                 | poll_backup_pick(s)
                 | poll_shared_file_pick(s);
+            sync_hotkey_recording(s);
             // 「アンインストール」 began from Settings › 情報: quit like 「Friday を終了」.
             quit_if_requested(s);
             if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
@@ -1422,9 +1628,16 @@ fn make_settings_window(
         }),
         on_key: Some(|s, ev, tx| {
             let handled = s.handle_key(ev, tx);
+            sync_hotkey_recording(s);
             if s.active_window != FridayWindowKind::Settings || s.take_hide_request() {
+                // Ctrl+, / Alt+1..5 go on to the window they name; Esc and 「パレットへ戻る」
+                // only close Settings, as before (M2).
+                let target = window_switch_target(ev, s.active_window, FridayWindowKind::Settings);
                 s.active_window = FridayWindowKind::Settings;
                 close_secondary_on_ui(FridayWindowKind::Settings);
+                if let Some(target) = target {
+                    open_window_target_on_ui(target);
+                }
             }
             handled
         }),
@@ -1458,8 +1671,7 @@ fn make_settings_window(
             activation::refresh_frame(_window);
         })
         .init(move || {
-            let mut state =
-                FridayUiState::for_window(Box::new(hub_init.proxy()), FridayWindowKind::Settings);
+            let mut state = FridayUiState::for_window(backend, FridayWindowKind::Settings);
             if let Some(tab) = initial_tab {
                 state.navigate_settings(tab);
             }
@@ -1469,7 +1681,19 @@ fn make_settings_window(
             state.window_visible = true;
             state
         })
-        .on_close(|s, _| on_secondary_closed(FridayWindowKind::Settings, s));
+        .on_focus(|s, focused, _| {
+            if is_registered_instance(FridayWindowKind::Settings, s)
+                && let Some(bridge) = WINDOW_BRIDGE.get()
+            {
+                bridge
+                    .settings_focus_lost
+                    .store(!focused, Ordering::Relaxed);
+                sync_hotkey_recording(s);
+            }
+        })
+        .on_close(|s, _| {
+            on_secondary_closed(FridayWindowKind::Settings, s);
+        });
     let app_h = app.handle();
     (WindowSpec::from_app("settings", app), app_h)
 }
@@ -1492,11 +1716,116 @@ fn tiles_on_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         close_secondary_on_ui(FridayWindowKind::TileLauncher);
         open_independent_window_on_ui(FridayWindowKind::Settings, Some(tab), None);
     } else if s.active_window != FridayWindowKind::TileLauncher || s.take_hide_request() {
+        let target = window_switch_target(ev, s.active_window, FridayWindowKind::TileLauncher);
         s.active_window = FridayWindowKind::TileLauncher;
         s.window_visible = false;
         close_secondary_on_ui(FridayWindowKind::TileLauncher);
+        if let Some(target) = target {
+            open_window_target_on_ui(target);
+        }
     }
     handled
+}
+
+/// Ctrl+, or Alt+1..5: the in-window chords that switch to another Friday window.
+fn is_window_switch_chord(ev: &KeyEvent) -> bool {
+    if friday_ui::keys::command_char(ev) == Some(',') {
+        return true;
+    }
+    ev.mods.alt
+        && !ev.mods.ctrl
+        && matches!(&ev.key, Key::Text(t) if matches!(t.as_str(), "1" | "2" | "3" | "4" | "5"))
+}
+
+/// The window a switch chord asked for from `own` (M2), or `None` when `ev` was another key
+/// (Esc, a close button) that only closes `own`, or the chord named `own` itself.
+fn window_switch_target(
+    ev: &KeyEvent,
+    requested: FridayWindowKind,
+    own: FridayWindowKind,
+) -> Option<FridayWindowKind> {
+    (is_window_switch_chord(ev) && requested != own).then_some(requested)
+}
+
+/// Opens the window a switch chord named after a secondary window closed for it, as the
+/// Palette's own `route_palette_window_switch` does (M2). Call with `UI_WINDOWS` unborrowed.
+fn open_window_target_on_ui(target: FridayWindowKind) {
+    let handle = WINDOW_BRIDGE
+        .get()
+        .and_then(|bridge| bridge.app_handle.lock().ok()?.clone());
+    match target {
+        FridayWindowKind::Palette => {
+            if let Some(handle) = handle {
+                let palette = handle.clone();
+                handle.update(move |s, tx| show_launcher(s, tx, &palette));
+            }
+        }
+        FridayWindowKind::WindowSwitcher => {
+            if let Some(handle) = handle {
+                // Let Windows restore the previous foreground window before measuring the
+                // switcher monitor, as from the Palette.
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    open_independent_window_from_any_thread(&handle, target);
+                });
+            }
+        }
+        other => open_independent_window_on_ui(other, None, None),
+    }
+}
+
+/// Keeps global shortcuts off while Settings records a chord (M4), so a chord that is already
+/// bound (Alt+Space) reaches the recorder instead of opening the Palette. They come back as soon
+/// as recording ends or is cancelled, Settings loses the focus, or Settings closes.
+fn sync_hotkey_recording(s: &FridayUiState) {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return;
+    };
+    if bridge.headless || !is_registered_instance(FridayWindowKind::Settings, s) {
+        return;
+    }
+    let suspend = s.recording_hotkey
+        && s.window_visible
+        && !bridge.settings_focus_lost.load(Ordering::Relaxed);
+    if suspend == bridge.hotkeys_suspended.load(Ordering::Relaxed) {
+        return;
+    }
+    if suspend {
+        suspend_shortcuts_for_recording(bridge);
+    } else {
+        resume_shortcuts_after_recording();
+    }
+}
+
+fn suspend_shortcuts_for_recording(bridge: &LiveWindowBridge) {
+    let Some(handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone()) else {
+        return;
+    };
+    bridge.hotkeys_suspended.store(true, Ordering::Relaxed);
+    if let Ok(mut registered) = bridge.registered_shortcuts.lock() {
+        for (id, _) in registered.drain(..) {
+            let _ = handle.unregister_shortcut(id);
+        }
+    }
+}
+
+fn resume_shortcuts_after_recording() {
+    let Some(bridge) = WINDOW_BRIDGE.get() else {
+        return;
+    };
+    if !bridge.hotkeys_suspended.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let Some(handle) = bridge.app_handle.lock().ok().and_then(|h| h.clone()) else {
+        return;
+    };
+    let hub = UI_WINDOWS.with(|cell| cell.try_borrow().ok().and_then(|reg| reg.hub.clone()));
+    if let Some(hub) = hub {
+        let tray = bridge.tray.lock().ok().and_then(|t| t.clone());
+        // What is on disk now, including a chord the recording just saved.
+        let settings = hub.settings().clone();
+        register_configured_shortcuts(&handle, tray.as_deref(), &settings);
+    }
 }
 
 /// Answer of the Tile Launcher's OS picker (`friday_backend::file_picker::pick_paths`).
@@ -1853,6 +2182,7 @@ fn add_tile_resize_grips(board: rune::El, s: &FridayUiState) -> rune::El {
 
 fn make_tiles_window(
     hub: &Rc<SharedBackendHub>,
+    instance: u64,
     cursor_hint: Option<(i32, i32)>,
     at_cursor: bool,
 ) -> (WindowSpec<FridayUiState>, AppHandle<FridayUiState>) {
@@ -1873,7 +2203,7 @@ fn make_tiles_window(
         *g = Some((init_cols, init_rows, init_size));
     }
 
-    let hub_init = Rc::clone(hub);
+    let backend = instance_backend(hub, instance);
     let spec = AppSpec::<FridayUiState> {
         fonts: FRIDAY_FONTS,
         families: FRIDAY_FAMILIES,
@@ -1961,10 +2291,7 @@ fn make_tiles_window(
             tx.request_poll();
         })
         .init(move || {
-            let mut state = FridayUiState::for_window(
-                Box::new(hub_init.proxy()),
-                FridayWindowKind::TileLauncher,
-            );
+            let mut state = FridayUiState::for_window(backend, FridayWindowKind::TileLauncher);
             if let Some(bridge) = WINDOW_BRIDGE.get() {
                 let tab_count = state.backend.tile_tabs().len();
                 if tab_count > 0 {
@@ -1994,22 +2321,14 @@ fn make_tiles_window(
             }
         })
         .on_close(|s, _| {
-            let replaced_by_newer = UI_WINDOWS.with(|cell| {
-                cell.borrow()
-                    .tiles
-                    .as_ref()
-                    .is_some_and(|(h, _)| h.is_visible())
-            });
-            if !replaced_by_newer {
+            // A newer Tile Launcher opened since this one began closing keeps its own state.
+            if !replaced_by_newer_instance(FridayWindowKind::TileLauncher, s) {
                 if let Some(bridge) = WINDOW_BRIDGE.get() {
                     bridge.tiles_pinned.store(s.tile_pinned, Ordering::Relaxed);
                 }
                 clear_tiles_bridge_state();
-                on_secondary_closed(FridayWindowKind::TileLauncher, s);
-            } else {
-                s.window_visible = false;
-                s.release_idle_caches();
             }
+            on_secondary_closed(FridayWindowKind::TileLauncher, s);
         });
     let app_h = app.handle();
     (WindowSpec::from_app(format!("tiles-{seq}"), app), app_h)
@@ -2580,6 +2899,14 @@ fn register_shortcuts(
     st: &FridaySettings,
     preserve_switcher: bool,
 ) {
+    // Settings is recording a chord: every path that would register again (a settings change,
+    // the switcher, a conflict retry) waits until recording ends (M4).
+    if WINDOW_BRIDGE
+        .get()
+        .is_some_and(|bridge| bridge.hotkeys_suspended.load(Ordering::Relaxed))
+    {
+        return;
+    }
     let switcher_only = WINDOW_BRIDGE
         .get()
         .and_then(|bridge| bridge.switcher_shown_at.lock().ok())
@@ -3077,7 +3404,7 @@ fn main() {
         had_shortcut_conflict: AtomicBool::new(false),
         last_window_size: Mutex::new((dim::PANEL_WIDTH, dim::PANEL_HEIGHT)),
         startup_trim_done: Mutex::new(false),
-        pending_hide_trim: AtomicBool::new(false),
+        pending_hide_trim: Mutex::new(None),
         last_trim_at: Mutex::new(None),
         last_shown_at: Mutex::new(None),
         last_hidden_at: Mutex::new(None),
@@ -3092,6 +3419,8 @@ fn main() {
         secondary_open_count: AtomicU64::new(0),
         tiles_window_seq: AtomicU64::new(0),
         tiles_active_seq: AtomicU64::new(0),
+        hotkeys_suspended: AtomicBool::new(false),
+        settings_focus_lost: AtomicBool::new(false),
         tiles_focused: AtomicBool::new(false),
         tiles_last_tab: AtomicUsize::new(0),
         tiles_pinned: AtomicBool::new(false),
@@ -3553,6 +3882,8 @@ fn main() {
         let hub = SharedBackendHub::new(backend);
         let palette_waker = handle.clone();
         hub.set_waker(FridayWindowKind::Palette, move || palette_waker.wake());
+        let palette_probe = handle.clone();
+        hub.set_palette_visibility_probe(move || palette_probe.is_visible());
 
         // Store the hub on the UI thread for lazy `rune::open_window(...)` creation of
         // Settings, Notes, Tile Launcher, and Window Switcher.
@@ -3633,6 +3964,30 @@ fn main() {
 mod shortcut_tests {
     use super::*;
     use rune::Key;
+
+    #[test]
+    fn paste_in_place_returns_only_after_the_paste_worker() {
+        let now = Instant::now();
+        // The worker still waits for Alt / sends Ctrl+V: look again shortly, never now.
+        assert_eq!(
+            paste_in_place_return_at(now, true, None),
+            Some(now + PASTE_IN_PLACE_POLL)
+        );
+        assert_eq!(
+            paste_in_place_return_at(now, true, Some(now)),
+            Some(now + PASTE_IN_PLACE_POLL)
+        );
+        // Just finished: 150 ms after it finished (C# `Task.Delay(150)` after the paste).
+        let done = now - Duration::from_millis(40);
+        assert_eq!(
+            paste_in_place_return_at(now, false, Some(done)),
+            Some(done + PASTE_IN_PLACE_RETURN)
+        );
+        // Finished long enough ago, or no paste at all (activation failed): now.
+        let old = now - Duration::from_millis(400);
+        assert_eq!(paste_in_place_return_at(now, false, Some(old)), None);
+        assert_eq!(paste_in_place_return_at(now, false, None), None);
+    }
 
     #[test]
     fn screen_hotkeys_toggle_like_csharp() {
@@ -3885,5 +4240,91 @@ mod shortcut_tests {
             &mut tx,
         );
         assert_eq!(s.active_window, FridayWindowKind::TileLauncher);
+    }
+
+    fn key(text: &str, alt: bool, ctrl: bool) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(text.to_owned()),
+            mods: Mods {
+                alt,
+                ctrl,
+                ..Mods::default()
+            },
+        }
+    }
+
+    #[test]
+    fn only_switch_chords_route_to_another_window() {
+        use FridayWindowKind::{Notes, Palette, Settings, TileLauncher, WindowSwitcher};
+        // Ctrl+, from Settings goes back to the Palette; from Notes it opens Settings.
+        assert_eq!(
+            window_switch_target(&key(",", false, true), Palette, Settings),
+            Some(Palette)
+        );
+        assert_eq!(
+            window_switch_target(&key(",", false, true), Settings, Notes),
+            Some(Settings)
+        );
+        for (digit, target) in [
+            ("1", Palette),
+            ("3", Notes),
+            ("4", TileLauncher),
+            ("5", WindowSwitcher),
+        ] {
+            assert_eq!(
+                window_switch_target(&key(digit, true, false), target, Settings),
+                Some(target),
+                "Alt+{digit}"
+            );
+        }
+        // The chord for the window itself, Esc / a close button, plain digits and AltGr
+        // (Ctrl+Alt) only close or do nothing.
+        assert_eq!(
+            window_switch_target(&key("2", true, false), Settings, Settings),
+            None
+        );
+        let escape = KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        };
+        assert_eq!(window_switch_target(&escape, Palette, Settings), None);
+        assert_eq!(
+            window_switch_target(&key("1", false, false), Palette, Notes),
+            None
+        );
+        assert_eq!(
+            window_switch_target(&key("1", true, true), Palette, Notes),
+            None
+        );
+        assert_eq!(
+            window_switch_target(&key("6", true, false), Palette, Notes),
+            None
+        );
+    }
+
+    #[test]
+    fn a_late_close_never_clears_a_newer_window() {
+        // The registered window closing clears its slot.
+        assert!(owns_secondary_slot(7, Some(7)));
+        // A window replaced by a newer instance (or whose slot was emptied) leaves it alone.
+        assert!(!owns_secondary_slot(9, Some(7)));
+        assert!(!owns_secondary_slot(0, Some(7)));
+        // State built outside the registry keeps the old behaviour.
+        assert!(owns_secondary_slot(3, None));
+        // Live hooks: only the numbered instance holding the slot acts; a closed (unnumbered)
+        // state never does, so a late focus/visibility hook cannot touch a newer window.
+        assert!(is_live_registered(7, Some(7)));
+        assert!(!is_live_registered(9, Some(7)));
+        assert!(!is_live_registered(3, None));
+        assert!(!is_live_registered(0, None));
+        let mut reg = OpenSecondaryWindows::default();
+        let first = reg.next_seq();
+        let second = reg.next_seq();
+        assert!(second > first);
+        *reg.seq_mut(FridayWindowKind::Settings)
+            .expect("settings slot") = second;
+        assert_eq!(reg.seq(FridayWindowKind::Settings), second);
+        assert_eq!(reg.seq(FridayWindowKind::Notes), 0);
+        assert!(reg.seq_mut(FridayWindowKind::Palette).is_none());
     }
 }

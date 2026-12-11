@@ -396,6 +396,7 @@ mod imp {
     const SW_RESTORE: i32 = 9;
     const SW_MAXIMIZE: i32 = 3;
     const INPUT_KEYBOARD: u32 = 1;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const VK_CONTROL: u16 = 0x11;
     const VK_V: u16 = 0x56;
@@ -1528,7 +1529,7 @@ mod imp {
                 ptr::null(),
             );
             let mut transferred = false;
-            let sequence = if owner != 0 && OpenClipboard(owner) != 0 {
+            let written = if owner != 0 && OpenClipboard(owner) != 0 {
                 transferred = EmptyClipboard() != 0 && SetClipboardData(CF_UNICODETEXT, hmem) != 0;
                 let mut protected = true;
                 if transferred && private {
@@ -1555,15 +1556,18 @@ mod imp {
                         let _ = EmptyClipboard();
                     }
                 }
-                let sequence = (transferred && protected).then(|| GetClipboardSequenceNumber());
                 let _ = CloseClipboard();
-                sequence
+                transferred && protected
             } else {
-                None
+                false
             };
             if owner != 0 {
                 let _ = DestroyWindow(owner);
             }
+            // Read after CloseClipboard/DestroyWindow: closing synthesizes CF_TEXT, CF_OEMTEXT and
+            // CF_LOCALE, which bumps the sequence (by 3 for text), and the paste check compares
+            // this value with the live one.
+            let sequence = written.then(|| GetClipboardSequenceNumber());
             sequence.ok_or_else(|| {
                 if !transferred {
                     let _ = GlobalFree(hmem);
@@ -1647,22 +1651,23 @@ mod imp {
             );
             let mut drop_transferred = false;
             let mut text_transferred = false;
-            let sequence = if owner != 0 && OpenClipboard(owner) != 0 {
+            let written = if owner != 0 && OpenClipboard(owner) != 0 {
                 if EmptyClipboard() != 0 {
                     drop_transferred = SetClipboardData(CF_HDROP, hdrop) != 0;
                     if drop_transferred {
                         text_transferred = SetClipboardData(CF_UNICODETEXT, htext) != 0;
                     }
                 }
-                let seq = drop_transferred.then(|| GetClipboardSequenceNumber());
                 let _ = CloseClipboard();
-                seq
+                drop_transferred
             } else {
-                None
+                false
             };
             if owner != 0 {
                 let _ = DestroyWindow(owner);
             }
+            // After closing: CloseClipboard synthesizes formats and bumps the sequence.
+            let sequence = written.then(|| GetClipboardSequenceNumber());
             if !drop_transferred {
                 let _ = GlobalFree(hdrop);
             }
@@ -1754,22 +1759,24 @@ mod imp {
                 0,
                 ptr::null(),
             );
-            let sequence = if owner != 0 && OpenClipboard(owner) != 0 {
+            let written = if owner != 0 && OpenClipboard(owner) != 0 {
                 if EmptyClipboard() != 0 {
                     for ((format, _), (h, given)) in parts.iter().zip(handles.iter_mut()) {
                         *given = SetClipboardData(*format, *h) != 0;
                     }
                 }
                 let ok = handles.first().is_some_and(|(_, given)| *given);
-                let seq = ok.then(|| GetClipboardSequenceNumber());
                 let _ = CloseClipboard();
-                seq
+                ok
             } else {
-                None
+                false
             };
             if owner != 0 {
                 let _ = DestroyWindow(owner);
             }
+            // After closing: CloseClipboard synthesizes formats (CF_BITMAP, ...) and bumps the
+            // sequence.
+            let sequence = written.then(|| GetClipboardSequenceNumber());
             for (h, given) in handles {
                 if !given {
                     let _ = GlobalFree(h);
@@ -2230,26 +2237,54 @@ mod imp {
         send_keys(&paste_keystrokes())
     }
 
+    /// A typed keyword's expansion (raw-input thread; the app is already in front and the caller
+    /// checked that no modifier is down): `delete_count` Backspaces, then Ctrl+V, in batches.
     pub(crate) fn replace_keyword_checked(
         delete_count: usize,
         expected_seq: u32,
     ) -> Result<(), String> {
-        verify_clipboard_sequence(expected_seq)?;
-        send_keys(&replace_keystrokes(delete_count))
+        // SAFETY: GetForegroundWindow only reads the current foreground HWND.
+        let hwnd = unsafe { GetForegroundWindow() };
+        let mut port = Win32Paste { hwnd, expected_seq };
+        crate::paste::send_batches(&mut port, &crate::paste::paste_batches(&[], delete_count))
     }
 
-    /// `delete_count` Backspaces, then Ctrl+V.
-    fn replace_keystrokes(delete_count: usize) -> Vec<Input> {
-        const VK_BACK: u16 = 8;
-        let mut inputs = Vec::with_capacity(delete_count * 2 + 4);
-        for _ in 0..delete_count {
-            inputs.extend([
-                keyboard_input(VK_BACK, 0),
-                keyboard_input(VK_BACK, KEYEVENTF_KEYUP),
-            ]);
+    /// The Win32 side of [`crate::paste::run_paste`].
+    struct Win32Paste {
+        hwnd: Hwnd,
+        expected_seq: u32,
+    }
+
+    impl crate::paste::PastePort for Win32Paste {
+        fn sleep_ms(&mut self, ms: u64) {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
-        inputs.extend(paste_keystrokes());
-        inputs
+
+        fn key_down(&mut self, vk: u16) -> bool {
+            // SAFETY: Read-only async key state query for a virtual-key code.
+            unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+        }
+
+        fn can_send(&mut self) -> bool {
+            // SAFETY: Read-only queries; Win32 validates the handle.
+            let in_front =
+                unsafe { IsWindow(self.hwnd) != 0 && GetForegroundWindow() == self.hwnd };
+            self.hwnd != 0 && in_front && verify_clipboard_sequence(self.expected_seq).is_ok()
+        }
+
+        fn send(&mut self, keys: &[crate::paste::Key]) -> bool {
+            let inputs: Vec<Input> = keys
+                .iter()
+                .map(|k| {
+                    let mut flags = if k.up { KEYEVENTF_KEYUP } else { 0 };
+                    if crate::paste::needs_extended_flag(k.vk) {
+                        flags |= KEYEVENTF_EXTENDEDKEY;
+                    }
+                    keyboard_input(k.vk, flags)
+                })
+                .collect();
+            send_keys(&inputs).is_ok()
+        }
     }
 
     pub(crate) fn snippet_target_allowed(hwnd: Hwnd, control: Hwnd, excluded: &[String]) -> bool {
@@ -2273,7 +2308,8 @@ mod imp {
         paste_into_window_checked(target_hwnd, clipboard_sequence_number())
     }
 
-    /// Each delay gives activation and the user's shortcut modifiers time to settle.
+    /// Activates the target now and pastes from a worker ([`crate::paste`]); the paste's own
+    /// failures (target lost, clipboard changed, keys refused) are logged.
     pub fn paste_into_window_checked(
         target_hwnd: Option<isize>,
         expected_seq: u32,
@@ -2294,23 +2330,35 @@ mod imp {
         if hwnd == 0 || !is_manageable_window(hwnd) {
             return Err("貼り付け先のウィンドウが見つかりません".to_owned());
         }
-        activate_window(hwnd)?;
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        for _ in 0..8 {
-            if !modifiers_pressed() {
-                break;
+        // C# `PerformClipAsync`: move the foreground first, while Friday is still in front (once
+        // the palette is hidden Windows may refuse), then return so the UI thread hides the
+        // palette; the keys go from a worker after the hide and the target settled.
+        activate_for_paste(hwnd)?;
+        crate::paste::spawn(move || {
+            let mut port = Win32Paste { hwnd, expected_seq };
+            if let Err(message) = crate::paste::run_paste(&mut port, backspaces) {
+                crate::log_warn!("貼り付け: {message}");
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        // SAFETY: GetForegroundWindow only reads the current foreground HWND.
-        if unsafe { GetForegroundWindow() } != hwnd {
-            return Err("貼り付け先のウィンドウにフォーカスがありません".to_owned());
-        }
-        if modifiers_pressed() {
-            return Err("修飾キーが押されたままです".to_owned());
-        }
-        verify_clipboard_sequence(expected_seq)?;
-        send_keys(&replace_keystrokes(backspaces))
+        });
+        Ok(())
+    }
+
+    /// C# `Paster.Activate`: a live window whose `SetForegroundWindow` succeeded counts as
+    /// activated, even before `GetForegroundWindow` reports it (the switch completes when the
+    /// target's thread runs; the worker checks the foreground again before any key).
+    fn activate_for_paste(hwnd: Hwnd) -> Result<(), String> {
+        restore_for_activation(hwnd)?;
+        // SAFETY: Win32 validates the handle; these only query and request the foreground.
+        let activated = unsafe {
+            IsWindow(hwnd) != 0 && (GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd) != 0)
+        };
+        let result = if activated {
+            Ok(())
+        } else {
+            set_foreground(hwnd)
+        };
+        redraw_activated_window(hwnd);
+        result
     }
 
     pub(crate) fn modifiers_pressed() -> bool {

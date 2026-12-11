@@ -9,8 +9,8 @@ use friday_core::settings::{
     ThemeMode, WindowCycleMode, WindowMode,
 };
 use rune::{
-    Beat, Color, Cursor, Drag, Easing, El, KeyEvent, LineCap, LoopSpec, Path, Phase, Sequence,
-    Shape, Span, TextStyle, Tx, canvas, col, el, rich, row, spacer, text, text_input,
+    Beat, Color, Cursor, Drag, Easing, El, GrowthSpec, KeyEvent, LineCap, LoopSpec, Path, Phase,
+    Sequence, Shape, Span, TextStyle, Tx, canvas, col, el, rich, row, spacer, text, text_input,
 };
 
 use super::catalog::{self, Control, Custom, RowSpec};
@@ -637,12 +637,83 @@ fn fallback_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     list
 }
 
+/// Filtered Settings › アプリ list, kept between frames: the backend hands out an owned copy of
+/// the catalog on every call, so the lowercase filter only reruns when the filter text, the
+/// catalog or the aliases changed.
+#[derive(Default)]
+pub(crate) struct AppListCache {
+    query: String,
+    all: Vec<(String, String)>,
+    aliases: std::collections::BTreeMap<String, Vec<String>>,
+    /// Indices into `all` of the rows that match `query`.
+    shown: Vec<usize>,
+    /// Bumped whenever `shown` changes, so the virtual list rekeys.
+    generation: u64,
+}
+
+impl AppListCache {
+    fn refresh(
+        &mut self,
+        query: &str,
+        all: Vec<(String, String)>,
+        aliases: &std::collections::BTreeMap<String, Vec<String>>,
+    ) {
+        if self.generation != 0
+            && self.query == query
+            && self.all == all
+            && self.aliases == *aliases
+        {
+            return;
+        }
+        // C# `ApplicationPreferences.Matches`.
+        self.shown = all
+            .iter()
+            .enumerate()
+            .filter(|(_, (id, name))| {
+                query.is_empty()
+                    || name.to_lowercase().contains(query)
+                    || aliases
+                        .get(id)
+                        .is_some_and(|names| names.join(", ").to_lowercase().contains(query))
+            })
+            .map(|(index, _)| index)
+            .collect();
+        query.clone_into(&mut self.query);
+        self.all = all;
+        self.aliases.clone_from(aliases);
+        self.generation += 1;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shown_len(&self) -> usize {
+        self.shown.len()
+    }
+
+    fn entry(&self, row: usize) -> Option<(&str, &str)> {
+        let (id, name) = self.all.get(*self.shown.get(row)?)?;
+        Some((id, name))
+    }
+}
+
+/// The row key of an app: its stable id, never its position in the filtered list.
+fn app_row_key(id: &str) -> String {
+    format!("app-{id}")
+}
+
 /// Settings › アプリ (C# `ApplicationList`): a filter, then every app with its aliases, an
 /// 「別名」 button that opens an inline field, and a switch that shows it in the launcher.
+/// Only the mounted rows are built (Rune `virtual_rows`).
 fn app_rows(s: &FridayUiState, t: &FridayTheme) -> El {
-    let st = s.backend.settings();
-    let all = s.backend.application_rows();
     let query = s.app_filter.text.trim().to_lowercase();
+    let (total, shown, generation) = {
+        let mut cache = s.app_list_cache.borrow_mut();
+        cache.refresh(
+            &query,
+            s.backend.application_rows(),
+            &s.backend.settings().applications_aliases,
+        );
+        (cache.all.len(), cache.shown.len(), cache.generation)
+    };
     let mut list = col().key("apps").w_full().child(
         row()
             .key("apps-filter")
@@ -659,76 +730,6 @@ fn app_rows(s: &FridayUiState, t: &FridayTheme) -> El {
                 |_: &mut FridayUiState| {},
             )),
     );
-    let total = all.len();
-    let mut shown = 0usize;
-    for (id, name) in all {
-        let aliases = st
-            .applications_aliases
-            .get(&id)
-            .map(|names| names.join(", "))
-            .unwrap_or_default();
-        // C# `ApplicationPreferences.Matches`.
-        if !query.is_empty()
-            && !name.to_lowercase().contains(&query)
-            && !aliases.to_lowercase().contains(&query)
-        {
-            continue;
-        }
-        let key = format!("app-{shown}");
-        shown += 1;
-        let visible = !st.applications_hidden.contains(&id);
-        let editing = s.app_alias_id.as_deref() == Some(id.as_str());
-        let subtitle = if aliases.is_empty() {
-            "別名なし".to_owned()
-        } else {
-            format!("別名: {aliases}")
-        };
-        let mut line = entry_row(key.clone(), &name, &subtitle, t);
-        if !editing {
-            let edit_id = id.clone();
-            line = line.child(settings_button(
-                format!("{key}-alias"),
-                "別名…",
-                t,
-                move |s: &mut FridayUiState| s.begin_app_alias_edit(&edit_id),
-            ));
-        }
-        let switch_id = id.clone();
-        line = line.child(toggle_switch(
-            format!("{key}-switch"),
-            &name,
-            visible,
-            t,
-            move |s: &mut FridayUiState| s.toggle_app_hidden(&switch_id),
-        ));
-        list = list.child(inset_divider(t)).child(line);
-        if editing {
-            list = list.child(
-                row()
-                    .key(format!("{key}-alias-edit"))
-                    .w_full()
-                    .px(14.0)
-                    .pb(10.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(form_field(
-                        format!("{key}-alias-input"),
-                        &format!("{name} の別名"),
-                        "code, vs（読点かカンマで区切る）",
-                        &s.app_alias_input,
-                        t,
-                        |s: &mut FridayUiState| &mut s.app_alias_input,
-                        |s: &mut FridayUiState| s.commit_app_alias_edit(),
-                    ))
-                    .child(settings_button(
-                        format!("{key}-alias-save"),
-                        "保存",
-                        t,
-                        |s: &mut FridayUiState| s.commit_app_alias_edit(),
-                    )),
-            );
-        }
-    }
     if shown == 0 {
         let message = if total == 0 {
             "アプリはまだありません".to_owned()
@@ -738,11 +739,110 @@ fn app_rows(s: &FridayUiState, t: &FridayTheme) -> El {
                 s.app_filter.text.trim()
             )
         };
-        list = list
+        return list
             .child(inset_divider(t))
             .child(empty_list_row("apps-empty", &message, t));
     }
+    let theme = *t;
+    list = list.child(
+        col()
+            .key("apps-rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                shown,
+                APP_ROW_HEIGHT,
+                |s: &FridayUiState, i| {
+                    let cache = s.app_list_cache.borrow();
+                    cache
+                        .entry(i)
+                        .map_or_else(|| format!("app-missing-{i}"), |(id, _)| app_row_key(id))
+                        .into()
+                },
+                move |s: &FridayUiState, i| app_row(s, i, &theme),
+            )
+            .virtual_rows_version(generation)
+            .virtual_overscan(0.5, 0.25),
+    );
     list
+}
+
+/// Estimated height of one app row (title and subtitle, 10 px padding, the divider above).
+const APP_ROW_HEIGHT: f32 = 58.0;
+
+/// One app (divider, line and, while its aliases are edited, the alias field), keyed by app id.
+fn app_row(s: &FridayUiState, index: usize, t: &FridayTheme) -> El {
+    let (id, name) = {
+        let cache = s.app_list_cache.borrow();
+        match cache.entry(index) {
+            Some((id, name)) => (id.to_owned(), name.to_owned()),
+            None => return el(),
+        }
+    };
+    let st = s.backend.settings();
+    let aliases = st
+        .applications_aliases
+        .get(&id)
+        .map(|names| names.join(", "))
+        .unwrap_or_default();
+    let key = app_row_key(&id);
+    let visible = !st.applications_hidden.contains(&id);
+    let editing = s.app_alias_id.as_deref() == Some(id.as_str());
+    let subtitle = if aliases.is_empty() {
+        "別名なし".to_owned()
+    } else {
+        format!("別名: {aliases}")
+    };
+    let mut line = entry_row(format!("{key}-line"), &name, &subtitle, t);
+    if !editing {
+        let edit_id = id.clone();
+        line = line.child(settings_button(
+            format!("{key}-alias"),
+            "別名…",
+            t,
+            move |s: &mut FridayUiState| s.begin_app_alias_edit(&edit_id),
+        ));
+    }
+    let switch_id = id.clone();
+    line = line.child(toggle_switch(
+        format!("{key}-switch"),
+        &name,
+        visible,
+        t,
+        move |s: &mut FridayUiState| s.toggle_app_hidden(&switch_id),
+    ));
+    let mut item = col()
+        .key(key.clone())
+        .w_full()
+        .child(inset_divider(t))
+        .child(line);
+    if editing {
+        item = item.child(
+            row()
+                .key(format!("{key}-alias-edit"))
+                .w_full()
+                .px(14.0)
+                .pb(10.0)
+                .gap(8.0)
+                .center_y()
+                .child(form_field(
+                    format!("{key}-alias-input"),
+                    &format!("{name} の別名"),
+                    "code, vs（読点かカンマで区切る）",
+                    &s.app_alias_input,
+                    t,
+                    |s: &mut FridayUiState| &mut s.app_alias_input,
+                    |s: &mut FridayUiState| s.commit_app_alias_edit(),
+                ))
+                .child(settings_button(
+                    format!("{key}-alias-save"),
+                    "保存",
+                    t,
+                    |s: &mut FridayUiState| s.commit_app_alias_edit(),
+                )),
+        );
+    }
+    item
 }
 
 /// Settings › 共有定義 › 定義ファイル (C# `SharedList`): each file with a delete button, then a

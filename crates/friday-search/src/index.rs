@@ -17,6 +17,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use crate::learning::{LearningParams, LearningRecord, LearningTable};
@@ -392,6 +393,8 @@ struct DirInfo {
     parent: u32,
     suffix_off: u32,
     suffix_len: u32,
+    // 直接所属する項目、生きている子の行、走査ルートからの参照。
+    live_refs: u32,
 }
 
 /// ソース 1 つ分のコンパクトなディレクトリ表（全行の `suffix` を単一 `String` アリーナに格納）。
@@ -399,6 +402,7 @@ struct DirInfo {
 struct DirTable {
     entries: Vec<DirInfo>,
     texts: String,
+    dead_rows: usize,
 }
 
 impl DirTable {
@@ -410,6 +414,7 @@ impl DirTable {
         Self {
             entries: Vec::with_capacity(entries),
             texts: String::with_capacity(text_bytes),
+            dead_rows: 0,
         }
     }
 
@@ -428,8 +433,58 @@ impl DirTable {
             parent,
             suffix_off,
             suffix_len: suffix.len() as u32,
+            live_refs: 0,
         });
+        self.dead_rows += 1;
         id
+    }
+
+    fn add_reference(&mut self, mut dir: u32) {
+        while dir != NO_PARENT {
+            let row = &mut self.entries[dir as usize];
+            row.live_refs += 1;
+            if row.live_refs != 1 {
+                break;
+            }
+            self.dead_rows -= 1;
+            dir = row.parent;
+        }
+    }
+
+    fn remove_reference(&mut self, mut dir: u32) {
+        while dir != NO_PARENT {
+            let row = &mut self.entries[dir as usize];
+            row.live_refs -= 1;
+            if row.live_refs != 0 {
+                break;
+            }
+            self.dead_rows += 1;
+            dir = row.parent;
+        }
+    }
+
+    fn compact_live(&self) -> (Self, Vec<u32>) {
+        let mut table = Self::with_capacity(self.len() - self.dead_rows, 0);
+        let mut remap = vec![NO_PARENT; self.len()];
+        for (old, row) in self.entries.iter().enumerate() {
+            let parent = if row.parent == NO_PARENT {
+                NO_PARENT
+            } else {
+                remap[row.parent as usize]
+            };
+            if row.live_refs != 0 {
+                debug_assert!(row.parent == NO_PARENT || parent != NO_PARENT);
+                let new = table.push(parent, row.mtime, self.suffix(old));
+                remap[old] = new;
+                table.entries[new as usize].live_refs = row.live_refs;
+            } else if parent != NO_PARENT {
+                // 次の差分走査で、空になった子も親の一覧から再発見できるようにする。
+                table.entries[parent as usize].mtime = 0;
+            }
+        }
+        table.dead_rows = 0;
+        table.shrink_to_fit();
+        (table, remap)
     }
 
     #[inline]
@@ -970,6 +1025,8 @@ impl Entry {
 struct SourceData {
     name: String,
     dirs: Arc<DirTable>,
+    /// このソースの項目が連続して並ぶ区間（位置順）。差分追加で末尾に新しい区間ができる。
+    entry_runs: Vec<Range<usize>>,
     /// 走査のルートの行。走査で作った表でなければ `NO_PARENT`
     root: u32,
     /// ディレクトリの形に分けられない項目
@@ -989,12 +1046,52 @@ impl SourceData {
         Self {
             name: name.to_owned(),
             dirs: Arc::new(DirTable::new()),
+            entry_runs: Vec::new(),
             root: NO_PARENT,
             detached: Vec::new(),
             full_crawl_unix: 0,
             incremental_runs: 0,
             fingerprint: 0,
             generation: 0,
+        }
+    }
+
+    fn append_run(&mut self, run: Range<usize>) {
+        if run.is_empty() {
+            return;
+        }
+        if let Some(last) = self.entry_runs.last_mut()
+            && last.end == run.start
+        {
+            last.end = run.end;
+        } else {
+            self.entry_runs.push(run);
+        }
+    }
+
+    fn remap_runs(&mut self, moved_to: &[u32]) {
+        let mut write = 0;
+        for read in 0..self.entry_runs.len() {
+            let positions = &moved_to[self.entry_runs[read].clone()];
+            let Some(start) = positions.iter().position(|&pos| pos != u32::MAX) else {
+                continue;
+            };
+            let end = positions[start..]
+                .iter()
+                .rfind(|&&pos| pos != u32::MAX)
+                .copied()
+                .unwrap();
+            let run = positions[start] as usize..end as usize + 1;
+            if write > 0 && self.entry_runs[write - 1].end == run.start {
+                self.entry_runs[write - 1].end = run.end;
+            } else {
+                self.entry_runs[write] = run;
+                write += 1;
+            }
+        }
+        self.entry_runs.truncate(write);
+        if self.entry_runs.capacity() > write + (write / 4).max(16) {
+            self.entry_runs.shrink_to_fit();
         }
     }
 }
@@ -1596,6 +1693,16 @@ impl Index {
             positions.shrink_to_fit();
             positions
         });
+        // 重なる登録フォルダ（`C:\` と `C:\Users\u` など）は同じファイルを別々のソースとして持つ。
+        // 同じファイルを 2 回読まず、同じ ID の行を 2 つ返さないよう、先に来た 1 件だけにする。
+        // ソースが 1 つだけなら同じパスは出ないので、パスを組み立てる手間をかけない。
+        let dedup = self
+            .sources
+            .iter()
+            .filter(|s| s.root != NO_PARENT && !s.entry_runs.is_empty())
+            .count()
+            > 1;
+        let mut seen: HashMap<String, usize> = HashMap::new();
         for &pos in positions {
             let pos = pos as usize;
             let entry = &self.entries[pos];
@@ -1606,10 +1713,23 @@ impl Index {
             {
                 continue;
             }
-            if !scope.is_empty() {
+            if dedup || !scope.is_empty() {
                 self.path_into(pos, &mut path);
-                if !within(&path, scope) {
+                if !scope.is_empty() && !within(&path, scope) {
                     continue;
+                }
+            }
+            if dedup {
+                // Windows のパスは大文字小文字を区別しない。登録の表記が違っても同じファイルとして扱う
+                let pinned = self.usages.get(pos).pinned;
+                match seen.entry(path.to_lowercase()) {
+                    std::collections::hash_map::Entry::Occupied(first) => {
+                        out.entries[*first.get()].4 |= pinned;
+                        continue;
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(out.entries.len());
+                    }
                 }
             }
             let at = u32::try_from(out.names.len()).expect("内容検索の名前が 4 GB を超えた");
@@ -1695,7 +1815,7 @@ impl Index {
         data.generation += 1;
         self.replace_entries_inner(
             sid,
-            keep,
+            Some(keep),
             None,
             kept,
             NewEntries {
@@ -1707,6 +1827,7 @@ impl Index {
             true,
             finalize,
         );
+        self.initialize_dir_references(sid);
     }
 
     /// 手動投入ソース（`SOURCE_MANUAL`）の全件を差し替える。
@@ -1839,11 +1960,42 @@ impl Index {
             },
             full,
         );
-        Ok(self
-            .entries
+        self.initialize_dir_references(sid);
+        Ok(self.sources[sid as usize]
+            .entry_runs
             .iter()
-            .filter(|e| u32::from(e.source) == sid)
-            .count())
+            .map(Range::len)
+            .sum())
+    }
+
+    fn initialize_dir_references(&mut self, sid: u32) {
+        let data = &mut self.sources[sid as usize];
+        let table = Arc::make_mut(&mut data.dirs);
+        table.add_reference(data.root);
+        for run in &data.entry_runs {
+            for entry in &self.entries[run.clone()] {
+                if !entry.is_detached() {
+                    table.add_reference(entry.dir);
+                }
+            }
+        }
+    }
+
+    fn compact_source_dirs(&mut self, sid: u32) {
+        let data = &mut self.sources[sid as usize];
+        let (dirs, remap) = data.dirs.compact_live();
+        for run in &data.entry_runs {
+            for entry in &mut self.entries[run.clone()] {
+                if !entry.is_detached() {
+                    entry.dir = remap[entry.dir as usize];
+                    debug_assert_ne!(entry.dir, NO_PARENT);
+                }
+            }
+        }
+        if data.root != NO_PARENT {
+            data.root = remap[data.root as usize];
+        }
+        data.dirs = Arc::new(dirs);
     }
 
     /// 指定ソースのうち、`scopes` の各場所とその配下にある項目だけを差し替える（変更監視からの差分の取り込み）。
@@ -1884,6 +2036,8 @@ impl Index {
         // 範囲の中・親のディレクトリのパス → 行（新しく入る項目の行を探すのに使う）
         let mut known: HashMap<String, u32> = HashMap::new();
         let mut buf = String::new();
+        let mut cleared = Vec::new();
+        let mut has_scope_rows = false;
         for (d, info) in dirs.entries.iter().enumerate() {
             let inside = info.parent != NO_PARENT && state[info.parent as usize] == INSIDE;
             if inside {
@@ -1903,26 +2057,34 @@ impl Index {
                     }
                 }
             }
+            if state[d] == INSIDE {
+                cleared.push(d as u32);
+            }
             if state[d] != OUTSIDE {
-                if buf.is_empty() || inside {
-                    buf.clear();
-                    push_dir_path(dirs, d as u32, &mut buf);
+                has_scope_rows = true;
+                if !prepared.dirs.is_empty() {
+                    if inside {
+                        buf.clear();
+                        push_dir_path(dirs, d as u32, &mut buf);
+                    }
+                    known.insert(buf.clone(), d as u32);
                 }
-                known.insert(buf.clone(), d as u32);
             }
         }
 
         // 2. 範囲の中の項目を外す
-        let mut keep = vec![true; self.entries.len()];
-        let mut removed = 0;
         let mut removed_positions: Vec<usize> = Vec::new();
-        let mut cleared: Vec<u32> = (0..dirs.len() as u32)
-            .filter(|&d| state[d as usize] == INSIDE)
-            .collect();
         let mut last_dir = u32::MAX;
         let mut dir_path = String::new();
-        for (pos, entry) in self.entries.iter().enumerate() {
-            if u32::from(entry.source) != sid || entry.is_detached() {
+        for pos in data
+            .entry_runs
+            .iter()
+            .filter(|_| has_scope_rows)
+            .cloned()
+            .flatten()
+        {
+            let entry = &self.entries[pos];
+            if entry.is_detached() {
                 continue;
             }
             let hit = match state[entry.dir as usize] {
@@ -1945,11 +2107,10 @@ impl Index {
                 _ => false,
             };
             if hit {
-                keep[pos] = false;
-                removed += 1;
                 removed_positions.push(pos);
             }
         }
+        let removed = removed_positions.len();
 
         // 範囲の中身が前と同じなら、項目表は触らない（一時ファイルが作られて消えた、フォルダの時刻だけが変わった、など）。
         // 項目表の詰め直しと位置表の直しは全件に比例するので、数百万件の索引ではロックを数十 ms 持つ。
@@ -1957,13 +2118,28 @@ impl Index {
         if self.scope_unchanged(&removed_positions, &known, &prepared) {
             let data = &mut self.sources[sid as usize];
             data.generation += 1;
-            let table = Arc::make_mut(&mut data.dirs);
-            for d in cleared {
-                table.entries[d as usize].mtime = 0;
+            if !cleared.is_empty() {
+                let table = Arc::make_mut(&mut data.dirs);
+                for d in cleared {
+                    table.entries[d as usize].mtime = 0;
+                }
             }
             return removed;
         }
-        let kept = self.collect_kept(sid, &keep);
+        let mut kept = HashMap::new();
+        let mut id = String::new();
+        let keep = (removed != 0).then(|| {
+            let mut keep = vec![true; self.entries.len()];
+            for &pos in &removed_positions {
+                keep[pos] = false;
+                let usage = self.usages.get(pos);
+                if usage.is_used() {
+                    self.id_into(pos, &mut id);
+                    kept.insert(id.clone(), *usage);
+                }
+            }
+            keep
+        });
 
         // 3. 表を整える。更新時刻を消し、新しく入るディレクトリの行を足す
         let PreparedItems {
@@ -1981,6 +2157,9 @@ impl Index {
         for d in cleared {
             table.entries[d as usize].mtime = 0;
         }
+        for pos in removed_positions {
+            table.remove_reference(self.entries[pos].dir);
+        }
         let mut local_to_row: Vec<u32> = Vec::with_capacity(new_dirs.len());
         for (idx, info) in new_dirs.entries.iter().enumerate() {
             let suffix = new_dirs.suffix(idx);
@@ -1994,6 +2173,26 @@ impl Index {
             };
             local_to_row.push(row);
         }
+        // 起動時に無かった登録フォルダが変更監視で戻ったときは、走査のルートがまだ無い。
+        // ルートが無いソースは内容検索から外れるので、戻った範囲にルート自身の行があれば、それをルートにする。
+        // 無ければ（空のフォルダなど）ルートは無いまま。ルートは走査（`apply_crawl`）と同じく参照を 1 つ持つ。
+        let new_root = (data.root == NO_PARENT && !new_dirs.is_empty())
+            .then(|| {
+                let wanted = source.trim_end_matches(['\\', '/']);
+                (0..new_dirs.len())
+                    .find(|&i| {
+                        new_dirs
+                            .suffix(i)
+                            .trim_end_matches(['\\', '/'])
+                            .eq_ignore_ascii_case(wanted)
+                    })
+                    .map(|i| local_to_row[i])
+            })
+            .flatten();
+        if let Some(row) = new_root {
+            data.root = row;
+            table.add_reference(row);
+        }
         // 分けられなかった項目は表の外に持つ。このソースの一覧に足す
         let base = data.detached.len() as u32;
         data.detached.extend(detached);
@@ -2001,11 +2200,14 @@ impl Index {
             entry.dir = if entry.is_detached() {
                 DETACHED | (base + entry.detached_index() as u32)
             } else {
-                local_to_row[entry.dir as usize]
+                let row = local_to_row[entry.dir as usize];
+                table.add_reference(row);
+                row
             };
         }
+        let compact_dirs = table.dead_rows >= 256 && table.dead_rows >= table.len().div_ceil(4);
 
-        self.replace_entries(
+        self.replace_entries_inner(
             sid,
             keep,
             None,
@@ -2017,7 +2219,11 @@ impl Index {
                 texts,
             },
             false,
+            true,
         );
+        if compact_dirs {
+            self.compact_source_dirs(sid);
+        }
         removed
     }
 
@@ -2169,6 +2375,9 @@ impl Index {
         self.alias_flat.truncate(write_alias);
         self.alias_start = start;
         self.usages.remap(&moved_to);
+        for source in &mut self.sources {
+            source.remap_runs(&moved_to);
+        }
         moved_to
     }
 
@@ -2184,14 +2393,14 @@ impl Index {
         new: NewEntries,
         rebuild_all: bool,
     ) {
-        self.replace_entries_inner(sid, keep, remap, kept, new, rebuild_all, true);
+        self.replace_entries_inner(sid, Some(keep), remap, kept, new, rebuild_all, true);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn replace_entries_inner(
         &mut self,
         sid: u32,
-        keep: Vec<bool>,
+        keep: Option<Vec<bool>>,
         remap: Option<&[u32]>,
         mut kept: HashMap<String, Usage>,
         new: NewEntries,
@@ -2209,16 +2418,17 @@ impl Index {
             self.texts.len() + new_texts.len() <= u32::MAX as usize,
             "索引の文字列領域が 4 GB を超えた"
         );
-        if let Some(remap) = remap {
-            for (entry, &k) in self.entries.iter_mut().zip(&keep) {
+        if let (Some(remap), Some(keep)) = (remap, &keep) {
+            for (entry, &k) in self.entries.iter_mut().zip(keep) {
                 if k && u32::from(entry.source) == sid && !entry.is_detached() {
                     entry.dir = remap[entry.dir as usize];
                 }
             }
         }
         let previous_groups = self.duplicate_aliases.take();
-        let moved_to = crate::measure!(19, self.compact(&keep));
-        drop(keep);
+        self.content_positions.take();
+        // 追加だけなら、既存の位置・並びはすべてそのまま使える。
+        let moved_to = keep.map(|keep| crate::measure!(19, self.compact(&keep)));
         let old_len = self.entries.len();
         let added = new_entries.len();
 
@@ -2261,6 +2471,7 @@ impl Index {
                 self.usages.used.push(((old_len + pushed) as u32, usage));
             }
         }
+        self.sources[sid as usize].append_run(old_len..old_len + added);
         self.alias_flat
             .extend(new_aliases.into_iter().map(|mut alias| {
                 alias.off += base_text;
@@ -2306,7 +2517,7 @@ impl Index {
         if rebuild_all || added > 4096 || added * 8 > len {
             self.rebuild_by_id();
         } else {
-            self.patch_by_id(&moved_to, old_len);
+            self.patch_by_id(moved_to.as_deref(), old_len);
         }
         if self.by_id.capacity() > self.by_id.len() + self.by_id.len() / 4 {
             self.by_id.shrink_to_fit();
@@ -2321,23 +2532,26 @@ impl Index {
             && added * 8 <= len
             && let Some(previous) = previous_groups
         {
-            let mut shared_count = 0;
+            let mut shared_count = previous.shared_count;
             let mut representatives = previous.representatives;
-            representatives.fill(u32::MAX);
             let mut entries = previous.entries;
-            // 新しい位置は元の位置以下なので、未読のグループを壊さず前へ詰められる。
-            for (old, &new) in moved_to.iter().enumerate() {
-                if new == u32::MAX {
-                    continue;
+            if let Some(moved_to) = moved_to {
+                shared_count = 0;
+                representatives.fill(u32::MAX);
+                // 新しい位置は元の位置以下なので、未読のグループを壊さず前へ詰められる。
+                for (old, new) in moved_to.into_iter().enumerate() {
+                    if new == u32::MAX {
+                        continue;
+                    }
+                    let group = entries[old];
+                    entries[new as usize] = group;
+                    shared_count += usize::from(group != u32::MAX);
+                    if group != u32::MAX && representatives[group as usize] == u32::MAX {
+                        representatives[group as usize] = new;
+                    }
                 }
-                let group = entries[old];
-                entries[new as usize] = group;
-                shared_count += usize::from(group != u32::MAX);
-                if group != u32::MAX && representatives[group as usize] == u32::MAX {
-                    representatives[group as usize] = new;
-                }
+                entries.truncate(old_len);
             }
-            entries.truncate(old_len);
             entries.resize(len, u32::MAX);
             if added <= 16 {
                 // 数件の更新では、短い文字列の比較で引く。全グループのハッシュ表を作らない。
@@ -2407,12 +2621,14 @@ impl Index {
 
     /// `by_id` を、外した項目の位置の付け替えと、足した項目（`old_len..`）の差し込みで直す。
     /// 全件を ID で並べ直すと、数十万件では変更 1 件ごとにロックを長く持つ。
-    fn patch_by_id(&mut self, moved_to: &[u32], old_len: usize) {
-        self.by_id.retain_mut(|pos| {
-            let to = moved_to[*pos as usize];
-            *pos = to;
-            to != u32::MAX
-        });
+    fn patch_by_id(&mut self, moved_to: Option<&[u32]>, old_len: usize) {
+        if let Some(moved_to) = moved_to {
+            self.by_id.retain_mut(|pos| {
+                let to = moved_to[*pos as usize];
+                *pos = to;
+                to != u32::MAX
+            });
+        }
         let mut buf = String::new();
         let mut added: Vec<(String, u32)> = (old_len..self.entries.len())
             .map(|pos| {
@@ -2496,7 +2712,12 @@ impl Index {
     /// 保持しているヒープ量の内訳（要求したバイト数の概算。計測用）。
     pub fn memory_breakdown(&self) -> Vec<(&'static str, usize)> {
         use std::mem::size_of;
-        let entries = self.entries.capacity() * size_of::<Entry>();
+        let entries = self.entries.capacity() * size_of::<Entry>()
+            + self
+                .sources
+                .iter()
+                .map(|s| s.entry_runs.capacity() * size_of::<Range<usize>>())
+                .sum::<usize>();
         let detached: usize = self
             .sources
             .iter()
@@ -3082,12 +3303,15 @@ mod tests {
             .unwrap();
         assert!(index.texts.capacity() >= index.texts.len() + TEXT_SLACK);
         let pointer = index.texts.as_ptr();
+        index.alias_start.reserve(1);
+        let aliases = index.alias_start.as_ptr();
         index.replace_within(
             r"C:\data",
             &[r"C:\data\added.txt".into()],
             PreparedItems::new(vec![at(r"C:\data\added.txt")]),
         );
         assert_eq!(index.texts.as_ptr(), pointer);
+        assert_eq!(index.alias_start.as_ptr(), aliases);
         assert_eq!(index.len(), 3316);
         assert!(index.position_of(r"C:\data\added.txt").is_some());
     }
@@ -3505,6 +3729,107 @@ mod tests {
     }
 
     #[test]
+    fn replace_within_on_a_source_without_a_crawl_root_gives_it_one_for_content_search() {
+        let mut index = Index::new();
+        // 起動時に無かった登録フォルダ（`replace_source(.., 空)`）が、変更監視で戻る
+        index.replace_source(r"C:\data", Vec::new());
+        let query = crate::query::parse("needle");
+        assert_eq!(index.content_candidates(&query, "").iter().count(), 0);
+
+        let removed = index.replace_within(
+            r"C:\data",
+            &[r"C:\data".into()],
+            PreparedItems::new(vec![
+                Item::at_path(ItemKind::Folder, r"C:\data\sub".into()),
+                Item::at_path(ItemKind::File, r"C:\data\a.txt".into()),
+                Item::at_path(ItemKind::File, r"C:\data\sub\b.md".into()),
+                Item::at_path(ItemKind::File, r"C:\data\c.exe".into()),
+            ]),
+        );
+        assert_eq!(removed, 0);
+        let data = &index.sources[index.source_ids[r"c:\data"] as usize];
+        assert_ne!(data.root, NO_PARENT);
+        let mut paths: Vec<_> = index
+            .content_candidates(&query, "")
+            .iter()
+            .map(|(item, _)| item.path().to_owned())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec![r"C:\data\a.txt", r"C:\data\sub\b.md"]);
+
+        // ルートの行は参照を持ち続け、次の差分の取り込みでも内容検索から外れない
+        index.replace_within(
+            r"C:\data",
+            &[r"C:\data\sub".into()],
+            PreparedItems::new(vec![Item::at_path(
+                ItemKind::File,
+                r"C:\data\sub\d.rs".into(),
+            )]),
+        );
+        let mut paths: Vec<_> = index
+            .content_candidates(&query, "")
+            .iter()
+            .map(|(item, _)| item.path().to_owned())
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec![r"C:\data\a.txt", r"C:\data\sub\d.rs"]);
+    }
+
+    #[test]
+    fn content_candidates_return_one_row_for_a_file_in_overlapping_folders() {
+        let mut index = Index::new();
+        let crawl = |index: &mut Index, root: &str, dirs: Vec<DirNode>| {
+            let plan = index.crawl_plan(root, 0, 0);
+            let prepared = PreparedCrawl::new(dirs, &plan, 0);
+            index.apply_crawl(root, prepared).unwrap();
+        };
+        let dir = |parent: u32, suffix: &str, files: &[&str]| DirNode {
+            parent,
+            suffix: suffix.into(),
+            mtime: 0,
+            prev: NO_PREV,
+            children: Some(
+                files
+                    .iter()
+                    .map(|f| ((*f).into(), ItemKind::File))
+                    .collect::<Vec<_>>()
+                    .into(),
+            ),
+        };
+        crawl(
+            &mut index,
+            r"C:\data",
+            vec![
+                dir(NO_PARENT, r"C:\data\", &["a.txt"]),
+                dir(0, r"sub\", &["b.md"]),
+            ],
+        );
+        // 大文字小文字だけ違う表記で、内側のフォルダも登録されている
+        crawl(
+            &mut index,
+            r"c:\DATA\sub",
+            vec![dir(NO_PARENT, r"c:\DATA\sub\", &["b.md", "z.txt"])],
+        );
+        index.set_pinned(r"c:\DATA\sub\b.md", true);
+
+        let query = crate::query::parse("needle");
+        let rows: Vec<_> = index
+            .content_candidates(&query, "")
+            .iter()
+            .map(|(item, pinned)| (item.path().to_lowercase(), pinned))
+            .collect();
+        let mut paths: Vec<_> = rows.iter().map(|(p, _)| p.clone()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![r"c:\data\a.txt", r"c:\data\sub\b.md", r"c:\data\sub\z.txt"],
+            "同じファイルは 1 行"
+        );
+        let scoped = index.content_candidates(&query, r"C:\data\sub");
+        assert_eq!(scoped.iter().count(), 2, "範囲を絞っても重ならない");
+    }
+
+    #[test]
     fn a_file_keeps_only_its_path() {
         let path = r"C:\work\見積.xlsx";
         let item = Item::at_path(ItemKind::File, path.to_owned());
@@ -3708,6 +4033,93 @@ mod tests {
         let removed = idx.replace_within(r"C:\r", &[r"C:\r\c".into()], PreparedItems::new(vec![]));
         assert_eq!(removed, 0);
         assert_eq!(idx.len(), 3);
+    }
+
+    #[test]
+    fn replace_within_reclaims_dead_rows_without_changing_live_paths() {
+        let source = r"C:\r";
+        let nested = r"C:\r\kept\nested\report.txt";
+        let mut children = CrawlChildrenBuilder::default();
+        children.push("report.txt", ItemKind::File);
+        let mut index = Index::new();
+        index.load_snapshot(Snapshot {
+            sources: vec![SnapshotSource {
+                name: source.into(),
+                root: 1,
+                dirs: vec![
+                    SnapshotDir {
+                        parent: NO_PARENT,
+                        suffix: r"C:\r\old\".into(),
+                        mtime: 0,
+                        children: CrawlChildren::default(),
+                    },
+                    SnapshotDir {
+                        parent: NO_PARENT,
+                        suffix: r"C:\r\".into(),
+                        mtime: 0,
+                        children: CrawlChildren::default(),
+                    },
+                    SnapshotDir {
+                        parent: 1,
+                        suffix: r"kept\".into(),
+                        mtime: 0,
+                        children: CrawlChildren::default(),
+                    },
+                    SnapshotDir {
+                        parent: 2,
+                        suffix: r"nested\".into(),
+                        mtime: 0,
+                        children: children.finish(),
+                    },
+                ],
+                ..SnapshotSource::default()
+            }],
+        });
+        let other = r"D:\other\report.txt";
+        index.replace_source("other", vec![at(other)]);
+        index.set_pinned(nested, true);
+
+        let appended = r"C:\r\stay\report.txt";
+        for i in 0..800 {
+            if i == 200 {
+                index.replace_within(
+                    source,
+                    &[appended.into()],
+                    PreparedItems::new(vec![at(appended)]),
+                );
+            }
+            let scope = [format!(r"C:\r\temp-{i}")];
+            let path = format!(r"{}\file.txt", scope[0]);
+            assert_eq!(
+                index.replace_within(source, &scope, PreparedItems::new(vec![at(&path)])),
+                0
+            );
+            assert!(index.position_of(&path).is_some());
+            assert_eq!(
+                index.replace_within(source, &scope, PreparedItems::new(vec![])),
+                1
+            );
+            assert!(index.position_of(&path).is_none());
+            assert!(index.dir_rows() <= 5 + 255);
+        }
+        let data = &index.sources[0];
+        assert_eq!(data.root, 0);
+        assert_eq!(data.dirs.entries[1].parent, 0);
+        assert_eq!(data.dirs.entries[2].parent, 1);
+        assert_eq!(index.len(), 3);
+        for path in [nested, other, appended] {
+            let pos = index.position_of(path).unwrap();
+            assert_eq!(index.item_at(pos).path(), path);
+        }
+        assert!(
+            index
+                .usages()
+                .get(index.position_of(nested).unwrap())
+                .pinned
+        );
+        let hits = crate::ranking::search(&index, "report", 0, 10, &Default::default());
+        assert_eq!(hits.len(), 3);
+        assert_eq!(hits[0].id, nested);
     }
 
     #[test]

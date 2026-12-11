@@ -13,6 +13,8 @@ use rune::{
 
 use friday_ui::FridayUiState;
 
+use crate::deadline_timer::DeadlineTimer;
+
 /// C# `NoticeKind`: picks the face.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -120,7 +122,6 @@ pub fn show(title: &str, message: &str, kind: NoticeKind, action: Option<(&str, 
     } else {
         DURATION
     };
-    let timer = handle.clone();
     handle.update(move |s, _| {
         s.title = title;
         s.message = message;
@@ -128,29 +129,34 @@ pub fn show(title: &str, message: &str, kind: NoticeKind, action: Option<(&str, 
         s.action = action;
         s.generation += 1;
         s.pointer_over = false;
-        schedule_hide(timer, s.generation, duration);
+        schedule_hide(s.generation, duration);
     });
     handle.show();
 }
 
-fn schedule_hide(handle: OverlayHandle<NoticeState>, generation: u64, after: Duration) {
-    let _ = std::thread::Builder::new()
-        .name("friday-notice".to_owned())
-        .spawn(move || {
-            std::thread::sleep(after);
-            let hide = handle.clone();
-            handle.update(move |s, _| {
-                if s.generation != generation {
-                    return;
-                }
-                if s.pointer_over {
-                    // C#: the notice stays while the pointer is over it; look again shortly.
-                    schedule_hide(hide, generation, Duration::from_secs(2));
-                } else {
-                    hide.hide();
-                }
-            });
-        });
+/// The notice's one timer thread (audit M03): every show moves its deadline.
+static HIDE_TIMER: DeadlineTimer = DeadlineTimer::new("friday-notice", hide_if_current);
+
+fn schedule_hide(generation: u64, after: Duration) {
+    HIDE_TIMER.schedule(after, generation);
+}
+
+fn hide_if_current(generation: u64) {
+    let Some(handle) = HANDLE.get() else {
+        return;
+    };
+    let hide = handle.clone();
+    handle.update(move |s, _| {
+        if s.generation != generation {
+            return;
+        }
+        if s.pointer_over {
+            // C#: the notice stays while the pointer is over it; look again shortly.
+            schedule_hide(generation, Duration::from_secs(2));
+        } else {
+            hide.hide();
+        }
+    });
 }
 
 fn dismiss(s: &mut NoticeState) {

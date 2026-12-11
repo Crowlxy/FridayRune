@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use friday_core::models::{BackupCategory, BackupOpened, BackupPreviewSection, BackupResultLine};
@@ -528,28 +528,28 @@ fn str_of<'a>(item: &'a Value, key: &str) -> &'a str {
 /// Reads a backup (C# `BackupFile.Read`): too big, unreadable, not a backup, newer format, or
 /// settings of the wrong shape give the reason to show.
 pub fn read_file(path: &Path) -> Result<BackupContents, String> {
-    let meta = fs::metadata(path).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
+    let file = fs::File::open(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
             "ファイルが見つかりません。".to_owned()
         } else {
             format!("ファイルを読めません: {error}")
         }
     })?;
-    if meta.len() > MAX_BYTES {
-        return Err(format!(
-            "ファイルが大きすぎます（{} MB まで）。",
-            MAX_BYTES / 1024 / 1024
-        ));
-    }
-    let mut text = String::new();
-    fs::File::open(path)
-        .and_then(|mut file| file.read_to_string(&mut text))
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("ファイルを読めません: {error}"))?;
-    parse(&text)
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(size_limit_error().to_string());
+    }
+    parse(std::str::from_utf8(&bytes).map_err(|_| NOT_BACKUP.to_owned())?)
 }
 
 /// C# `BackupFile.Parse`, plus Friday (Rust) `friday-backup-v1` files from earlier versions.
 pub fn parse(json: &str) -> Result<BackupContents, String> {
+    if json.len() as u64 > MAX_BYTES {
+        return Err(size_limit_error().to_string());
+    }
     let doc = serde_json::from_str::<Map<String, Value>>(json.trim_start_matches('\u{FEFF}'))
         .map_err(|_| NOT_BACKUP.to_owned())?;
     if doc.get("format").and_then(Value::as_str) == Some("friday-backup-v1") {
@@ -770,6 +770,10 @@ fn read_json_file(path: &Path) -> Result<Option<Value>, ()> {
 
 /// Reads the current settings, snippets, notes and tiles from disk.
 pub fn load_current(paths: &FridayPaths) -> BackupCurrent {
+    load_current_with_notes(paths, true).0
+}
+
+fn load_current_with_notes(paths: &FridayPaths, include_notes: bool) -> (BackupCurrent, usize) {
     let loaded = LoadedSettings::load(paths);
     let notes_dir = crate::storage::notes_dir(paths, &loaded.settings.notes_folder);
     let (snippets, snippets_unreadable) = match read_json_file(&paths.snippets_json()) {
@@ -791,16 +795,24 @@ pub fn load_current(paths: &FridayPaths) -> BackupCurrent {
         },
         Err(()) => (Vec::new(), true),
     };
-    BackupCurrent {
-        settings_broken: loaded.parse_failed,
-        settings_raw: LoadedSettings::normalized_raw(loaded.raw),
-        snippets,
-        snippets_unreadable,
-        notes: read_notes(&notes_dir).0,
-        notes_dir,
-        tiles,
-        tiles_unreadable,
-    }
+    let (notes, skipped) = if include_notes {
+        read_notes(&notes_dir)
+    } else {
+        (Vec::new(), 0)
+    };
+    (
+        BackupCurrent {
+            settings_broken: loaded.parse_failed,
+            settings_raw: LoadedSettings::normalized_raw(loaded.raw),
+            snippets,
+            snippets_unreadable,
+            notes,
+            notes_dir,
+            tiles,
+            tiles_unreadable,
+        },
+        skipped,
+    )
 }
 
 /// Top-level `.md` notes of `dir` (C# `BackupService.ReadNotes`); unreadable ones are counted.
@@ -969,12 +981,40 @@ fn compose(
     doc
 }
 
-fn write_document(path: &Path, doc: &Map<String, Value>) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+fn size_limit_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "ファイルが大きすぎます（{} MB まで）。",
+            MAX_BYTES / 1024 / 1024
+        ),
+    )
+}
+
+#[derive(Default)]
+struct BackupBuffer(Vec<u8>);
+
+impl Write for BackupBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if (self.0.len() as u64).saturating_add(bytes.len() as u64) > MAX_BYTES {
+            return Err(size_limit_error());
+        }
+        self.0.write(bytes)
     }
-    let bytes = serde_json::to_vec_pretty(doc).map_err(std::io::Error::other)?;
-    write_atomic(path, &bytes)
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_document(doc: &Map<String, Value>) -> io::Result<Vec<u8>> {
+    let mut bytes = BackupBuffer::default();
+    serde_json::to_writer_pretty(&mut bytes, doc).map_err(io::Error::from)?;
+    Ok(bytes.0)
+}
+
+fn write_document(path: &Path, doc: &Map<String, Value>) -> io::Result<()> {
+    write_atomic(path, &serialize_document(doc)?)
 }
 
 /// Writes `selected` to `path` (C# `BackupService.Export`). A broken settings file or unreadable
@@ -986,7 +1026,8 @@ pub fn export(
     usage: &[UsageRecord],
     learning: &[LearningRecord],
 ) -> Result<String, String> {
-    let mut current = load_current(paths);
+    let (current, skipped_notes) =
+        load_current_with_notes(paths, selected.contains(&BackupCategory::Notes));
     let touches_settings = selected.iter().any(|c| {
         matches!(
             c,
@@ -1004,12 +1045,6 @@ pub fn export(
     }
     if selected.contains(&BackupCategory::Tiles) && current.tiles_unreadable {
         return Err("タイルのファイルを読めないため、書き出しませんでした。".into());
-    }
-    let mut skipped_notes = 0;
-    if selected.contains(&BackupCategory::Notes) {
-        let (notes, skipped) = read_notes(&current.notes_dir);
-        current.notes = notes;
-        skipped_notes = skipped;
     }
     let doc = compose(selected, &current, usage, learning, chrono::Local::now());
     write_document(path, &doc).map_err(|error| format!("書き出せませんでした: {error}"))?;
@@ -1865,7 +1900,11 @@ fn write_pre_import(
     let now = chrono::Local::now();
     let dir = paths.local.join("backups");
     let path = dir.join(pre_import_file_name(now));
-    write_document(&path, &compose(&all, current, usage, learning, now))?;
+    // Check the bytes before they are published: a backup that does not read back must never
+    // appear under its final name (it would count as the safety copy and push out a good one).
+    let bytes = serialize_document(&compose(&all, current, usage, learning, now))?;
+    verify_pre_import_bytes(&bytes)?;
+    write_atomic(&path, &bytes)?;
     let names: Vec<String> = fs::read_dir(&dir)?
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -1878,6 +1917,13 @@ fn write_pre_import(
         }
     }
     Ok(path)
+}
+
+/// Reads the staged pre-import backup back the way [`read_file`] would, before it is published.
+fn verify_pre_import_bytes(bytes: &[u8]) -> io::Result<()> {
+    let invalid = |error: String| io::Error::new(io::ErrorKind::InvalidData, error);
+    let text = std::str::from_utf8(bytes).map_err(|_| invalid(NOT_BACKUP.to_owned()))?;
+    parse(text).map(drop).map_err(invalid)
 }
 
 /// Summary of an opened file for the settings screen.
@@ -1909,6 +1955,43 @@ mod tests {
         ));
         fs::create_dir_all(&root).unwrap();
         root
+    }
+
+    #[test]
+    fn pre_import_bytes_are_checked_before_they_are_published() {
+        assert!(verify_pre_import_bytes(b"not a backup").is_err());
+        assert!(verify_pre_import_bytes(&[0xFF, 0xFE, 0x00]).is_err());
+        assert!(verify_pre_import_bytes(br#"{"format":1}"#).is_ok());
+    }
+
+    #[test]
+    fn export_import_and_pre_import_backup_enforce_the_same_limit() {
+        let root = temp_root("backup-size-limit");
+        let paths = FridayPaths::from_root(&root);
+        let notes = paths.default_notes_dir();
+        fs::create_dir_all(&notes).unwrap();
+        let big_note = notes.join("large.md");
+        let data = vec![b'a'; MAX_BYTES as usize + 1];
+        fs::write(&big_note, &data).unwrap();
+        let oversized = root.join("oversized.fridaybackup");
+        fs::write(&oversized, data).unwrap();
+        let destination = root.join("export.fridaybackup");
+        fs::write(&destination, "previous export").unwrap();
+        let limit = size_limit_error().to_string();
+
+        assert!(read_file(&oversized).unwrap_err().contains(&limit));
+        let error = export(&paths, &destination, &[BackupCategory::Notes], &[], &[]).unwrap_err();
+        assert!(error.contains(&limit), "{error}");
+        assert_eq!(fs::read_to_string(destination).unwrap(), "previous export");
+
+        let incoming =
+            parse(r#"{"format":1,"notes":[{"title":"new","text":"new body"}]}"#).unwrap();
+        let error = import(&paths, &incoming, &[BackupCategory::Notes], &[], &[])
+            .err()
+            .unwrap();
+        assert!(error.contains(&limit), "{error}");
+        assert!(!notes.join("new.md").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

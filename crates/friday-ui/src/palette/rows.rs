@@ -552,11 +552,18 @@ pub fn item_row(
 
 /// Split-pane list row: [24 icon] [prefix] title … trailing (+ optional Ctrl+N keycaps).
 pub struct ListRow<'a> {
+    /// Stable item id: the row key, so hover state follows the item when the list reorders.
+    pub id: &'a str,
     pub title: &'a str,
     pub prefix: Option<&'a str>,
     pub ranges: &'a [MatchRange],
     pub trailing: Option<El>,
     pub icon: El,
+}
+
+/// Element key of a split-pane row, from the item's stable id.
+pub fn split_row_key(id: &str) -> String {
+    format!("split-row-{id}")
 }
 
 pub fn list_row(r: ListRow<'_>, selected: bool, idx: usize, t: &FridayTheme) -> El {
@@ -572,7 +579,7 @@ pub fn list_row(r: ListRow<'_>, selected: bool, idx: usize, t: &FridayTheme) -> 
         );
     }
     main = main.child(highlighted_title(r.title, r.ranges, t));
-    let mut el_row = row_shell(format!("split-row-{idx}"), r.title, selected, idx, t)
+    let mut el_row = row_shell(split_row_key(r.id), r.title, selected, idx, t)
         .child(r.icon)
         .child(main);
     if let Some(tr) = r.trailing {

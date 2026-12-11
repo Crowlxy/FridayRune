@@ -104,7 +104,7 @@ pub const CLIPBOARD_CLEAR_ALL: &str = "clipboard:clear-all";
 pub const AI_BROWSER_OPEN: &str = "ai:browser-open";
 
 /// Most unique OS icons kept as live `rune::Pixels` handles (each one owns an atlas slot).
-pub const ICON_CACHE_CAPACITY: usize = 512;
+pub const ICON_CACHE_CAPACITY: usize = 192;
 /// Icons kept after `release_idle_caches` while every window is hidden.
 pub const IDLE_ICON_CACHE_CAPACITY: usize = 64;
 /// Decoded preview images (File Search / Clipboard) kept as textures: the selected one and a few
@@ -327,6 +327,8 @@ pub struct FridayUiState {
     pub app_filter: TextEdit,
     /// Settings › アプリ: the app whose aliases are being edited in `app_alias_input`.
     pub app_alias_id: Option<String>,
+    /// Filtered Settings › アプリ rows between frames.
+    pub(crate) app_list_cache: RefCell<crate::settings_view::controls::AppListCache>,
     pub app_alias_input: TextEdit,
     /// Settings › バックアップ: categories ticked for 「書き出す…」 (C# `ExportChecks`).
     pub backup_export: Vec<BackupCategory>,
@@ -362,6 +364,8 @@ pub struct FridayUiState {
     note_search_due: Option<f64>,
     /// Text length after the last edit the Notes state saw (detects a single typed space).
     note_seen_len: usize,
+    /// Derived per-note data (UTF-16 length, line formatting, markdown spans) for the view.
+    pub(crate) note_view_cache: RefCell<notes::NoteViewCache>,
     pub note_rename: Option<(String, TextEdit)>,
     pub note_trash: Option<String>,
     note_find_anchor: usize,
@@ -454,6 +458,8 @@ pub struct FridayUiState {
     pub snippet_items: Vec<SnippetEntry>,
     pub task_items: Vec<TaskEntry>,
     pub preview: PreviewData,
+    /// Item `preview` was just built for; the next `select` of that same item skips rebuilding it.
+    preview_synced: Option<ItemId>,
 
     // Native window state reported by `friday-app`
     pub window_visible: bool,
@@ -625,6 +631,7 @@ impl FridayUiState {
             shared_file_input: TextEdit::new(""),
             shared_file_pick_requested: false,
             app_alias_id: None,
+            app_list_cache: RefCell::default(),
             app_alias_input: TextEdit::new(""),
             backup_opened: None,
             backup_import: Vec::new(),
@@ -648,6 +655,7 @@ impl FridayUiState {
             note_switcher_hovered: None,
             note_search_due: None,
             note_seen_len: 0,
+            note_view_cache: RefCell::default(),
             note_rename: None,
             note_trash: None,
             note_find_anchor: 0,
@@ -709,6 +717,7 @@ impl FridayUiState {
             snippet_items: Vec::new(),
             task_items: Vec::new(),
             preview: empty_preview(),
+            preview_synced: None,
             window_visible: true,
             ctrl_held: false,
             hide_requested: false,
@@ -800,6 +809,7 @@ impl FridayUiState {
             .trim_to(IDLE_ICON_CACHE_CAPACITY);
         self.launcher_rows_cache.borrow_mut().take();
         self.preview = empty_preview();
+        self.preview_synced = None;
         self.search_page.items = Vec::new();
         self.search_page.fallbacks = Vec::new();
         self.search_page.status_notice = None;
@@ -1174,7 +1184,7 @@ impl FridayUiState {
     }
 
     /// Viewport key and row key of the selected row, as the views key them, so keyboard
-    /// navigation can scroll it into view. File Search rows are `virtual_rows` keyed `row-{i}`.
+    /// navigation can scroll it into view. File Search rows are `virtual_rows` keyed `row-{item id}`.
     pub fn selected_row_key(&self) -> Option<(&'static str, String)> {
         let list = self.list_viewport_key()?;
         if self.selected >= self.selectable_count() {
@@ -1182,7 +1192,9 @@ impl FridayUiState {
         }
         let i = self.selected;
         let row = match self.mode {
-            PaletteMode::Launcher if self.is_content_search() => format!("row-{i}"),
+            PaletteMode::Launcher if self.is_content_search() => {
+                format!("row-{}", self.selected_search_item()?.id.0)
+            }
             PaletteMode::Launcher => {
                 if self.ai_ask.is_some() && i == 0 {
                     "ai-ask-row".to_owned()
@@ -1196,8 +1208,9 @@ impl FridayUiState {
                     format!("item-{i}-{}", self.selected_search_item()?.id.0)
                 }
             }
-            PaletteMode::FileSearch => format!("row-{i}"),
-            PaletteMode::Clipboard | PaletteMode::Snippets => format!("split-row-{i}"),
+            PaletteMode::FileSearch => format!("row-{}", self.selected_search_item()?.id.0),
+            PaletteMode::Clipboard => format!("split-row-{}", self.clipboard_items.get(i)?.id.0),
+            PaletteMode::Snippets => format!("split-row-{}", self.snippet_items.get(i)?.id.0),
             PaletteMode::Tasks => format!("task-row-{i}"),
             PaletteMode::Ai => return None,
         };
@@ -1608,6 +1621,7 @@ impl FridayUiState {
     pub fn refresh_preview(&mut self) {
         let Some(id) = self.selected_item_id() else {
             self.preview = empty_preview();
+            self.preview_synced = None;
             return;
         };
         // Same `content:` parse as the search (case-insensitive, leading blanks ignored).
@@ -1618,12 +1632,17 @@ impl FridayUiState {
             PaletteMode::Snippets => self.backend.preview_snippet(&id),
             _ => empty_preview(),
         };
+        self.preview_synced = Some(id);
     }
 
     /// Moves the list selection and keeps preview + inline arguments in sync.
     pub fn select(&mut self, idx: usize) {
+        // `refresh_results` just built the preview of this very item: do not build it twice.
+        let synced = self.preview_synced.take();
         self.selected = idx;
-        self.refresh_preview();
+        if synced.is_none() || synced != self.selected_item_id() {
+            self.refresh_preview();
+        }
         self.sync_inline_arguments();
     }
 

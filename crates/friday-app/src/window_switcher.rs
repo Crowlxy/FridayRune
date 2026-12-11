@@ -18,7 +18,8 @@ use rune::{
 use crate::activation;
 use crate::{
     FRIDAY_FAMILIES, FRIDAY_FONTS, OpenSecondaryWindows, SharedBackendHub, UI_WINDOWS,
-    WINDOW_BRIDGE, on_secondary_closed, register_shortcuts, sync_secondary_count,
+    WINDOW_BRIDGE, idle_close, instance_backend, is_registered_instance, on_secondary_closed,
+    register_shortcuts, sync_secondary_count,
 };
 
 fn switcher_modifiers_down(key: &Shortcut) -> bool {
@@ -81,6 +82,7 @@ pub(super) fn open_switcher(
         state.window_visible = true;
     };
     reg.switcher_visible = true;
+    idle_close::disarm();
     if let Some((app, window)) = reg.switcher.as_ref() {
         app.update_urgent(move |s, tx| {
             s.open_window(FridayWindowKind::WindowSwitcher);
@@ -96,12 +98,14 @@ pub(super) fn open_switcher(
         refresh_switcher_shortcut_registration(&hub.settings());
         return;
     }
+    let seq = reg.next_seq();
     let mut state =
-        FridayUiState::for_window(Box::new(hub.proxy()), FridayWindowKind::WindowSwitcher);
+        FridayUiState::for_window(instance_backend(hub, seq), FridayWindowKind::WindowSwitcher);
     setup(&mut state);
     let glass = UiGlassCompositor::new();
     reg.release_switcher_glass = Some(glass.transient_release());
     let (spec, app) = make_switcher_window(state, glass);
+    reg.switcher_seq = seq;
     let window = rune::open_window(spec);
     let waker = app.clone();
     hub.set_waker(FridayWindowKind::WindowSwitcher, move || {
@@ -126,26 +130,50 @@ fn refresh_switcher_shortcut_registration(settings: &FridaySettings) {
 }
 
 pub(super) fn hide_switcher_on_ui() {
+    finish_switcher_hide(true);
+}
+
+/// The one cleanup for every way the switcher goes away (M6): our own hide, and Windows or
+/// Rune hiding it (`on_visibility(false)`). It clears `switcher_visible`, releases the DWM
+/// thumbnails and glass, and gives the normal global shortcuts back, so an outside hide never
+/// leaves Alt+Tab and the other hotkeys locked out. Safe to run twice: shortcuts are registered
+/// again only when the switcher was still marked shown.
+fn finish_switcher_hide(hide_window: bool) {
     switcher_thumbnails::clear();
-    if let Some(bridge) = WINDOW_BRIDGE.get()
-        && let Ok(mut shown) = bridge.switcher_shown_at.lock()
-    {
-        *shown = None;
-    }
-    let hub = UI_WINDOWS.with(|cell| {
-        let mut reg = cell.borrow_mut();
-        reg.switcher_visible = false;
-        if let Some((_, window)) = reg.switcher.as_ref() {
-            window.hide_now();
-        }
+    // Cleared before registering again: while it is set, `register_shortcuts` keeps only the
+    // switcher's own hotkeys.
+    let was_shown = WINDOW_BRIDGE
+        .get()
+        .and_then(|bridge| bridge.switcher_shown_at.lock().ok())
+        .is_some_and(|mut shown| shown.take().is_some());
+    let (window, hub, was_visible) = UI_WINDOWS.with(|cell| {
+        let Ok(mut reg) = cell.try_borrow_mut() else {
+            return (None, None, false);
+        };
+        let was_visible = std::mem::replace(&mut reg.switcher_visible, false);
         if let Some(release) = &reg.release_switcher_glass {
             release();
         }
         sync_secondary_count(&reg);
-        reg.hub.clone()
+        (
+            reg.switcher.as_ref().map(|(_, window)| window.clone()),
+            reg.hub.clone(),
+            was_visible,
+        )
     });
-    if let Some(hub) = hub {
-        refresh_switcher_shortcut_registration(&hub.settings());
+    // Outside the registry borrow: hiding can run this window's visibility hook right away.
+    if hide_window && let Some(window) = window {
+        window.hide_now();
+    }
+    if was_visible || was_shown {
+        // Kept for the next Alt+Tab, but not for the rest of the session.
+        idle_close::arm();
+    }
+    if (was_visible || was_shown)
+        && let Some(hub) = hub
+    {
+        let settings = hub.settings().clone();
+        refresh_switcher_shortcut_registration(&settings);
     }
 }
 
@@ -287,12 +315,27 @@ fn make_switcher_window(
             if visible {
                 return;
             }
+            // A hide event that arrives after the switcher was shown again is stale: cleaning up
+            // now would release a showing switcher and give Alt+Tab back mid-cycle.
+            #[cfg(windows)]
+            if UI_WINDOWS.with(|cell| {
+                cell.try_borrow().is_ok_and(|reg| {
+                    reg.switcher
+                        .as_ref()
+                        .is_some_and(|(_, window)| activation::is_visible(window))
+                })
+            }) {
+                return;
+            }
             if s.window_visible {
                 s.window_visible = false;
                 s.switcher = Default::default();
                 s.backend.clear_switcher_windows();
                 s.release_idle_caches();
             }
+            // Hidden from outside (or by us): same cleanup as `hide_switcher_on_ui`, so the
+            // open count drops and the trim below can run.
+            finish_switcher_hide(false);
             crate::trim_after_secondary_hide();
         })
         .on_ready(|window| {
@@ -328,7 +371,10 @@ fn make_switcher_window(
             rune::CloseResponse::Defer
         })
         .on_close(|s, _| {
-            hide_switcher_on_ui();
+            // A window closed for being idle (or replaced) must not hide the one that took its slot.
+            if is_registered_instance(FridayWindowKind::WindowSwitcher, s) {
+                hide_switcher_on_ui();
+            }
             on_secondary_closed(FridayWindowKind::WindowSwitcher, s);
         });
     let app_h = app.handle();
