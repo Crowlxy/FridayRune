@@ -869,6 +869,14 @@ impl FridayUiState {
         self.icon_cache.borrow_mut().pixels_for(&bitmap)
     }
 
+    /// The thumbnail of image clip `id` drawn at `size_pt` points, or `None` while it is still
+    /// being decoded (or when the clip has no readable image).
+    pub fn clipboard_thumb_pixels(&self, id: &ItemId, size_pt: f32) -> Option<rune::Pixels> {
+        let target_px = (size_pt * self.icon_scale()).round().clamp(16.0, 128.0) as u32;
+        let bitmap = self.backend.resolve_clipboard_thumbnail(id, target_px)?;
+        self.icon_cache.borrow_mut().pixels_for(&bitmap)
+    }
+
     /// Kind and path of the selected Launcher / File Search item (for its real OS icon);
     /// `None` on the calculator / color cards and in other modes.
     pub fn selected_icon_target(&self) -> Option<(ItemKind, &str)> {
@@ -2446,6 +2454,13 @@ impl FridayUiState {
         if self.notify_settings_changed() {
             self.set_hud(format!("背景: {label}"), false);
         }
+    }
+
+    /// Whether the main palette offers Quick AI (the 「AI に聞く [Tab]」 pill and the Tab key).
+    /// Settings › AI › `ai_quick_ask_tab` (and `ai_enabled`); off by default.
+    pub fn quick_ai_tab_enabled(&self) -> bool {
+        let settings = self.backend.settings();
+        settings.ai_enabled && settings.ai_quick_ask_tab
     }
 
     /// Quick AI (Launcher header pill / Tab): opens AI and sends the typed text, if any.

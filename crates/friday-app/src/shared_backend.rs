@@ -477,6 +477,13 @@ impl FridayBackend for SharedBackendProxy {
             .resolve_icon(kind, target_path, target_px)
     }
 
+    fn resolve_clipboard_thumbnail(&self, id: &ItemId, target_px: u32) -> Option<IconBitmap> {
+        self.hub
+            .backend
+            .borrow()
+            .resolve_clipboard_thumbnail(id, target_px)
+    }
+
     /// Persists first (B08): only a saved change reaches the shared settings, this window's
     /// mirror and the other windows. On a failed save this window keeps the edit it shows (the
     /// error HUD names the failure), the backend keeps what is on disk, and nothing is woken.

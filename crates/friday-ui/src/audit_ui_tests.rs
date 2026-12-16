@@ -2451,8 +2451,9 @@ fn right_arrow_mid_query_or_on_a_file_row_keeps_text_editing() {
     ui.run(|s| s.query.set_caret(0));
     assert!(!ui.key(Key::Left));
 
-    // A non-folder row: → is left to the editor, Tab keeps Quick AI.
+    // A non-folder row: → is left to the editor, Tab keeps Quick AI (when it is switched on).
     ui.run(|s| {
+        s.backend.settings_mut().ai_quick_ask_tab = true;
         s.set_query("Visual");
         s.refresh_results();
         s.select(0);

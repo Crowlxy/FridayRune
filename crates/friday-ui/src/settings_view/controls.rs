@@ -1960,32 +1960,50 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 .child(buttons)
         }
         Custom::NotesInbox => {
-            let mut inbox = col().w(188.0).gap(4.0).child(
-                text_input(&s.notes_inbox_edit, typo::row_title())
-                    .key("notes-inbox-input")
-                    .label("タスクの追加先")
-                    .single_line()
-                    .h(28.0)
-                    .px(8.0)
-                    .radius(6.0)
-                    .border(1.0, t.card_stroke)
-                    .color(t.text_primary)
-                    .placeholder("タスク", t.text_secondary)
-                    .on_edit(|s: &mut FridayUiState| &mut s.notes_inbox_edit)
-                    .on_focus_change(|s: &mut FridayUiState, focused, _| {
-                        if !focused {
-                            s.save_notes_inbox();
-                        }
-                    })
-                    .on_input_key(|s: &mut FridayUiState, event, _| {
-                        if event.key == rune::Key::Enter && !s.notes_inbox_edit.is_composing() {
-                            s.save_notes_inbox();
-                            true
-                        } else {
-                            false
-                        }
-                    }),
-            );
+            // The box owns the height / padding / border and centres the single-line field
+            // vertically (a bare `text_input` with a fixed height draws its glyphs at the top).
+            let field = row()
+                .key("notes-inbox-box")
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(recessed_fill(t))
+                .border(
+                    1.0,
+                    if s.notes_inbox_edit.focused {
+                        t.neutral_accent
+                    } else {
+                        t.card_stroke
+                    },
+                )
+                .no_window_drag()
+                .child(
+                    text_input(&s.notes_inbox_edit, typo::row_title())
+                        .key("notes-inbox-input")
+                        .label("タスクの追加先")
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .color(t.text_primary)
+                        .placeholder("タスク", t.text_secondary)
+                        .on_edit(|s: &mut FridayUiState| &mut s.notes_inbox_edit)
+                        .on_focus_change(|s: &mut FridayUiState, focused, _| {
+                            if !focused {
+                                s.save_notes_inbox();
+                            }
+                        })
+                        .on_input_key(|s: &mut FridayUiState, event, _| {
+                            if event.key == rune::Key::Enter && !s.notes_inbox_edit.is_composing() {
+                                s.save_notes_inbox();
+                                true
+                            } else {
+                                false
+                            }
+                        }),
+                );
+            let mut inbox = col().w(188.0).gap(4.0).child(field);
             if let Err(error) = friday_core::notes::validate_title(&s.notes_inbox_edit.text) {
                 inbox = inbox.child(
                     text(error)

@@ -645,6 +645,7 @@ fn cards_pills_and_toolbars_are_regular_glass() {
     use friday_ui_glass::{MARK_GLASS_CLEAR, MARK_GLASS_REGULAR};
     let mut ui = Ui::new();
     ui.with(|s| {
+        s.backend.settings_mut().ai_quick_ask_tab = true;
         s.set_query("1980*1.1");
         s.refresh_results();
     });
@@ -724,8 +725,38 @@ fn cards_pills_and_toolbars_are_regular_glass() {
 }
 
 #[test]
+fn quick_ai_pill_and_tab_are_off_by_default() {
+    let mut ui = Ui::new();
+    assert!(!ui.state().backend.settings().ai_quick_ask_tab);
+    assert!(!ui.has("quick-ai"), "pill is opt-in");
+    let turns = ui.state().backend.ai_turns().len();
+    ui.with(|s| s.set_query("今日の予定"));
+    assert!(ui.key(Key::Tab), "Tab is still swallowed in the palette");
+    assert_eq!(
+        ui.state().mode,
+        PaletteMode::Launcher,
+        "Tab must not open AI while the setting is off"
+    );
+    assert_eq!(
+        ui.state().backend.ai_turns().len(),
+        turns,
+        "nothing was sent"
+    );
+
+    // Even if `ai_quick_ask_tab` is on, disabling AI hides the pill and disables Tab-to-AI.
+    ui.with(|s| {
+        s.backend.settings_mut().ai_enabled = false;
+        s.backend.settings_mut().ai_quick_ask_tab = true;
+    });
+    assert!(!ui.has("quick-ai"), "AI disabled hides the pill");
+    assert!(ui.key(Key::Tab));
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+}
+
+#[test]
 fn quick_ai_pill_and_tab_open_ai() {
     let mut ui = Ui::new();
+    ui.with(|s| s.backend.settings_mut().ai_quick_ask_tab = true);
     assert!(
         ui.has("quick-ai"),
         "Launcher header shows the Quick AI pill"
@@ -735,7 +766,10 @@ fn quick_ai_pill_and_tab_open_ai() {
     assert!(!ui.has("quick-ai"), "pill is Launcher-only");
 
     let mut ui = Ui::new();
-    ui.with(|s| s.set_query("今日の予定"));
+    ui.with(|s| {
+        s.backend.settings_mut().ai_quick_ask_tab = true;
+        s.set_query("今日の予定");
+    });
     assert!(ui.key(Key::Tab));
     assert_eq!(ui.state().mode, PaletteMode::Ai);
     // C# `AiConversation.Start` clears the previous conversation, then asks.

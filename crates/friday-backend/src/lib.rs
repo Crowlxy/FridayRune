@@ -21,6 +21,7 @@ pub mod app_log;
 pub mod backup;
 pub mod catalog;
 pub mod clipboard;
+mod clipboard_thumbs;
 pub mod culture_order;
 mod direct_path;
 pub mod file_picker;
@@ -213,6 +214,7 @@ pub struct RealBackend {
     manual_order: Vec<String>,
     clipboard: ClipboardStore,
     icons: IconService,
+    clipboard_thumbs: clipboard_thumbs::ClipboardThumbs,
     thumbnails: thumbnails::Thumbnails,
     #[cfg(windows)]
     raw_input: Option<raw_input::RawInput>,
@@ -454,6 +456,7 @@ impl RealBackend {
             manual_order,
             clipboard,
             icons: IconService::new(wake.clone()),
+            clipboard_thumbs: clipboard_thumbs::ClipboardThumbs::new(wake.clone()),
             thumbnails: thumbnails::Thumbnails::new(wake.clone()),
             #[cfg(windows)]
             raw_input: None,
@@ -2647,7 +2650,7 @@ impl ActionService for RealBackend {
                         id: "copy-file".to_owned(),
                         label: "ファイルをコピー".to_owned(),
                         glyph: '\u{F32C}',
-                        shortcut: vec![],
+                        shortcut: vec!["Ctrl".to_owned(), "C".to_owned()],
                         destructive: false,
                         requires_confirm: false,
                         separator_before: true,
@@ -3438,6 +3441,7 @@ impl RealBackend {
         self.pending_keyword = None;
         self.preview.clear();
         self.clipboard_preview.clear();
+        self.clipboard_thumbs.clear();
         self.browse.clear();
         self.content_search.clear();
         self.content_cache.clear();
@@ -3497,7 +3501,16 @@ impl FridayBackend for RealBackend {
     }
 
     fn poll_icons_ready(&mut self) -> bool {
-        self.icons.take_dirty()
+        // Both flags are taken: `|` does not short-circuit.
+        self.icons.take_dirty() | self.clipboard_thumbs.take_dirty()
+    }
+
+    fn resolve_clipboard_thumbnail(&self, id: &ItemId, target_px: u32) -> Option<IconBitmap> {
+        self.clipboard_thumbs.resolve(id, target_px, || {
+            let entry = self.clipboard.entry(id)?;
+            (entry.kind == ClipboardTypeFilter::Image && !entry.file_missing)
+                .then(|| (self.clipboard.db_path().to_path_buf(), entry.full_text))
+        })
     }
 
     fn resolve_icon(

@@ -50,6 +50,11 @@ enum Kind {
 /// C# `BackupSettingsCoverage.Entries`: every settings.json entry and whether it travels.
 const COVERAGE: &[(&str, &str, Kind)] = &[
     ("ai.enabled", "AI を有効にする", Kind::Carried),
+    (
+        "ai.quickAskTab",
+        "メインパレットの「AI に聞く [Tab]」を表示する",
+        Kind::Carried,
+    ),
     ("ai.defaultProvider", "既定の AI", Kind::Carried),
     ("ai.keepWarmMinutes", "Codex の待機時間", Kind::Carried),
     (

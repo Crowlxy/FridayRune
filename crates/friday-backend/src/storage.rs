@@ -358,6 +358,7 @@ impl LoadedSettings {
         if let Some(b) = nested_bool(&raw, "ai", "enabled") {
             s.ai_enabled = b;
         }
+        s.ai_quick_ask_tab = nested_bool(&raw, "ai", "quickAskTab").unwrap_or(false);
         if let Some(b) = raw.get("loadSharedDefinitions").and_then(Value::as_bool) {
             s.shared_definitions_enabled = b;
         }
@@ -885,6 +886,7 @@ impl LoadedSettings {
         }
         set_nested_bool(&mut self.raw, "navigation", "enabled", s.navigation_enabled);
         set_nested_bool(&mut self.raw, "ai", "enabled", s.ai_enabled);
+        set_nested_bool(&mut self.raw, "ai", "quickAskTab", s.ai_quick_ask_tab);
         set_nested_str(&mut self.raw, "notes", "hotkey", &s.notes_hotkey);
         set_nested_str(
             &mut self.raw,
@@ -1253,6 +1255,7 @@ fn settings_type_error(raw: &Map<String, Value>) -> Option<String> {
             "ai",
             Object(&[
                 ("enabled", Bool),
+                ("quickAskTab", Bool),
                 ("defaultProvider", String),
                 ("actionsHotkey", String),
                 ("hotkey", String),
@@ -2711,6 +2714,23 @@ mod tests {
         let browsers = crate::win32::registered_browsers();
         eprintln!("{browsers:?}");
         assert!(!browsers.is_empty());
+    }
+
+    #[test]
+    fn quick_ai_tab_is_off_until_enabled_and_round_trips() {
+        let paths = FridayPaths::from_root(crate::tests::temp_root("quick-ai-tab"));
+        write_atomic(&paths.settings_json(), br#"{"ai":{"enabled":true}}"#).unwrap();
+        let mut loaded = LoadedSettings::load(&paths);
+        assert!(!loaded.settings.ai_quick_ask_tab, "off by default");
+        assert!(!loaded.parse_failed && loaded.warning.is_none());
+        loaded.settings.ai_quick_ask_tab = true;
+        let settings = loaded.settings.clone();
+        loaded.save(&paths, &settings).unwrap();
+        let saved = LoadedSettings::load(&paths);
+        assert!(saved.settings.ai_quick_ask_tab);
+        assert_eq!(saved.raw["ai"]["quickAskTab"], true);
+        assert_eq!(saved.raw["ai"]["enabled"], true, "neighbours are kept");
+        assert!(saved.warning.is_none(), "the key is in the settings schema");
     }
 
     #[test]

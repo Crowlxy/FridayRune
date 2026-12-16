@@ -303,8 +303,9 @@ fn tab_without_a_typed_path_keeps_its_old_meaning() {
     for q in ["", "見積", "C:", "pdf", "%", "a:b", "http://x"] {
         assert!(!is_path_query(q), "{q}");
     }
-    // Launcher, plain text: Tab still opens AI with the text.
+    // Launcher, plain text: with Quick AI on (opt-in) Tab still opens AI with the text.
     let mut ui = launcher_with(3);
+    ui.with(|s| s.backend.settings_mut().ai_quick_ask_tab = true);
     assert!(ui.key(Key::Tab));
     assert_eq!(ui.state().mode, PaletteMode::Ai);
 }

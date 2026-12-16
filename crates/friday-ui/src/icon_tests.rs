@@ -20,7 +20,7 @@ use friday_core::services::{
 use friday_core::settings::FridaySettings;
 use rune::{Env, Runtime};
 
-use crate::palette::rows::OS_ICON_TRACE;
+use crate::palette::rows::{CLIP_THUMB_TRACE, OS_ICON_TRACE};
 use crate::state::{ICON_CACHE_CAPACITY, IconTextureCache};
 use crate::{FridayUiState, root_view};
 
@@ -34,6 +34,8 @@ struct Probe {
     /// One-shot `poll_icons_ready` flag.
     ready: Arc<AtomicBool>,
     requested: Arc<Mutex<Vec<(ItemKind, String)>>>,
+    /// Clip ids asked for a Clipboard row thumbnail.
+    clip_thumbs: Arc<Mutex<Vec<String>>>,
 }
 
 impl Probe {
@@ -223,6 +225,15 @@ impl FridayBackend for IconBackend {
             .load(Ordering::Acquire)
             .then(|| bitmap(id, target_px))
     }
+    fn resolve_clipboard_thumbnail(&self, id: &ItemId, target_px: u32) -> Option<IconBitmap> {
+        self.probe.clip_thumbs.lock().unwrap().push(id.0.clone());
+        let mut h = DefaultHasher::new();
+        id.0.hash(&mut h);
+        self.probe
+            .available
+            .load(Ordering::Acquire)
+            .then(|| bitmap(h.finish(), target_px))
+    }
     fn tile_browser_executable(&self) -> Option<String> {
         Some(TEST_BROWSER.to_owned())
     }
@@ -330,6 +341,65 @@ fn icons_ready_repaints_without_searching() {
     assert_eq!(probe.launcher_searches.load(Ordering::Relaxed), launch);
     assert_eq!(probe.file_searches.load(Ordering::Relaxed), files);
     assert!(!s.poll_backend(), "the ready flag is one-shot");
+}
+
+fn clip_thumbs(rt: &Runtime<FridayUiState>) -> usize {
+    rt.elements()
+        .iter()
+        .filter(|e| e.trace_name == Some(CLIP_THUMB_TRACE) && !e.exiting)
+        .count()
+}
+
+#[test]
+fn clipboard_image_rows_show_real_thumbnails_once_decoded() {
+    let probe = Probe::default();
+    let mut rt = runtime(&probe);
+    step(&mut rt, |s| {
+        s.push_mode(PaletteMode::Clipboard);
+        s.refresh_results();
+    });
+    let images: Vec<String> = rt
+        .state
+        .clipboard_items
+        .iter()
+        .filter(|c| c.kind == ClipboardTypeFilter::Image)
+        .map(|c| c.id.0.clone())
+        .collect();
+    assert!(!images.is_empty(), "mock history has an image clip");
+    assert_eq!(clip_thumbs(&rt), 0, "placeholder tile while decoding");
+    let asked: std::collections::HashSet<String> =
+        probe.clip_thumbs.lock().unwrap().iter().cloned().collect();
+    assert_eq!(
+        asked,
+        images.iter().cloned().collect(),
+        "only image clips ask for a thumbnail"
+    );
+
+    // The decode finishes: a repaint (no new search) swaps the placeholder for the picture.
+    let generation = rt.state.generation;
+    probe.available.store(true, Ordering::Release);
+    probe.ready.store(true, Ordering::Release);
+    step(&mut rt, |s| assert!(s.poll_backend()));
+    assert_eq!(rt.state.generation, generation);
+    assert_eq!(clip_thumbs(&rt), images.len());
+    // One texture per clip, shared by every later frame.
+    assert_eq!(rt.state.icon_cache.borrow().len(), images.len());
+}
+
+#[test]
+fn clipboard_image_rows_keep_the_placeholder_without_a_thumbnail() {
+    // A backend with no thumbnails (the mock) or a missing image never shows a broken picture.
+    let mut s = FridayUiState::new();
+    s.icon_scale.set(Some(1.0));
+    s.push_mode(PaletteMode::Clipboard);
+    s.refresh_results();
+    let image = s
+        .clipboard_items
+        .iter()
+        .find(|c| c.kind == ClipboardTypeFilter::Image)
+        .expect("image clip")
+        .clone();
+    assert!(s.clipboard_thumb_pixels(&image.id, 24.0).is_none());
 }
 
 #[test]

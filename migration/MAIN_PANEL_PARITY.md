@@ -42,7 +42,7 @@ Rust 版パレットの挙動差分を洗い出し、状態を記録する。範
 | K4 | Esc で検索語を消したら選択を先頭へ | text changed → 0 | fixed | `keys.rs` `EscapeOutcome::ClearQuery` |
 | K5 | コンパクトバーの Esc も通常の Esc ラダー。Ctrl+K は飲み込み、Ctrl+E は選択行を編集 | `Shape.cs:149`, `Palette.cs:639`, `LauncherActions.cs:43` | fixed | `keys.rs` コンパクト分岐（↑/Enter/Tab/→ のみ無視） |
 | K6 | コンパクトバーの ↓ は展開して先頭を選択 | `Shape.cs:126-131` | fixed | 同上 |
-| K7 | Tab（何もすることが無い時） | 何もしない | intentional | DEC-0005 でユーザー承認の「AI に聞く [Tab]」ピルを維持 |
+| K7 | Tab（何もすることが無い時） | 何もしない | intentional | DEC-0005 でユーザー承認の「AI に聞く [Tab]」ピル。2026-12-16 に設定 `ai.quickAskTab`（既定オフ）のオプトインへ変更 |
 | K8 | PageUp/PageDown/Home/End は一覧を動かさない（検索欄のキャレット操作）。AI 画面でもページ送りしない | `Palette.cs:672-756`（該当ケース無し） | fixed | `keys.rs` から一覧ジャンプを削除（テスト `page_keys_home_and_end_stay_with_the_search_field`） |
 
 ## 4. 一覧 / 順位 / 履歴 / 文言

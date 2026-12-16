@@ -365,3 +365,11 @@
   - `SharedBackendProxy::stop_ai` のキャッシュ／`ai_rev` 無効化、AI fingerprint 本文 FNV-1a ハッシュ化。
   - `begin_paste_in_place` の `paste_in_place_verify_at` クリア、`INSTANCE_SEQS` 遅延フック保護（`is_live_registered`）、`pending_hide_trim` の `Instant` 期限化、`DeadlineTimer` の panic Drop ガード。
   - watcher 復帰フォルダの `content:` 走査ルート確立、`Index::content_candidates` 重複フォルダ排除、SQLite 不正 1 行スキップ、Right Alt / Win キーの `KEYEVENTF_EXTENDEDKEY` 解放、キーワード展開中の `raw_input` ロック解放、pre-import バックアップのステージング検証、`icons.rs` コメント更新。
+
+## 2026-12-16 — 設定画面・クリップボード・Quick AI の 4 修正
+
+- Notes「タスクの追加先」入力欄の文字を縦中央に揃えた（他の設定入力欄と同じ箱構造）。
+- クリップボード履歴の左リストで、画像クリップに実際のサムネイルを表示（`friday-backend/src/clipboard_thumbs.rs`、非同期・LRU 64 件）。フォールバックは画像グリフの中立タイル。
+- Ctrl+C で選択中の項目をコピー（検索欄に選択テキストがあれば通常のコピーを優先）。クリップボード・スニペット・ファイル検索・計算/色カードが対象。
+- 「AI に聞く [Tab]」を設定（`ai.quickAskTab`、既定オフ）に。設定モデル・保存・バックアップ・設定画面・設定検索に追加。
+- 詳細は `DECISIONS.md`「設定画面・クリップボード・Quick AI の 4 修正（2026-12-16）」。

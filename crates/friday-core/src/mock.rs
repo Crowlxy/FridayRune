@@ -1623,7 +1623,7 @@ impl ActionService for MockBackend {
                         id: "copy-file".into(),
                         label: "ファイルをコピー".into(),
                         glyph: '\u{F32C}',
-                        shortcut: vec![],
+                        shortcut: vec!["Ctrl".into(), "C".into()],
                         destructive: false,
                         requires_confirm: false,
                         separator_before: true,

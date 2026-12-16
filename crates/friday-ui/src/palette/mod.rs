@@ -248,7 +248,10 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
     match s.mode {
         // Not in C#: user-approved Quick AI affordance (DEC-0005, MAIN_PANEL_PARITY K7). Hands the
         // typed text to AI (Tab does the same). A `content:` search is a file search: never AI.
-        PaletteMode::Launcher if !has_args && !s.is_content_search() => {
+        // Opt-in (Settings › AI › `ai_quick_ask_tab`, off by default).
+        PaletteMode::Launcher
+            if !has_args && !s.is_content_search() && s.quick_ai_tab_enabled() =>
+        {
             bar = bar.child(
                 row()
                     .key("quick-ai")

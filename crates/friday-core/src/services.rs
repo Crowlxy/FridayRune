@@ -113,6 +113,16 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         None
     }
 
+    /// Non-blocking lookup for a square thumbnail (`target_px` device pixels, straight-alpha sRGB
+    /// RGBA8) of image clip `id`, for its Clipboard list row.
+    ///
+    /// Returns `Some` once decoded and cached; `None` while decoding in the background, for a
+    /// clip without a readable image, or when the backend has no thumbnails (the row then keeps
+    /// its vector placeholder). The same bitmap (same `id`) is returned until it is evicted.
+    fn resolve_clipboard_thumbnail(&self, _id: &ItemId, _target_px: u32) -> Option<IconBitmap> {
+        None
+    }
+
     /// Persist settings changes atomically to disk (and update live runtime bindings).
     /// Returns `Err` when persistence fails (e.g. corrupt `settings.json` protection or I/O error)
     /// so the UI can surface the error instead of silently losing settings edits.

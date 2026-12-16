@@ -386,6 +386,10 @@ pub struct FridaySettings {
     pub window_cycle_mode: WindowCycleMode,
     pub navigation_enabled: bool,
     pub ai_enabled: bool,
+    /// Main palette 「AI に聞く [Tab]」 pill and the Tab shortcut behind it (`ai.quickAskTab`).
+    /// Off by default (DEC-0005 amended): Tab then does nothing in the Launcher.
+    #[serde(default)]
+    pub ai_quick_ask_tab: bool,
     #[serde(default)]
     pub ai_default_provider: String,
     #[serde(default = "default_web_search_engine")]
@@ -495,6 +499,7 @@ impl Default for FridaySettings {
             window_cycle_mode: WindowCycleMode::Off,
             navigation_enabled: true,
             ai_enabled: true,
+            ai_quick_ask_tab: false,
             ai_default_provider: String::new(),
             web_search_engine: default_web_search_engine(),
             fallbacks_order: Vec::new(),

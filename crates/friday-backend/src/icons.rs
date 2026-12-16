@@ -58,6 +58,11 @@ const INK_ALPHA: u8 = 16;
 
 static NEXT_BITMAP_ID: AtomicU64 = AtomicU64::new(1);
 
+/// A process-unique bitmap id (the UI texture cache keys on it).
+pub(crate) fn next_bitmap_id() -> u64 {
+    NEXT_BITMAP_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
 /// Canonical cache key deciding whether an icon is shared across items or extracted per path.

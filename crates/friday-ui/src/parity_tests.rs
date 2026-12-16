@@ -540,6 +540,57 @@ fn clipboard_ctrl_period_pins_and_ctrl_delete_deletes() {
     assert!(ui.state().confirm_dialog.is_some(), "mock asks first");
 }
 
+#[test]
+fn ctrl_c_copies_the_selected_clip_unless_text_is_selected() {
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::Clipboard);
+    let id = ui.state().clipboard_items[1].id.0.clone();
+    ui.with(|s| s.select(1));
+    ui.clear_log();
+    assert!(ui.ctrl('c'), "Ctrl+C on a clip is taken");
+    assert!(
+        ui.executed(&format!("execute copy-text {id}")),
+        "{:?}",
+        ui.log()
+    );
+    assert!(ui.state().hide_requested, "copy dismisses like Ctrl+Enter");
+
+    // Selected text in the search box: the field's own text copy wins; no item copy runs.
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::Clipboard);
+    ui.with(|s| {
+        s.query.replace_text("abc");
+        s.query.set_selection(0, 3);
+    });
+    ui.clear_log();
+    assert!(!ui.ctrl('c'), "left to the text field");
+    assert!(!ui.executed("execute copy-text"), "{:?}", ui.log());
+    assert!(!ui.state().hide_requested);
+}
+
+#[test]
+fn ctrl_c_copies_file_search_rows_and_calculator_results() {
+    let mut ui = Ui::new();
+    ui.mode(PaletteMode::FileSearch);
+    ui.clear_log();
+    assert!(ui.ctrl('c'));
+    assert!(ui.executed("execute copy-file "), "{:?}", ui.log());
+
+    let mut ui = Ui::new();
+    ui.query("12*3");
+    assert!(ui.state().selected_calc_card().is_some());
+    ui.clear_log();
+    assert!(ui.ctrl('c'));
+    assert!(ui.executed("execute copy-text "), "{:?}", ui.log());
+
+    // Plain Launcher rows have no plain-copy action: Ctrl+C is left alone.
+    let mut ui = Ui::new();
+    ui.query("chro");
+    ui.clear_log();
+    assert!(!ui.ctrl('c'));
+    assert!(!ui.executed("execute"), "{:?}", ui.log());
+}
+
 // ── C3 Snippets & Quicklinks ────────────────────────────────────────────────
 
 #[test]
@@ -1298,6 +1349,8 @@ fn rowless_file_states_span_the_list_without_a_preview_column() {
 #[test]
 fn launcher_content_query_searches_file_text_without_leaving_the_launcher() {
     let mut ui = Ui::new();
+    // Quick AI is opt-in: enable it so the absence below is the content-search rule, not the default.
+    ui.with(|s| s.backend.settings_mut().ai_quick_ask_tab = true);
     ui.mode(PaletteMode::Launcher);
     ui.clear_log();
     ui.query("content:売上");

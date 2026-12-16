@@ -803,6 +803,12 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         Bool(field!(ai_enabled)),
                     ),
                     r(
+                        "",
+                        "メインパレットに「AI に聞く」を表示する",
+                        "入力した文字をそのまま AI に渡すボタンと Tab キーを使えるようにします。",
+                        Bool(field!(ai_quick_ask_tab)),
+                    ),
+                    r(
                         "モデル",
                         "既定のモデル",
                         "",

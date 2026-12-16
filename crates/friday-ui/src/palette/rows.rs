@@ -654,7 +654,7 @@ pub fn render_icon_sized(hint: &IconHint, size: f32, t: &FridayTheme) -> El {
         IconHint::ColorSwatch(packed) => {
             color_swatch(packed.to_be_bytes(), size, size, dim::RADIUS_THUMB, t)
         }
-        IconHint::ImageThumb => image_thumb(size),
+        IconHint::ImageThumb => image_thumb(size, t),
         IconHint::WindowLayout(id) => tile(tile_tone_color(TileTone::Ink)).child(glyph(
             friday_core::window_layout::find_window_command(id)
                 .map_or(glyphs::WINDOW_MGMT, |command| {
@@ -695,31 +695,32 @@ pub fn file_badge(ext: &str, size: f32) -> El {
     )
 }
 
-/// Image thumbnail: miniature of the mock "Sales 2026" chart (radius 6 = `ThumbnailRadius`).
-pub fn image_thumb(size: f32) -> El {
-    let bars = [0.45, 0.55, 0.5, 0.62, 0.68, 0.9];
-    let mut chart = row()
-        .w_full()
-        .grow(1.0)
-        .gap(1.5)
-        .items_end()
-        .px(3.0)
-        .pb(3.0);
-    for (i, h) in bars.iter().enumerate() {
-        let c = if i + 1 == bars.len() {
-            hex(0xED7D31)
-        } else {
-            hex(0x2E75B6)
-        };
-        chart = chart.child(el().grow(1.0).h(size * 0.62 * h).fill(c));
-    }
-    col()
-        .size(size, size)
+/// Placeholder of an image clip while its thumbnail is decoding or when the image cannot be read:
+/// a neutral tile with the image glyph (radius 6 = `ThumbnailRadius`).
+pub fn image_thumb(size: f32, t: &FridayTheme) -> El {
+    el().size(size, size)
+        .radius(dim::RADIUS_THUMB)
+        .fill(t.control_surface)
+        .center()
+        .child(glyph(glyphs::IMAGE, 14.0, t.text_secondary))
+}
+
+/// `trace_name` of a Clipboard row's real image thumbnail (lets tests find it in the tree).
+pub const CLIP_THUMB_TRACE: &str = "clipboard-thumb-pixels";
+
+/// A Clipboard row's real image thumbnail: the square, centre-cropped picture inside a rounded
+/// `size`×`size` frame.
+pub fn clip_thumb(pixels: &Pixels, size: f32) -> El {
+    el().size(size, size)
         .radius(dim::RADIUS_THUMB)
         .clip_rounded(dim::RADIUS_THUMB)
-        .fill(hex(0xF5F8FB))
         .border(1.0, Color::BLACK.alpha(0.1))
-        .child(chart)
+        .child(
+            el().w_full()
+                .h_full()
+                .trace_name(CLIP_THUMB_TRACE)
+                .pixels_fit(pixels, SurfaceFit::Fit),
+        )
 }
 
 /// REGULAR glass behind a calculator / color card; the selected card lifts with a brighter face.

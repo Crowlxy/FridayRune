@@ -13,7 +13,7 @@ use rune::{
 };
 
 use super::rows::{
-    self, ListRow, empty_row, list_row, render_icon, render_item_icon, section_header,
+    self, ListRow, clip_thumb, empty_row, list_row, render_icon, render_item_icon, section_header,
     split_row_key,
 };
 use crate::glyphs;
@@ -313,12 +313,25 @@ fn clipboard_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
             prefix: None,
             ranges: &[],
             trailing,
-            icon: render_icon(&clipboard_icon(entry), t),
+            icon: clipboard_row_icon(s, entry, t),
         },
         idx == s.selected,
         idx,
         t,
     )
+}
+
+/// Row icon of a clip: an image clip shows its real thumbnail (the neutral image tile while it
+/// decodes or when the image is gone); every other clip keeps its type icon.
+fn clipboard_row_icon(s: &FridayUiState, entry: &ClipboardEntry, t: &FridayTheme) -> El {
+    if entry.kind == ClipboardTypeFilter::Image
+        && entry.color_rgba.is_none()
+        && !entry.file_missing
+        && let Some(pixels) = s.clipboard_thumb_pixels(&entry.id, 24.0)
+    {
+        return clip_thumb(&pixels, 24.0);
+    }
+    render_icon(&clipboard_icon(entry), t)
 }
 
 fn snippet_list(left: El, s: &FridayUiState, t: &FridayTheme) -> El {

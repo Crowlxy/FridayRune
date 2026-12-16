@@ -211,6 +211,16 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             run_shortcut_action(s, &["Ctrl", "Shift", "C"], &["copy-path", "copy_path"]);
             return true;
         }
+        // Ctrl+C: copy the selected row as its copy action does, unless the search / an argument
+        // field has selected text (that is a normal text copy and Rune's field handles it).
+        Some('c')
+            if !ev.mods.shift
+                && !ev.mods.alt
+                && !text_field_has_selection(s)
+                && copy_selected_item(s, tx) =>
+        {
+            return true;
+        }
         // Ctrl+Shift+F: toggle favorite on the selected Launcher/File item (C# `MainWindow.Palette.cs:952`).
         Some('f')
             if ev.mods.shift
@@ -548,6 +558,7 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
         && !ctrl
         && s.mode == PaletteMode::Launcher
         && !s.is_content_search()
+        && s.quick_ai_tab_enabled()
     {
         s.ask_ai_from_launcher();
         return true;
@@ -659,6 +670,65 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
                 return true;
             }
             false
+        }
+        _ => false,
+    }
+}
+
+/// Whether the search box, an inline argument or the Ctrl+K filter has selected text, or is
+/// composing: Ctrl+C then belongs to the text field.
+fn text_field_has_selection(s: &FridayUiState) -> bool {
+    let busy = |e: &rune::TextEdit| e.is_composing() || !e.selected().is_empty();
+    busy(&s.query) || busy(&s.popover_filter) || s.active_args.iter().any(|(_, e)| busy(e))
+}
+
+/// Ctrl+C on a list row: runs the same copy action the Ctrl+K menu offers for it. Clipboard clips
+/// (text / image / file) and Snippets copy like Ctrl+Enter; File Search copies the file itself;
+/// the calculator and color cards copy their result. Returns `false` (key left alone) when the
+/// row has no copy action or a Ctrl+K / filter menu is open.
+fn copy_selected_item(s: &mut FridayUiState, tx: &mut Tx) -> bool {
+    if s.popover_open || s.filter_menu_open || s.left_menu_open {
+        return false;
+    }
+    match s.mode {
+        PaletteMode::Clipboard => {
+            let Some(id) = s.selected_item_id() else {
+                return false;
+            };
+            // Not the Enter-chord action: Ctrl+C always copies, whatever the default action is.
+            s.run_action("copy-text", &id, false);
+            true
+        }
+        PaletteMode::Snippets => {
+            if s.selected_item_id().is_none() {
+                return false;
+            }
+            s.activate_alternate_tx(tx);
+            true
+        }
+        PaletteMode::FileSearch => run_shortcut_action(s, &["Ctrl", "C"], &["copy-file"]),
+        PaletteMode::Launcher => {
+            if s.selected_calc_card().is_some() {
+                let target = friday_core::models::ItemId::from("calc:current");
+                return s.run_action(crate::state::CALC_COPY, &target, false);
+            }
+            if s.selected_color_card().is_some() {
+                let primary = s
+                    .card_actions()
+                    .and_then(|actions| {
+                        actions
+                            .into_iter()
+                            .find(|a| a.shortcut.iter().any(|k| k == "↵"))
+                    })
+                    .map(|a| a.id);
+                let target = friday_core::models::ItemId::from("color:current");
+                return match primary {
+                    Some(id) => s.run_action(&id, &target, false),
+                    None => false,
+                };
+            }
+            // Other Launcher rows (apps, commands, …) keep Ctrl+Shift+C for their path.
+            run_shortcut_action(s, &["Ctrl", "C"], &["copy-file"])
         }
         _ => false,
     }
