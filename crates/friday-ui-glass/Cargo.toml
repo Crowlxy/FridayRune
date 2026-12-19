@@ -12,7 +12,6 @@ bench = ["friday-core/bench"]
 bytemuck = { workspace = true }
 friday-core = { workspace = true }
 rune = { workspace = true }
-wgpu = { workspace = true }
 
 [lints]
 workspace = true

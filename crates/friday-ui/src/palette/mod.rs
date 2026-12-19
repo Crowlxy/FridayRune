@@ -491,7 +491,7 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                     .radius(dim::RADIUS_ROW)
                     .hover(t.row_hover)
                     .no_window_drag()
-                    .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| s.activate_selected_tx(tx))
+                    .on_press(|s: &mut FridayUiState, tx: &mut Tx| s.activate_selected_tx(tx))
                     .child(
                         text(primary)
                             .font(TextStyle::new(13.0, 600.0).lh(17.0))

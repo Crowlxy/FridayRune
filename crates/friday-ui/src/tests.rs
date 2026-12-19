@@ -16,6 +16,7 @@ struct Ui {
 
 impl Ui {
     fn new() -> Self {
+        crate::rune_compat::ensure_runtime_hooks();
         let mut rt = Runtime::new(
             FridayUiState::new(),
             root_view,
@@ -1454,6 +1455,7 @@ fn note_format_toggle_holds_its_axis_while_the_format_bar_opens_and_closes() {
     // every spring at once, so the frames below step 60 Hz themselves.
     const DT: f64 = 1.0 / 60.0;
     for (w, h) in [(750.0, 475.0), (420.0, 475.0)] {
+        crate::rune_compat::ensure_runtime_hooks();
         let mut rt = Runtime::new(FridayUiState::new(), root_view, (w, h), Env::new(true, 1.0));
         rt.frame(0.0);
         let mut ui = Ui { rt, t: 0.0 };

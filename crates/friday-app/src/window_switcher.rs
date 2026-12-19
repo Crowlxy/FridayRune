@@ -10,7 +10,7 @@ use friday_core::{models::FridayWindowKind, settings::FridaySettings};
 use friday_ui::{FridayUiState, switcher_view};
 use friday_ui_glass::UiGlassCompositor;
 use rune::{
-    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, Shortcut, WindowOptions, WindowSpec,
+    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, Shortcut, WindowSpec,
     WindowsWindowOptions,
 };
 
@@ -18,8 +18,8 @@ use rune::{
 use crate::activation;
 use crate::{
     FRIDAY_FAMILIES, FRIDAY_FONTS, OpenSecondaryWindows, SharedBackendHub, UI_WINDOWS,
-    WINDOW_BRIDGE, idle_close, instance_backend, is_registered_instance, on_secondary_closed,
-    register_shortcuts, sync_secondary_count,
+    WINDOW_BRIDGE, glass_window_options, idle_close, instance_backend, is_registered_instance,
+    on_secondary_closed, register_shortcuts, sync_secondary_count,
 };
 
 fn switcher_modifiers_down(key: &Shortcut) -> bool {
@@ -292,6 +292,13 @@ fn make_switcher_window(
     };
     // Rune's release_gpu_when_closed also destroys the HWND, which delays the next Alt+key.
     // Keep the window as WinUI does. DWM thumbnails, item data, and image caches clear on hide.
+    let mut options = glass_window_options(false, true, (0.0, 0.0));
+    if let Some(pos) = position {
+        options = options.position(pos);
+    }
+    if let Some(size) = physical_size {
+        options = options.physical_size(size);
+    }
     let app = App::new(spec)
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
             block_size: (2 * 1024 * 1024)..(4 * 1024 * 1024),
@@ -299,16 +306,7 @@ fn make_switcher_window(
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .compositor(glass)
         .windows_window(WindowsWindowOptions::default().tool_window(true))
-        .window_options(WindowOptions {
-            borderless: true,
-            transparent: true,
-            resizable: false,
-            always_on_top: true,
-            position,
-            physical_size,
-            min_size: Some((0.0, 0.0)),
-            ..Default::default()
-        })
+        .window_options(options)
         .init(move || state)
         .on_window(|_| crate::ensure_raw_input_registered())
         .on_visibility(|s, visible, _| {

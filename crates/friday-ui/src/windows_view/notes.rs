@@ -209,7 +209,7 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
         root = root.child(
             el().key("note-dismiss-layer")
                 .pin(Some(0.0), Some(52.0), Some(0.0), Some(0.0))
-                .on_press_tx(|s: &mut FridayUiState, tx| {
+                .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
                     s.note_heading_open = false;
                     if s.note_switcher_open {
                         s.close_note_switcher(tx);
@@ -434,7 +434,7 @@ fn empty_editor(eyes: u8, t: &FridayTheme) -> El {
     let action = text_button("note-empty-create", "新しいノート", t, |s| {
         s.new_note()
     })
-    .on_press_tx(|s: &mut FridayUiState, tx| {
+    .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
         s.new_note();
         s.focus_note_editor(tx);
     });
@@ -642,7 +642,7 @@ fn heading_menu(s: &FridayUiState, t: &FridayTheme) -> El {
                 .center_y()
                 .radius(dim::RADIUS_ROW)
                 .hover(t.row_hover)
-                .on_press_tx(move |s: &mut FridayUiState, tx| {
+                .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
                     s.choose_note_heading(level, tx);
                 })
                 .child(glyph(
@@ -882,7 +882,7 @@ fn note_row(s: &FridayUiState, row_index: usize, index: usize, t: &FridayTheme) 
     item = item
         .label(title.as_str())
         .preserve_focus_on_press(true)
-        .on_press_tx(move |s: &mut FridayUiState, tx| {
+        .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
             if let Some(index) = s.note_row_index(row_index) {
                 s.switch_note(index);
             }
@@ -987,8 +987,10 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
                         .gap(8.0)
                         .child(spacer())
                         .child(
-                            text_button("note-trash-cancel", "キャンセル", t, |_| {}).on_press_tx(
-                                |s: &mut FridayUiState, tx| s.finish_note_trash(false, tx),
+                            text_button("note-trash-cancel", "キャンセル", t, |_| {}).on_press(
+                                |s: &mut FridayUiState, tx: &mut Tx| {
+                                    s.finish_note_trash(false, tx)
+                                },
                             ),
                         )
                         .child(
@@ -1004,7 +1006,7 @@ fn trash_dialog(s: &FridayUiState, t: &FridayTheme) -> El {
                                 .center()
                                 .no_window_drag()
                                 .press_scale(0.97)
-                                .on_press_tx(|s: &mut FridayUiState, tx| {
+                                .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
                                     s.finish_note_trash(true, tx)
                                 })
                                 .child(
@@ -1063,7 +1065,7 @@ fn note_button(
         .motion(BUTTON_SPRING)
         .center()
         .no_window_drag()
-        .on_press_tx(action)
+        .on_press(action)
         .child(glyph(icon, 16.0, ink))
 }
 

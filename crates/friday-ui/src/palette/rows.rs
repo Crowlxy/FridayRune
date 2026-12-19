@@ -424,7 +424,7 @@ fn launcher_row_shell(key: String, label: &str, selected: bool, idx: usize, t: &
         })
         .hover(t.row_hover)
         .motion(motion::SNAPPY)
-        .on_press_tx(move |s: &mut FridayUiState, tx: &mut Tx| {
+        .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
             s.select(idx);
             if tx.mods().ctrl || tx.mods().cmd {
                 s.activate_alternate_tx(tx);
@@ -465,7 +465,7 @@ pub fn ai_ask_row(s: &FridayUiState, ask: &AiAsk, selected: bool, t: &FridayThem
             Color::TRANSPARENT
         })
         .hover(t.row_hover)
-        .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
+        .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
             s.select(0);
             s.activate_selected_tx(tx);
         })
@@ -766,7 +766,7 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
         .mb(4.0)
         .radius(dim::RADIUS_CARD)
         .hover(t.row_hover)
-        .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
+        .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
             s.select(0);
             if tx.mods().ctrl || tx.mods().cmd {
                 s.activate_alternate_tx(tx);
@@ -809,7 +809,7 @@ pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
         .center_y()
         .radius(dim::RADIUS_CARD)
         .hover(t.row_hover)
-        .on_press_tx(move |s: &mut FridayUiState, tx: &mut Tx| {
+        .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
             let i = idx_self(s);
             s.select(i);
             s.activate_selected_tx(tx);

@@ -236,6 +236,7 @@ impl Ui {
             }],
         };
         let state = FridayUiState::with_backend(Box::new(spy));
+        crate::rune_compat::ensure_runtime_hooks();
         let mut rt = Runtime::new(state, root_view, (750.0, 475.0), Env::new(true, 1.0));
         rt.frame(0.0);
         Self {

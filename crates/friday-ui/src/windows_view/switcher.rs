@@ -9,7 +9,7 @@ use friday_core::window_layout::{
 use friday_core::window_switch::{
     FOOTER_HEIGHT, FlowLayout, HEADER_HEIGHT, PAD_X, PAD_Y, TITLE_HEIGHT, flow,
 };
-use rune::{Cx, El, Shortcut, SurfaceFit, TextStyle, col, el, row, text, text_input};
+use rune::{Cx, El, Shortcut, SurfaceFit, TextStyle, Tx, col, el, row, text, text_input};
 
 use super::surface_window_airy;
 use crate::glass::{Glass, glass_layer, glass_surface};
@@ -589,7 +589,7 @@ fn card(
         .fill(if selected { t.selection } else { t.card_fill })
         .border(1.0, t.card_stroke)
         .on_hover(move |s: &mut FridayUiState| s.switcher_selected = idx)
-        .on_press_tx(move |s: &mut FridayUiState, tx| {
+        .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
             s.activate_switcher_window(idx);
             tx.wake_after(Duration::ZERO);
         })

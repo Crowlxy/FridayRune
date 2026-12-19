@@ -9,6 +9,7 @@ pub mod keycap;
 pub mod keys;
 pub mod motion;
 pub mod palette;
+pub mod rune_compat;
 pub mod settings_view;
 pub mod state;
 pub mod tokens;

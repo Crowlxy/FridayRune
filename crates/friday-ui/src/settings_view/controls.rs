@@ -1923,7 +1923,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 .gap(8.0)
                 .child(
                     settings_button("notes-folder-pick", "選ぶ…", t, |_: &mut FridayUiState| {})
-                        .on_press_tx(|s: &mut FridayUiState, tx| {
+                        .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
                             s.notes_folder_pick_requested = true;
                             tx.request_poll();
                         }),
@@ -1942,7 +1942,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                         t,
                         |_: &mut FridayUiState| {},
                     )
-                    .on_press_tx(|s: &mut FridayUiState, tx| {
+                    .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
                         s.notes_folder_pending = Some(String::new());
                         tx.request_poll();
                     }),
@@ -2040,7 +2040,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             };
             if st.enabled && !st.busy {
                 settings_button(format!("{key}-run"), label, t, |_: &mut FridayUiState| {})
-                    .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
+                    .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
                         if s.press_update_button() {
                             // The staged version is launching: quit through the normal path
                             // (`on_quit` keeps an open note), like the tray 「終了」.
@@ -2053,7 +2053,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
         }
         Custom::Changelog => {
             settings_button(format!("{key}-run"), "開く", t, |_: &mut FridayUiState| {})
-                .on_press_tx(|s: &mut FridayUiState, tx: &mut Tx| {
+                .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
                     // The release page of the newest known version (the Rust backend has no bundled
                     // CHANGELOG.md; C# rendered that into a local HTML page).
                     let opened = s
@@ -2262,7 +2262,7 @@ fn recorder_icon_button(
             .hover(t.row_hover)
             .press_scale(0.9)
             .group_opacity(0.78, 1.0)
-            .on_press_tx(move |s: &mut FridayUiState, tx: &mut Tx| {
+            .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
                 action(s);
                 tx.focus(return_focus_to.clone(), true);
             });

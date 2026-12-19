@@ -6,8 +6,9 @@ use std::sync::mpsc::{Receiver, sync_channel};
 use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
 
 use bytemuck::{Pod, Zeroable};
-use rune::compose::{Compositor, DeviceKey, Frame};
+use rune::compose::{CacheTrim, Compositor, DeviceKey, Frame};
 use rune::render::{EffectPhase, EffectSite};
+use rune::wgpu;
 
 /// `El::effect(MARK_GLASS_REGULAR).effect_backdrop(true)` — controls, cards, pills, toolbars
 /// (matched to `rust-glass` `Material::REGULAR`).
@@ -697,6 +698,23 @@ impl GpuResources {
         });
     }
 
+    fn drop_backdrops(&mut self) -> bool {
+        let Some(pyramid) = self.pyramid.as_mut() else {
+            return false;
+        };
+        let mut dropped = false;
+        for slot in &mut pyramid.backdrops {
+            dropped |= slot.take().is_some();
+        }
+        dropped
+    }
+
+    fn drop_pyramid_and_optional(&mut self) -> bool {
+        let dropped_pyramid = self.pyramid.take().is_some();
+        let dropped_f16 = self.glass_pipe_f16.take().is_some();
+        dropped_pyramid || dropped_f16
+    }
+
     fn ensure_f16_pipe(&mut self, device: &wgpu::Device) {
         if self.glass_pipe_f16.is_none() {
             self.glass_pipe_f16 = Some(Self::make_glass_pipe(
@@ -962,14 +980,14 @@ impl UiGlassCompositor {
         Self::default()
     }
 
-    /// Releases the backdrop allocation on hide while keeping the pipelines ready for reopen.
+    /// Releases the backdrop pyramid and optional f16 pipeline on hide while keeping base pipelines ready for reopen.
     pub fn transient_release(&self) -> Box<dyn Fn()> {
         let gpu = Rc::downgrade(&self.gpu);
         Box::new(move || {
             if let Some(gpu) = gpu.upgrade()
                 && let Some((_, resources)) = gpu.borrow_mut().as_mut()
             {
-                resources.pyramid = None;
+                let _ = resources.drop_pyramid_and_optional();
             }
         })
     }
@@ -982,7 +1000,7 @@ impl UiGlassCompositor {
         app.warm_gpu_with(wgpu::Features::empty(), move |device| {
             let gpu = GpuResources::new(device, wgpu::TextureFormat::Bgra8Unorm);
             let _ = send.send(WarmedGlass {
-                device: device.clone(),
+                device_key: device.key(),
                 gpu,
             });
         });
@@ -996,7 +1014,7 @@ impl UiGlassCompositor {
         #[cfg(windows)]
         {
             let warm = self.warmed.take()?.try_recv().ok()?;
-            if &warm.device == device && warm.gpu.format == format {
+            if warm.device_key == device.key() && warm.gpu.format == format {
                 #[cfg(feature = "bench")]
                 friday_core::bench::record("glass_gpu_warm_used", friday_core::bench::Detail::None);
                 return Some(warm.gpu);
@@ -1010,7 +1028,7 @@ impl UiGlassCompositor {
 
 #[cfg(windows)]
 struct WarmedGlass {
-    device: wgpu::Device,
+    device_key: wgpu::DeviceKey,
     gpu: GpuResources,
 }
 
@@ -1020,6 +1038,27 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
         #[cfg(windows)]
         {
             self.warmed = None;
+        }
+    }
+
+    fn trim_caches(&mut self, trim: CacheTrim) -> bool {
+        let mut resources = self.gpu.borrow_mut();
+        match trim {
+            CacheTrim::Active => false,
+            CacheTrim::Rest { all: false } => resources
+                .as_mut()
+                .is_some_and(|(_, gpu)| gpu.drop_backdrops()),
+            CacheTrim::Rest { all: true } | CacheTrim::MemoryWarning { all: false } => resources
+                .as_mut()
+                .is_some_and(|(_, gpu)| gpu.drop_pyramid_and_optional()),
+            CacheTrim::MemoryWarning { all: true } => {
+                #[cfg(windows)]
+                {
+                    self.warmed = None;
+                }
+                resources.take().is_some()
+            }
+            _ => false,
         }
     }
 
@@ -1362,5 +1401,141 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    struct DummyState;
+    impl GlassStateProvider for DummyState {
+        fn ui_glass_dark(&self, system_dark: bool) -> bool {
+            system_dark
+        }
+    }
+
+    #[test]
+    fn trim_caches_on_empty_compositor_is_noop() {
+        let mut comp = UiGlassCompositor::new();
+        for trim in [
+            CacheTrim::Active,
+            CacheTrim::Rest { all: false },
+            CacheTrim::Rest { all: true },
+            CacheTrim::MemoryWarning { all: false },
+            CacheTrim::MemoryWarning { all: true },
+        ] {
+            assert!(!<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+                &mut comp, trim
+            ));
+        }
+    }
+
+    #[test]
+    fn trim_caches_releases_tiered_gpu_resources() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        })) else {
+            eprintln!("no wgpu adapter available; skipping trim_caches GPU test");
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            eprintln!("no wgpu device available; skipping trim_caches GPU test");
+            return;
+        };
+
+        let make_backdrop = || {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some("glass trim test backdrop"),
+                    size: wgpu::Extent3d {
+                        width: 32,
+                        height: 32,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+
+        let mut comp = UiGlassCompositor::new();
+        let mut gpu = GpuResources::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+        gpu.ensure_f16_pipe(&device);
+        gpu.ensure_pyramid(&device, &queue, (32, 32));
+        gpu.bind_backdrop(&device, &make_backdrop(), 0, true);
+        *comp.gpu.borrow_mut() = Some((DeviceKey::next(), gpu));
+
+        // Active keeps both pyramid and backdrop bindings warm.
+        assert!(!<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::Active
+        ));
+        assert!(
+            comp.gpu.borrow().as_ref().unwrap().1.pyramid.as_ref().unwrap().backdrops[0].is_some()
+        );
+
+        // Rest { all: false } drops backdrop bindings only; pyramid and f16 pipe stay warm.
+        assert!(<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::Rest { all: false }
+        ));
+        {
+            let guard = comp.gpu.borrow();
+            let res = &guard.as_ref().unwrap().1;
+            let pyramid = res.pyramid.as_ref().unwrap();
+            assert!(pyramid.backdrops.iter().all(Option::is_none));
+            assert!(res.glass_pipe_f16.is_some());
+        }
+        // Second soft rest is a no-op.
+        assert!(!<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::Rest { all: false }
+        ));
+
+        // Rest { all: true } drops pyramid and optional f16 pipe, keeping base pipelines warm.
+        assert!(<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::Rest { all: true }
+        ));
+        {
+            let guard = comp.gpu.borrow();
+            let res = &guard.as_ref().unwrap().1;
+            assert!(res.pyramid.is_none());
+            assert!(res.glass_pipe_f16.is_none());
+        }
+        assert!(!<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::Rest { all: true }
+        ));
+
+        // MemoryWarning { all: false } drops pyramid + f16 pipe while keeping base pipelines.
+        {
+            let mut guard = comp.gpu.borrow_mut();
+            let res = &mut guard.as_mut().unwrap().1;
+            res.ensure_pyramid(&device, &queue, (32, 32));
+            res.ensure_f16_pipe(&device);
+        }
+        assert!(<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::MemoryWarning { all: false }
+        ));
+        assert!(comp.gpu.borrow().as_ref().unwrap().1.pyramid.is_none());
+        assert!(comp.gpu.borrow().as_ref().unwrap().1.glass_pipe_f16.is_none());
+        assert!(comp.gpu.borrow().is_some());
+
+        // MemoryWarning { all: true } drops all cached GPU resources.
+        assert!(<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::MemoryWarning { all: true }
+        ));
+        assert!(comp.gpu.borrow().is_none());
+        assert!(!<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+            &mut comp,
+            CacheTrim::MemoryWarning { all: true }
+        ));
     }
 }

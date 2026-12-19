@@ -384,3 +384,12 @@
 
 - **決定**: DEC-0039 に基づき、`friday-core` / `friday-backend` / `friday-ui` / `friday-app` からタイルランチャー機能および未使用の残留コード（`tile_sizing.rs`、`raw_input/desktop.rs`、`windows_view/tiles.rs`、マウス Raw Input、グリッドリサイズサブクラス、`browser_executable` / `dpi_at_point` / `pick_files` 等）を完全に削除。
 - **検証**: `cargo clippy --workspace --lib --bins --tests -- -D warnings` PASS、`cargo test --workspace` 全クレート PASS（`friday-app` 12 / `friday-backend` 181 / `friday-core` 56 / `friday-search` / `friday-ui-glass` / `friday-ui` 196）。
+
+## 2026-12-19 — Rune 最新追従（`2c731975`）・`vendor/rune` 完全廃止・追従性境界整備
+
+- **アップグレード**: `anomalyco/rune` を `5cbe0f9c` → `2c731975`（直接 DX12 `rune-gpu` 世代）へ更新。`vendor/rune`（50 万行）・`[patch.crates-io]` 8 件・外部 `wgpu` 依存を全撤廃（DEC-0040）。
+- **最適化・追従性設計**:
+  - `friday-ui-glass`: `rune::wgpu` へ統一し、`Compositor::trim_caches(CacheTrim)` の段階的 GPU リソース解放（`Active` / `Rest` / `MemoryWarning`）と `DeviceKey` ベース `prewarm` を実装。
+  - `friday-ui`: 全 `.on_press_tx` → `.on_press` 移行、`rune_compat.rs` 新設（`ensure_runtime_hooks`）。
+  - `friday-app`: `ConfiguredOverlay` 廃止に伴う `OverlaySpec` ビルダー移行、`WindowOptions` の `glass_window_options` 集約、`windows-gnu` の `ensure_runtime_hooks()` 適用。
+- **実機 QA**: 隔離起動した `release/friday.exe` にて全モード・Action Popover・Settings・`CacheTrim`（非表示 15 秒後 WS 179.4 MB → 16.7 MB、アイドル CPU 増分 +0.06s/10s）→再表示まで目視確認済み。

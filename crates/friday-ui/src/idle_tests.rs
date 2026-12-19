@@ -12,6 +12,7 @@ use crate::{FridayUiState, root_view};
 /// in the last second of three at 180 Hz, with the app's per-frame `step_animations` hook run
 /// as `friday-app`'s `poll` runs it.
 fn idle_frames(setup: impl FnOnce(&mut FridayUiState)) -> (usize, usize) {
+    crate::rune_compat::ensure_runtime_hooks();
     let mut rt = Runtime::new(
         FridayUiState::new(),
         root_view,

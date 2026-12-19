@@ -1383,14 +1383,7 @@ fn make_settings_window(
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .compositor(UiGlassCompositor::new())
         .windows_window(WindowsWindowOptions::default().tool_window(false))
-        .window_options(WindowOptions {
-            borderless: true,
-            transparent: true,
-            resizable: true,
-            always_on_top: false,
-            min_size: Some((680.0, 480.0)),
-            ..Default::default()
-        })
+        .window_options(glass_window_options(true, false, (680.0, 480.0)))
         // Borderless + resizable: drop the OS caption again on every native (re)creation.
         .on_window(|_window| {
             ensure_raw_input_registered();
@@ -1423,6 +1416,19 @@ fn make_settings_window(
         });
     let app_h = app.handle();
     (WindowSpec::from_app("settings", app), app_h)
+}
+
+pub(crate) fn glass_window_options(
+    resizable: bool,
+    always_on_top: bool,
+    min_size: (f32, f32),
+) -> WindowOptions {
+    WindowOptions::default()
+        .borderless(true)
+        .transparent(true)
+        .resizable(resizable)
+        .always_on_top(always_on_top)
+        .min_size(min_size)
 }
 
 /// Ctrl+, or Alt+1..4: the in-window chords that switch to another Friday window.
@@ -2510,6 +2516,7 @@ fn install_panic_log() {
 }
 
 fn main() {
+    friday_ui::rune_compat::ensure_runtime_hooks();
     // Child started by the Store app scan: print the list and exit (no window, no lock).
     if friday_backend::store_apps::run_child_if_requested()
         || friday_backend::selection::run_child_if_requested()
@@ -2854,14 +2861,7 @@ fn main() {
         )
     };
 
-    let mut options = WindowOptions {
-        borderless: true,
-        transparent: true,
-        resizable: true,
-        always_on_top: !headless,
-        min_size: Some((440.0, 64.0)),
-        ..Default::default()
-    };
+    let mut options = glass_window_options(true, !headless, (440.0, 64.0));
 
     let glass = UiGlassCompositor::new();
     UI_WINDOWS.with(|cell| {
@@ -2917,7 +2917,7 @@ fn main() {
         #[cfg(not(feature = "bench"))]
         let start_hidden = tray.is_some();
         let visible = !start_hidden;
-        options.visible = visible;
+        options = options.visible(visible);
         if start_hidden {
             // Resident standby: zero native HWND, zero DX12 swapchain, zero GPU VRAM until invoked!
             app = app.windowless();

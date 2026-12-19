@@ -238,6 +238,7 @@ fn state_with(probe: &Probe) -> FridayUiState {
 }
 
 fn runtime(probe: &Probe) -> Runtime<FridayUiState> {
+    crate::rune_compat::ensure_runtime_hooks();
     let mut rt = Runtime::new(
         state_with(probe),
         root_view,
@@ -392,6 +393,7 @@ fn clipboard_image_rows_keep_the_placeholder_without_a_thumbnail() {
 
 #[test]
 fn mock_backend_keeps_vector_icons() {
+    crate::rune_compat::ensure_runtime_hooks();
     let mut rt = Runtime::new(
         FridayUiState::new(),
         root_view,

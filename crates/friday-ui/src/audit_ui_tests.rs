@@ -441,6 +441,7 @@ impl Ui {
         };
         let state = FridayUiState::with_backend(Box::new(spy));
         let size = opts.size.unwrap_or((750.0, 475.0));
+        crate::rune_compat::ensure_runtime_hooks();
         let mut rt = Runtime::new(state, root_view, size, Env::new(true, 1.0));
         rt.frame(0.0);
         Self {
@@ -2069,6 +2070,7 @@ fn implemented_settings_rows_have_no_mock_controls() {
 
 #[test]
 fn per_window_views_render_their_surface_independently() {
+    crate::rune_compat::ensure_runtime_hooks();
     let mut rt = Runtime::new(
         FridayUiState::new(),
         palette_view,

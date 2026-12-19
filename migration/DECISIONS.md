@@ -498,3 +498,17 @@ C# `Shell/Paster.cs` と `MainWindow.Clipboard.cs`（`PerformClipAsync` / `Paste
   2. `friday-backend`: `raw_input/desktop.rs` を削除し、`raw_input.rs` をスニペット展開用のキーボード Raw Input のみに整理（マウス `RIDEV_INPUTSINK` 登録・`DesktopQuery`・`is_physically_down` を撤去）。`storage.rs` / `backup.rs` / `paths.rs` / `catalog.rs` からタイル永続化・バックアップ区分・内蔵項目を削除。`win32.rs` の `browser_executable` / `AssocQueryStringW` / `dpi_at_point` および `file_picker.rs` の `pick_files` / `PICK_FILES_TITLE` を撤去し、`file_picker::pick_folder` へ整理。
   3. `friday-ui`: `windows_view/tiles.rs` を削除。`SettingsCategory::TileLauncher`、`HotkeyTarget::Tiles`、タイル用ステート・キーハンドラ・設定ページ・トークン・関連テストを削除。
   4. `friday-app`: タイルランチャーウィンドウ生成・開閉・トレイ項目・ホットキー・ヘッドレスシーン、`shared_backend.rs` のタイル同期、`activation.rs` の `on_grid_resize` / `mouse_button_down` を削除。
+
+## DEC-0040: Rune 最新追従・`vendor/rune` 廃止・追従性重視の境界設計（2026-12-19）
+
+- **決定**: `anomalyco/rune` を `5cbe0f9c`（2026-11-30）から最新 `dev`（`2c731975d1cebbeee8b65630d6677eca742e483d`, 2026-12-19）へ引き上げ、`vendor/rune`（約 50 万行の独自フォーク）とルート `Cargo.toml` の `[patch.crates-io]` 8 件および外部 `wgpu` 依存を完全廃止した。今後はルート `Cargo.toml` の git `rev` 更新のみで追従可能。
+- **独自パッチ棚卸し結果**:
+  - 透明ウィンドウの `VideoLayers` idle ループ修正（DEC-0008）・`give_back(true)` での CPU インスタンス解放は上流に取り込み済みのため廃止。
+  - ブラウザ URL ドロップは DEC-0039 のタイルランチャー削除により呼び出し元ごと不要化。
+  - 非表示時の GPU リソース解放は `UiGlassCompositor::trim_caches(CacheTrim)`（上流公式フック）と各二次ウィンドウの `release_gpu_when_closed` / `release_gpu_when_hidden` で吸収。
+- **追従性・破壊的変更耐性の設計**:
+  - `friday-ui-glass`: 外部 `wgpu` 依存を廃し `rune::wgpu`（直接 DX12 `rune-gpu` 互換 API）へ統一。`CacheTrim` は `_ => false` で将来の `#[non_exhaustive]` 拡張に備えた。
+  - `friday-ui`: `crates/friday-ui/src/rune_compat.rs` を新設し、`windows-gnu` 向けランタイムフック初期化（`ensure_runtime_hooks()`）および今後の Rune API 互換吸収境界を一元化。
+  - `friday-app`: `#[non_exhaustive]` 化した `WindowOptions` を `glass_window_options(...)` ビルダーヘルパーに集約し、`OverlaySpec` もチェーンビルダーへ移行して将来のフィールド追加によるコンパイル破壊を防止。
+- **Windows GNU ツールチェーン固有の回避策**: 上流 `host_hooks_bootstrap.rs` が `all(target_os = "windows", not(target_env = "msvc"))` に対して `.CRT$XCU` ではなく `.init_array` を指定しており起動時自動登録が発火しないため、`main()` と UI テストハーネスで idempotent な `friday_ui::rune_compat::ensure_runtime_hooks()`（`rune::ensure_el_hooks()`）を明示呼び出ししてフォークなしで回避。
+- **有効化した上流最適化 feature**: 直接 DX12 `rune-gpu`、`retained-paint`、`partial-damage`、`uber-shaders`、`layer-effects`、`virtual-list`、`cpu-boot`、`wgsl-compiler`、`windows-system-material`（`embedded-fonts`・`devtools`・`media`・`web-browser`・`hunspell` 等の重い feature は引き続き無効）。

@@ -42,14 +42,11 @@ fn hide_if_current(generation: u64) {
 }
 
 pub fn register(app: &mut App<FridayUiState>) {
-    let spec = OverlaySpec {
-        edge: ScreenEdge::Bottom,
-        margin: 80.0,
-        align: Align::Center,
-        interactive: false,
-        ..OverlaySpec::new("Friday スニペット", (0.0, 0.0), view)
-    };
-    let configured = spec
+    let spec = OverlaySpec::new("Friday スニペット", (0.0, 0.0), view)
+        .edge(ScreenEdge::Bottom)
+        .margin(80.0)
+        .align(Align::Center)
+        .interactive(false)
         .options(OverlayOptions {
             display: DisplayTarget::UnderPointer,
             ..Default::default()
@@ -59,7 +56,7 @@ pub fn register(app: &mut App<FridayUiState>) {
         // palette was never shown creates no D3D12 device (~125 MB of commit).
         .renderer(RendererKind::Cpu)
         .release_gpu_when_hidden();
-    let _ = HANDLE.set(app.overlay(configured, Toast::default()));
+    let _ = HANDLE.set(app.overlay(spec, Toast::default()));
 }
 
 pub fn show(name: &str, settings: &FridaySettings) {

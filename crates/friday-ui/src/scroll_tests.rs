@@ -12,6 +12,7 @@ struct Ui {
 
 impl Ui {
     fn new() -> Self {
+        crate::rune_compat::ensure_runtime_hooks();
         let mut rt = Runtime::new(
             FridayUiState::new(),
             root_view,

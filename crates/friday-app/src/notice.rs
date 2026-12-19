@@ -7,8 +7,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use rune::{
-    Align, App, Color, ConfiguredOverlay, Cx, El, OverlayHandle, OverlayOptions, OverlaySpec,
-    RendererKind, ScreenEdge, TextStyle, col, el, row, text,
+    Align, App, Color, Cx, El, OverlayHandle, OverlayOptions, OverlaySpec, RendererKind,
+    ScreenEdge, TextStyle, col, el, row, text,
 };
 
 use friday_ui::FridayUiState;
@@ -86,15 +86,12 @@ static HANDLE: OnceLock<OverlayHandle<NoticeState>> = OnceLock::new();
 
 /// Registers the (hidden, windowless) notice overlay on the app. Call once while building it.
 pub fn register(app: &mut App<FridayUiState>) {
-    let spec = OverlaySpec {
-        edge: ScreenEdge::Bottom,
-        margin: MARGIN,
-        align: Align::End,
-        inset: MARGIN,
-        interactive: true,
-        ..OverlaySpec::new("Friday 通知", (WIDTH, 96.0), view)
-    };
-    let configured: ConfiguredOverlay<NoticeState> = spec
+    let spec = OverlaySpec::new("Friday 通知", (WIDTH, 96.0), view)
+        .edge(ScreenEdge::Bottom)
+        .margin(MARGIN)
+        .align(Align::End)
+        .inset(MARGIN)
+        .interactive(true)
         .options(OverlayOptions::default())
         .fit_content_height()
         .max_size((WIDTH, 260.0))
@@ -103,7 +100,7 @@ pub fn register(app: &mut App<FridayUiState>) {
         // alone costs ~125 MB of commit on the resident tray process.
         .renderer(RendererKind::Cpu)
         .release_gpu_when_hidden();
-    let handle = app.overlay(configured, NoticeState::default());
+    let handle = app.overlay(spec, NoticeState::default());
     let _ = HANDLE.set(handle);
 }
 

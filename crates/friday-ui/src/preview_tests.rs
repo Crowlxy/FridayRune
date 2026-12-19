@@ -68,6 +68,7 @@ fn window_follows_an_active_match_past_the_top() {
 
 #[test]
 fn file_search_preview_lays_out_only_the_window() {
+    crate::rune_compat::ensure_runtime_hooks();
     let mut rt = Runtime::new(
         FridayUiState::new(),
         root_view,

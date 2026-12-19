@@ -274,6 +274,7 @@ impl Ui {
     fn new() -> Self {
         let log: Log = Rc::default();
         let state = FridayUiState::with_backend(Box::new(SpyBackend::new(log.clone())));
+        crate::rune_compat::ensure_runtime_hooks();
         let mut rt = Runtime::new(state, root_view, (750.0, 475.0), Env::new(true, 1.0));
         rt.frame(0.0);
         Self { rt, t: 0.0, log }
@@ -515,6 +516,7 @@ fn ai_settings_render_live_providers_toggle_and_default() {
 
 #[test]
 fn mock_backend_ai_page_keeps_static_catalog_without_mock_badge() {
+    crate::rune_compat::ensure_runtime_hooks();
     let mut rt = Runtime::new(
         FridayUiState::new(),
         root_view,
@@ -655,6 +657,7 @@ fn clipboard_search_backup_and_about_hooks() {
 fn idle_frames(setup: impl FnOnce(&mut FridayUiState)) -> usize {
     let log: Log = Rc::default();
     let state = FridayUiState::with_backend(Box::new(SpyBackend::new(log)));
+    crate::rune_compat::ensure_runtime_hooks();
     let mut rt = Runtime::new(state, root_view, (750.0, 475.0), Env::new(true, 1.0));
     rt.frame(0.0);
     rt.window_focus(true);
