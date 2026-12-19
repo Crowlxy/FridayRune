@@ -434,7 +434,9 @@ pub fn quick_look(s: &FridayUiState, t: &FridayTheme) -> El {
         .child(keycap("Esc", KeycapKind::Standard, t));
     let content = col()
         .w_full()
+        .min_w(0.0)
         .h_full()
+        .clip_rounded(dim::RADIUS_POPOVER)
         .child(preview_pane(&s.preview, s, t, true))
         .child(hairline(t))
         .child(

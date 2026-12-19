@@ -443,6 +443,8 @@ pub struct FridayUiState {
 
     /// Decoded File Search / Clipboard preview images (`PreviewContent::Image`) as textures.
     pub preview_image_cache: RefCell<IconTextureCache>,
+    /// Interactive zoom & pan state for the active preview image.
+    pub image_zoom: crate::image_zoom::ImageZoomState,
     /// Live Window Switcher thumbnails, dropped when the Switcher closes or Friday idles.
     pub thumbnail_cache: RefCell<IconTextureCache>,
     /// Set once `release_idle_caches` ran for the current hidden period.
@@ -628,6 +630,7 @@ impl FridayUiState {
             task_items: Vec::new(),
             preview: empty_preview(),
             preview_synced: None,
+            image_zoom: crate::image_zoom::ImageZoomState::default(),
             window_visible: true,
             ctrl_held: false,
             hide_requested: false,
@@ -720,6 +723,7 @@ impl FridayUiState {
         self.launcher_rows_cache.borrow_mut().take();
         self.preview = empty_preview();
         self.preview_synced = None;
+        self.image_zoom.sync_target(0);
         self.search_page.items = Vec::new();
         self.search_page.fallbacks = Vec::new();
         self.search_page.status_notice = None;
@@ -1532,6 +1536,7 @@ impl FridayUiState {
         let Some(id) = self.selected_item_id() else {
             self.preview = empty_preview();
             self.preview_synced = None;
+            self.image_zoom.sync_target(0);
             return;
         };
         // Same `content:` parse as the search (case-insensitive, leading blanks ignored).
@@ -1543,6 +1548,11 @@ impl FridayUiState {
             _ => empty_preview(),
         };
         self.preview_synced = Some(id);
+        let zoom_key = match &self.preview.content {
+            PreviewContent::Image { bitmap, .. } => bitmap.id,
+            _ => 0,
+        };
+        self.image_zoom.sync_target(zoom_key);
     }
 
     /// Moves the list selection and keeps preview + inline arguments in sync.

@@ -204,11 +204,13 @@ fn palette_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut
             return true;
         }
         // Ctrl+C: copy the selected row as its copy action does, unless the search / an argument
-        // field has selected text (that is a normal text copy and Rune's field handles it).
+        // field or a selectable preview text region has selected text (that is a normal text copy
+        // and Rune handles copying the selected substring).
         Some('c')
             if !ev.mods.shift
                 && !ev.mods.alt
                 && !text_field_has_selection(s)
+                && tx.text_selection().is_none()
                 && copy_selected_item(s, tx) =>
         {
             return true;

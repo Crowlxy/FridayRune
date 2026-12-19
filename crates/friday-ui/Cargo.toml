@@ -14,6 +14,8 @@ friday-search = { workspace = true }
 friday-ui-glass = { workspace = true }
 rune = { workspace = true }
 rune-motion = { workspace = true }
+rune-markdown = { workspace = true }
+rune-highlights = { workspace = true }
 
 [lints]
 workspace = true

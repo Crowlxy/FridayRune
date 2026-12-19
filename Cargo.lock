@@ -349,6 +349,8 @@ dependencies = [
  "friday-search",
  "friday-ui-glass",
  "rune",
+ "rune-highlights",
+ "rune-markdown",
  "rune-motion",
 ]
 
@@ -945,6 +947,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-highlights"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=2c731975d1cebbeee8b65630d6677eca742e483d#2c731975d1cebbeee8b65630d6677eca742e483d"
+dependencies = [
+ "js-sys",
+ "procwatch",
+ "rune-core",
+ "rune-unicode",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "rune-host"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=2c731975d1cebbeee8b65630d6677eca742e483d#2c731975d1cebbeee8b65630d6677eca742e483d"
@@ -1014,6 +1029,11 @@ source = "git+https://github.com/anomalyco/rune?rev=2c731975d1cebbeee8b65630d667
 [[package]]
 name = "rune-layout"
 version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=2c731975d1cebbeee8b65630d6677eca742e483d#2c731975d1cebbeee8b65630d6677eca742e483d"
+
+[[package]]
+name = "rune-markdown"
+version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=2c731975d1cebbeee8b65630d6677eca742e483d#2c731975d1cebbeee8b65630d6677eca742e483d"
 
 [[package]]

@@ -32,6 +32,8 @@ friday-ui = { path = "crates/friday-ui" }
 # - `tooling` is opt-in via `friday-app/tooling` feature so release builds stay lean
 rune = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d", default-features = false, features = ["full-runtime", "desktop-shell", "accessibility", "cpu-boot", "text-full", "text-edit", "text-selection", "virtual-list", "png", "jpeg", "webp", "ico", "bmp", "svg", "svg-raster", "layer-effects", "partial-damage", "retained-paint", "uber-shaders", "wgsl-compiler", "windows-system-material"] }
 rune-motion = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d" }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d" }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d" }
 
 # Shared external crates
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -43,6 +45,25 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 opt-level = 3
+
+# Lean size tuning (matching upstream Rune `release-lean` for cold/leaf compute crates while
+# keeping hot search, text, and GPU paths at `opt-level = 3`).
+[profile.release.package.rune-cpu-boot]
+opt-level = "z"
+[profile.release.package.rune-motion]
+opt-level = "z"
+[profile.release.package.rune-paint]
+opt-level = "z"
+[profile.release.package.rune-layout]
+opt-level = "z"
+[profile.release.package.rune-shape]
+opt-level = "z"
+[profile.release.package.rune-svg]
+opt-level = "z"
+[profile.release.package.rune-markdown]
+opt-level = "z"
+[profile.release.package.rune-highlights]
+opt-level = "z"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

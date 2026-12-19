@@ -5,6 +5,7 @@
 
 pub mod glass;
 pub mod glyphs;
+pub mod image_zoom;
 pub mod keycap;
 pub mod keys;
 pub mod motion;

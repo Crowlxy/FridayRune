@@ -601,6 +601,8 @@ pub fn preview_pane(p: &PreviewData, s: &FridayUiState, t: &FridayTheme, large: 
             .h_full()
             .min_h(0.0)
             .w_full()
+            .min_w(0.0)
+            .clip_rounded(0.0)
             .padding(14.0)
             .gap(12.0)
     } else {
@@ -819,16 +821,25 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             };
             let win = text_window(content, matches, *active_match, large);
             let body = if win.matches.is_empty() {
-                text(win.text).w_full().font(mono).color(t.text_primary)
+                text(win.text)
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap()
+                    .selectable(true)
+                    .font(mono)
+                    .color(t.text_primary)
             } else {
                 rich(win.text, match_spans(win.text, &win.matches, win.active, t))
                     .w_full()
+                    .min_w(0.0)
+                    .wrap()
+                    .selectable(true)
                     .font(mono)
                     .color(t.text_primary)
             };
             let body = if win.cut_before || win.cut_after {
                 let ellipsis = || text("…").font(mono).color(t.text_tertiary);
-                let mut col_body = col().w_full();
+                let mut col_body = col().w_full().min_w(0.0);
                 if win.cut_before {
                     col_body = col_body.child(ellipsis());
                 }
@@ -847,16 +858,18 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                 return file_stage("preview-text", t)
                     .role("document")
                     .scroll(ScrollSpec::default())
-                    .child(el().w_full().padding(12.0).child(body));
+                    .child(el().w_full().min_w(0.0).padding(12.0).child(body));
             }
             let mut card = el()
                 .key("preview-text")
                 .role("document")
                 .w_full()
+                .min_w(0.0)
                 .min_h(if large { 240.0 } else { 150.0 })
                 .padding(12.0)
                 .radius(dim::RADIUS_CARD)
-                .continuous_corners();
+                .continuous_corners()
+                .clip_rounded(dim::RADIUS_CARD);
             if !large {
                 card = card.fill(t.card_fill).border(1.0, t.card_stroke);
             }
@@ -1028,8 +1041,8 @@ const FOLDER_PREVIEW_ROWS: usize = 8;
 pub const PREVIEW_IMAGE_TRACE: &str = "preview-image-pixels";
 
 /// A real decoded image (`PreviewContent::Image`): drawn whole at its own aspect ratio
-/// (`SurfaceFit::Fit`, letterboxed in the stage), with its pixel size as a corner badge. Quick
-/// Look (`large`) shows the same texture on the bigger, frameless stage.
+/// (`SurfaceFit::Fit`, letterboxed in the stage), with wheel/pinch zoom, drag pan when zoomed,
+/// its pixel size badge, and a compact floating zoom HUD pill in Quick Look or when zoomed.
 fn image_preview(
     s: &FridayUiState,
     bitmap: &IconBitmap,
@@ -1038,33 +1051,61 @@ fn image_preview(
     t: &FridayTheme,
     large: bool,
 ) -> El {
-    let picture = match s.preview_image_pixels(bitmap) {
-        Some(px) => el()
-            .key("preview-image")
-            .role("img")
-            .label(caption)
-            .trace_name(PREVIEW_IMAGE_TRACE)
-            .w_full()
-            .h_full()
-            .pixels_fit(&px, SurfaceFit::Fit),
-        None => text("画像を表示できません")
-            .key("preview-image-error")
-            .font(typo::row_subtitle())
-            .color(t.text_tertiary),
+    let target_key = bitmap.id;
+    let zoom = s.image_zoom.effective_for(target_key);
+    let show_hud = large || zoom.is_zoomed();
+    let (stage_child, has_pixels) = match s.preview_image_pixels(bitmap) {
+        Some(px) => {
+            let picture = el()
+                .key("preview-image")
+                .role("img")
+                .label(caption)
+                .trace_name(PREVIEW_IMAGE_TRACE)
+                .w_full()
+                .h_full()
+                .pixels_fit(&px, SurfaceFit::Fit);
+            (
+                crate::image_zoom::zoom_viewport(picture, target_key, &zoom, large),
+                true,
+            )
+        }
+        None => (
+            text("画像を表示できません")
+                .key("preview-image-error")
+                .font(typo::row_subtitle())
+                .color(t.text_tertiary),
+            false,
+        ),
     };
     let (w, h) = if width > 0 && height > 0 {
         (width, height)
     } else {
         (bitmap.width, bitmap.height)
     };
-    stage_card(t, large)
-        .padding(if large { 0.0 } else { 8.0 })
-        .child(picture)
-        .child(
-            badge(&format!("{w} × {h}"), t)
-                .key("preview-image-dims")
-                .pin(None, None, Some(10.0), Some(10.0)),
-        )
+    let dims_badge = if has_pixels && show_hud {
+        badge(&format!("{w} × {h}"), t)
+            .key("preview-image-dims")
+            .pin(Some(10.0), None, None, Some(10.0))
+    } else {
+        badge(&format!("{w} × {h}"), t)
+            .key("preview-image-dims")
+            .pin(None, None, Some(10.0), Some(10.0))
+    };
+    let mut stage = stage_card(t, large)
+        .clip_rounded(dim::RADIUS_CARD)
+        .child(stage_child)
+        .child(dims_badge);
+    if has_pixels && show_hud {
+        stage = stage.child(
+            crate::image_zoom::zoom_hud_pill(target_key, &zoom, t, large).pin(
+                None,
+                None,
+                Some(10.0),
+                Some(10.0),
+            ),
+        );
+    }
+    stage
 }
 
 /// Lines / bytes of a text preview the split pane lays out (its card shows ~18 lines), and
