@@ -89,39 +89,16 @@ fn visible_idle_palette_requests_no_frames() {
 }
 
 #[test]
-fn visible_idle_tile_launcher_and_settings_request_no_frames() {
+fn visible_idle_settings_requests_no_frames() {
     use friday_core::models::FridayWindowKind;
 
-    use crate::state::{HotkeyTarget, SettingsCategory, TileDialog};
+    use crate::state::{HotkeyTarget, SettingsCategory};
     type Setup = fn(&mut FridayUiState);
-    let cases: [(&str, Setup); 7] = [
-        ("tiles", |s| s.open_window(FridayWindowKind::TileLauncher)),
-        ("tiles-pinned", |s| {
-            s.open_window(FridayWindowKind::TileLauncher);
-            s.tile_pinned = true;
-        }),
-        ("tiles-menu", |s| {
-            s.open_window(FridayWindowKind::TileLauncher);
-            s.tile_menu_open = true;
-        }),
-        ("tiles-grid-dialog", |s| {
-            s.open_window(FridayWindowKind::TileLauncher);
-            s.open_tile_grid_dialog();
-        }),
-        ("tiles-confirm", |s| {
-            s.open_window(FridayWindowKind::TileLauncher);
-            s.tile_dialog = Some(TileDialog::ConfirmCloseTab { tab: 0 });
-        }),
-        ("tiles-search", |s| {
-            s.open_window(FridayWindowKind::TileLauncher);
-            s.tile_search_open = true;
-        }),
-        ("settings-recording", |s| {
-            s.open_window(FridayWindowKind::Settings);
-            s.navigate_settings(SettingsCategory::General);
-            s.toggle_hotkey_recording(HotkeyTarget::Palette);
-        }),
-    ];
+    let cases: [(&str, Setup); 1] = [("settings-recording", |s| {
+        s.open_window(FridayWindowKind::Settings);
+        s.navigate_settings(SettingsCategory::General);
+        s.toggle_hotkey_recording(HotkeyTarget::Palette);
+    })];
     for (name, setup) in cases {
         let (animating, spring) = idle_frames(setup);
         assert_eq!(animating, 0, "{name}: runtime kept animating while idle");
@@ -156,7 +133,7 @@ fn preview_ready_refreshes_preview_without_re_running_search() {
     use friday_core::mock::MockBackend;
     use friday_core::models::{
         ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, NoteDocument,
-        PreviewData, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
+        PreviewData, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry,
     };
     use friday_core::services::{
         ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -221,12 +198,6 @@ fn preview_ready_refreshes_preview_without_re_running_search() {
         }
         fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
             self.inner.notes_mut()
-        }
-        fn tile_tabs(&self) -> &[TileTab] {
-            self.inner.tile_tabs()
-        }
-        fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-            self.inner.tile_tabs_mut()
         }
         fn switcher_windows(&self) -> &[SwitcherWindowItem] {
             self.inner.switcher_windows()

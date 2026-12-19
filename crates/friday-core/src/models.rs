@@ -56,7 +56,6 @@ pub enum FridayWindowKind {
     Palette,
     Settings,
     Notes,
-    TileLauncher,
     WindowSwitcher,
 }
 
@@ -457,52 +456,6 @@ pub enum AiTurnStatus {
     Error,
 }
 
-/// Tile Launcher slot and tab models.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileSlot {
-    pub name: String,
-    pub path: String,
-    pub icon: IconHint,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub folder: Option<bool>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum TileSize {
-    Small,
-    #[default]
-    Standard,
-    Large,
-}
-
-impl TileSize {
-    pub fn cell_dims(self) -> (f32, f32) {
-        match self {
-            Self::Small => (64.0, 60.0),
-            Self::Standard => (80.0, 72.0),
-            Self::Large => (96.0, 88.0),
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Small => "小",
-            Self::Standard => "標準",
-            Self::Large => "大",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileTab {
-    pub id: String,
-    pub name: String,
-    pub columns: usize,
-    pub rows: usize,
-    pub size: TileSize,
-    pub slots: Vec<Option<TileSlot>>,
-}
-
 /// Window entry for Alt+Tab Window Switcher.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitcherWindowItem {
@@ -646,8 +599,7 @@ pub struct AiProviderDetail {
     pub models: Vec<(String, bool)>,
 }
 
-/// Backup category (C# `BackupCategory`, ADR-0065 §1), in on-screen order. `Tiles` is a Friday
-/// (Rust) addition: C# backups have no tiles and ignore the extra `tiles` key.
+/// Backup category (C# `BackupCategory`, ADR-0065 §1), in on-screen order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum BackupCategory {
     Settings,
@@ -656,18 +608,16 @@ pub enum BackupCategory {
     Snippets,
     Notes,
     Usage,
-    Tiles,
 }
 
 impl BackupCategory {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 6] = [
         Self::Settings,
         Self::Quicklinks,
         Self::Commands,
         Self::Snippets,
         Self::Notes,
         Self::Usage,
-        Self::Tiles,
     ];
 
     /// On-screen name (C# `BackupCategories.Label`).
@@ -679,7 +629,6 @@ impl BackupCategory {
             Self::Snippets => "スニペット",
             Self::Notes => "ノート",
             Self::Usage => "使用実績・学習",
-            Self::Tiles => "タイル",
         }
     }
 
@@ -692,7 +641,6 @@ impl BackupCategory {
             Self::Snippets => "snippets",
             Self::Notes => "notes",
             Self::Usage => "usage",
-            Self::Tiles => "tiles",
         }
     }
 

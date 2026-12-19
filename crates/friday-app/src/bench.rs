@@ -247,7 +247,6 @@ fn secondary_kind(name: &str) -> Option<FridayWindowKind> {
     match name {
         "settings" => Some(FridayWindowKind::Settings),
         "notes" => Some(FridayWindowKind::Notes),
-        "tiles" => Some(FridayWindowKind::TileLauncher),
         "switcher" => Some(FridayWindowKind::WindowSwitcher),
         _ => None,
     }

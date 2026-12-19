@@ -190,75 +190,6 @@ pub fn snap_palette(
     }
 }
 
-/// Clamps a popup/tile window of size `(width, height)` centered around `(cursor_x, cursor_y)`
-/// cleanly inside `work_area` with `margin` padding.
-pub fn place_around_cursor(
-    cursor: ScreenPoint,
-    width: f64,
-    height: f64,
-    work_area: ScreenRect,
-    margin: f64,
-) -> ScreenPoint {
-    let min_x = work_area.x + margin;
-    let max_x = (work_area.right() - width - margin).max(min_x);
-    let min_y = work_area.y + margin;
-    let max_y = (work_area.bottom() - height - margin).max(min_y);
-    let x = (cursor.x - width / 2.0).floor().clamp(min_x, max_x);
-    let y = (cursor.y - height / 2.0).floor().clamp(min_y, max_y);
-    ScreenPoint::new(x, y)
-}
-
-/// Pure double-click detector ported 1:1 from Friday's `DesktopDoubleClick.cs` (ADR-0170).
-/// Fires only when two primary-button presses occur within `interval_ms` and `distance_px`
-/// (Chebyshev distance). A third rapid click starts a fresh sequence (never fires on every tap).
-#[derive(Debug, Default, Clone)]
-pub struct DesktopDoubleClick {
-    first_at_ms: Option<i64>,
-    first_x: i32,
-    first_y: i32,
-}
-
-impl DesktopDoubleClick {
-    pub fn press(
-        &mut self,
-        timestamp_ms: i64,
-        x: i32,
-        y: i32,
-        interval_ms: i64,
-        distance_px: i32,
-    ) -> bool {
-        self.press_with_tolerance(timestamp_ms, x, y, interval_ms, [distance_px; 2])
-    }
-
-    pub fn press_with_tolerance(
-        &mut self,
-        timestamp_ms: i64,
-        x: i32,
-        y: i32,
-        interval_ms: i64,
-        [distance_x, distance_y]: [i32; 2],
-    ) -> bool {
-        if let Some(first) = self.first_at_ms {
-            let dt = timestamp_ms.saturating_sub(first);
-            if (0..=interval_ms).contains(&dt)
-                && (x.saturating_sub(self.first_x)).abs() <= distance_x
-                && (y.saturating_sub(self.first_y)).abs() <= distance_y
-            {
-                self.first_at_ms = None;
-                return true;
-            }
-        }
-        self.first_at_ms = Some(timestamp_ms);
-        self.first_x = x;
-        self.first_y = y;
-        false
-    }
-
-    pub fn reset(&mut self) {
-        self.first_at_ms = None;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,13 +265,5 @@ mod tests {
         );
         assert!(s2.centered_x);
         assert_eq!(s2.height, None);
-    }
-
-    #[test]
-    fn cursor_placement_clamps_inside_work_area() {
-        let area = ScreenRect::new(1920.0, 0.0, 1920.0, 1040.0);
-        let p = place_around_cursor(ScreenPoint::new(1930.0, 10.0), 720.0, 560.0, area, 12.0);
-        assert_eq!(p.x, 1932.0);
-        assert_eq!(p.y, 12.0);
     }
 }

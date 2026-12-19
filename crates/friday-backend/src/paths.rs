@@ -63,10 +63,6 @@ impl FridayPaths {
         self.roaming.join("settings.json")
     }
 
-    pub fn tiles_json(&self) -> PathBuf {
-        self.roaming.join("tiles.json")
-    }
-
     pub fn palette_positions_path(&self) -> PathBuf {
         self.local.join("palette-positions.json")
     }

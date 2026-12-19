@@ -37,7 +37,6 @@ const PRE_IMPORT_PREFIX: &str = "読み込み前-";
 const MAX_ITEMS: usize = 30;
 /// C# `BackupPlanner.MaxNoteTitleLength` (UTF-16 units).
 const MAX_NOTE_TITLE: usize = 190;
-const MAX_TILE_TABS: usize = 64;
 const NOT_BACKUP: &str = "Friday のバックアップのファイルではないか、壊れています。";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,36 +251,6 @@ const COVERAGE: &[(&str, &str, Kind)] = &[
         "キーワードで展開する",
         Kind::Excluded,
     ),
-    (
-        "tileLauncher.enabled",
-        "タイルランチャーを有効にする",
-        Kind::Carried,
-    ),
-    (
-        "tileLauncher.hotkey",
-        "タイルランチャーのショートカット",
-        Kind::Carried,
-    ),
-    (
-        "tileLauncher.doubleControl",
-        "Ctrl のダブルタップでタイルランチャーを開く",
-        Kind::Carried,
-    ),
-    (
-        "tileLauncher.desktopDoubleClick",
-        "デスクトップをダブルクリックしてタイルランチャーを開く",
-        Kind::Excluded,
-    ),
-    (
-        "tileLauncher.openAtCursor",
-        "タイルランチャーをカーソルの位置に開く",
-        Kind::Carried,
-    ),
-    (
-        "tileLauncher.hideOnMouseLeave",
-        "ウィンドウからカーソルが出たらタイルランチャーを非表示にする",
-        Kind::Carried,
-    ),
     ("notes.enabled", "Notes を有効にする", Kind::Carried),
     ("notes.folder", "ノートのフォルダ", Kind::Excluded),
     ("notes.hotkey", "ノートを開くショートカット", Kind::Carried),
@@ -491,7 +460,6 @@ pub struct BackupContents {
     pub notes: Option<Vec<BackupNote>>,
     pub usage: Option<Vec<UsageRecord>>,
     pub learning: Option<Vec<LearningRecord>>,
-    pub tiles: Option<Vec<Value>>,
 }
 
 impl BackupContents {
@@ -503,7 +471,6 @@ impl BackupContents {
             BackupCategory::Snippets => self.snippets.is_some(),
             BackupCategory::Notes => self.notes.is_some(),
             BackupCategory::Usage => self.usage.is_some() || self.learning.is_some(),
-            BackupCategory::Tiles => self.tiles.is_some(),
         }
     }
 
@@ -515,7 +482,6 @@ impl BackupContents {
             BackupCategory::Snippets => self.snippets.as_ref().map_or(0, Vec::len),
             BackupCategory::Notes => self.notes.as_ref().map_or(0, Vec::len),
             BackupCategory::Usage => self.usage.as_ref().map_or(0, Vec::len),
-            BackupCategory::Tiles => self.tiles.as_ref().map_or(0, Vec::len),
         }
     }
 }
@@ -625,17 +591,6 @@ pub fn parse(json: &str) -> Result<BackupContents, String> {
             .filter(|l| !l.item_key.is_empty())
             .collect()
     });
-    let tiles = match doc.get("tiles") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(pages)) => {
-            Some(pages.iter().filter(|p| p.is_object()).cloned().collect())
-        }
-        Some(Value::Object(file)) => file
-            .get("Pages")
-            .and_then(Value::as_array)
-            .map(|pages| pages.iter().filter(|p| p.is_object()).cloned().collect()),
-        Some(_) => return Err(NOT_BACKUP.to_owned()),
-    };
     Ok(BackupContents {
         app_version: doc
             .get("appVersion")
@@ -652,7 +607,6 @@ pub fn parse(json: &str) -> Result<BackupContents, String> {
         notes,
         usage,
         learning,
-        tiles,
     })
 }
 
@@ -691,11 +645,6 @@ fn parse_legacy(doc: &Map<String, Value>) -> Result<BackupContents, String> {
         }),
         settings,
         snippets: snippets.map(normalize_snippets),
-        tiles: doc
-            .get("tiles")
-            .and_then(|t| t.get("Pages"))
-            .and_then(Value::as_array)
-            .map(|pages| pages.iter().filter(|p| p.is_object()).cloned().collect()),
         ..BackupContents::default()
     })
 }
@@ -759,8 +708,6 @@ pub struct BackupCurrent {
     pub snippets_unreadable: bool,
     pub notes: Vec<BackupNote>,
     pub notes_dir: PathBuf,
-    pub tiles: Vec<Value>,
-    pub tiles_unreadable: bool,
 }
 
 fn read_json_file(path: &Path) -> Result<Option<Value>, ()> {
@@ -791,15 +738,6 @@ fn load_current_with_notes(paths: &FridayPaths, include_notes: bool) -> (BackupC
         },
         _ => (Vec::new(), true),
     };
-    let (tiles, tiles_unreadable) = match read_json_file(&paths.tiles_json()) {
-        Ok(None) => (Vec::new(), false),
-        Ok(Some(file)) => match file.get("Pages") {
-            Some(Value::Array(pages)) => (pages.clone(), false),
-            None => (Vec::new(), false),
-            Some(_) => (Vec::new(), true),
-        },
-        Err(()) => (Vec::new(), true),
-    };
     let (notes, skipped) = if include_notes {
         read_notes(&notes_dir)
     } else {
@@ -813,8 +751,6 @@ fn load_current_with_notes(paths: &FridayPaths, include_notes: bool) -> (BackupC
             snippets_unreadable,
             notes,
             notes_dir,
-            tiles,
-            tiles_unreadable,
         },
         skipped,
     )
@@ -974,10 +910,6 @@ fn compose(
                 );
                 usage.len()
             }
-            BackupCategory::Tiles => {
-                body.insert("tiles".into(), Value::Array(current.tiles.clone()));
-                current.tiles.len()
-            }
         };
         counts.insert(category.key().into(), Value::from(count));
     }
@@ -1047,9 +979,6 @@ pub fn export(
     }
     if selected.contains(&BackupCategory::Snippets) && current.snippets_unreadable {
         return Err("スニペットのファイルを読めないため、書き出しませんでした。".into());
-    }
-    if selected.contains(&BackupCategory::Tiles) && current.tiles_unreadable {
-        return Err("タイルのファイルを読めないため、書き出しませんでした。".into());
     }
     let doc = compose(selected, &current, usage, learning, chrono::Local::now());
     write_document(path, &doc).map_err(|error| format!("書き出せませんでした: {error}"))?;
@@ -1122,7 +1051,6 @@ pub struct ImportPlan {
     pub snippets: Option<ListPlan<SnippetAddition>>,
     pub snippets_after: Option<Vec<Value>>,
     pub notes: Option<ListPlan<NoteAddition>>,
-    pub tiles: Option<ListPlan<Value>>,
     pub usage_count: usize,
     pub learning_count: usize,
 }
@@ -1269,19 +1197,6 @@ pub fn plan(
             file.notes.as_deref().unwrap_or_default(),
         ));
     }
-    if has(BackupCategory::Tiles) {
-        if current.tiles_unreadable {
-            plan.blocked.insert(
-                BackupCategory::Tiles,
-                "今のタイルのファイルを読めないため読み込みません。".into(),
-            );
-        } else {
-            plan.tiles = Some(plan_tiles(
-                &current.tiles,
-                file.tiles.as_deref().unwrap_or_default(),
-            ));
-        }
-    }
     if has(BackupCategory::Usage) {
         plan.usage_count = file.usage.as_ref().map_or(0, Vec::len);
         plan.learning_count = file.learning.as_ref().map_or(0, Vec::len);
@@ -1417,25 +1332,6 @@ fn is_same_or_numbered(candidate: &str, title: &str) -> bool {
     lower.len() > prefix.len()
         && lower.starts_with(&prefix)
         && lower[prefix.len()..].bytes().all(|b| b.is_ascii_digit())
-}
-
-/// Tabs whose name is not on this PC yet are added (Friday extension; the 64-tab limit holds).
-fn plan_tiles(existing: &[Value], incoming: &[Value]) -> ListPlan<Value> {
-    let mut names: HashSet<String> = existing
-        .iter()
-        .map(|p| str_of(p, "Name").trim().to_lowercase())
-        .collect();
-    let mut plan = ListPlan::default();
-    for page in incoming {
-        if existing.len() + plan.added.len() >= MAX_TILE_TABS
-            || !names.insert(str_of(page, "Name").trim().to_lowercase())
-        {
-            plan.skipped += 1;
-        } else {
-            plan.added.push(page.clone());
-        }
-    }
-    plan
 }
 
 /// C# `BackupPlanner.SafeNoteTitle`: characters a file name cannot hold become `_`, outer `.`
@@ -1617,13 +1513,6 @@ pub fn describe(plan: &ImportPlan) -> Vec<BackupPreviewSection> {
                     "今の使用実績・学習・お気に入りが、ファイルの内容に置き換わります。Friday を再起動したときに反映されます。".into(),
                 ],
             },
-            BackupCategory::Tiles => {
-                let Some(p) = &plan.tiles else { continue };
-                BackupPreviewSection {
-                    title: heading(label, p.added.len(), p.skipped),
-                    items: limit(p.added.iter().map(|t| str_of(t, "Name").to_owned()).collect()),
-                }
-            }
         };
         sections.push(section);
     }
@@ -1666,7 +1555,6 @@ pub struct ImportOutcome {
     pub settings_written: bool,
     pub snippets_changed: bool,
     pub notes_changed: bool,
-    pub tiles_changed: bool,
     pub usage_staged: bool,
 }
 
@@ -1749,22 +1637,6 @@ pub fn import(
                 .map(|f| line(format!("ノート: 書けませんでした {f}"), true)),
         );
     }
-    if let Some(p) = &plan.tiles {
-        if p.added.is_empty() {
-            out.lines.push(line(done("タイル", 0, p.skipped), false));
-        } else {
-            match write_tiles(paths, &current.tiles, &p.added) {
-                Ok(()) => {
-                    out.tiles_changed = true;
-                    out.lines
-                        .push(line(done("タイル", p.added.len(), p.skipped), false));
-                }
-                Err(error) => out
-                    .lines
-                    .push(line(format!("タイル: 書き込めませんでした: {error}"), true)),
-            }
-        }
-    }
     if plan.selected.contains(&BackupCategory::Usage) {
         match stage_usage(paths, file.usage.as_deref(), file.learning.as_deref()) {
             Ok(()) => {
@@ -1794,21 +1666,6 @@ fn write_snippets(paths: &FridayPaths, after: &[Value]) -> Result<(), String> {
         _ => return Err("今のスニペットのファイルを読めません".into()),
     };
     let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
-    write_atomic(&path, &bytes).map_err(|e| e.to_string())
-}
-
-fn write_tiles(paths: &FridayPaths, existing: &[Value], added: &[Value]) -> Result<(), String> {
-    let path = paths.tiles_json();
-    let mut doc = match read_json_file(&path) {
-        Ok(Some(Value::Object(file))) => file,
-        Ok(None) => Map::new(),
-        _ => return Err("今のタイルのファイルを読めません".into()),
-    };
-    doc.insert(
-        "Pages".into(),
-        Value::Array(existing.iter().chain(added).cloned().collect()),
-    );
-    let bytes = serde_json::to_vec_pretty(&Value::Object(doc)).map_err(|e| e.to_string())?;
     write_atomic(&path, &bytes).map_err(|e| e.to_string())
 }
 
@@ -1898,9 +1755,6 @@ fn write_pre_import(
     }
     if current.snippets_unreadable {
         all.retain(|c| *c != BackupCategory::Snippets);
-    }
-    if current.tiles_unreadable {
-        all.retain(|c| *c != BackupCategory::Tiles);
     }
     let now = chrono::Local::now();
     let dir = paths.local.join("backups");

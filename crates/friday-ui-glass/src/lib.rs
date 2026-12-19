@@ -15,6 +15,6 @@
 pub mod compositor;
 
 pub use compositor::{
-    GlassStateProvider, MARK_GLASS_CLEAR, MARK_GLASS_REGULAR, MARK_GLASS_THICK, UiGlassCompositor,
-    pack_glass_data,
+    GlassFlags, GlassStateProvider, MARK_GLASS_CLEAR, MARK_GLASS_REGULAR, MARK_GLASS_THICK,
+    UiGlassCompositor, pack_glass_data, pack_glass_data_flags,
 };

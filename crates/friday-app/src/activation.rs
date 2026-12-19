@@ -3,7 +3,6 @@
 
 use friday_core::placement::{ScreenPoint, ScreenRect};
 use rune::{WindowHandle, raw_window_handle::RawWindowHandle};
-use std::cell::Cell;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -122,7 +121,6 @@ pub(super) fn handle_setup() -> bool {
 unsafe extern "system" {
     fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, flags: u32) -> i32;
     fn GetForegroundWindow() -> isize;
-    fn GetAsyncKeyState(key: i32) -> i16;
     fn SetForegroundWindow(hwnd: isize) -> i32;
     fn BringWindowToTop(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
@@ -233,11 +231,6 @@ pub(super) fn cursor_pos() -> Option<ScreenPoint> {
     Some(ScreenPoint::new(f64::from(pt.x), f64::from(pt.y)))
 }
 
-pub(super) fn mouse_button_down() -> bool {
-    // SAFETY: These constants are the left and right mouse button virtual keys.
-    unsafe { GetAsyncKeyState(1) < 0 || GetAsyncKeyState(2) < 0 }
-}
-
 pub(super) fn is_foreground(window: &WindowHandle) -> bool {
     // SAFETY: GetForegroundWindow takes no arguments and returns a borrowed HWND.
     raw_hwnd(window).is_some_and(|hwnd| hwnd == unsafe { GetForegroundWindow() })
@@ -301,108 +294,6 @@ fn monitor_for_hwnd(hwnd: isize) -> Option<MonitorContext> {
     // SAFETY: `hwnd` is alive during the query; `MONITOR_DEFAULTTONEAREST` always succeeds.
     let hmon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
     monitor_context_from_hmonitor(hmon, Some(hwnd))
-}
-
-type SnapSize<S> = fn(i32, i32, MonitorContext) -> Option<(i32, i32, S)>;
-
-struct GridResize<S, F> {
-    pending: Cell<Option<(i32, i32, S)>>,
-    /// A resize edge was dragged in the current move/size loop. A plain titlebar move must not
-    /// re-fit (and re-center) the window when it ends.
-    sized: Cell<bool>,
-    callback: F,
-    snap: SnapSize<S>,
-}
-
-pub(super) fn on_grid_resize<S: Copy + 'static, F: Fn(Option<S>) + 'static>(
-    window: &WindowHandle,
-    snap: SnapSize<S>,
-    callback: F,
-) {
-    let Some(hwnd) = raw_hwnd(window) else { return };
-    let state = Box::into_raw(Box::new(GridResize {
-        pending: Cell::new(None),
-        sized: Cell::new(false),
-        callback,
-        snap,
-    }));
-    // SAFETY: The HWND belongs to this thread. The boxed reference data lives until WM_NCDESTROY.
-    if unsafe { SetWindowSubclass(hwnd, grid_resize_proc::<S, F>, 1, state as usize) } == 0 {
-        // SAFETY: Registration failed and did not retain the allocation.
-        drop(unsafe { Box::from_raw(state) });
-    }
-}
-
-unsafe extern "system" fn grid_resize_proc<S: Copy, F: Fn(Option<S>)>(
-    hwnd: isize,
-    message: u32,
-    edge: usize,
-    data: isize,
-    id: usize,
-    state: usize,
-) -> isize {
-    const WM_NCDESTROY: u32 = 0x0082;
-    const WM_SIZING: u32 = 0x0214;
-    const WM_ENTERSIZEMOVE: u32 = 0x0231;
-    const WM_EXITSIZEMOVE: u32 = 0x0232;
-    const WM_DPICHANGED: u32 = 0x02E0;
-    let state = state as *mut GridResize<S, F>;
-    if message == WM_NCDESTROY {
-        // SAFETY: This removes only our subclass and releases its exclusively owned allocation.
-        unsafe {
-            RemoveWindowSubclass(hwnd, grid_resize_proc::<S, F>, id);
-            drop(Box::from_raw(state));
-        }
-    } else if message == WM_ENTERSIZEMOVE {
-        // SAFETY: The reference data belongs to the live subclass on this thread.
-        unsafe { &*state }.sized.set(false);
-    } else if message == WM_SIZING && data != 0 {
-        // SAFETY: WM_SIZING supplies a writable RECT for the duration of this callback.
-        let rect = unsafe { &mut *(data as *mut Rect) };
-        // SAFETY: The reference data belongs to the live subclass on this thread.
-        let state = unsafe { &*state };
-        state.sized.set(true);
-        if let Some(mon) = monitor_for_hwnd(hwnd)
-            && let Some((width, height, grid)) =
-                (state.snap)(rect.right - rect.left, rect.bottom - rect.top, mon)
-        {
-            if matches!(edge, 1 | 4 | 7) {
-                rect.left = rect.right - width;
-            } else {
-                rect.right = rect.left + width;
-            }
-            if matches!(edge, 3..=5) {
-                rect.top = rect.bottom - height;
-            } else {
-                rect.bottom = rect.top + height;
-            }
-            state.pending.set(Some((width, height, grid)));
-            return 1;
-        }
-    } else if message == WM_EXITSIZEMOVE || message == WM_DPICHANGED {
-        // SAFETY: The reference data is live. The callback queues its update on the event loop.
-        let state = unsafe { &*state };
-        if message == WM_EXITSIZEMOVE && !state.sized.replace(false) {
-            // Moved by the titlebar only: keep the size and the spot the user dropped it at.
-            // SAFETY: Forward the original parameters to the next subclass in the active chain.
-            return unsafe { DefSubclassProc(hwnd, message, edge, data) };
-        }
-        let finished = if message == WM_EXITSIZEMOVE {
-            state.pending.take().and_then(|(width, height, grid)| {
-                let mut rect = Rect::default();
-                // SAFETY: The HWND is live and rect is a writable RECT for this call.
-                (unsafe { GetWindowRect(hwnd, &mut rect) } != 0
-                    && (rect.right - rect.left).abs_diff(width) <= 1
-                    && (rect.bottom - rect.top).abs_diff(height) <= 1)
-                    .then_some(grid)
-            })
-        } else {
-            None
-        };
-        (state.callback)(finished);
-    }
-    // SAFETY: Forward the original parameters to the next subclass in the active chain.
-    unsafe { DefSubclassProc(hwnd, message, edge, data) }
 }
 
 /// One step of an OS move loop (titlebar / `.window_drag()` drag) seen by [`on_window_move`].

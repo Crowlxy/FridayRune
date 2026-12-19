@@ -9,8 +9,7 @@ use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, AiProviderSummary, AiTurn, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter,
     FileTypeFilter, FridayWindowKind, IndexStatus, ItemId, NoteDocument, PaletteMode, PreviewData,
-    RegisteredFolderItem, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
-    TileTone,
+    RegisteredFolderItem, SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTone,
 };
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -152,12 +151,6 @@ impl WorkspaceService for SpyBackend {
     }
     fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
         self.inner.notes_mut()
-    }
-    fn tile_tabs(&self) -> &[TileTab] {
-        self.inner.tile_tabs()
-    }
-    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-        self.inner.tile_tabs_mut()
     }
     fn switcher_windows(&self) -> &[SwitcherWindowItem] {
         self.inner.switcher_windows()
@@ -647,7 +640,7 @@ fn clipboard_search_backup_and_about_hooks() {
     assert!(ui.take_log().is_empty());
     ui.click("bk-ex-notes-switch");
     ui.with(|s| s.export_backup_to("C:\\b.fridaybackup"));
-    assert_eq!(ui.take_log(), ["export C:\\b.fridaybackup 6"]);
+    assert_eq!(ui.take_log(), ["export C:\\b.fridaybackup 5"]);
     assert!(ui.hud().0.contains("Friday-backup.fridaybackup"));
 
     let cat = SettingsCategory::About;

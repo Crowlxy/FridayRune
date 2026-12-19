@@ -176,13 +176,13 @@ mod tests {
 
     #[test]
     fn finds_settings_json_in_a_notification_chain() {
-        let first = record("tiles.json", 0);
+        let first = record("snippets.json", 0);
         let mut chain = first.clone();
         chain[0] = (first.len() * 4) as u32;
         chain.extend(record("Settings.JSON", 0));
         assert!(names_target(&chain, chain.len() * 4));
-        let only_tiles = record("tiles.json", 0);
-        assert!(!names_target(&only_tiles, only_tiles.len() * 4));
+        let only_snippets = record("snippets.json", 0);
+        assert!(!names_target(&only_snippets, only_snippets.len() * 4));
         assert!(!names_target(&chain, 4));
     }
 }

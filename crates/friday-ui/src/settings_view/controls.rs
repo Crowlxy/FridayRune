@@ -995,7 +995,6 @@ fn backup_hint(category: BackupCategory) -> &'static str {
         BackupCategory::Snippets => "スニペットの本文とキーワード",
         BackupCategory::Notes => "ノートのフォルダにある Markdown ファイル",
         BackupCategory::Usage => "よく使う項目、学習、お気に入り",
-        BackupCategory::Tiles => "タイルランチャーのタブ",
     }
 }
 

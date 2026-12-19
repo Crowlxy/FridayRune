@@ -6,7 +6,7 @@ use crate::models::{
     BackupOpened, BackupPreviewSection, BackupResultLine, ClipboardEntry, ClipboardTypeFilter,
     CustomCommandEntry, FileTypeFilter, IconBitmap, IndexStatus, ItemId, ItemKind, NoteDocument,
     PaletteMode, PreviewData, QuicklinkEntry, SearchPage, SnippetEntry, SwitcherWindowItem,
-    TaskEntry, TileTab, UpdateStatus,
+    TaskEntry, UpdateStatus,
 };
 use crate::settings::FridaySettings;
 
@@ -60,14 +60,12 @@ pub trait ActionService {
     }
 }
 
-/// Settings, Notes, Tiles, Switcher, and AI workspace state contract.
+/// Settings, Notes, Switcher, and AI workspace state contract.
 pub trait WorkspaceService {
     fn settings(&self) -> &FridaySettings;
     fn settings_mut(&mut self) -> &mut FridaySettings;
     fn notes(&self) -> &[NoteDocument];
     fn notes_mut(&mut self) -> &mut Vec<NoteDocument>;
-    fn tile_tabs(&self) -> &[TileTab];
-    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab>;
     fn switcher_windows(&self) -> &[SwitcherWindowItem];
     fn ai_turns(&self) -> &[AiTurn];
     fn ask_ai(&mut self, prompt: &str);
@@ -211,26 +209,6 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         Ok(())
     }
 
-    /// Persist modified tile launcher tabs atomically to disk.
-    /// Persist modified tile launcher tabs atomically to disk. Returns `Err` with the reason when
-    /// the save failed; the tabs are then back to what is on disk (C# `ChangeAsync` keeps the old
-    /// board and says 「保存できません。変更は反映していません」).
-    fn notify_tiles_changed(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Returns `true` when `tiles.json` exists but could not be read or parsed, so the Tile
-    /// Launcher stays read-only to protect the existing file (C# `TileWindow._readOnly`).
-    fn tiles_read_only(&self) -> bool {
-        false
-    }
-
-    /// Executable of the browser a web tile opens with (the `browser` setting, else Windows'
-    /// default), for the tile's icon (C# `BrowserIcon`). `None` when it cannot be found.
-    fn tile_browser_executable(&self) -> Option<String> {
-        None
-    }
-
     /// Refresh live desktop windows before displaying the Window Switcher.
     fn refresh_switcher_windows(&mut self) {}
 
@@ -261,18 +239,6 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
     /// (requires only `refresh_preview`, never re-running a full index search).
     fn poll_preview_ready(&mut self) -> bool {
         false
-    }
-
-    /// Non-blocking poll reporting whether a global Raw Input `Ctrl` double-tap requested
-    /// toggling the Tile Launcher window.
-    fn poll_raw_input_tile_trigger(&mut self) -> bool {
-        false
-    }
-
-    /// Non-blocking poll reporting whether a Raw Input double-click on empty desktop space
-    /// (ADR-0170 — no `WH_MOUSE_LL` hook) requested opening the Tile Launcher at physical `(x, y)`.
-    fn poll_desktop_double_click(&mut self) -> Option<(i32, i32)> {
-        None
     }
 
     /// Non-blocking poll for a typed keyword whose snippet asks for arguments (C#

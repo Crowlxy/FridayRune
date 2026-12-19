@@ -373,3 +373,14 @@
 - Ctrl+C で選択中の項目をコピー（検索欄に選択テキストがあれば通常のコピーを優先）。クリップボード・スニペット・ファイル検索・計算/色カードが対象。
 - 「AI に聞く [Tab]」を設定（`ai.quickAskTab`、既定オフ）に。設定モデル・保存・バックアップ・設定画面・設定検索に追加。
 - 詳細は `DECISIONS.md`「設定画面・クリップボード・Quick AI の 4 修正（2026-12-16）」。
+
+## 2026-12-16 — In-UI Glass: 透明度低減・コントラスト増加に対応
+
+- 透明度低減（OS の「透明効果」オフ）でガラスが単色の板に、コントラスト増加（OS / Windows コントラストテーマ）で縁が全周で明瞭に（`GlassFlags` を `effect_data[1]` に格納、`A11yTuning`）。
+- 背景輝度による明暗の自動切替は見送り（文字色がテーマ固定のため。理由と再検討条件は DEC-0038）。
+- 検証: `cargo test -p friday-ui-glass`（8 件、WGSL のコンパイルを含む）・`cargo test -p friday-ui`（238 件）・`cargo clippy` / `cargo fmt --check` クリーン。`--scene launcher-actions[-light]` を `RUNE_REDUCE_TRANSPARENCY=1` / `RUNE_INCREASE_CONTRAST=1` で撮影し、差分がポップオーバー領域に限られることを確認。実機（Windows の設定変更）での確認は未実施。
+
+## 2026-12-19 — タイルランチャー削除と残留コード整理
+
+- **決定**: DEC-0039 に基づき、`friday-core` / `friday-backend` / `friday-ui` / `friday-app` からタイルランチャー機能および未使用の残留コード（`tile_sizing.rs`、`raw_input/desktop.rs`、`windows_view/tiles.rs`、マウス Raw Input、グリッドリサイズサブクラス、`browser_executable` / `dpi_at_point` / `pick_files` 等）を完全に削除。
+- **検証**: `cargo clippy --workspace --lib --bins --tests -- -D warnings` PASS、`cargo test --workspace` 全クレート PASS（`friday-app` 12 / `friday-backend` 181 / `friday-core` 56 / `friday-search` / `friday-ui-glass` / `friday-ui` 196）。

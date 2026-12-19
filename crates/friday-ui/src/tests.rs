@@ -174,7 +174,6 @@ fn every_window_builds() {
     for (w, root) in [
         (FridayWindowKind::Settings, "settings-root"),
         (FridayWindowKind::Notes, "notes-root"),
-        (FridayWindowKind::TileLauncher, "tiles-root"),
         (FridayWindowKind::WindowSwitcher, "switcher-root"),
         (FridayWindowKind::Palette, "palette-root"),
     ] {
@@ -187,7 +186,7 @@ fn every_window_builds() {
 fn every_settings_category_renders_its_page() {
     let mut ui = Ui::new();
     ui.with(|s| s.open_window(FridayWindowKind::Settings));
-    assert_eq!(SettingsCategory::ALL.len(), 21);
+    assert_eq!(SettingsCategory::ALL.len(), 20);
     for cat in SettingsCategory::ALL {
         ui.with(|s| s.navigate_settings(cat));
         assert!(
@@ -229,34 +228,6 @@ fn secondary_windows_render_their_chrome() {
     let before = ui.state().note_editor.text.len();
     ui.click("fmt-task");
     assert!(ui.state().note_editor.text.len() > before && ui.state().note_dirty);
-
-    ui.with(|s| s.open_window(FridayWindowKind::TileLauncher));
-    for k in [
-        "tiles-lockup",
-        "tiles-pin",
-        "tile-tab-add",
-        "tile-grid",
-        "tiles-menu",
-    ] {
-        assert!(ui.has(k), "tiles: {k}");
-    }
-    ui.click("tiles-pin");
-    assert!(ui.state().tile_pinned);
-    let tabs = ui.state().backend.tile_tabs().len();
-    // ＋ asks for the name first (C# `PageNameAsync`), then 保存 adds the tab.
-    ui.click("tile-tab-add");
-    assert_eq!(ui.state().backend.tile_tabs().len(), tabs);
-    ui.click("tile-tab-rename-save");
-    assert_eq!(ui.state().backend.tile_tabs().len(), tabs + 1);
-    // The 小・標準・大 density lives in the 「マスの数と大きさ…」 dialog (DESIGN §10).
-    ui.with(|s| s.open_tile_grid_dialog());
-    assert!(ui.has("tile-size-Standard"));
-    ui.click("tile-size-Large");
-    ui.click("tile-grid-done");
-    assert_eq!(
-        ui.state().current_tile_tab().map(|t| t.size),
-        Some(friday_core::models::TileSize::Large)
-    );
 
     ui.rt.pointer_move(0.0, 0.0);
     ui.with(|s| s.open_window(FridayWindowKind::WindowSwitcher));
@@ -473,7 +444,6 @@ fn acrylic_and_opaque_surfaces_on_every_translucent_window() {
     for window in [
         FridayWindowKind::Palette,
         FridayWindowKind::Notes,
-        FridayWindowKind::TileLauncher,
         FridayWindowKind::WindowSwitcher,
     ] {
         ui.with(|s| {
@@ -642,7 +612,7 @@ fn popovers_and_dialogs_are_thick_liquid_glass() {
 
 #[test]
 fn cards_pills_and_toolbars_are_regular_glass() {
-    use friday_ui_glass::{MARK_GLASS_CLEAR, MARK_GLASS_REGULAR};
+    use friday_ui_glass::MARK_GLASS_REGULAR;
     let mut ui = Ui::new();
     ui.with(|s| {
         s.backend.settings_mut().ai_quick_ask_tab = true;
@@ -692,27 +662,6 @@ fn cards_pills_and_toolbars_are_regular_glass() {
     });
     ui.settle();
     assert!(glass_marks_inside(&ui, "filter-button").contains(&MARK_GLASS_REGULAR));
-
-    ui.with(|s| s.open_window(FridayWindowKind::TileLauncher));
-    ui.settle();
-    let active = ui.state().active_tile_tab;
-    assert!(glass_marks_inside(&ui, &format!("tile-tab-{active}")).contains(&MARK_GLASS_REGULAR));
-    ui.with(|s| s.open_tile_search());
-    ui.settle();
-    assert!(
-        glass_marks_inside(&ui, "tile-search-bar").contains(&friday_ui_glass::MARK_GLASS_THICK)
-    );
-    ui.with(|s| {
-        s.close_tile_search();
-        s.open_tile_grid_dialog();
-    });
-    ui.settle();
-    let size = glass_marks_inside(&ui, "tile-size");
-    assert!(size.contains(&MARK_GLASS_REGULAR));
-    assert!(
-        size.contains(&MARK_GLASS_CLEAR),
-        "active size segment lens: {size:?}"
-    );
 
     ui.with(|s| {
         s.open_window(FridayWindowKind::WindowSwitcher);
@@ -1088,19 +1037,6 @@ fn conditional_window_surfaces_render() {
         ui.click("note-item-1");
         assert_eq!(ui.state().active_note_idx, 1);
     }
-
-    ui.with(|s| s.open_window(FridayWindowKind::TileLauncher));
-    ui.ctrl('f');
-    assert!(ui.state().tile_search_open && ui.has("tile-search-input"));
-    assert_eq!(ui.has_prefix("tile-result-"), 0, "C#: no list until typed");
-    ui.with(|s| s.tile_search.replace_text("見積"));
-    assert!(ui.has_prefix("tile-result-") > 0);
-    ui.with(|s| s.tile_search.replace_text("存在しないタイル"));
-    assert!(ui.has("tile-search-empty"));
-    ui.key(Key::Escape);
-    assert!(!ui.state().tile_search_open);
-    ui.with(|s| s.tile_hovered_slot = Some(0));
-    assert!(ui.has("tiles-lockup"));
 }
 
 fn palette_root_h(ui: &Ui) -> f32 {
@@ -1305,7 +1241,7 @@ fn surface_label_is_plain_acrylic_everywhere() {
     use friday_core::settings::SurfaceMaterial;
     // Built from parts so this file never matches itself.
     let forbidden = concat!("アクリル", "＋", "ぼかし");
-    let sources: [(&str, &str); 23] = [
+    let sources: [(&str, &str); 22] = [
         ("lib.rs", include_str!("lib.rs")),
         ("glass.rs", include_str!("glass.rs")),
         ("glyphs.rs", include_str!("glyphs.rs")),
@@ -1342,10 +1278,6 @@ fn surface_label_is_plain_acrylic_everywhere() {
         (
             "windows_view/switcher.rs",
             include_str!("windows_view/switcher.rs"),
-        ),
-        (
-            "windows_view/tiles.rs",
-            include_str!("windows_view/tiles.rs"),
         ),
     ];
     for (name, src) in sources {
@@ -1471,7 +1403,6 @@ fn window_boards_wear_a_thinner_veil_than_the_palette() {
     for (window, root) in [
         (FridayWindowKind::Notes, "notes-root"),
         (FridayWindowKind::WindowSwitcher, "switcher-root"),
-        (FridayWindowKind::TileLauncher, "tiles-root"),
     ] {
         ui.with(|s| s.open_window(window));
         ui.settle();

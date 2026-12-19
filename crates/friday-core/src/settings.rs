@@ -322,8 +322,6 @@ pub struct FridaySettings {
     #[serde(default)]
     pub switcher_app_hotkey: String,
     #[serde(default)]
-    pub tile_hotkey: String,
-    #[serde(default)]
     pub tasks_hotkey: String,
     #[serde(default)]
     pub ai_hotkey: String,
@@ -360,16 +358,6 @@ pub struct FridaySettings {
     #[serde(default = "default_true")]
     pub snippets_global_expand: bool,
     pub notes_enabled: bool,
-    pub tile_launcher_enabled: bool,
-    pub tile_double_ctrl: bool,
-    /// Open Tile Launcher when double-clicking empty desktop space via Win32 Raw Input (ADR-0170).
-    #[serde(default = "default_true")]
-    pub tile_desktop_double_click: bool,
-    /// Open Tile Launcher centered around the cursor when triggered via Ctrl×2 (default true;
-    /// desktop double-click always opens near the cursor).
-    #[serde(default = "default_true")]
-    pub tile_open_at_cursor: bool,
-    pub tile_auto_hide: bool,
     pub calculator_units: bool,
     pub calculator_grouping: bool,
     pub windows_settings_enabled: bool,
@@ -463,7 +451,6 @@ impl Default for FridaySettings {
             notes_show_formatting_bar: true,
             switcher_hotkey: String::new(),
             switcher_app_hotkey: String::new(),
-            tile_hotkey: String::new(),
             tasks_hotkey: String::new(),
             ai_hotkey: String::new(),
             start_with_windows: true,
@@ -482,11 +469,6 @@ impl Default for FridaySettings {
             snippets_show_in_launcher: true,
             snippets_global_expand: true,
             notes_enabled: false,
-            tile_launcher_enabled: true,
-            tile_double_ctrl: false,
-            tile_desktop_double_click: true,
-            tile_open_at_cursor: true,
-            tile_auto_hide: true,
             calculator_units: true,
             calculator_grouping: true,
             windows_settings_enabled: true,

@@ -1,6 +1,5 @@
 //! Safe, schema-preserving atomic persistence for Friday's roaming & local files:
 //! - `settings.json` (preserves all unknown keys from Old Friday)
-//! - `tiles.json` (PascalCase `Pages`/`Slots` compatible with Old Friday)
 //! - `palette-positions.json` (local per-monitor DIP offsets)
 //! - `notes/*.md` (+ live Markdown checkbox `- [ ]` / `- [x]` task scanning & toggling)
 //! - `snippets.json`
@@ -13,9 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use friday_core::models::{
-    ItemId, NoteDocument, SnippetEntry, TaskEntry, TileSize, TileSlot, TileTab,
-};
+use friday_core::models::{ItemId, NoteDocument, SnippetEntry, TaskEntry};
 use friday_core::placement::PalettePosition;
 use friday_core::settings::{
     ClipboardAction, DarkPalette, EscapeKeyBehavior, FridaySettings, InterfaceSize, LightPalette,
@@ -27,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::ai::AiConfig;
-use crate::catalog::{icon_for_path, parse_placeholders};
+use crate::catalog::parse_placeholders;
 use crate::paths::{FridayPaths, format_relative_time, now_unix, write_atomic};
 
 /// Registered folder entry read from `settings.json`.
@@ -254,9 +251,6 @@ impl LoadedSettings {
         if let Some(hk) = nested_str(&raw, "navigation", "switchWindowsHotkey") {
             s.switcher_hotkey = hk;
         }
-        if let Some(hk) = nested_str(&raw, "tileLauncher", "hotkey") {
-            s.tile_hotkey = hk;
-        }
         if let Some(days) = raw
             .get("clipboard")
             .and_then(|v| v.get("retentionDays"))
@@ -300,21 +294,6 @@ impl LoadedSettings {
         }
         if let Some(b) = nested_bool(&raw, "notes", "enabled") {
             s.notes_enabled = b;
-        }
-        if let Some(b) = nested_bool(&raw, "tileLauncher", "enabled") {
-            s.tile_launcher_enabled = b;
-        }
-        if let Some(b) = nested_bool(&raw, "tileLauncher", "doubleControl") {
-            s.tile_double_ctrl = b;
-        }
-        if let Some(b) = nested_bool(&raw, "tileLauncher", "desktopDoubleClick") {
-            s.tile_desktop_double_click = b;
-        }
-        if let Some(b) = nested_bool(&raw, "tileLauncher", "openAtCursor") {
-            s.tile_open_at_cursor = b;
-        }
-        if let Some(b) = nested_bool(&raw, "tileLauncher", "hideOnMouseLeave") {
-            s.tile_auto_hide = b;
         }
         if let Some(b) = nested_bool(&raw, "calculator", "unitConversion") {
             s.calculator_units = b;
@@ -798,36 +777,6 @@ impl LoadedSettings {
         set_nested_bool(&mut self.raw, "notes", "enabled", s.notes_enabled);
         set_nested_bool(
             &mut self.raw,
-            "tileLauncher",
-            "enabled",
-            s.tile_launcher_enabled,
-        );
-        set_nested_bool(
-            &mut self.raw,
-            "tileLauncher",
-            "doubleControl",
-            s.tile_double_ctrl,
-        );
-        set_nested_bool(
-            &mut self.raw,
-            "tileLauncher",
-            "desktopDoubleClick",
-            s.tile_desktop_double_click,
-        );
-        set_nested_bool(
-            &mut self.raw,
-            "tileLauncher",
-            "openAtCursor",
-            s.tile_open_at_cursor,
-        );
-        set_nested_bool(
-            &mut self.raw,
-            "tileLauncher",
-            "hideOnMouseLeave",
-            s.tile_auto_hide,
-        );
-        set_nested_bool(
-            &mut self.raw,
             "calculator",
             "unitConversion",
             s.calculator_units,
@@ -931,7 +880,6 @@ impl LoadedSettings {
             "switchAppWindowsHotkey",
             &s.switcher_app_hotkey,
         );
-        set_nested_str(&mut self.raw, "tileLauncher", "hotkey", &s.tile_hotkey);
         set_nested_i64(
             &mut self.raw,
             "clipboard",
@@ -1197,17 +1145,6 @@ fn settings_type_error(raw: &Map<String, Value>) -> Option<String> {
             ]),
         ),
         (
-            "tileLauncher",
-            Object(&[
-                ("enabled", Bool),
-                ("hotkey", String),
-                ("doubleControl", Bool),
-                ("desktopDoubleClick", Bool),
-                ("openAtCursor", Bool),
-                ("hideOnMouseLeave", Bool),
-            ]),
-        ),
-        (
             "navigation",
             Object(&[
                 ("enabled", Bool),
@@ -1462,7 +1399,6 @@ pub(crate) fn validate_backup_settings(settings: &Map<String, Value>) -> Result<
         "clipboard",
         "snippets",
         "notes",
-        "tileLauncher",
         "calculator",
         "windowsSettings",
         "systemActions",
@@ -1617,167 +1553,6 @@ fn write_backup_updates(paths: &FridayPaths, updates: Vec<(PathBuf, Value)>) -> 
         return Err(message);
     }
     Ok(())
-}
-
-// ---------- Tiles (`tiles.json`, Old Friday PascalCase schema compatible) ----------
-
-#[derive(Debug, Serialize, Deserialize)]
-struct TilesFile {
-    #[serde(rename = "Pages", default)]
-    pages: Vec<TilePageFile>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct TilePageFile {
-    #[serde(rename = "Name", default)]
-    name: String,
-    #[serde(rename = "Slots", default)]
-    slots: Vec<Option<TileSlotFile>>,
-    #[serde(rename = "Columns", default = "default_cols")]
-    columns: usize,
-    #[serde(rename = "Rows", default = "default_rows")]
-    rows: usize,
-    #[serde(rename = "Size", default = "default_size")]
-    size: String,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct TileSlotFile {
-    #[serde(rename = "Name", default)]
-    name: String,
-    #[serde(rename = "Path", default)]
-    path: String,
-    #[serde(rename = "Folder", default)]
-    folder: Option<bool>,
-}
-
-fn default_cols() -> usize {
-    6
-}
-fn default_rows() -> usize {
-    4
-}
-
-fn default_size() -> String {
-    "Compact".to_owned()
-}
-
-pub fn load_tiles(paths: &FridayPaths) -> Vec<TileTab> {
-    let Ok(file) = read_tiles_file(paths) else {
-        return default_tile_tabs();
-    };
-    if file.pages.is_empty() {
-        return default_tile_tabs();
-    }
-    file.pages
-        .into_iter()
-        .enumerate()
-        .map(|(idx, page)| {
-            let columns = page.columns.clamp(1, 20);
-            let rows = page.rows.clamp(1, 20);
-            let size = match page.size.to_ascii_lowercase().as_str() {
-                "compact" | "small" => TileSize::Small,
-                "large" => TileSize::Large,
-                _ => TileSize::Standard,
-            };
-            let mut slots: Vec<Option<TileSlot>> = page
-                .slots
-                .into_iter()
-                .map(|slot_opt| {
-                    slot_opt.map(|sl| {
-                        let is_dir = sl.folder.unwrap_or_else(|| {
-                            if friday_core::tile_sizing::is_unc_target(&sl.path) {
-                                Path::new(sl.path.trim_end_matches(['\\', '/']))
-                                    .extension()
-                                    .is_none()
-                            } else {
-                                Path::new(&sl.path).is_dir()
-                            }
-                        });
-                        TileSlot {
-                            name: sl.name,
-                            icon: icon_for_path(&sl.path, is_dir),
-                            path: sl.path,
-                            folder: sl.folder,
-                        }
-                    })
-                })
-                .collect();
-            slots.resize(columns * rows, None);
-            TileTab {
-                id: format!("tab-{idx}"),
-                name: if page.name.is_empty() {
-                    format!("タブ {}", idx + 1)
-                } else {
-                    page.name
-                },
-                columns,
-                rows,
-                size,
-                slots,
-            }
-        })
-        .collect()
-}
-
-/// `tiles.json` exists but cannot be read or parsed (C# `TileWindow._readOnly`): the launcher
-/// then shows the defaults read-only and never overwrites the file.
-#[must_use]
-pub fn tiles_file_unreadable(paths: &FridayPaths) -> bool {
-    read_tiles_file(paths).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
-}
-
-fn read_tiles_file(paths: &FridayPaths) -> std::io::Result<TilesFile> {
-    let text = fs::read_to_string(paths.tiles_json())?;
-    serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-}
-
-pub fn save_tiles(paths: &FridayPaths, tabs: &[TileTab]) -> std::io::Result<()> {
-    if let Err(error) = read_tiles_file(paths)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error);
-    }
-    let file = TilesFile {
-        pages: tabs
-            .iter()
-            .map(|t| TilePageFile {
-                name: t.name.clone(),
-                slots: t
-                    .slots
-                    .iter()
-                    .map(|opt| {
-                        opt.as_ref().map(|sl| TileSlotFile {
-                            name: sl.name.clone(),
-                            path: sl.path.clone(),
-                            folder: sl.folder,
-                        })
-                    })
-                    .collect(),
-                columns: t.columns,
-                rows: t.rows,
-                size: match t.size {
-                    TileSize::Small => "Compact".to_owned(),
-                    TileSize::Standard => "Standard".to_owned(),
-                    TileSize::Large => "Large".to_owned(),
-                },
-            })
-            .collect(),
-    };
-    let json = serde_json::to_vec_pretty(&file).map_err(std::io::Error::other)?;
-    write_atomic(&paths.tiles_json(), &json)
-}
-
-fn default_tile_tabs() -> Vec<TileTab> {
-    vec![TileTab {
-        id: "tab-0".to_owned(),
-        name: "よく使う".to_owned(),
-        columns: 5,
-        rows: 3,
-        size: TileSize::Standard,
-        slots: vec![None; 15],
-    }]
 }
 
 // ---------- Notes (`notes/*.md`) & Live Markdown Tasks ----------
@@ -2947,51 +2722,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn tile_launcher_click_settings_use_old_friday_json_keys_and_defaults() {
-        let root = crate::tests::temp_root("tile-launcher-click-settings");
-        let paths = FridayPaths::from_root(&root);
-        let file = paths.settings_json();
-        let defaults = LoadedSettings::load(&paths).settings;
-        assert!(defaults.tile_desktop_double_click);
-        assert!(defaults.tile_open_at_cursor);
-        write_atomic(&file, br#"{"tileLauncher":{"desktopDoubleClick":false,"openAtCursor":false,"future":{"keep":1}},"unknown":true}"#).unwrap();
-        let mut settings = LoadedSettings::load(&paths);
-        assert!(!settings.settings.tile_desktop_double_click);
-        assert!(!settings.settings.tile_open_at_cursor);
-        let mut snapshot = settings.settings.clone();
-        snapshot.tile_desktop_double_click = true;
-        settings.save(&paths, &snapshot).unwrap();
-        let json: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-        assert_eq!(json["tileLauncher"]["desktopDoubleClick"], true);
-        assert_eq!(json["tileLauncher"]["openAtCursor"], false);
-        assert_eq!(json["tileLauncher"]["future"]["keep"], 1);
-        assert_eq!(json["unknown"], true);
-        let reloaded = LoadedSettings::load(&paths).settings;
-        assert!(reloaded.tile_desktop_double_click);
-        assert!(!reloaded.tile_open_at_cursor);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    /// C# `TileWindow._readOnly`: an existing tiles.json that does not parse is reported and
-    /// never overwritten; a missing one is just empty, not read-only.
-    #[test]
-    fn unreadable_tiles_json_is_read_only_and_kept() {
-        let root = crate::tests::temp_root("tiles-read-only");
-        let paths = FridayPaths::from_root(&root);
-        assert!(
-            !tiles_file_unreadable(&paths),
-            "a missing file is not read-only"
-        );
-        let broken = b"{ \"Pages\": [ broken";
-        write_atomic(&paths.tiles_json(), broken).unwrap();
-        assert!(tiles_file_unreadable(&paths));
-        let tabs = load_tiles(&paths);
-        assert!(save_tiles(&paths, &tabs).is_err());
-        assert_eq!(fs::read(paths.tiles_json()).unwrap(), broken);
-        fs::remove_dir_all(root).unwrap();
-    }
-
     #[cfg(windows)]
     #[test]
     fn locked_second_backup_file_rolls_back_the_first_replacement() {
@@ -2999,24 +2729,24 @@ mod tests {
         let root = crate::tests::temp_root("backup-rollback");
         let paths = FridayPaths::from_root(&root);
         let settings = br#"{"theme":"Light"}"#;
-        let tiles = br#"{"Pages":[]}"#;
+        let snippets = br#"[]"#;
         write_atomic(&paths.settings_json(), settings).unwrap();
-        write_atomic(&paths.tiles_json(), tiles).unwrap();
+        write_atomic(&paths.snippets_json(), snippets).unwrap();
         let locked = fs::OpenOptions::new()
             .read(true)
             .share_mode(1)
-            .open(paths.tiles_json())
+            .open(paths.snippets_json())
             .unwrap();
         let updates = vec![
             (paths.settings_json(), serde_json::json!({"theme":"Dark"})),
             (
-                paths.tiles_json(),
-                serde_json::json!({"Pages":[{"Name":"New"}]}),
+                paths.snippets_json(),
+                serde_json::json!([{"Name":"New","Keyword":":new","Content":"x"}]),
             ),
         ];
         assert!(write_backup_updates(&paths, updates).is_err());
         assert_eq!(fs::read(paths.settings_json()).unwrap(), settings);
-        assert_eq!(fs::read(paths.tiles_json()).unwrap(), tiles);
+        assert_eq!(fs::read(paths.snippets_json()).unwrap(), snippets);
         assert!(!paths.roaming.join(IMPORT_JOURNAL).exists());
         drop(locked);
         fs::remove_dir_all(root).unwrap();
@@ -3030,7 +2760,7 @@ mod tests {
         write_atomic(&paths.settings_json(), initial).unwrap();
         let updates = vec![
             (paths.settings_json(), serde_json::json!({"theme":"Dark"})),
-            (paths.tiles_json(), serde_json::json!({"Pages":[]})),
+            (paths.snippets_json(), serde_json::json!([])),
         ];
         let journal = backup_snapshot(&paths, &updates).unwrap();
         write_atomic(&paths.roaming.join(IMPORT_JOURNAL), &journal).unwrap();
@@ -3039,7 +2769,7 @@ mod tests {
         }
         let backend = crate::RealBackend::start_in(paths.clone(), false);
         assert_eq!(fs::read(paths.settings_json()).unwrap(), initial);
-        assert!(!paths.tiles_json().exists());
+        assert!(!paths.snippets_json().exists());
         assert!(!paths.roaming.join(IMPORT_JOURNAL).exists());
         drop(backend);
         fs::remove_dir_all(root).unwrap();

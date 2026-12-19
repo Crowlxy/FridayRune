@@ -1,15 +1,13 @@
-//! Secondary Friday windows rendered inside Rune: Notes, Tile Launcher, and Window Switcher.
-//! All three share the palette's window surface (Windows 11 Acrylic + blur, or opaque matte)
+//! Secondary Friday windows rendered inside Rune: Notes and Window Switcher.
+//! Both share the palette's window surface (Windows 11 Acrylic + blur, or opaque matte)
 //! with a 1px window border.
 
 mod notes;
 mod switcher;
-pub(crate) mod tiles;
 
 pub use notes::notes_view;
 pub use switcher::SwitcherSession;
 pub use switcher::{WINDOW_THUMB_TRACE, switcher_view};
-pub use tiles::tiles_view;
 
 use rune::{El, Transition, el};
 

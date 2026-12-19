@@ -124,15 +124,14 @@ pub(super) fn poll_folder_settings(s: &mut FridayUiState) -> bool {
         if let Err(error) = std::thread::Builder::new()
             .name("friday-notes-picker".into())
             .spawn(
-                move || match friday_backend::file_picker::pick_paths(owner, true, false) {
-                    Ok(paths) => {
-                        if let Some(folder) = paths.into_iter().next() {
-                            reply.update(move |s, tx| {
-                                s.notes_folder_pending = Some(folder);
-                                tx.request_poll();
-                            });
-                        }
+                move || match friday_backend::file_picker::pick_folder(owner) {
+                    Ok(Some(folder)) => {
+                        reply.update(move |s, tx| {
+                            s.notes_folder_pending = Some(folder);
+                            tx.request_poll();
+                        });
                     }
+                    Ok(None) => {}
                     Err(error) => reply.update(move |s, _| s.set_hud(error, true)),
                 },
             )

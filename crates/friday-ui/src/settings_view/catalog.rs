@@ -169,7 +169,6 @@ pub const GROUPS: [(&str, &[SettingsCategory]); 4] = {
         (
             "機能",
             &[
-                TileLauncher,
                 Clipboard,
                 Snippets,
                 FileSearch,
@@ -259,14 +258,6 @@ pub fn info(cat: SettingsCategory) -> CategoryInfo {
             true,
             "検索結果の下に出す、Web 検索などの行き先。項目と順序、検索エンジン、ブラウザを設定します。",
             "フォールバック fallbacks",
-        ),
-        TileLauncher => (
-            "タイルランチャー",
-            glyphs::APPLICATION,
-            TileTone::Blue,
-            true,
-            "アプリ・ファイル・フォルダ・Web サイトを決まったマスに登録して開きます。",
-            "tile launcher タイル",
         ),
         Clipboard => (
             "クリップボード履歴",
@@ -483,48 +474,6 @@ pub fn rows(cat: SettingsCategory) -> &'static [RowSpec] {
                         "ブラウザ",
                         "",
                         Control::Custom(self::Custom::Browser),
-                    ),
-                ]
-            }
-        }
-        C::TileLauncher => {
-            const {
-                &[
-                    r(
-                        "",
-                        "タイルランチャーを有効にする",
-                        "決まったマスにアプリやファイルを登録して開きます。",
-                        Bool(field!(tile_launcher_enabled)),
-                    ),
-                    r(
-                        "開き方",
-                        "Ctrl を 2 回押して開く",
-                        "",
-                        Bool(field!(tile_double_ctrl)),
-                    ),
-                    r(
-                        "開き方",
-                        "デスクトップの空き領域をダブルクリックで表示",
-                        "グローバルフックを使わない安全な Raw Input で検出",
-                        Bool(field!(tile_desktop_double_click)),
-                    ),
-                    r(
-                        "開き方",
-                        "カーソル位置を中心に開く",
-                        "",
-                        Bool(field!(tile_open_at_cursor)),
-                    ),
-                    r(
-                        "開き方",
-                        "マウスが窓から出たら隠す",
-                        "画鋲で留めると隠れなくなります。",
-                        Bool(field!(tile_auto_hide)),
-                    ),
-                    r(
-                        "開き方",
-                        "タイルランチャーを開く",
-                        "",
-                        Control::Custom(self::Custom::Hotkey(HotkeyTarget::Tiles)),
                     ),
                 ]
             }

@@ -9,8 +9,7 @@ use crate::models::{
     ActionEntry, AiTurn, AiTurnStatus, ArgumentSpec, ClipboardEntry, ClipboardTypeFilter,
     FileTypeFilter, FolderChildPreview, FridayWindowKind, IconHint, InfoRow, ItemId, ItemKind,
     MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData, SearchItem, SearchPage,
-    SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry, TileSize, TileSlot, TileTab,
-    TileTone,
+    SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTone,
 };
 use crate::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -26,17 +25,10 @@ pub struct MockBackend {
     pub snippets: Vec<SnippetEntry>,
     pub tasks: Vec<TaskEntry>,
     pub notes: Vec<NoteDocument>,
-    pub tile_tabs: Vec<TileTab>,
     pub switcher_windows: Vec<SwitcherWindowItem>,
     pub ai_turns: Vec<AiTurn>,
     pub simulate_content_loading: bool,
     pub simulate_share_disconnected: bool,
-    /// Behave as if `tiles.json` could not be read (the Tile Launcher turns read-only).
-    pub simulate_tiles_read_only: bool,
-    /// Fail every `tiles.json` save with this reason (the board reverts to the last saved one).
-    pub simulate_tiles_save_error: Option<String>,
-    /// The tabs as last saved, restored when a simulated save fails.
-    pub tiles_saved: Option<Vec<TileTab>>,
 }
 
 impl Default for MockBackend {
@@ -119,24 +111,6 @@ impl MockBackend {
                 arguments: Vec::new(),
                 opens_mode: None,
                 opens_window: Some(FridayWindowKind::Notes),
-            },
-            SearchItem {
-                id: "feat:tiles".into(),
-                kind: ItemKind::BuiltinFeature,
-                title: "タイルランチャー".to_owned(),
-                location: None,
-                target_path: "friday://tiles".to_owned(),
-                section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph {
-                    codepoint: '\u{F134}',
-                    tone: Some(TileTone::Blue),
-                },
-                pinned: false,
-                primary_action_label: "タイルランチャーを開く".to_owned(),
-                match_ranges: Vec::new(),
-                arguments: Vec::new(),
-                opens_mode: None,
-                opens_window: Some(FridayWindowKind::TileLauncher),
             },
             SearchItem {
                 id: "feat:tasks".into(),
@@ -708,143 +682,6 @@ impl MockBackend {
             },
         ];
 
-        let tile_tabs = vec![
-            TileTab {
-                id: "tab:often".into(),
-                name: "よく使う".to_owned(),
-                columns: 5,
-                rows: 3,
-                size: TileSize::Standard,
-                slots: vec![
-                    Some(TileSlot {
-                        folder: None,
-                        name: "営業部".into(),
-                        path: "W:\\営業部".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "売上".into(),
-                        path: "W:\\営業部\\売上".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "見積".into(),
-                        path: "W:\\営業部\\見積".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "経理".into(),
-                        path: "W:\\経理".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "経費精算".into(),
-                        path: "W:\\経理\\経費精算".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "人事".into(),
-                        path: "W:\\人事".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "総務".into(),
-                        path: "W:\\総務".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "規程".into(),
-                        path: "W:\\総務\\規程".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "社内ポータル".into(),
-                        path: "https://portal.example.com".into(),
-                        icon: IconHint::Browser,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "勤怠システム".into(),
-                        path: "https://time.example.com".into(),
-                        icon: IconHint::Browser,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "経費精算システム".into(),
-                        path: "https://expense.example.com".into(),
-                        icon: IconHint::Browser,
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "就業規則".into(),
-                        path: "W:\\総務\\就業規則.pdf".into(),
-                        icon: IconHint::FileExt("pdf".into()),
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "売上推移".into(),
-                        path: "W:\\営業部\\売上\\売上推移_2026年度.png".into(),
-                        icon: IconHint::FileExt("png".into()),
-                    }),
-                    None,
-                    None,
-                ],
-            },
-            TileTab {
-                id: "tab:dev".into(),
-                name: "開発".to_owned(),
-                columns: 5,
-                rows: 3,
-                size: TileSize::Standard,
-                slots: vec![
-                    Some(TileSlot {
-                        folder: None,
-                        name: "VS Code".into(),
-                        path: "Code.exe".into(),
-                        icon: IconHint::AppBadge {
-                            monogram: "VS".into(),
-                            tone: TileTone::Blue,
-                        },
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "Terminal".into(),
-                        path: "wt.exe".into(),
-                        icon: IconHint::AppBadge {
-                            monogram: ">_".into(),
-                            tone: TileTone::Ink,
-                        },
-                    }),
-                    Some(TileSlot {
-                        folder: None,
-                        name: "Friday Rune".into(),
-                        path: "C:\\Users\\hru00\\Desktop\\Project\\fridayrune".into(),
-                        icon: IconHint::Folder,
-                    }),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                ],
-            },
-        ];
-
         let switcher_windows = vec![
             SwitcherWindowItem {
                 id: "w1".into(),
@@ -923,14 +760,10 @@ impl MockBackend {
             snippets,
             tasks,
             notes,
-            tile_tabs,
             switcher_windows,
             ai_turns,
             simulate_content_loading: false,
             simulate_share_disconnected: false,
-            simulate_tiles_read_only: false,
-            simulate_tiles_save_error: None,
-            tiles_saved: None,
         }
     }
 
@@ -1847,14 +1680,6 @@ impl WorkspaceService for MockBackend {
         &mut self.notes
     }
 
-    fn tile_tabs(&self) -> &[TileTab] {
-        &self.tile_tabs
-    }
-
-    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-        &mut self.tile_tabs
-    }
-
     fn switcher_windows(&self) -> &[SwitcherWindowItem] {
         &self.switcher_windows
     }
@@ -1953,21 +1778,6 @@ impl FridayBackend for MockBackend {
 
     fn set_simulate_content_loading(&mut self, enabled: bool) {
         self.simulate_content_loading = enabled;
-    }
-
-    fn tiles_read_only(&self) -> bool {
-        self.simulate_tiles_read_only
-    }
-
-    fn notify_tiles_changed(&mut self) -> Result<(), String> {
-        if let Some(error) = self.simulate_tiles_save_error.clone() {
-            if let Some(saved) = self.tiles_saved.clone() {
-                self.tile_tabs = saved;
-            }
-            return Err(error);
-        }
-        self.tiles_saved = Some(self.tile_tabs.clone());
-        Ok(())
     }
 
     fn set_simulate_share_disconnected(&mut self, enabled: bool) {

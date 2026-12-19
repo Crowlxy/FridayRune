@@ -12,7 +12,7 @@ use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, AiTurn, AiTurnStatus, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter,
     FridayWindowKind, ItemId, NoteDocument, PaletteMode, PreviewData, SearchPage, SnippetEntry,
-    SwitcherWindowItem, TaskEntry, TileTab, UpdateStatus,
+    SwitcherWindowItem, TaskEntry, UpdateStatus,
 };
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -139,12 +139,6 @@ impl WorkspaceService for Spy {
     }
     fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
         self.inner.notes_mut()
-    }
-    fn tile_tabs(&self) -> &[TileTab] {
-        self.inner.tile_tabs()
-    }
-    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-        self.inner.tile_tabs_mut()
     }
     fn switcher_windows(&self) -> &[SwitcherWindowItem] {
         self.inner.switcher_windows()
@@ -1731,7 +1725,7 @@ fn settings_pages_have_no_per_page_heading() {
     let mut ui = Ui::new();
     for cat in [
         crate::state::SettingsCategory::General,
-        crate::state::SettingsCategory::TileLauncher,
+        crate::state::SettingsCategory::Clipboard,
     ] {
         open_settings(&mut ui, cat);
         assert!(

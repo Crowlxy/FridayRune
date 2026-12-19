@@ -7,12 +7,11 @@ use friday_core::models::{FridayWindowKind, PaletteMode};
 use friday_core::navigation::{
     EscapeContext, EscapeOutcome, evaluate_empty_backspace, evaluate_escape,
 };
-use friday_core::tile_sizing::{TileDirection, tile_nav_next};
 use friday_core::window_layout::window_switch_index_of_number;
 use rune::{Key, KeyEvent, PhysicalKeyCode, Tx};
 
 use crate::palette::overlays::LEFT_MENU_ITEMS;
-use crate::state::{FridayUiState, NoteFormat, TileDialog};
+use crate::state::{FridayUiState, NoteFormat};
 
 /// The character of a Ctrl/Cmd chord (`Ctrl+K` → `'k'`), in either form Rune delivers it.
 pub fn command_char(ev: &KeyEvent) -> Option<char> {
@@ -48,12 +47,7 @@ pub fn handle_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return settings_key(s, ev, cmd, tx);
     }
 
-    // Tile Launcher: Ctrl+, opens Settings on its own category.
-    if cmd == Some(',') && s.active_window == FridayWindowKind::TileLauncher {
-        s.open_tile_settings();
-        return true;
-    }
-    // Global: Ctrl+, toggles Settings; Alt+1..5 switches preview windows.
+    // Global: Ctrl+, toggles Settings; Alt+1..4 switches preview windows.
     if cmd == Some(',') {
         let target = if s.active_window == FridayWindowKind::Settings {
             FridayWindowKind::Palette
@@ -71,8 +65,7 @@ pub fn handle_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             "1" => Some(FridayWindowKind::Palette),
             "2" => Some(FridayWindowKind::Settings),
             "3" => Some(FridayWindowKind::Notes),
-            "4" => Some(FridayWindowKind::TileLauncher),
-            "5" => Some(FridayWindowKind::WindowSwitcher),
+            "4" => Some(FridayWindowKind::WindowSwitcher),
             _ => None,
         };
         if let Some(w) = target {
@@ -85,7 +78,6 @@ pub fn handle_key(s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         FridayWindowKind::Palette => palette_key(s, ev, cmd, tx),
         FridayWindowKind::Settings => settings_key(s, ev, cmd, tx),
         FridayWindowKind::Notes => notes_key(s, ev, cmd, tx),
-        FridayWindowKind::TileLauncher => tiles_key(s, ev, cmd, tx),
         FridayWindowKind::WindowSwitcher => unreachable!("handled before palette shortcuts"),
     }
 }
@@ -1091,210 +1083,6 @@ fn notes_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut T
         return true;
     }
     s.note_editor_key(ev, tx)
-}
-
-/// Tile Launcher keys (C# `TileWindow.OnKeyDown` / `SearchBox_KeyDown`): a dialog owns the keyboard
-/// (Esc cancels, Enter confirms the default action), an open menu owns it too (Esc closes only the
-/// menu), then Ctrl+, / Ctrl+F / Esc, Delete on a tile and the four arrows (any modifiers; they
-/// stop at the grid's edges, `TileNavigation.Next`). Enter / Space click the selected tile.
-fn tiles_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
-    // The add / edit form and the tab rename own the keyboard: Esc closes them, Enter submits
-    // through the fields' own `on_submit`, everything else types.
-    if s.tile_editor.is_some() {
-        if ev.key == Key::Escape {
-            s.tile_editor = None;
-            s.tile_dialog_error = None;
-            return true;
-        }
-        return false;
-    }
-    if s.tile_tab_rename.is_some() {
-        if ev.key == Key::Escape {
-            s.cancel_tile_tab_rename();
-            return true;
-        }
-        return false;
-    }
-    // In-window dialogs are modal: nothing reaches the grid or tabs behind them.
-    if let Some(dialog) = s.tile_dialog {
-        match (dialog, &ev.key) {
-            (_, Key::Escape) => s.cancel_tile_dialog(),
-            // Destructive confirmations default to キャンセル: Enter never deletes.
-            (
-                TileDialog::ConfirmDeleteTile { .. } | TileDialog::ConfirmCloseTab { .. },
-                Key::Enter,
-            ) => {
-                s.cancel_tile_dialog();
-            }
-            // The fields' `Submitted += Dialog.Confirm`: Enter applies / moves.
-            (TileDialog::GridSize, Key::Enter) => {
-                s.apply_tile_grid();
-            }
-            (TileDialog::MoveTile { .. }, Key::Enter) => {
-                s.apply_tile_move();
-            }
-            (TileDialog::MoveTile { slot, target, open }, Key::Up | Key::Down) => {
-                let cells = s
-                    .current_tile_tab()
-                    .map_or(0, |t| (t.columns * t.rows).max(t.slots.len()));
-                let next = if ev.key == Key::Down {
-                    (target + 1).min(cells.saturating_sub(1))
-                } else {
-                    target.saturating_sub(1)
-                };
-                s.tile_dialog = Some(TileDialog::MoveTile {
-                    slot,
-                    target: next,
-                    open,
-                });
-            }
-            (TileDialog::GridSize, Key::Left) => {
-                s.step_tile_grid(-1, 0);
-            }
-            (TileDialog::GridSize, Key::Right) => {
-                s.step_tile_grid(1, 0);
-            }
-            (TileDialog::GridSize, Key::Up) => {
-                s.step_tile_grid(0, -1);
-            }
-            (TileDialog::GridSize, Key::Down) => {
-                s.step_tile_grid(0, 1);
-            }
-            _ => {}
-        }
-        return true;
-    }
-    // A menu owns the keys while it is open; Esc closes only the menu (C# `IsMenuOpen`).
-    if s.tile_context.is_some() || s.tile_tab_context.is_some() || s.tile_menu_open {
-        if ev.key == Key::Escape {
-            s.tile_context = None;
-            s.tile_tab_context = None;
-            s.tile_menu_open = false;
-            s.tile_context_sub = false;
-        }
-        return true;
-    }
-    // Ctrl+F opens the search again even while it is open (C# `OpenSearch`: empty field, focus).
-    if cmd == Some('f') {
-        s.open_tile_search();
-        tx.focus("tile-search-input", false);
-        return true;
-    }
-    if ev.key == Key::Escape {
-        // Esc ends the search first, then hides the window.
-        // C# `OnKeyDown`: the window only hides (it does not bring up the palette).
-        if s.tile_search_open {
-            // C# `CloseSearch(focusTile: true)` -> `FocusFirstTile`: the first registered tile (or
-            // the first cell) takes the focus, programmatically (no ring).
-            s.close_tile_search();
-            s.selected_tile_slot = s
-                .current_tile_tab()
-                .and_then(|t| t.slots.iter().position(Option::is_some))
-                .unwrap_or(0);
-            s.tile_keyboard_focus = false;
-            tx.blur();
-        } else {
-            s.hide_requested = true;
-        }
-        return true;
-    }
-    // C# `SearchBox_KeyDown` runs only while the field has the focus; a clicked tile keeps its
-    // arrows and Enter.
-    if s.tile_search_open && tx.focused().is_none_or(|k| k == "tile-search-input") {
-        // C# `SearchBox_KeyDown`: Up / Down move the highlighted hit, Enter opens it (the tab does
-        // not change) and Ctrl+Enter jumps to its tile instead.
-        let hits = crate::windows_view::tiles::tile_search_hits(s);
-        match ev.key {
-            Key::Up | Key::Down => {
-                let delta = if ev.key == Key::Down { 1 } else { -1 };
-                s.move_tile_search_selection(delta, hits.len());
-                // C# `ScrollIntoView` (TileWindow.xaml.cs:1583): the hit stays on screen.
-                let sel = s.tile_search_selection(hits.len());
-                tx.scroll_into_view_in("tile-search-results", format!("tile-result-{sel}"));
-                return true;
-            }
-            Key::Enter => {
-                if let Some(&(tab, slot)) = hits.get(s.tile_search_selection(hits.len())) {
-                    if ev.mods.ctrl || ev.mods.cmd {
-                        s.jump_to_tile(tab, slot);
-                    } else {
-                        s.close_tile_search();
-                        crate::windows_view::tiles::open_tile_from_search(s, tab, slot);
-                    }
-                }
-                return true;
-            }
-            _ => return false,
-        }
-    }
-    // A focused tab is an item of C#'s single-selection `Pages` ListView: ← / → / Home / End move
-    // the selection (and the focus) along the tabs, stopping at the ends.
-    if let Some(tab) = tx
-        .focused()
-        .and_then(|k| k.strip_prefix("tile-tab-")?.parse::<usize>().ok())
-    {
-        let last = s.backend.tile_tabs().len().saturating_sub(1);
-        let next = match ev.key {
-            Key::Left => tab.saturating_sub(1),
-            Key::Right => (tab + 1).min(last),
-            Key::Home => 0,
-            Key::End => last,
-            _ => return false,
-        };
-        if next != s.active_tile_tab {
-            s.select_tile_tab(next);
-        }
-        // One focus visual at a time: the tab's ring replaces the grid's.
-        s.tile_keyboard_focus = false;
-        tx.focus(format!("tile-tab-{next}"), true);
-        return true;
-    }
-    let Some((cols, rows)) = s.current_tile_tab().map(|t| (t.columns, t.rows)) else {
-        return false;
-    };
-    let total = cols * rows;
-    if total == 0 {
-        return false;
-    }
-    // C# `OnKeyDown` handles these keys only while a tile has the focus. Rune hands the window
-    // a key first when nothing is focused (the tiles are then driven by `selected_tile_slot`);
-    // with another control focused (⋯, a tab, the pin) the key stays that control's.
-    if tx.focused().is_some_and(|k| {
-        k.strip_prefix("tile-")
-            .is_none_or(|n| n.parse::<usize>().is_err())
-    }) {
-        return false;
-    }
-    let cur = s.selected_tile_slot.min(total.saturating_sub(1));
-    // Delete asks first (Cancel is the default button); only while a tile has the focus.
-    if ev.key == Key::Delete {
-        s.request_delete_tile(cur);
-        return true;
-    }
-    let direction = match ev.key {
-        Key::Left => Some(TileDirection::Left),
-        Key::Right => Some(TileDirection::Right),
-        Key::Up => Some(TileDirection::Up),
-        Key::Down => Some(TileDirection::Down),
-        _ => None,
-    };
-    if let Some(direction) = direction {
-        if let Some(next) = tile_nav_next(cur, direction, cols, total) {
-            s.selected_tile_slot = next;
-        }
-        // C# `next.Focus(FocusState.Keyboard)`: the ring shows from now on.
-        s.tile_keyboard_focus = true;
-        return true;
-    }
-    // Enter / Space on a tile is its click (C# `TileButton.Click` -> `OpenAsync`): the window hides
-    // after a launch unless Ctrl is held.
-    let space = matches!(&ev.key, Key::Text(t) if t == " ") && !ev.mods.ctrl && !ev.mods.cmd;
-    if ev.key == Key::Enter || space {
-        s.ctrl_held |= ev.mods.ctrl || ev.mods.cmd;
-        crate::windows_view::tiles::activate_tile_and_maybe_hide(s, cur);
-        return true;
-    }
-    false
 }
 
 fn switcher_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {

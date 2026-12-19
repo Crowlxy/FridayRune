@@ -475,3 +475,26 @@ C# `Shell/Paster.cs` と `MainWindow.Clipboard.cs`（`PerformClipAsync` / `Paste
   - 対象外: AI 画面・Notes・Settings、Launcher のアプリ等の行（パスのコピーは従来どおり Ctrl+Shift+C）、Ctrl+K / 種類メニュー / 左メニューが開いている間。コピー動作が無ければキーは触らない。
   - ファイル検索の `copy-file` に Ctrl+C を表示用のショートカットとして付けた。
 - **メインパレットの「AI に聞く [Tab]」を設定でオン/オフ（DEC-0005 を修正）**: 既定をオフにした。設定キーは `ai.quickAskTab`（`FridaySettings::ai_quick_ask_tab`、既定 `false`）。設定 › AI › 「メインパレットに「AI に聞く」を表示する」。オフのときはピルを出さず、Launcher の Tab も何もしない（従来の「残りの Tab は飲み込む」に落ちる）。オンのときは従来どおり。バックアップは `Kind::Carried`（PC 固有ではない）。`MAIN_PANEL_PARITY.md` K7 の差異は、既定オフのオプトインに変わった。
+
+## DEC-0038: In-UI Glass の「透明度低減」「コントラスト増加」対応と、背景輝度による明暗自動切替の見送り（2026-12-16）
+
+- **決定 1（実装）**: `friday-ui-glass` が OS のアクセシビリティ設定に従う。
+  - `window_theme` が `cx.system_reduced_transparency()` と `cx.system_increased_contrast() || cx.system_contrast().is_some()` を `FridayTheme` に載せる（Windows のコントラストテーマは透明度低減も兼ねる）。
+  - フラグは `effect_data[1]` のビット列（`GlassFlags`: dark / reduce_transparency / increase_contrast）で各スロットに運ぶ。互換のため `0.0` = 既定テーマ、`1.0` = dark、負値 = 強制 light を維持。`GlassStateProvider` 経由にしなかった理由: 部分ダメージ経路（`draws_own() == false`）を保つため、設定変更でスロット自身の `effect_data` が変わらないと再描画されない。
+  - 透明度低減（`rust-glass` `paint.rs` 準拠）: 面の明度範囲を単色の板（light 0.97–1.0 / dark 0.13–0.18）へ寄せ、ブラーを +12pt、本体不透明度を 1 へ、色収差を 0 へ。`Preset::tint_response`（REGULAR/THICK = 1.0、CLEAR = 0.5）で素材ごとの効き方を変える。
+  - コントラスト増加: リムを +0.3、`rim_base` を 0.55 以上（全周で連続した縁）、リム幅 ×1.5、ライトの縁取り `edge_def` +0.5（上限 0.9）、影 ×1.5。
+- **決定 2（見送り）**: `rust-glass` の「背景輝度を測って小さなガラスの明暗を切り替える」（`stats.wgsl`）は入れない。
+  - Friday のガラスは全て、テーマ色の面の上にあり、その上に **テーマ色の文字/アイコン** を Rune が描く（`glass_surface` / `glass_layer` の全 54 箇所を確認）。ガラスだけが反転すると、ライトテーマで暗いガラスの上に暗い文字になる。`rust-glass` はラベル色も `darkness` で切り替えるが、Friday では文字色が `FridayTheme` 固定。
+  - 背景が壁紙や画像になるガラスが無い（Acrylic は背景テクスチャに入らない。クリップボードのサムネイルや画像プレビューの上にはガラスを重ねていない）。
+  - 計測を CPU に戻す案（`stats.wgsl` + リードバック）は DEC-0006 の「CPU リードバックなし」に反する。
+  - 再検討の条件: 画像・タイルの上に重なる、文字を持たないガラスを導入するとき。その場合はシェーダー内で最上位ミップを数点サンプルして（アルファで重み付け、低カバレッジ時はテーマへ戻す）、スロットごとの opt-in ビットで限定する。
+
+## DEC-0039: タイルランチャーの削除と残留コード撤去
+
+- **日付**: 2026-12-19
+- **背景**: ユーザー指示により、保守対象の複雑さを減らす目的でタイルランチャー機能を削除し、未使用の残留コードを残さないように整理する。
+- **決定**:
+  1. `friday-core`: `tile_sizing.rs` を削除。`FridayWindowKind::TileLauncher`、`TileSlot` / `TileSize` / `TileTab`、`BackupCategory::Tiles`、`DesktopDoubleClick` / `place_around_cursor`、タイル関連の設定フィールド・サービス契約・モックを削除（`TileTone` はパレット・AI・設定のバッジ配色として共用しているため維持）。
+  2. `friday-backend`: `raw_input/desktop.rs` を削除し、`raw_input.rs` をスニペット展開用のキーボード Raw Input のみに整理（マウス `RIDEV_INPUTSINK` 登録・`DesktopQuery`・`is_physically_down` を撤去）。`storage.rs` / `backup.rs` / `paths.rs` / `catalog.rs` からタイル永続化・バックアップ区分・内蔵項目を削除。`win32.rs` の `browser_executable` / `AssocQueryStringW` / `dpi_at_point` および `file_picker.rs` の `pick_files` / `PICK_FILES_TITLE` を撤去し、`file_picker::pick_folder` へ整理。
+  3. `friday-ui`: `windows_view/tiles.rs` を削除。`SettingsCategory::TileLauncher`、`HotkeyTarget::Tiles`、タイル用ステート・キーハンドラ・設定ページ・トークン・関連テストを削除。
+  4. `friday-app`: タイルランチャーウィンドウ生成・開閉・トレイ項目・ホットキー・ヘッドレスシーン、`shared_backend.rs` のタイル同期、`activation.rs` の `on_grid_resize` / `mouse_button_down` を削除。

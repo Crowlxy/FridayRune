@@ -217,31 +217,6 @@ pub fn builtin_features() -> Vec<(SearchItem, Vec<String>)> {
         ),
         (
             SearchItem {
-                id: ItemId::from("friday:tiles"),
-                kind: ItemKind::BuiltinFeature,
-                title: "タイルランチャー".to_owned(),
-                location: None,
-                target_path: "friday://tiles".to_owned(),
-                section: "よく使う項目".to_owned(),
-                icon: IconHint::Glyph {
-                    codepoint: '\u{F134}',
-                    tone: Some(TileTone::Blue),
-                },
-                pinned: false,
-                primary_action_label: "タイルランチャーを開く".to_owned(),
-                match_ranges: Vec::new(),
-                arguments: Vec::new(),
-                opens_mode: None,
-                opens_window: Some(FridayWindowKind::TileLauncher),
-            },
-            vec![
-                "tiles".to_owned(),
-                "tile launcher".to_owned(),
-                "タイル".to_owned(),
-            ],
-        ),
-        (
-            SearchItem {
                 id: ItemId::from("friday:tasks"),
                 kind: ItemKind::BuiltinFeature,
                 title: "タスクを見る".to_owned(),

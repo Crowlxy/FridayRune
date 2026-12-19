@@ -2,7 +2,7 @@
 //! `friday_core::services::{SearchService, PreviewService, ActionService, WorkspaceService, FridayBackend}`.
 //!
 //! Zero mocks, zero FFI/JSON bridge: calls `friday-search` directly in-process as a Rust rlib,
-//! reads/writes Old Friday's data formats atomically (`settings.json`, `tiles.json`, `notes/*.md`,
+//! reads/writes Old Friday's data formats atomically (`settings.json`, `notes/*.md`,
 //! `clipboard.db`, `snapshot.bin`, `usage.json`, `learning.json`), and invokes Win32 APIs directly.
 
 /// Writes a warning to `friday.log` (and to stderr in debug builds), like `eprintln!`.
@@ -76,7 +76,7 @@ use friday_core::models::{
     ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter, IconBitmap, IconHint, IndexStatus,
     ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData,
     QuicklinkEntry, RegisteredFolderItem, SearchItem, SearchPage, SearchStatus, SnippetEntry,
-    SwitcherWindowItem, TaskEntry, TileTab, TileTone,
+    SwitcherWindowItem, TaskEntry, TileTone,
 };
 use friday_core::placement::PalettePosition;
 use friday_core::services::{
@@ -118,9 +118,15 @@ use crate::preview::{
 };
 use crate::storage::{
     LoadedSettings, RegisteredFolder, extract_tasks, load_learning, load_notes, load_snippets,
-    load_tiles, load_usage, notes_dir, save_learning, save_note, save_snippets, save_tiles,
-    save_usage, tiles_file_unreadable, toggle_task_in_notes,
+    load_usage, notes_dir, save_learning, save_note, save_snippets, save_usage,
+    toggle_task_in_notes,
 };
+
+fn is_web_target(target: &str) -> bool {
+    url::Url::parse(target.trim())
+        .ok()
+        .is_some_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+}
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -264,11 +270,6 @@ pub struct RealBackend {
     notes_root: PathBuf,
     notes: Vec<NoteDocument>,
     tasks: Vec<TaskEntry>,
-    tile_tabs: Vec<TileTab>,
-    /// `tiles.json` could not be read when the tiles were loaded (C# `_readOnly`).
-    tiles_read_only: bool,
-    /// Browser executable for web tile icons, per `browser` setting (looked up once).
-    tile_browser: Mutex<Option<(Option<String>, Option<String>)>>,
     switcher_windows: Vec<SwitcherWindowItem>,
     ai_turns: Vec<AiTurn>,
     favorites: HashMap<String, bool>,
@@ -321,8 +322,6 @@ impl RealBackend {
             Vec::new()
         };
         let tasks = extract_tasks(&notes);
-        let tile_tabs = load_tiles(&paths);
-        let tiles_read_only = tiles_file_unreadable(&paths);
         let snippets = load_snippets(&paths);
         // Shared files can sit on a slow network share: they load after start (C# `Task.Run`).
         let shared = shared_defs::SharedDefinitions::default();
@@ -500,9 +499,6 @@ impl RealBackend {
             notes_root,
             notes,
             tasks,
-            tile_tabs,
-            tiles_read_only,
-            tile_browser: Mutex::new(None),
             switcher_windows: Vec::new(),
             ai_turns: Vec::new(),
             favorites,
@@ -740,13 +736,7 @@ impl RealBackend {
             }
             self.raw_input_warning = None;
             match (
-                raw_input::Binding::new(
-                    settings.tile_launcher_enabled && settings.tile_double_ctrl,
-                    settings.tile_launcher_enabled && settings.tile_desktop_double_click,
-                    library,
-                    exclusions,
-                    settings.clipboard_enabled,
-                ),
+                raw_input::Binding::new(library, exclusions, settings.clipboard_enabled),
                 &mut self.raw_input,
             ) {
                 (Some(binding), Some(service)) => service.rebind(binding),
@@ -1276,7 +1266,7 @@ impl RealBackend {
                 FallbackKind::Quicklink => {
                     let Some(template) = entry.link else { continue };
                     let filled = fill_quicklink_fallback_target(&template, q);
-                    let is_web = friday_core::tile_sizing::is_web_target(&filled);
+                    let is_web = is_web_target(&filled);
                     out.push(SearchItem {
                         id: ItemId(format!("fallback:ql:{filled}")),
                         kind: ItemKind::Quicklink,
@@ -1730,7 +1720,6 @@ fn build_manual_catalog_with(
                     "friday:clipboard-history" => loaded.settings.clipboard_enabled,
                     "friday:snippets" => snippets_in_launcher(loaded),
                     "friday:notes" | "friday:tasks" => loaded.settings.notes_enabled,
-                    "friday:tiles" => loaded.settings.tile_launcher_enabled,
                     "friday:ai" => loaded.settings.ai_enabled,
                     _ => true,
                 }
@@ -2991,7 +2980,7 @@ impl ActionService for RealBackend {
 
         // Quicklink fallback (`fallback:ql:<filled_target>`).
         if let Some(filled) = target.0.strip_prefix("fallback:ql:") {
-            let result = if friday_core::tile_sizing::is_web_target(filled) {
+            let result = if is_web_target(filled) {
                 let browser = self.loaded_settings.settings.browser.as_deref();
                 win32::open_web_target(filled, browser)
             } else {
@@ -3349,7 +3338,7 @@ impl ActionService for RealBackend {
                         message: "対象が見つかりません".to_owned(),
                     };
                 };
-                let result = if friday_core::tile_sizing::is_web_target(&path) {
+                let result = if is_web_target(&path) {
                     let browser = self.loaded_settings.settings.browser.as_deref();
                     win32::open_web_target(&path, browser)
                 } else {
@@ -3384,14 +3373,6 @@ impl WorkspaceService for RealBackend {
 
     fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
         &mut self.notes
-    }
-
-    fn tile_tabs(&self) -> &[TileTab] {
-        &self.tile_tabs
-    }
-
-    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-        &mut self.tile_tabs
     }
 
     fn switcher_windows(&self) -> &[SwitcherWindowItem] {
@@ -3743,20 +3724,6 @@ impl FridayBackend for RealBackend {
         Ok(())
     }
 
-    fn notify_tiles_changed(&mut self) -> Result<(), String> {
-        save_tiles(&self.paths, &self.tile_tabs).map_err(|error| {
-            crate::log_warn!("タイルの登録データを保存できません: {error}");
-            self.tile_tabs = load_tiles(&self.paths);
-            self.tiles_read_only = tiles_file_unreadable(&self.paths);
-            // The OS message alone, like .NET's `IOException.Message` (no ` (os error N)`).
-            let text = error.to_string();
-            match text.rfind(" (os error ") {
-                Some(at) if text.ends_with(')') => text[..at].trim_end().to_owned(),
-                _ => text,
-            }
-        })
-    }
-
     fn fallback_destinations(&self) -> Vec<(String, String)> {
         friday_core::palette::order_and_filter_fallbacks(
             self.fallback_candidates(""),
@@ -3829,23 +3796,6 @@ impl FridayBackend for RealBackend {
         BROWSERS.get_or_init(win32::registered_browsers).clone()
     }
 
-    fn tiles_read_only(&self) -> bool {
-        self.tiles_read_only
-    }
-
-    fn tile_browser_executable(&self) -> Option<String> {
-        let key = self.loaded_settings.settings.browser.clone();
-        let mut cache = self.tile_browser.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_key, exe)) = cache.as_ref()
-            && *cached_key == key
-        {
-            return exe.clone();
-        }
-        let exe = win32::browser_executable(key.as_deref());
-        *cache = Some((key, exe.clone()));
-        exe
-    }
-
     fn refresh_switcher_windows(&mut self) {
         self.switcher_windows = win32::to_switcher_items(&win32::enumerate_windows());
     }
@@ -3873,30 +3823,6 @@ impl FridayBackend for RealBackend {
 
     fn poll_preview_ready(&mut self) -> bool {
         self.preview_dirty.swap(false, Ordering::AcqRel)
-    }
-
-    fn poll_raw_input_tile_trigger(&mut self) -> bool {
-        #[cfg(windows)]
-        {
-            self.raw_input
-                .as_ref()
-                .is_some_and(raw_input::RawInput::take_trigger)
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
-    }
-
-    fn poll_desktop_double_click(&mut self) -> Option<(i32, i32)> {
-        #[cfg(windows)]
-        {
-            self.raw_input.as_ref()?.take_desktop_click()
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
     }
 
     fn poll_keyword_prompt(&mut self) -> Option<ItemId> {
@@ -4298,10 +4224,6 @@ impl FridayBackend for RealBackend {
         let (usage, learning) = self.usage_snapshot();
         let outcome = backup::import(&self.paths, contents, categories, &usage, &learning)?;
         self.opened_backup = None;
-        if outcome.tiles_changed {
-            self.tile_tabs = load_tiles(&self.paths);
-            self.tiles_read_only = tiles_file_unreadable(&self.paths);
-        }
         if outcome.snippets_changed {
             self.snippets = load_snippets(&self.paths);
             self.refresh_snippet_library();
@@ -5006,19 +4928,17 @@ mod tests {
         write_atomic(&bundle, b"not json").unwrap();
         assert!(backend.open_backup(bundle.to_str().unwrap()).is_err());
 
-        // Friday (Rust) v0.2.2 bundles still read; their tabs are added, nothing replaced.
+        // Friday (Rust) v0.2.2 bundles still read; nothing is replaced.
         write_atomic(
             &bundle,
             br#"{
             "format":"friday-backup-v1", "settings":{"theme":"Dark","quicklinks":[]},
-            "tiles":{"Pages":[{"Name":"Imported","Columns":2,"Rows":1,"Slots":[]}]},
             "snippets":{"snippets":[]}
         }"#,
         )
         .unwrap();
         backend.open_backup(bundle.to_str().unwrap()).unwrap();
         backend.import_backup(&all).unwrap();
-        assert!(backend.tile_tabs().iter().any(|t| t.name == "Imported"));
         assert_eq!(backend.snippets.len(), 1, "existing snippet kept");
         assert_eq!(backend.quicklinks().len(), 1, "existing Quicklink kept");
         drop(backend);
@@ -5697,7 +5617,6 @@ mod tests {
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
-    use friday_core::models::TileSize;
     use friday_core::settings::{LightPalette, ThemeMode, WindowMode};
 
     #[test]
@@ -6220,11 +6139,9 @@ mod tests {
         let root = temp_root("export-backup");
         let paths = FridayPaths::from_root(&root);
         let settings = serde_json::json!({"theme": "Light", "customField": "preserved"});
-        let tiles = serde_json::json!({"Pages": [{"Name": "Test"}]});
         let snippets = serde_json::json!([{"name": "Greeting", "text": "Hello"}]);
         for (path, value) in [
             (paths.settings_json(), &settings),
-            (paths.tiles_json(), &tiles),
             (paths.snippets_json(), &snippets),
         ] {
             write_atomic(&path, &serde_json::to_vec(value).unwrap()).unwrap();
@@ -6232,11 +6149,7 @@ mod tests {
 
         let mut backend = RealBackend::start_in(paths.clone(), false);
         let out = root.join("out.fridaybackup");
-        let selected = [
-            BackupCategory::Settings,
-            BackupCategory::Snippets,
-            BackupCategory::Tiles,
-        ];
+        let selected = [BackupCategory::Settings, BackupCategory::Snippets];
         backend
             .export_backup(out.to_str().unwrap(), &selected)
             .unwrap();
@@ -6244,7 +6157,6 @@ mod tests {
         assert_eq!(backup["format"], 1);
         assert_eq!(backup["settings"]["theme"], "Light");
         assert!(backup["settings"].get("customField").is_none());
-        assert_eq!(backup["tiles"][0]["Name"], "Test");
         assert_eq!(backup["snippets"][0]["text"], "Hello");
         assert_eq!(backup["counts"]["snippets"], 1);
         assert!(backup.get("usage").is_none());
@@ -6449,25 +6361,6 @@ mod tests {
                 .as_deref(),
             Some(r"\\server\share")
         );
-    }
-
-    #[test]
-    fn legacy_tiles_keep_layout_and_folder_hint_on_save() {
-        let root = temp_root("legacy-tiles");
-        let paths = FridayPaths::from_root(&root);
-        let mut slots = vec![serde_json::Value::Null; 24];
-        slots[23] = serde_json::json!({"Name": "Missing", "Path": r"C:\missing", "Folder": true});
-        let legacy = serde_json::json!({"Pages": [{"Name": "Legacy", "Slots": slots}]});
-        paths::write_atomic(&paths.tiles_json(), &serde_json::to_vec(&legacy).unwrap()).unwrap();
-
-        let tabs = load_tiles(&paths);
-        let tab = &tabs[0];
-        assert_eq!((tab.columns, tab.rows, tab.size), (6, 4, TileSize::Small));
-        assert_eq!(tab.slots[23].as_ref().unwrap().folder, Some(true));
-        assert_eq!(tab.slots[23].as_ref().unwrap().icon, IconHint::Folder);
-        save_tiles(&paths, &tabs).unwrap();
-        assert_eq!(load_tiles(&paths), tabs);
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

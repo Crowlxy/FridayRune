@@ -31,29 +31,6 @@ pub mod dim {
     pub const SETTINGS_TITLEBAR_HEIGHT: f32 = 48.0;
     pub const NOTES_WIDTH: f32 = 560.0;
     pub const NOTES_HEIGHT: f32 = 400.0;
-    /// Default Tile Launcher dimensions for a 5×3 Standard grid at 100% DPI (C# Friday `TileGridSizing`:
-    /// width = 5×80 + 4×4 + 16 = 432, height = 3×72 + 2×4 + 74 = 298).
-    pub const TILE_WINDOW_WIDTH: f32 = 432.0;
-    pub const TILE_WINDOW_HEIGHT: f32 = 298.0;
-    pub const TILE_TITLEBAR_HEIGHT: f32 = 32.0;
-    pub const TILE_TAB_HEIGHT: f32 = 30.0;
-    pub const TILE_TAB_BACK_INSET: f32 = 3.0;
-    pub const TILE_TAB_MAX_WIDTH: f32 = 160.0;
-    pub const TILE_TAB_TEXT_INSET: f32 = 24.0;
-    pub const TILE_TAB_CLOSE_SIZE: f32 = 18.0;
-    pub const TILE_TAB_SEPARATOR_HEIGHT: f32 = 16.0;
-    pub const TILE_BOARD_GAP: f32 = 4.0;
-    pub const TILE_BOARD_PADDING: f32 = 8.0;
-    pub const TILE_ICON_SIZE: f32 = 32.0;
-    /// `TileDragThreshold` (Theme.xaml:422): the pointer travel that starts a tile drag.
-    pub const TILE_DRAG_THRESHOLD: f32 = 6.0;
-    pub const TILE_DIALOG_MAX_WIDTH: f32 = 320.0;
-    pub const TILE_DIALOG_PADDING: f32 = 14.0;
-    pub const TILE_DIALOG_GAP: f32 = 10.0;
-    pub const TILE_DIALOG_MARGIN: f32 = 12.0;
-    /// `TileSearchResultsMaxHeight` (Theme.xaml:424).
-    pub const TILE_SEARCH_RESULTS_MAX_HEIGHT: f32 = 200.0;
-    /// `TileFieldHeight` / `TileFieldInset` (Theme.xaml:454,456): the tile window's text fields.
     pub const TILE_FIELD_HEIGHT: f32 = 28.0;
     pub const TILE_FIELD_INSET: f32 = 10.0;
 
@@ -128,10 +105,6 @@ pub mod typo {
     }
     pub fn note_h1() -> TextStyle {
         TextStyle::new(24.0, 700.0).lh(30.0)
-    }
-    /// `TileNameFontSize` 11 at the regular weight (C# `TileFace.Name` sets no weight).
-    pub fn tile_name() -> TextStyle {
-        TextStyle::new(11.0, 400.0).lh(14.0)
     }
     pub fn row_trailing() -> TextStyle {
         TextStyle::new(13.0, 400.0).lh(17.0)
@@ -307,6 +280,12 @@ pub struct FridayTheme {
     /// Whether the OS can draw the behind-window Acrylic blur right now (set by `root_view` from
     /// `Cx`); `false` in headless renders or with Transparency effects off.
     pub acrylic_live: bool,
+    /// The system asks apps to reduce transparency (Windows "Transparency effects" off). In-UI glass
+    /// then turns into a near-opaque frosted slab (set by `window_theme` from `Cx`).
+    pub reduce_transparency: bool,
+    /// The system asks for more contrast (Windows contrast theme / increased contrast). In-UI glass
+    /// then draws a stronger, continuous edge (set by `window_theme` from `Cx`).
+    pub increase_contrast: bool,
 }
 
 impl FridayTheme {
@@ -391,6 +370,8 @@ impl FridayTheme {
                 popover_scrim: rgba(28, 28, 32, 0.90),
                 popover_border: Color::WHITE.alpha(0.14),
                 acrylic_live: false,
+                reduce_transparency: false,
+                increase_contrast: false,
             }
         } else {
             let (
@@ -467,6 +448,8 @@ impl FridayTheme {
                 popover_scrim: rgba(250, 250, 252, 0.94),
                 popover_border: Color::BLACK.alpha(0.12),
                 acrylic_live: false,
+                reduce_transparency: false,
+                increase_contrast: false,
             }
         }
     }

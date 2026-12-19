@@ -12,7 +12,7 @@ use friday_core::mock::MockBackend;
 use friday_core::models::{
     ActionEntry, AiTurn, ClipboardEntry, ClipboardTypeFilter, FileTypeFilter, FridayWindowKind,
     IconBitmap, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewContent, PreviewData,
-    SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTab,
+    SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry,
 };
 use friday_core::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -175,12 +175,6 @@ impl WorkspaceService for IconBackend {
     fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
         self.inner.notes_mut()
     }
-    fn tile_tabs(&self) -> &[TileTab] {
-        self.inner.tile_tabs()
-    }
-    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-        self.inner.tile_tabs_mut()
-    }
     fn switcher_windows(&self) -> &[SwitcherWindowItem] {
         &self.windows
     }
@@ -234,13 +228,7 @@ impl FridayBackend for IconBackend {
             .load(Ordering::Acquire)
             .then(|| bitmap(h.finish(), target_px))
     }
-    fn tile_browser_executable(&self) -> Option<String> {
-        Some(TEST_BROWSER.to_owned())
-    }
 }
-
-/// The browser a web tile opens with in these tests (its icon stands for the web tiles).
-const TEST_BROWSER: &str = r"C:\Browsers\browser.exe";
 
 fn state_with(probe: &Probe) -> FridayUiState {
     let s = FridayUiState::with_backend(Box::new(IconBackend::new(probe.clone())));
@@ -518,32 +506,6 @@ fn file_search_rows_swap_in_icons_when_extraction_finishes() {
 }
 
 #[test]
-fn tile_launcher_grid_and_search_show_real_icons() {
-    let probe = Probe::default();
-    probe.available.store(true, Ordering::Release);
-    let mut rt = runtime(&probe);
-    step(&mut rt, |s| s.open_window(FridayWindowKind::TileLauncher));
-    let tab = rt.state.current_tile_tab().expect("mock tab").clone();
-    let eligible = tab
-        .slots
-        .iter()
-        .flatten()
-        .filter(|slot| {
-            fake_icon_id(crate::windows_view::tiles::tile_icon_kind(slot), &slot.path).is_some()
-        })
-        .count();
-    assert!(eligible > 0);
-    assert!(os_icons(&rt) >= eligible, "tile grid keeps glyphs");
-    // Web tiles show the browser's icon (C# `BrowserIcon`), never one for the URL itself.
-    let requested = probe.requested_paths();
-    assert!(requested.iter().any(|p| p == TEST_BROWSER));
-    assert!(!requested.iter().any(|p| p.starts_with("https://")));
-
-    step(&mut rt, |s| s.tile_search_open = true);
-    assert!(os_icons(&rt) > 0, "Ctrl+F results keep glyphs");
-}
-
-#[test]
 fn window_switcher_shows_real_app_icons() {
     let probe = Probe::default();
     probe.available.store(true, Ordering::Release);
@@ -603,7 +565,7 @@ fn idle_frames(probe: &Probe, setup: impl FnOnce(&mut FridayUiState)) -> (usize,
 #[test]
 fn real_icons_stay_idle_on_every_surface() {
     type Setup = fn(&mut FridayUiState);
-    let cases: [(&str, Setup); 5] = [
+    let cases: [(&str, Setup); 4] = [
         ("launcher", |s| {
             s.set_query("見積");
             s.refresh_results();
@@ -625,7 +587,6 @@ fn real_icons_stay_idle_on_every_surface() {
             s.search_page.status = SearchStatus::Ready;
             s.generation += 1;
         }),
-        ("tiles", |s| s.open_window(FridayWindowKind::TileLauncher)),
         ("switcher", |s| {
             s.open_window(FridayWindowKind::WindowSwitcher)
         }),

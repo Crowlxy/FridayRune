@@ -1,5 +1,5 @@
 //! Zero-lock UI-thread shared proxy around a single [`RealBackend`] instance so independent
-//! native Rune windows (Palette, Settings, Notes, Tile Launcher, Window Switcher) share one
+//! native Rune windows (Palette, Settings, Notes, Window Switcher) share one
 //! search index, one SQLite clipboard store, one filesystem watcher, one icon/thumbnail cache,
 //! and one Raw Input service with zero data duplication.
 
@@ -15,7 +15,7 @@ use friday_core::models::{
     BackupCategory, BackupOpened, BackupPreviewSection, BackupResultLine, ClipboardEntry,
     ClipboardTypeFilter, CustomCommandEntry, FileTypeFilter, FridayWindowKind, IconBitmap,
     IndexStatus, ItemId, ItemKind, NoteDocument, PaletteMode, PreviewData, QuicklinkEntry,
-    SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry, TileSize, TileTab,
+    SearchPage, SnippetEntry, SwitcherWindowItem, TaskEntry,
 };
 use friday_core::placement::PalettePosition;
 use friday_core::services::{
@@ -30,7 +30,6 @@ pub struct SharedBackendHub {
     settings_rev: Arc<AtomicU64>,
     position_reset_rev: Arc<AtomicU64>,
     notes_rev: AtomicU64,
-    tiles_rev: AtomicU64,
     ai_rev: AtomicU64,
     update_rev: AtomicU64,
     /// [`ai_fingerprint`] of the shared turns when `ai_rev` last moved: background polls that
@@ -86,7 +85,6 @@ impl SharedBackendHub {
             settings_rev: Arc::new(AtomicU64::new(1)),
             position_reset_rev: Arc::new(AtomicU64::new(0)),
             notes_rev: AtomicU64::new(1),
-            tiles_rev: AtomicU64::new(1),
             ai_rev: AtomicU64::new(1),
             update_rev: AtomicU64::new(1),
             ai_fingerprint: Cell::new(ai_fingerprint(backend.ai_turns())),
@@ -168,19 +166,8 @@ impl SharedBackendHub {
         std::cell::Ref::map(self.backend.borrow(), |backend| backend.settings())
     }
 
-    pub fn tile_launcher_enabled(&self) -> bool {
-        self.backend.borrow().settings().tile_launcher_enabled
-    }
-
     pub fn notes_enabled(&self) -> bool {
         self.backend.borrow().settings().notes_enabled
-    }
-
-    pub fn tile_tab_grid(&self, tab_idx: usize) -> (usize, usize, TileSize) {
-        let guard = self.backend.borrow();
-        let tabs = guard.tile_tabs();
-        let tab = tabs.get(tab_idx).or_else(|| tabs.first());
-        tab.map_or((5, 3, TileSize::Standard), |t| (t.columns, t.rows, t.size))
     }
 
     pub fn proxy(self: &Rc<Self>) -> SharedBackendProxy {
@@ -191,8 +178,6 @@ impl SharedBackendHub {
             settings_rev: self.settings_rev.load(Ordering::Acquire),
             notes_cache: OnceCell::new(),
             notes_rev: self.notes_rev.load(Ordering::Acquire),
-            tiles_cache: OnceCell::new(),
-            tiles_rev: self.tiles_rev.load(Ordering::Acquire),
             switcher_cache: Vec::new(),
             ai_cache: OnceCell::new(),
             ai_rev: self.ai_rev.load(Ordering::Acquire),
@@ -203,7 +188,7 @@ impl SharedBackendHub {
 
 /// Per-window [`FridayBackend`] adapter backed by a single [`SharedBackendHub`].
 ///
-/// The mirrors satisfy borrowed read APIs. Notes, tiles, and AI populate on first use,
+/// The mirrors satisfy borrowed read APIs. Notes and AI populate on first use,
 /// invalidate on revision changes, and are dropped when the window goes idle.
 pub struct SharedBackendProxy {
     hub: Rc<SharedBackendHub>,
@@ -211,8 +196,6 @@ pub struct SharedBackendProxy {
     settings_rev: u64,
     notes_cache: OnceCell<Vec<NoteDocument>>,
     notes_rev: u64,
-    tiles_cache: OnceCell<Vec<TileTab>>,
-    tiles_rev: u64,
     switcher_cache: Vec<SwitcherWindowItem>,
     ai_cache: OnceCell<Vec<AiTurn>>,
     ai_rev: u64,
@@ -223,13 +206,8 @@ impl SharedBackendProxy {
     fn sync_mirrors(&mut self) -> bool {
         let s_rev = self.hub.settings_rev.load(Ordering::Acquire);
         let n_rev = self.hub.notes_rev.load(Ordering::Acquire);
-        let t_rev = self.hub.tiles_rev.load(Ordering::Acquire);
         let a_rev = self.hub.ai_rev.load(Ordering::Acquire);
-        if s_rev == self.settings_rev
-            && n_rev == self.notes_rev
-            && t_rev == self.tiles_rev
-            && a_rev == self.ai_rev
-        {
+        if s_rev == self.settings_rev && n_rev == self.notes_rev && a_rev == self.ai_rev {
             return false;
         }
         let guard = self.hub.backend.borrow();
@@ -240,10 +218,6 @@ impl SharedBackendProxy {
         if n_rev != self.notes_rev {
             self.notes_cache.take();
             self.notes_rev = n_rev;
-        }
-        if t_rev != self.tiles_rev {
-            self.tiles_cache.take();
-            self.tiles_rev = t_rev;
         }
         if a_rev != self.ai_rev {
             self.ai_cache.take();
@@ -341,16 +315,6 @@ impl WorkspaceService for SharedBackendProxy {
     fn notes_mut(&mut self) -> &mut Vec<NoteDocument> {
         self.notes();
         self.notes_cache.get_mut().unwrap()
-    }
-
-    fn tile_tabs(&self) -> &[TileTab] {
-        self.tiles_cache
-            .get_or_init(|| self.hub.backend.borrow().tile_tabs().to_vec())
-    }
-
-    fn tile_tabs_mut(&mut self) -> &mut Vec<TileTab> {
-        self.tile_tabs();
-        self.tiles_cache.get_mut().unwrap()
     }
 
     fn switcher_windows(&self) -> &[SwitcherWindowItem] {
@@ -554,27 +518,6 @@ impl FridayBackend for SharedBackendProxy {
         self.notes_op(|backend| backend.trash_note(id))
     }
 
-    fn notify_tiles_changed(&mut self) -> Result<(), String> {
-        let result = {
-            let mut guard = self.hub.backend.borrow_mut();
-            if let Some(tiles) = self.tiles_cache.take() {
-                *guard.tile_tabs_mut() = tiles;
-            }
-            guard.notify_tiles_changed()
-        };
-        self.tiles_rev = self.hub.tiles_rev.fetch_add(1, Ordering::AcqRel) + 1;
-        self.hub.wake_all();
-        result
-    }
-
-    fn tiles_read_only(&self) -> bool {
-        self.hub.backend.borrow().tiles_read_only()
-    }
-
-    fn tile_browser_executable(&self) -> Option<String> {
-        self.hub.backend.borrow().tile_browser_executable()
-    }
-
     fn refresh_switcher_windows(&mut self) {
         let mut guard = self.hub.backend.borrow_mut();
         guard.refresh_switcher_windows();
@@ -637,14 +580,6 @@ impl FridayBackend for SharedBackendProxy {
         std::mem::replace(&mut self.update_rev, revision) != revision
     }
 
-    fn poll_raw_input_tile_trigger(&mut self) -> bool {
-        self.hub.backend.borrow_mut().poll_raw_input_tile_trigger()
-    }
-
-    fn poll_desktop_double_click(&mut self) -> Option<(i32, i32)> {
-        self.hub.backend.borrow_mut().poll_desktop_double_click()
-    }
-
     fn poll_keyword_prompt(&mut self) -> Option<ItemId> {
         self.hub.backend.borrow_mut().poll_keyword_prompt()
     }
@@ -669,7 +604,6 @@ impl FridayBackend for SharedBackendProxy {
     fn release_idle_caches(&mut self) {
         self.switcher_cache = Vec::new();
         self.notes_cache.take();
-        self.tiles_cache.take();
         self.ai_cache.take();
         self.hub.backend.borrow_mut().release_view_caches();
     }
@@ -864,13 +798,11 @@ impl FridayBackend for SharedBackendProxy {
             let mut guard = self.hub.backend.borrow_mut();
             let r = guard.import_backup(categories);
             self.settings_cache = guard.settings().clone();
-            self.tiles_cache.take();
             self.notes_cache.take();
             r
         };
-        // Every window shows settings, tiles or notes that the import may have added to.
+        // Every window shows settings or notes that the import may have added to.
         self.settings_rev = self.hub.settings_rev.fetch_add(1, Ordering::AcqRel) + 1;
-        self.tiles_rev = self.hub.tiles_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.notes_rev = self.hub.notes_rev.fetch_add(1, Ordering::AcqRel) + 1;
         self.hub.wake_all();
         res

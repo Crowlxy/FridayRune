@@ -1,6 +1,5 @@
-//! Opt-in keyboard and mouse Raw Input on a dedicated, blocking Win32 message queue.
+//! Opt-in keyboard Raw Input on a dedicated, blocking Win32 message queue (for global snippet expansion).
 
-use friday_core::tile_sizing::ControlDoubleTap;
 use std::time::{Duration, Instant};
 
 const KEYWORD_LIMIT: usize = 256;
@@ -76,13 +75,9 @@ impl KeywordMatcher {
 pub(crate) use platform::{Binding, RawInput};
 
 #[cfg(windows)]
-mod desktop;
-
-#[cfg(windows)]
 mod platform {
-    use super::{ControlDoubleTap, Keyword, KeywordMatcher, desktop};
+    use super::{Keyword, KeywordMatcher};
     use crate::{Wake, clipboard, win32};
-    use friday_core::placement::DesktopDoubleClick;
     use friday_core::template::{
         SnippetContext, SnippetRef, snippet_arguments, snippet_expand, snippet_uses_clipboard,
     };
@@ -105,7 +100,6 @@ mod platform {
     const RIDEV_REMOVE: u32 = 0x0001;
     const RIDEV_INPUTSINK: u32 = 0x0100;
     const RID_INPUT: u32 = 0x1000_0003;
-    const MOUSE_USAGE: u16 = 2;
     const KEYBOARD_USAGE: u16 = 6;
 
     #[derive(Clone, Copy)]
@@ -142,27 +136,6 @@ mod platform {
     }
 
     #[repr(C)]
-    struct RawMouse {
-        flags: u16,
-        buttons: u32,
-        raw_buttons: u32,
-        x: i32,
-        y: i32,
-        extra: u32,
-    }
-
-    #[repr(C)]
-    struct MouseInput {
-        header: RawHeader,
-        mouse: RawMouse,
-    }
-
-    enum Input {
-        Keyboard(RawKeyboard),
-        Mouse(u16),
-    }
-
-    #[repr(C)]
     #[derive(Default)]
     struct Message {
         hwnd: Hwnd,
@@ -190,11 +163,6 @@ mod platform {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
-        fn TrySubmitThreadpoolCallback(
-            callback: extern "system" fn(*mut c_void, *mut c_void),
-            context: *mut c_void,
-            environment: *const c_void,
-        ) -> i32;
     }
 
     #[link(name = "user32")]
@@ -270,8 +238,6 @@ mod platform {
 
     #[derive(PartialEq, Eq)]
     pub(crate) struct Binding {
-        double_ctrl: bool,
-        desktop_double_click: bool,
         library: Vec<SnippetRef>,
         keywords: Vec<Keyword>,
         excluded_apps: Vec<String>,
@@ -281,8 +247,6 @@ mod platform {
 
     impl Binding {
         pub(crate) fn new(
-            double_ctrl: bool,
-            desktop_double_click: bool,
             library: Vec<SnippetRef>,
             excluded_apps: Vec<String>,
             clipboard_history: bool,
@@ -299,9 +263,7 @@ mod platform {
                     .then_with(|| library[a.index].is_shared.cmp(&library[b.index].is_shared))
                     .then_with(|| library[a.index].id.cmp(&library[b.index].id))
             });
-            (double_ctrl || desktop_double_click || !keywords.is_empty()).then_some(Self {
-                double_ctrl,
-                desktop_double_click,
+            (!keywords.is_empty()).then_some(Self {
                 library,
                 keywords,
                 excluded_apps,
@@ -309,27 +271,19 @@ mod platform {
             })
         }
 
-        fn uses_mouse(&self) -> bool {
-            self.desktop_double_click || self.double_ctrl
-        }
-
         fn uses_keyboard(&self) -> bool {
-            self.double_ctrl || !self.keywords.is_empty()
+            !self.keywords.is_empty()
         }
     }
 
     struct BindingState {
         binding: Arc<Binding>,
-        desktop_generation: u64,
-        desktop_enabled_at: i64,
-        desktop_click: Option<desktop::Press>,
         keyword_prompt: Option<KeywordPrompt>,
         keyword_confirmation: Option<String>,
     }
 
     struct Shared {
         state: Mutex<BindingState>,
-        triggered: AtomicBool,
         stopping: AtomicBool,
         wake: Option<Wake>,
     }
@@ -339,7 +293,6 @@ mod platform {
         thread_id: u32,
         thread: Option<JoinHandle<()>>,
         hwnd: Hwnd,
-        mouse_registered: bool,
         keyboard_registered: bool,
         registration_error: Option<io::Error>,
     }
@@ -349,13 +302,9 @@ mod platform {
             let shared = Arc::new(Shared {
                 state: Mutex::new(BindingState {
                     binding: Arc::new(binding),
-                    desktop_generation: 0,
-                    desktop_enabled_at: desktop::tick() as i64,
-                    desktop_click: None,
                     keyword_prompt: None,
                     keyword_confirmation: None,
                 }),
-                triggered: AtomicBool::new(false),
                 stopping: AtomicBool::new(false),
                 wake,
             });
@@ -391,12 +340,11 @@ mod platform {
                         thread_id,
                         thread: Some(thread),
                         hwnd,
-                        mouse_registered: false,
                         keyboard_registered: false,
                         registration_error: None,
                     };
                     let binding = service.shared.state.lock().unwrap().binding.clone();
-                    service.update_devices(binding.uses_mouse(), binding.uses_keyboard());
+                    service.update_devices(binding.uses_keyboard());
                     Ok(service)
                 }
                 Err(error) => {
@@ -407,65 +355,45 @@ mod platform {
         }
 
         pub(crate) fn rebind(&mut self, binding: Binding) {
-            let mouse = binding.uses_mouse();
             let keyboard = binding.uses_keyboard();
             {
                 let mut state = self.shared.state.lock().unwrap();
                 if *state.binding != binding {
-                    if !binding.double_ctrl {
-                        self.shared.triggered.store(false, Ordering::Release);
-                    }
-                    if state.binding.desktop_double_click != binding.desktop_double_click {
-                        state.desktop_generation = state.desktop_generation.wrapping_add(1);
-                        state.desktop_enabled_at = desktop::tick() as i64;
-                        state.desktop_click = None;
-                    }
                     state.binding = Arc::new(binding);
                 }
             }
-            self.update_devices(mouse, keyboard);
+            self.update_devices(keyboard);
         }
 
         pub(crate) fn repair_registration(&mut self) {
             let binding = self.shared.state.lock().unwrap().binding.clone();
-            self.update_devices(binding.uses_mouse(), binding.uses_keyboard());
+            self.update_devices(binding.uses_keyboard());
         }
 
-        fn update_devices(&mut self, mouse: bool, keyboard: bool) {
+        fn update_devices(&mut self, keyboard: bool) {
             // Registrations belong to the process. winit can replace them when it starts.
             if let Ok(devices) = registered_devices() {
-                let owns = |usage| {
-                    devices.iter().any(|device| {
-                        device.page == 1
-                            && device.usage == usage
-                            && device.target == self.hwnd
-                            && device.flags == RIDEV_INPUTSINK
-                    })
-                };
-                self.mouse_registered = owns(MOUSE_USAGE);
-                self.keyboard_registered = owns(KEYBOARD_USAGE);
+                self.keyboard_registered = devices.iter().any(|device| {
+                    device.page == 1
+                        && device.usage == KEYBOARD_USAGE
+                        && device.target == self.hwnd
+                        && device.flags == RIDEV_INPUTSINK
+                });
             } else {
                 // Retry desired registrations if the system snapshot raced another registration.
-                self.mouse_registered &= !mouse;
                 self.keyboard_registered &= !keyboard;
             }
-            let mouse_result =
-                update_registration(self.hwnd, MOUSE_USAGE, &mut self.mouse_registered, mouse);
             let keyboard_result = update_registration(
                 self.hwnd,
                 KEYBOARD_USAGE,
                 &mut self.keyboard_registered,
                 keyboard,
             );
-            self.registration_error = mouse_result.and(keyboard_result).err();
+            self.registration_error = keyboard_result.err();
         }
 
         pub(crate) fn registration_error(&self) -> Option<&io::Error> {
             self.registration_error.as_ref()
-        }
-
-        pub(crate) fn take_trigger(&self) -> bool {
-            self.shared.triggered.swap(false, Ordering::AcqRel)
         }
 
         pub(crate) fn take_keyword_prompt(&self) -> Option<KeywordPrompt> {
@@ -489,14 +417,6 @@ mod platform {
                 .keyword_confirmation
                 .take()
         }
-
-        pub(crate) fn take_desktop_click(&self) -> Option<(i32, i32)> {
-            let press = self.shared.state.lock().unwrap().desktop_click.take()?;
-            (press.is_confirmation_fresh(desktop::tick())
-                && desktop::is_desktop_foreground()
-                && desktop::is_desktop_list_at(press.point))
-            .then_some((press.point.x, press.point.y))
-        }
     }
 
     impl Drop for RawInput {
@@ -505,7 +425,7 @@ mod platform {
                 let _state = self.shared.state.lock().unwrap();
                 self.shared.stopping.store(true, Ordering::Release);
             }
-            self.update_devices(false, false);
+            self.update_devices(false);
             if let Some(error) = self.registration_error() {
                 crate::log_warn!("Friday Raw Input cleanup: {error}");
             }
@@ -687,34 +607,19 @@ mod platform {
         }
     }
 
-    fn is_physically_down(key: u16) -> bool {
-        // SAFETY: GetAsyncKeyState takes a scalar virtual key.
-        unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
-    }
-
-    fn own_window_is_foreground() -> bool {
-        let mut pid = 0;
-        // SAFETY: The foreground HWND is borrowed and pid is a writable DWORD.
-        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut pid) };
-        pid == std::process::id()
-    }
-
     fn run(window: &InputWindow, shared: &Arc<Shared>, db: &Path) {
         const EXPANSION_TIMER: usize = 1;
         let mut message = Message::default();
         let mut matcher = KeywordMatcher::default();
         let mut modifiers = Modifiers::current();
-        let mut double_ctrl = ControlDoubleTap::default();
         let mut binding = shared.state.lock().unwrap().binding.clone();
-        let mut desktop_click = DesktopDoubleClick::default();
-        let mut desktop_generation = 0;
         let mut pending = None;
         let mut focus = None;
         let mut eligible = false;
         // SAFETY: Blocks on this worker's message queue and writes into the initialized MSG.
         while unsafe { GetMessageW(&mut message, 0, 0, 0) } > 0 {
             let key = if message.message == WM_INPUT {
-                let input = read_input(message.lparam);
+                let key = read_input(message.lparam);
                 // SAFETY: Passes the original WM_INPUT to Win32 for its required cleanup.
                 unsafe {
                     DefWindowProcW(
@@ -727,41 +632,8 @@ mod platform {
                 if shared.stopping.load(Ordering::Acquire) {
                     continue;
                 }
-                match input {
-                    Some(Input::Mouse(flags)) => {
-                        if binding.double_ctrl
-                            && desktop::is_any_button_down(flags)
-                            && own_window_is_foreground()
-                        {
-                            double_ctrl.interrupt();
-                        }
-                        if !desktop::is_button_down(flags) {
-                            continue;
-                        }
-                        let (generation, enabled_at) = {
-                            let state = shared.state.lock().unwrap();
-                            if !state.binding.desktop_double_click {
-                                continue;
-                            }
-                            (state.desktop_generation, state.desktop_enabled_at)
-                        };
-                        if generation != desktop_generation {
-                            desktop_click.reset();
-                            desktop_generation = generation;
-                        }
-                        if let Some(press) = desktop::detect(
-                            &mut desktop_click,
-                            flags,
-                            desktop::swapped_buttons,
-                            || desktop::probe_press().filter(|(press, _)| press.at >= enabled_at),
-                            desktop::is_desktop_foreground,
-                        ) && press.is_fresh(desktop::tick())
-                        {
-                            confirm_desktop_click(shared, generation, press);
-                        }
-                        continue;
-                    }
-                    Some(Input::Keyboard(key)) => Some(key),
+                match key {
+                    Some(key) => Some(key),
                     None => continue,
                 }
             } else {
@@ -773,7 +645,6 @@ mod platform {
             let next = shared.state.lock().unwrap().binding.clone();
             if !Arc::ptr_eq(&next, &binding) {
                 modifiers = Modifiers::current();
-                double_ctrl = ControlDoubleTap::default();
                 matcher.clear();
                 focus = None;
                 pending = None;
@@ -795,24 +666,6 @@ mod platform {
                     let down = key.flags & 1 == 0;
                     modifiers.update(vk, down);
                     let now = Instant::now();
-                    if binding.double_ctrl
-                        && double_ctrl.key(
-                            vk,
-                            down,
-                            desktop::message_tick(desktop::tick(), message.time),
-                            Some(&is_physically_down),
-                        )
-                    {
-                        let state = shared.state.lock().unwrap();
-                        if Arc::ptr_eq(&state.binding, &binding)
-                            && !shared.triggered.swap(true, Ordering::AcqRel)
-                        {
-                            drop(state);
-                            if let Some(wake) = &shared.wake {
-                                wake();
-                            }
-                        }
-                    }
                     if !down || binding.keywords.is_empty() {
                         continue;
                     }
@@ -864,7 +717,7 @@ mod platform {
         }
     }
 
-    fn read_input(input: isize) -> Option<Input> {
+    fn read_input(input: isize) -> Option<RawKeyboard> {
         let mut data = [0u64; 8];
         let mut size = std::mem::size_of_val(&data) as u32;
         // SAFETY: GetRawInputData writes at most size bytes to this aligned stack buffer.
@@ -880,7 +733,7 @@ mod platform {
         decode_input(&data, read as usize)
     }
 
-    fn decode_input(data: &[u64; 8], read: usize) -> Option<Input> {
+    fn decode_input(data: &[u64; 8], read: usize) -> Option<RawKeyboard> {
         if !(size_of::<RawHeader>()..=std::mem::size_of_val(data)).contains(&read) {
             return None;
         }
@@ -891,102 +744,12 @@ mod platform {
             return None;
         }
         match header.kind {
-            0 if size >= size_of::<MouseInput>() => {
-                // SAFETY: The aligned, initialized buffer contains both the header and RAWMOUSE.
-                let input = unsafe { data.as_ptr().cast::<MouseInput>().read() };
-                let flags = input.mouse.buttons as u16;
-                // Mouse presses (all buttons) and wheel actions interrupt a Ctrl tap.
-                (flags & 0x0D55 != 0).then_some(Input::Mouse(flags))
-            }
             1 if size >= size_of::<KeyboardInput>() && header.device != 0 => {
                 // SAFETY: The aligned, initialized buffer contains both the header and RAWKEYBOARD.
                 let input = unsafe { data.as_ptr().cast::<KeyboardInput>().read() };
-                (input.keyboard.vk != 0xFF).then_some(Input::Keyboard(input.keyboard))
+                (input.keyboard.vk != 0xFF).then_some(input.keyboard)
             }
             _ => None,
-        }
-    }
-
-    // The process-wide registration can restart while a previous instance is still in UIA.
-    static DESKTOP_QUERY_RUNNING: AtomicBool = AtomicBool::new(false);
-
-    struct DesktopQuery {
-        shared: Arc<Shared>,
-        generation: u64,
-        press: desktop::Press,
-    }
-
-    impl Drop for DesktopQuery {
-        fn drop(&mut self) {
-            DESKTOP_QUERY_RUNNING.store(false, Ordering::Release);
-        }
-    }
-
-    fn confirm_desktop_click(shared: &Arc<Shared>, generation: u64, press: desktop::Press) {
-        let Some(query) = DesktopQuery::try_new(shared, generation, press) else {
-            return;
-        };
-        let context = Box::into_raw(Box::new(query));
-        // SAFETY: The callback owns the boxed context if submission succeeds.
-        if unsafe {
-            TrySubmitThreadpoolCallback(desktop_query_callback, context.cast(), ptr::null())
-        } == 0
-        {
-            let error = io::Error::last_os_error();
-            // SAFETY: Failed submission means the callback has not taken ownership.
-            unsafe { drop(Box::from_raw(context)) };
-            crate::log_warn!("Friday desktop click: {error}");
-        }
-    }
-
-    extern "system" fn desktop_query_callback(_instance: *mut c_void, context: *mut c_void) {
-        // SAFETY: A successful submission transfers exactly one boxed DesktopQuery to us.
-        let query = unsafe { Box::from_raw(context.cast::<DesktopQuery>()) };
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| query.verify()));
-    }
-
-    impl DesktopQuery {
-        fn try_new(shared: &Arc<Shared>, generation: u64, press: desktop::Press) -> Option<Self> {
-            if DESKTOP_QUERY_RUNNING.swap(true, Ordering::AcqRel) {
-                return None;
-            }
-            Some(Self {
-                shared: Arc::clone(shared),
-                generation,
-                press,
-            })
-        }
-
-        fn is_current(&self, state: &BindingState) -> bool {
-            !self.shared.stopping.load(Ordering::Acquire)
-                && state.binding.desktop_double_click
-                && state.desktop_generation == self.generation
-        }
-
-        fn verify(&self) {
-            if !self.is_current(&self.shared.state.lock().unwrap())
-                || !self.press.is_fresh(desktop::tick())
-            {
-                return;
-            }
-            let control_type = desktop::control_type_at(self.press.point);
-            if !self.press.is_confirmed(
-                control_type,
-                desktop::tick(),
-                desktop::is_desktop_foreground,
-                desktop::is_desktop_list_at,
-            ) {
-                return;
-            }
-            let mut state = self.shared.state.lock().unwrap();
-            if !self.is_current(&state) || !self.press.is_confirmation_fresh(desktop::tick()) {
-                return;
-            }
-            state.desktop_click = Some(self.press);
-            drop(state);
-            if let Some(wake) = &self.shared.wake {
-                wake();
-            }
         }
     }
 
@@ -1160,208 +923,6 @@ mod platform {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use desktop::{Point, Press};
-
-        fn press(at: i64, x: i32, y: i32) -> Press {
-            Press {
-                point: Point { x, y },
-                at,
-                interval: 500,
-            }
-        }
-
-        fn tap(
-            detector: &mut DesktopDoubleClick,
-            flags: u16,
-            swapped: bool,
-            candidate: Press,
-        ) -> Option<Press> {
-            desktop::detect(
-                detector,
-                flags,
-                || swapped,
-                || Some((candidate, [3, 3])),
-                || true,
-            )
-        }
-
-        #[test]
-        fn desktop_double_click_counts_two_presses_and_treats_the_third_as_a_new_first() {
-            let mut detector = DesktopDoubleClick::default();
-            let first = press(100, -120, -15);
-            let second = press(600, -117, -18);
-            assert_eq!(tap(&mut detector, 1, false, first), None);
-            assert_eq!(tap(&mut detector, 1, false, second), Some(second));
-            assert_eq!(tap(&mut detector, 1, false, press(610, -117, -18)), None);
-        }
-
-        #[test]
-        fn desktop_double_click_rejects_distance_time_and_non_desktop_presses() {
-            let mut detector = DesktopDoubleClick::default();
-            assert_eq!(tap(&mut detector, 1, false, press(100, 10, 10)), None);
-            assert_eq!(tap(&mut detector, 1, false, press(200, 14, 10)), None);
-            assert_eq!(tap(&mut detector, 1, false, press(701, 14, 10)), None);
-            assert_eq!(
-                desktop::detect(&mut detector, 1, || false, || None, || panic!("foreground")),
-                None
-            );
-            assert_eq!(tap(&mut detector, 1, false, press(710, 14, 10)), None);
-        }
-
-        #[test]
-        fn first_press_precedes_foreground_change_and_second_requires_desktop_foreground() {
-            let mut detector = DesktopDoubleClick::default();
-            assert_eq!(
-                desktop::detect(
-                    &mut detector,
-                    1,
-                    || false,
-                    || Some((press(100, 0, 0), [3, 3])),
-                    || panic!("first press queried foreground")
-                ),
-                None
-            );
-            let second = press(105, 1, 0);
-            assert_eq!(tap(&mut detector, 1, false, second), Some(second));
-            assert_eq!(tap(&mut detector, 1, false, press(110, 0, 0)), None);
-            assert_eq!(
-                desktop::detect(
-                    &mut detector,
-                    1,
-                    || false,
-                    || Some((press(120, 0, 0), [3, 3])),
-                    || false
-                ),
-                None
-            );
-        }
-
-        #[test]
-        fn swapped_primary_button_resets_on_a_secondary_press() {
-            let mut detector = DesktopDoubleClick::default();
-            assert_eq!(tap(&mut detector, 4, true, press(10, 0, 0)), None);
-            assert_eq!(
-                desktop::detect(
-                    &mut detector,
-                    1,
-                    || true,
-                    || panic!("secondary queried desktop"),
-                    || panic!("secondary queried foreground")
-                ),
-                None
-            );
-            assert_eq!(tap(&mut detector, 4, true, press(30, 0, 0)), None);
-            let second = press(50, 0, 1);
-            assert_eq!(tap(&mut detector, 4, true, second), Some(second));
-        }
-
-        #[test]
-        fn message_position_sign_extends_both_coordinates_and_ticks_span_wrap() {
-            assert_eq!(
-                desktop::message_point(0xff9c_fed4),
-                Point { x: -300, y: -100 }
-            );
-            let wrap = 1u64 << 32;
-            let first = desktop::message_tick(wrap + 3, u32::MAX - 10);
-            let second = desktop::message_tick(wrap + 8, 3);
-            assert_eq!(first, wrap as i64 - 11);
-            assert_eq!(second, wrap as i64 + 3);
-            let mut detector = DesktopDoubleClick::default();
-            assert_eq!(tap(&mut detector, 1, false, press(first, -300, -100)), None);
-            let second = press(second, -300, -100);
-            assert_eq!(tap(&mut detector, 1, false, second), Some(second));
-        }
-
-        fn mouse_packet(flags: u16) -> [u64; 8] {
-            let mut data = [0u64; 8];
-            // SAFETY: The C-layout packet fits in the initialized, aligned stack buffer.
-            unsafe {
-                data.as_mut_ptr().cast::<MouseInput>().write(MouseInput {
-                    header: RawHeader {
-                        kind: 0,
-                        size: size_of::<MouseInput>() as u32,
-                        device: 0,
-                        parameter: 0,
-                    },
-                    mouse: RawMouse {
-                        flags: 0,
-                        buttons: u32::from(flags),
-                        raw_buttons: 0,
-                        x: 20,
-                        y: -10,
-                        extra: 0,
-                    },
-                });
-            }
-            data
-        }
-
-        #[test]
-        fn motion_and_releases_are_discarded_and_wheels_only_interrupt_ctrl() {
-            let mut detector = DesktopDoubleClick::default();
-            for flags in [0, 0x0400, 0x0800, 0x0002, 0x0008, 0x080a] {
-                let data = mouse_packet(flags);
-                for _ in 0..1000 {
-                    assert_eq!(
-                        decode_input(&data, size_of::<MouseInput>()).is_some(),
-                        flags & 0x0C00 != 0
-                    );
-                    assert_eq!(
-                        desktop::detect(
-                            &mut detector,
-                            flags,
-                            || panic!("queried swaps"),
-                            || panic!("queried desktop"),
-                            || panic!("queried foreground")
-                        ),
-                        None
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn rejects_truncated_packet_and_accepts_touchpad_button_without_device_handle() {
-            let data = mouse_packet(0x0004);
-            assert!(decode_input(&data, size_of::<MouseInput>() - 1).is_none());
-            assert!(decode_input(&data, u32::MAX as usize).is_none());
-            assert!(matches!(
-                decode_input(&data, size_of::<MouseInput>()),
-                Some(Input::Mouse(4))
-            ));
-        }
-
-        #[test]
-        fn confirmation_rejects_icon_unknown_stale_and_inactive_desktop() {
-            let candidate = press(100, -48, 15);
-            for control_type in [Some(50007), None] {
-                assert!(!candidate.is_confirmed(
-                    control_type,
-                    150,
-                    || panic!("queried foreground"),
-                    |_| panic!("queried desktop")
-                ));
-            }
-            assert!(!candidate.is_confirmed(
-                Some(50008),
-                1601,
-                || panic!("queried foreground"),
-                |_| panic!("queried desktop")
-            ));
-            assert!(!candidate.is_confirmed(
-                Some(50008),
-                150,
-                || false,
-                |_| panic!("queried desktop")
-            ));
-            assert!(!candidate.is_confirmed(Some(50008), 150, || true, |_| false));
-            assert!(candidate.is_confirmed(
-                Some(50008),
-                700,
-                || true,
-                |point| point == candidate.point
-            ));
-        }
 
         #[test]
         fn raw_input_registers_only_for_active_bindings_and_joins_on_drop() {
@@ -1394,21 +955,27 @@ mod platform {
                 registered
             }
 
-            let binding =
-                |keyboard, mouse| Binding::new(keyboard, mouse, Vec::new(), Vec::new(), true);
-            assert!(binding(false, false).is_none());
-            let mut service =
-                RawInput::start(binding(false, true).unwrap(), PathBuf::new(), None).unwrap();
+            assert!(Binding::new(Vec::new(), Vec::new(), true).is_none());
+            let snippet = SnippetRef {
+                id: "s1".to_owned(),
+                name: "Test".to_owned(),
+                keyword: Some(";test".to_owned()),
+                text: "hello".to_owned(),
+                enabled: true,
+                is_shared: false,
+                show_confirmation: false,
+            };
+            let mut service = RawInput::start(
+                Binding::new(vec![snippet], Vec::new(), true).unwrap(),
+                PathBuf::new(),
+                None,
+            )
+            .unwrap();
             let keyboard = (KEYBOARD_USAGE, RIDEV_INPUTSINK, service.hwnd);
-            let mouse = (MOUSE_USAGE, RIDEV_INPUTSINK, service.hwnd);
-            assert_eq!(registrations(), [mouse]);
+            assert_eq!(registrations(), [keyboard]);
 
-            service.rebind(binding(true, true).unwrap());
-            assert_eq!(registrations(), [mouse, keyboard]);
             let other_window = InputWindow::new().unwrap();
-            let mut mouse_registered = false;
             let mut keyboard_registered = false;
-            update_registration(other_window.0, MOUSE_USAGE, &mut mouse_registered, true).unwrap();
             update_registration(
                 other_window.0,
                 KEYBOARD_USAGE,
@@ -1416,35 +983,14 @@ mod platform {
                 true,
             )
             .unwrap();
-            assert_ne!(registrations(), [mouse, keyboard]);
+            assert_ne!(registrations(), [keyboard]);
             service.repair_registration();
-            assert_eq!(registrations(), [mouse, keyboard]);
+            assert_eq!(registrations(), [keyboard]);
+            assert!(service.registration_error().is_none());
 
             let shared = Arc::clone(&service.shared);
-            let old_generation = shared.state.lock().unwrap().desktop_generation;
-            let candidate = press(10, 0, 0);
-            let query = DesktopQuery::try_new(&shared, old_generation, candidate).unwrap();
-            assert!(query.is_current(&shared.state.lock().unwrap()));
-            assert!(DesktopQuery::try_new(&shared, old_generation, candidate).is_none());
-            shared.state.lock().unwrap().desktop_click = Some(candidate);
-            service.rebind(binding(true, false).unwrap());
-            assert_eq!(registrations(), [mouse, keyboard]);
-            assert!(shared.state.lock().unwrap().desktop_click.is_none());
-            service.rebind(binding(true, true).unwrap());
-            assert_eq!(registrations(), [mouse, keyboard]);
-            assert!(!query.is_current(&shared.state.lock().unwrap()));
-            drop(query);
-            let generation = shared.state.lock().unwrap().desktop_generation;
-            let query = DesktopQuery::try_new(&shared, generation, candidate).unwrap();
-            assert_ne!(
-                shared.state.lock().unwrap().desktop_generation,
-                old_generation
-            );
-            assert!(service.registration_error().is_none());
-            assert!(!service.take_trigger());
             drop(service);
             assert!(shared.stopping.load(Ordering::Acquire));
-            assert!(!query.is_current(&shared.state.lock().unwrap()));
             assert!(registrations().is_empty());
         }
     }
@@ -1453,29 +999,6 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn double_ctrl_requires_two_clean_taps_within_the_interval() {
-        let mut ctrl = ControlDoubleTap::default();
-        for (key, down, ms, trigger) in [
-            (0xA2, true, 0, false),
-            (0xA2, false, 30, false),
-            (0xA3, true, 410, false),
-            (0xA3, false, 450, true),
-            (0xA3, true, 500, false),
-            (0x41, true, 540, false),
-            (0xA3, false, 550, false),
-            (0xA2, true, 580, false),
-            (0xA2, false, 620, false),
-            (0xA2, true, 800, false),
-            (0xA2, false, 840, true),
-        ] {
-            assert_eq!(ctrl.key(key, down, ms, None), trigger);
-        }
-        assert!(!ctrl.key(0xA2, true, 900, None));
-        ctrl.interrupt();
-        assert!(!ctrl.key(0xA2, false, 950, None));
-    }
 
     #[test]
     fn keyword_matcher_uses_a_bounded_case_insensitive_suffix_and_character_count() {

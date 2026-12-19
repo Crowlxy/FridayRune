@@ -11,7 +11,9 @@
 //! Presence uses `Transition::none()` for the same reason; the slot fades itself
 //! (`effect_applies_opacity`) so it keeps sampling the window throughout.
 
-use friday_ui_glass::{MARK_GLASS_CLEAR, MARK_GLASS_REGULAR, MARK_GLASS_THICK, pack_glass_data};
+use friday_ui_glass::{
+    GlassFlags, MARK_GLASS_CLEAR, MARK_GLASS_REGULAR, MARK_GLASS_THICK, pack_glass_data_flags,
+};
 use rune::{El, Transition, el};
 
 use crate::tokens::FridayTheme;
@@ -79,9 +81,13 @@ pub fn glass_layer(
         .effect_backdrop(true)
         .effect_applies_opacity(true)
         .effect_bleed(GLASS_BLEED)
-        .effect_data(pack_glass_data(
+        .effect_data(pack_glass_data_flags(
             radius,
-            t.dark,
+            GlassFlags {
+                dark: t.dark,
+                reduce_transparency: t.reduce_transparency,
+                increase_contrast: t.increase_contrast,
+            },
             kind.tint(t.dark),
             brightness,
         ))

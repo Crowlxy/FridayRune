@@ -1,4 +1,4 @@
-//! OS pickers for registering Tile Launcher tiles (C# `TileWindow.PickPathsAsync`).
+//! OS file and folder pickers (Notes folder, backups, shared definitions).
 //!
 //! - Files: the Explorer-style common 「開く」 dialog (`GetOpenFileNameW`), a port of C#
 //!   `Native/FileDialog.cs`. `OFN_NODEREFERENCELINKS` keeps a picked shortcut (`.lnk`) as the
@@ -10,23 +10,16 @@
 //! Both block their calling thread until the dialog closes, so callers run them on a worker
 //! thread; the owner window is disabled while the dialog is up.
 
-/// Window title of the file picker (C# `FileDialog.PickFiles(..., "登録するファイルを選ぶ", ...)`).
-pub const PICK_FILES_TITLE: &str = "登録するファイルを選ぶ";
-
-/// Shows the picker owned by `owner` (an `HWND`, `0` for none). `Ok(vec![])` when cancelled; `Err`
-/// with the reason when no dialog could show.
-pub fn pick_paths(owner: isize, folder: bool, multiple: bool) -> Result<Vec<String>, String> {
+/// Shows the folder picker owned by `owner` (an `HWND`, `0` for none). `Ok(None)` when cancelled;
+/// `Err` with the reason when no dialog could show.
+pub fn pick_folder(owner: isize) -> Result<Option<String>, String> {
     #[cfg(windows)]
     {
-        if folder {
-            imp::pick_folder(owner)
-        } else {
-            imp::pick_files(owner, multiple)
-        }
+        imp::pick_folder(owner).map(|paths| paths.into_iter().next())
     }
     #[cfg(not(windows))]
     {
-        let _ = (owner, folder, multiple);
+        let _ = owner;
         Err("選択画面はこの OS では使えません".to_owned())
     }
 }
@@ -141,11 +134,9 @@ mod imp {
 
     const OFN_HIDEREADONLY: u32 = 0x4;
     const OFN_NOCHANGEDIR: u32 = 0x8;
-    const OFN_ALLOWMULTISELECT: u32 = 0x200;
     const OFN_PATHMUSTEXIST: u32 = 0x800;
     const OFN_FILEMUSTEXIST: u32 = 0x1000;
     const OFN_EXPLORER: u32 = 0x80000;
-    const OFN_NODEREFERENCELINKS: u32 = 0x10_0000;
     const OFN_ENABLESIZING: u32 = 0x80_0000;
     /// One buffer for every picked name (C# `BufferChars`, 32K characters).
     const BUFFER_CHARS: usize = 32 * 1024;
@@ -255,61 +246,6 @@ mod imp {
             // SAFETY: Releases the single reference this wrapper owns.
             unsafe { release(self.0) };
         }
-    }
-
-    pub(super) fn pick_files(owner: isize, multiple: bool) -> Result<Vec<String>, String> {
-        let _com = ComGuard::init();
-        let mut buffer = vec![0u16; BUFFER_CHARS];
-        // 「すべてのファイル」 only, double-NUL terminated (C# `FilterText`).
-        let filter: Vec<u16> = "すべてのファイル (*.*)\0*.*\0\0".encode_utf16().collect();
-        let title = wide(super::PICK_FILES_TITLE);
-        let mut flags = OFN_EXPLORER
-            | OFN_NODEREFERENCELINKS
-            | OFN_FILEMUSTEXIST
-            | OFN_PATHMUSTEXIST
-            | OFN_NOCHANGEDIR
-            | OFN_HIDEREADONLY
-            | OFN_ENABLESIZING;
-        if multiple {
-            flags |= OFN_ALLOWMULTISELECT;
-        }
-        let mut ofn = OpenFileNameW {
-            struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
-            owner,
-            instance: 0,
-            filter: filter.as_ptr(),
-            custom_filter: ptr::null_mut(),
-            max_custom_filter: 0,
-            filter_index: 1,
-            file: buffer.as_mut_ptr(),
-            max_file: BUFFER_CHARS as u32,
-            file_title: ptr::null_mut(),
-            max_file_title: 0,
-            initial_dir: ptr::null(),
-            title: title.as_ptr(),
-            flags,
-            file_offset: 0,
-            file_extension: 0,
-            default_extension: ptr::null(),
-            custom_data: 0,
-            hook: ptr::null(),
-            template_name: ptr::null(),
-            reserved: ptr::null_mut(),
-            reserved_dword: 0,
-            flags_ex: 0,
-        };
-        // SAFETY: `ofn` is fully initialised; the filter, title and file buffer outlive the call
-        // and `max_file` is the buffer's length in UTF-16 units.
-        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
-            // SAFETY: Reads the thread's last common-dialog error; no arguments.
-            let code = unsafe { CommDlgExtendedError() };
-            return if code == 0 {
-                Ok(Vec::new())
-            } else {
-                Err(format!("選択画面を開けませんでした（0x{code:X}）"))
-            };
-        }
-        Ok(super::split_open_file_buffer(&buffer))
     }
 
     pub(super) fn pick_backup_file(

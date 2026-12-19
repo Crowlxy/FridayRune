@@ -69,15 +69,75 @@ pub const fn pack_glass_data(
     tint_alpha: f32,
     brightness: f32,
 ) -> [f32; 4] {
-    [
+    pack_glass_data_flags(
         radius_pt,
-        if dark { 1.0 } else { 0.0 },
+        GlassFlags {
+            dark,
+            reduce_transparency: false,
+            increase_contrast: false,
+        },
         tint_alpha,
         brightness,
-    ]
+    )
 }
 
-/// Minimal state hook so the compositor knows current theme & reduced-transparency/motion flags.
+/// Per-slot flags carried in `effect_data[1]` as a small bitfield (exact in `f32`).
+///
+/// They travel with the `El` (not through [`GlassStateProvider`]) on purpose: the compositor keeps
+/// Rune's partial-damage path (`draws_own() == false`), so a preference change only repaints the
+/// glass slots if the slot's own `effect_data` changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GlassFlags {
+    /// Dark glass (otherwise light).
+    pub dark: bool,
+    /// The system asks for reduced transparency: glass becomes a near-opaque frosted slab.
+    pub reduce_transparency: bool,
+    /// The system asks for more contrast: glass gets a stronger, continuous edge.
+    pub increase_contrast: bool,
+}
+
+impl GlassFlags {
+    const DARK: u32 = 1;
+    const REDUCE_TRANSPARENCY: u32 = 2;
+    const INCREASE_CONTRAST: u32 = 4;
+
+    /// The bitfield stored in `effect_data[1]`.
+    pub const fn bits(self) -> u32 {
+        (self.dark as u32 * Self::DARK)
+            | (self.reduce_transparency as u32 * Self::REDUCE_TRANSPARENCY)
+            | (self.increase_contrast as u32 * Self::INCREASE_CONTRAST)
+    }
+
+    /// Decodes `effect_data[1]`. `None` means "no explicit flags": use the provider's default
+    /// theme (the original `0.0` encoding). A negative value forces light glass (legacy encoding).
+    fn decode(raw: f32) -> Option<Self> {
+        if raw < -0.5 {
+            return Some(Self::default());
+        }
+        let bits = raw.round().max(0.0) as u32;
+        if bits == 0 {
+            return None;
+        }
+        Some(Self {
+            dark: bits & Self::DARK != 0,
+            reduce_transparency: bits & Self::REDUCE_TRANSPARENCY != 0,
+            increase_contrast: bits & Self::INCREASE_CONTRAST != 0,
+        })
+    }
+}
+
+/// Like [`pack_glass_data`], with the accessibility flags of [`GlassFlags`] in the same slot.
+#[inline]
+pub const fn pack_glass_data_flags(
+    radius_pt: f32,
+    flags: GlassFlags,
+    tint_alpha: f32,
+    brightness: f32,
+) -> [f32; 4] {
+    [radius_pt, flags.bits() as f32, tint_alpha, brightness]
+}
+
+/// Minimal state hook so the compositor knows the current default theme.
 pub trait GlassStateProvider {
     fn ui_glass_dark(&self, system_dark: bool) -> bool;
 }
@@ -133,6 +193,9 @@ struct Preset {
     shadow_y: f32,
     shadow_tint: f32,
     body_opacity: f32,
+    /// How far reduced transparency turns this material into a solid slab, `0.0..=1.0`
+    /// (`rust-glass` `glass_tint_response`): `0.0` keeps a lens fully clear.
+    tint_response: f32,
 }
 
 impl Preset {
@@ -162,6 +225,7 @@ impl Preset {
         shadow_y: 5.0,
         shadow_tint: 0.24,
         body_opacity: 0.30,
+        tint_response: 1.0,
     };
 
     // Elevated Liquid Glass (`THICK` — menus, popovers, Quick Look, dialogs):
@@ -189,6 +253,7 @@ impl Preset {
         shadow_y: 10.0,
         shadow_tint: 0.24,
         body_opacity: 0.64,
+        tint_response: 1.0,
     };
 
     // Clear optical glass (`CLEAR` — active segments & controls over rich media):
@@ -216,6 +281,8 @@ impl Preset {
         shadow_y: 4.0,
         shadow_tint: 0.26,
         body_opacity: 0.16,
+        // A lens stays recognisably clear, but still frosts part of the way.
+        tint_response: 0.5,
     };
 
     fn for_mark(mark: u32) -> Option<Self> {
@@ -225,6 +292,70 @@ impl Preset {
             MARK_GLASS_CLEAR => Some(Self::CLEAR),
             _ => None,
         }
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// A preset adjusted for the system's reduced-transparency / increased-contrast preferences
+/// (`rust-glass` `paint.rs`: `solid_ui` pulls the face towards a solid slab and thickens the blur;
+/// `increase_contrast` strengthens the edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct A11yTuning {
+    /// `0.0` (translucent) .. `~0.9` (solid slab).
+    solid: f32,
+    /// Face luminance range `(lo, hi)` before the shader's saturation / tint.
+    face: (f32, f32),
+    /// Backdrop blur in points.
+    blur: f32,
+    /// Multiplier on chromatic dispersion (a solid slab shows no colour fringe).
+    dispersion_scale: f32,
+    rim: f32,
+    rim_base: f32,
+    rim_width: f32,
+    edge_def: f32,
+    bevel_shade: f32,
+    /// Multiplier on the drop-shadow strength.
+    shadow_scale: f32,
+}
+
+impl A11yTuning {
+    fn resolve(p: &Preset, dark: bool, flags: GlassFlags) -> Self {
+        let (lo, hi) = if dark { p.dark_range } else { p.light_range };
+        let mut t = Self {
+            solid: 0.0,
+            face: (lo, hi),
+            blur: p.blur,
+            dispersion_scale: 1.0,
+            rim: p.rim,
+            rim_base: p.rim_base,
+            rim_width: p.rim_width,
+            edge_def: p.edge_def,
+            bevel_shade: p.bevel_shade,
+            shadow_scale: 1.0,
+        };
+        if flags.reduce_transparency {
+            let response = p.tint_response.clamp(0.0, 1.0);
+            let solid = response * 0.9;
+            // Same targets as `rust-glass`: near-white slab in light, near-black slab in dark.
+            let (target_lo, target_hi) = if dark { (0.13, 0.18) } else { (0.97, 1.0) };
+            t.solid = solid;
+            t.face = (lerp(lo, target_lo, solid), lerp(hi, target_hi, solid));
+            t.blur = p.blur + 12.0 * response;
+            t.dispersion_scale = 1.0 - solid;
+        }
+        if flags.increase_contrast && p.rim > 0.0 {
+            t.rim = (p.rim + 0.3).min(1.0);
+            // A continuous edge on every side instead of only the lit corners.
+            t.rim_base = p.rim_base.max(0.55);
+            t.rim_width = p.rim_width * 1.5;
+            t.edge_def = (p.edge_def + 0.5).min(0.9);
+            t.bevel_shade = (p.bevel_shade + 0.2).min(1.0);
+            t.shadow_scale = 1.5;
+        }
+        t
     }
 }
 
@@ -720,21 +851,13 @@ impl GpuResources {
         } else {
             14.0 * ppp
         };
-        let dark = if site.data[1] > 0.5 {
-            true
-        } else if site.data[1] < -0.5 {
-            false
-        } else {
-            default_dark
-        };
+        let flags = GlassFlags::decode(site.data[1]);
+        let dark = flags.map_or(default_dark, |f| f.dark);
+        let tune = A11yTuning::resolve(&preset, dark, flags.unwrap_or_default());
         let tint_a = site.data[2].clamp(0.0, 0.75);
         let brightness = site.data[3].clamp(0.0, 0.25);
 
-        let (face_lo, face_hi) = if dark {
-            preset.dark_range
-        } else {
-            preset.light_range
-        };
+        let (face_lo, face_hi) = tune.face;
         // Match rust-glass `paint.rs`: curved bevel cannot exceed the element's half-size, so small
         // pills (`28pt` tall) scale down bevel depth & bend proportionally instead of washing out.
         let min_half_pt = (site.instance.rect[2].min(site.instance.rect[3]) * 0.5) / ppp;
@@ -747,11 +870,11 @@ impl GpuResources {
         // Match rust-glass `paint.rs` dark-mode attenuation (and Apple Liquid Glass dark discipline):
         // directional top/corner specular catches cleanly like cut crystal while unlit sides stay quiet
         // and inner glow never creates milky fog.
-        let rim_strength = if dark { preset.rim * 0.76 } else { preset.rim };
+        let rim_strength = if dark { tune.rim * 0.76 } else { tune.rim };
         let rim_base = if dark {
-            preset.rim_base * 0.55
+            tune.rim_base * 0.55
         } else {
-            preset.rim_base
+            tune.rim_base
         };
         let inner_glow = if dark {
             preset.inner_glow * 0.55
@@ -773,8 +896,8 @@ impl GpuResources {
             lens: [refraction_px, depth_px, outer_refraction_px, outer_depth_px],
             optics: [
                 // Light glass shows less content to bend, so its chromatic fringe is stronger.
-                preset.dispersion * if dark { 1.0 } else { 1.7 },
-                preset.blur * ppp,
+                preset.dispersion * if dark { 1.0 } else { 1.7 } * tune.dispersion_scale,
+                tune.blur * ppp,
                 preset.magnify,
                 site.opacity,
             ],
@@ -786,18 +909,18 @@ impl GpuResources {
             ],
             rim_cfg: [
                 rim_strength,
-                preset.rim_width * ppp,
+                tune.rim_width * ppp,
                 rim_base,
-                if dark { 0.0 } else { preset.edge_def },
+                if dark { 0.0 } else { tune.edge_def },
             ],
             light_cfg: [
                 preset.light_spill,
                 inner_glow,
-                if dark { 0.0 } else { preset.bevel_shade },
+                if dark { 0.0 } else { tune.bevel_shade },
                 if site.srgb_blend { 1.0 } else { 0.0 },
             ],
             shadow_cfg: [
-                preset.shadow * if dark { 1.15 } else { 1.0 },
+                preset.shadow * if dark { 1.15 } else { 1.0 } * tune.shadow_scale,
                 preset.shadow_radius * k.max(0.55) * ppp,
                 preset.shadow_y * k.max(0.55) * ppp,
                 preset.shadow_tint,
@@ -810,8 +933,13 @@ impl GpuResources {
                 brightness,
             ],
             // Light glass keeps less body so the lens reads translucent, not matte white.
+            // Reduced transparency raises the body towards fully opaque.
             alpha_cfg: [
-                preset.body_opacity * if dark { thickness } else { 0.82 },
+                lerp(
+                    preset.body_opacity * if dark { thickness } else { 0.82 },
+                    1.0,
+                    (tune.solid / 0.9).clamp(0.0, 1.0),
+                ),
                 0.0,
                 0.0,
                 0.0,
@@ -1035,6 +1163,81 @@ mod tests {
         assert!(Preset::for_mark(MARK_GLASS_THICK).is_some());
         assert!(Preset::for_mark(MARK_GLASS_CLEAR).is_some());
         assert!(Preset::for_mark(0).is_none());
+    }
+
+    #[test]
+    fn glass_flags_round_trip_and_stay_backward_compatible() {
+        // Legacy encodings: 0.0 = provider default, 1.0 = dark, negative = forced light.
+        assert_eq!(GlassFlags::decode(0.0), None);
+        assert_eq!(
+            GlassFlags::decode(1.0),
+            Some(GlassFlags {
+                dark: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(GlassFlags::decode(-1.0), Some(GlassFlags::default()));
+        assert_eq!(pack_glass_data(10.0, true, 0.1, 0.0)[1], 1.0);
+        assert_eq!(pack_glass_data(10.0, false, 0.1, 0.0)[1], 0.0);
+
+        for bits in 0..8u32 {
+            let flags = GlassFlags {
+                dark: bits & 1 != 0,
+                reduce_transparency: bits & 2 != 0,
+                increase_contrast: bits & 4 != 0,
+            };
+            assert_eq!(flags.bits(), bits);
+            let packed = pack_glass_data_flags(12.0, flags, 0.2, 0.0)[1];
+            match GlassFlags::decode(packed) {
+                // All-clear flags decode to "provider default" (light unless the theme says dark).
+                None => assert_eq!(bits, 0),
+                Some(decoded) => assert_eq!(decoded, flags),
+            }
+        }
+    }
+
+    #[test]
+    fn reduced_transparency_makes_glass_a_solid_slab_but_clear_stays_lighter() {
+        let reduce = GlassFlags {
+            reduce_transparency: true,
+            ..Default::default()
+        };
+        let off = A11yTuning::resolve(&Preset::THICK, false, GlassFlags::default());
+        let on = A11yTuning::resolve(&Preset::THICK, false, reduce);
+        assert_eq!(off.solid, 0.0);
+        assert!(on.face.0 > 0.9 && on.face.1 >= off.face.1, "{:?}", on.face);
+        assert!(on.blur > off.blur);
+        assert!(on.dispersion_scale < 0.2);
+
+        let dark_on = A11yTuning::resolve(
+            &Preset::THICK,
+            true,
+            GlassFlags {
+                dark: true,
+                ..reduce
+            },
+        );
+        assert!(dark_on.face.1 < 0.25, "{:?}", dark_on.face);
+
+        let clear = A11yTuning::resolve(&Preset::CLEAR, false, reduce);
+        assert!(clear.solid > 0.0 && clear.solid < on.solid);
+    }
+
+    #[test]
+    fn increased_contrast_strengthens_the_edge_in_both_themes() {
+        let contrast = GlassFlags {
+            increase_contrast: true,
+            ..Default::default()
+        };
+        for dark in [false, true] {
+            let base = A11yTuning::resolve(&Preset::REGULAR, dark, GlassFlags::default());
+            let hc = A11yTuning::resolve(&Preset::REGULAR, dark, contrast);
+            assert!(hc.rim > base.rim);
+            assert!(hc.rim_base > base.rim_base);
+            assert!(hc.rim_width > base.rim_width);
+            assert!(hc.edge_def > base.edge_def);
+            assert_eq!(hc.face, base.face, "contrast must not change the face");
+        }
     }
 
     /// Minimal single-future executor: the wgpu adapter and device requests resolve without a

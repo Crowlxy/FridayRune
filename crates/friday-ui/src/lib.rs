@@ -1,5 +1,5 @@
 //! Friday UI — Rune-based Design System, Main Palette (6 modes + Compact/Expanded + Menus/Dialogs/HUD),
-//! Settings Window (21 categories + live search + pickers), Notes, Tile Launcher, and Window Switcher.
+//! Settings Window (20 categories + live search + pickers), Notes, and Window Switcher.
 
 #![forbid(unsafe_code)]
 
@@ -48,6 +48,10 @@ pub fn window_theme(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> tokens
     // Live Acrylic needs an eligible Windows 11 surface with Transparency effects on.
     theme.acrylic_live =
         cx.window_backdrop_supported(WindowBackdrop::Acrylic) && !cx.system_reduced_transparency();
+    // In-UI glass follows the same accessibility preferences (reaches the shader via `effect_data`,
+    // so a change repaints the glass slots).
+    theme.reduce_transparency = cx.system_reduced_transparency();
+    theme.increase_contrast = cx.system_increased_contrast() || cx.system_contrast().is_some();
     theme
 }
 
@@ -69,19 +73,13 @@ pub fn notes_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
     windows_view::notes_view(state, &theme, cx)
 }
 
-/// Tile Launcher window view.
-pub fn tiles_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
-    let theme = window_theme(state, cx);
-    windows_view::tiles_view(state, &theme, cx)
-}
-
 /// Window Switcher window view.
 pub fn switcher_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
     let theme = window_theme(state, cx);
     windows_view::switcher_view(state, &theme, cx)
 }
 
-/// Root Rune view dispatching the active Friday surface (Palette / Settings / Notes / Tiles /
+/// Root Rune view dispatching the active Friday surface (Palette / Settings / Notes /
 /// Switcher) to its per-window view, so a single-window host and headless `--scene` snapshots
 /// render exactly what an independent native window for that surface would.
 pub fn root_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
@@ -89,7 +87,6 @@ pub fn root_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
         FridayWindowKind::Palette => palette_view(state, cx),
         FridayWindowKind::Settings => settings_view(state, cx),
         FridayWindowKind::Notes => notes_view(state, cx),
-        FridayWindowKind::TileLauncher => tiles_view(state, cx),
         FridayWindowKind::WindowSwitcher => switcher_view(state, cx),
     }
 }
