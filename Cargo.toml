@@ -30,10 +30,10 @@ friday-ui = { path = "crates/friday-ui" }
 # - Enables cross-frame optimizations (`retained-paint`, `partial-damage`, `uber-shaders`, `layer-effects`)
 # - Enables `wgsl-compiler` for custom Liquid Glass WGSL shader (`friday-ui-glass`)
 # - `tooling` is opt-in via `friday-app/tooling` feature so release builds stay lean
-rune = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d", default-features = false, features = ["full-runtime", "desktop-shell", "accessibility", "cpu-boot", "text-full", "text-edit", "text-selection", "virtual-list", "png", "jpeg", "webp", "ico", "bmp", "svg", "svg-raster", "layer-effects", "partial-damage", "retained-paint", "uber-shaders", "wgsl-compiler", "windows-system-material"] }
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d" }
-rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d" }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "2c731975d1cebbeee8b65630d6677eca742e483d" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de", default-features = false, features = ["full-runtime", "desktop-shell", "accessibility", "cpu-boot", "text-full", "text-edit", "text-selection", "virtual-list", "png", "jpeg", "webp", "ico", "bmp", "svg", "svg-raster", "layer-effects", "partial-damage", "retained-paint", "uber-shaders", "wgsl-compiler", "windows-system-material"] }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de" }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de" }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de" }
 
 # Shared external crates
 bytemuck = { version = "1.25", features = ["derive"] }
