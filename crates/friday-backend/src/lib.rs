@@ -3898,6 +3898,11 @@ impl FridayBackend for RealBackend {
     }
 
     fn record_launch(&mut self, id: &ItemId, query: &str) {
+        // Destructive power/session actions must never climb via usage learning
+        // (design inspired by LingCore/WinShun, MIT License).
+        if is_non_learning_system_action(&id.0) {
+            return;
+        }
         if let Ok(mut idx) = self.index.write() {
             idx.record_use(&id.0, query.trim(), now_unix());
         }
@@ -6899,4 +6904,26 @@ mod tests {
         drop(backend);
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn destructive_system_actions_are_excluded_from_usage_learning() {
+        for id in [
+            "sys:shutdown",
+            "sys:restart",
+            "sys:sleep",
+            "sys:hibernate",
+            "sys:signout",
+        ] {
+            assert!(is_non_learning_system_action(id));
+        }
+        assert!(!is_non_learning_system_action("sys:lock"));
+        assert!(!is_non_learning_system_action("app:C:\\Windows\\notepad.exe"));
+    }
+}
+
+fn is_non_learning_system_action(id: &str) -> bool {
+    matches!(
+        id,
+        "sys:shutdown" | "sys:restart" | "sys:sleep" | "sys:hibernate" | "sys:signout"
+    )
 }

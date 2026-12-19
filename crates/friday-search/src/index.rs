@@ -1602,6 +1602,8 @@ struct NewEntries {
 pub struct Index {
     duplicate_aliases: OnceLock<DuplicateAliases>,
     content_positions: OnceLock<Vec<u32>>,
+    /// 遅延生成する拡張子転置インデックス（CSR 形式）。アイドル時・更新時に解放する。
+    extension_index: OnceLock<ExtensionIndex>,
     entries: Vec<Entry>,
     usages: UsageTable,
     /// 各項目の検索用エイリアス（投入時に 1 回だけ組み立てる）を、項目の順に 1 本へ並べたもの。
@@ -1632,6 +1634,93 @@ pub(crate) struct DuplicateAliases {
     pub representatives: Vec<u32>,
     /// 重複しない項目は u32::MAX。通常の照合をそのまま使う。
     pub entries: Vec<u32>,
+}
+
+/// 拡張子（ASCII 小文字畳み込み済み・`.` なし）→ エントリ位置の CSR 転置インデックス。
+///
+/// 遅延生成され、[`Index::trim_idle`] やインデックス更新時に自動解放される。
+/// 設計着想: LingCore/WinShun (`SearchAccel::extTable`, MIT License)。
+#[derive(Debug)]
+pub(crate) struct ExtensionIndex {
+    ranges: HashMap<Box<str>, (u32, u32)>,
+    positions: Vec<u32>,
+}
+
+impl ExtensionIndex {
+    fn build(index: &Index) -> Self {
+        let mut counts: HashMap<Box<str>, u32> = HashMap::new();
+        let mut lower_buf = String::new();
+        let mut total = 0usize;
+
+        for i in 0..index.entries.len() {
+            let Some((_, ext)) = index.file_name_at(i).rsplit_once('.') else {
+                continue;
+            };
+            let key = fold_ext_ascii(ext, &mut lower_buf);
+            if let Some(c) = counts.get_mut(key) {
+                *c += 1;
+            } else {
+                counts.insert(Box::<str>::from(key), 1);
+            }
+            total += 1;
+        }
+
+        let mut ranges: HashMap<Box<str>, (u32, u32)> = HashMap::with_capacity(counts.len());
+        let mut cursors: HashMap<Box<str>, u32> = HashMap::with_capacity(counts.len());
+        let mut offset = 0u32;
+        for (ext, count) in counts {
+            ranges.insert(ext.clone(), (offset, count));
+            cursors.insert(ext, offset);
+            offset += count;
+        }
+
+        let mut positions = vec![0u32; total];
+        for i in 0..index.entries.len() {
+            let Some((_, ext)) = index.file_name_at(i).rsplit_once('.') else {
+                continue;
+            };
+            let key = fold_ext_ascii(ext, &mut lower_buf);
+            if let Some(cursor) = cursors.get_mut(key) {
+                positions[*cursor as usize] = i as u32;
+                *cursor += 1;
+            }
+        }
+
+        Self { ranges, positions }
+    }
+
+    /// 指定拡張子（大文字小文字を区別しない）を持つエントリ位置の昇順スライス。
+    pub(crate) fn entries_for(&self, ext: &str) -> &[u32] {
+        let range = if ext.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.ranges.get(ext)
+        } else {
+            let folded = ext.to_ascii_lowercase();
+            self.ranges.get(folded.as_str())
+        };
+        match range {
+            Some(&(start, len)) => &self.positions[start as usize..(start + len) as usize],
+            None => &[],
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let map_entries = self.ranges.capacity()
+            * (size_of::<Box<str>>() + size_of::<(u32, u32)>() + size_of::<u8>());
+        let keys: usize = self.ranges.keys().map(|k| k.len()).sum();
+        map_entries + keys + self.positions.capacity() * size_of::<u32>()
+    }
+}
+
+#[inline]
+fn fold_ext_ascii<'a>(ext: &'a str, buf: &'a mut String) -> &'a str {
+    if ext.bytes().all(|b| !b.is_ascii_uppercase()) {
+        ext
+    } else {
+        buf.clear();
+        buf.push_str(ext);
+        buf.make_ascii_lowercase();
+        buf.as_str()
+    }
 }
 
 impl Default for Index {
@@ -1749,6 +1838,7 @@ impl Index {
         Self {
             duplicate_aliases: OnceLock::new(),
             content_positions: OnceLock::new(),
+            extension_index: OnceLock::new(),
             entries: Vec::new(),
             usages: UsageTable::default(),
             alias_flat: Vec::new(),
@@ -2290,6 +2380,7 @@ impl Index {
     fn compact(&mut self, keep: &[bool]) -> Vec<u32> {
         self.duplicate_aliases.take();
         self.content_positions.take();
+        self.extension_index.take();
         let n = self.entries.len();
         let mut moved_to = vec![u32::MAX; n];
         let mut start = Vec::with_capacity(self.alias_start.len());
@@ -2427,6 +2518,7 @@ impl Index {
         }
         let previous_groups = self.duplicate_aliases.take();
         self.content_positions.take();
+        self.extension_index.take();
         // 追加だけなら、既存の位置・並びはすべてそのまま使える。
         let moved_to = keep.map(|keep| crate::measure!(19, self.compact(&keep)));
         let old_len = self.entries.len();
@@ -2744,6 +2836,12 @@ impl Index {
                     .get()
                     .map_or(0, |positions| positions.capacity() * 4),
             ),
+            (
+                "extension_index",
+                self.extension_index
+                    .get()
+                    .map_or(0, ExtensionIndex::heap_bytes),
+            ),
             ("entries", entries),
             ("detached_items", detached),
             (
@@ -2788,6 +2886,11 @@ impl Index {
     /// エイリアスの文字列を置いた領域。[`PackedAlias::text`] に渡す。
     pub fn alias_texts(&self) -> &str {
         &self.texts
+    }
+
+    pub(crate) fn extension_index(&self) -> &ExtensionIndex {
+        self.extension_index
+            .get_or_init(|| ExtensionIndex::build(self))
     }
 
     pub(crate) fn duplicate_aliases(&self) -> &DuplicateAliases {
@@ -3141,9 +3244,10 @@ impl Index {
         n
     }
 
-    /// Drops lazily built content positions and returns excess allocation capacity at rest.
+    /// Drops lazily built acceleration tables and returns excess allocation capacity at rest.
     pub fn trim_idle(&mut self) {
         self.content_positions.take();
+        self.extension_index.take();
         if self.entries.capacity() > self.entries.len() + self.entries.len() / 8 {
             self.entries.shrink_to_fit();
         }
@@ -3712,6 +3816,7 @@ mod tests {
         assert_eq!(index.content_candidates(&md, "").iter().count(), 1);
         index.trim_idle();
         assert!(index.content_positions.get().is_none());
+        assert!(index.extension_index.get().is_none());
         assert_eq!(index.content_candidates(&md, "").iter().count(), 1);
         index.replace_within(
             r"C:\data",
@@ -3726,6 +3831,52 @@ mod tests {
         assert_eq!(paths, vec![r"C:\data\b.md", r"C:\data\new.rs"]);
         index.retain_folders(&[]);
         assert_eq!(index.content_candidates(&query, "").iter().count(), 0);
+    }
+
+    #[test]
+    fn extension_index_tracks_case_updates_and_idle_trim() {
+        let mut index = Index::new();
+        index.replace_source(
+            "files",
+            vec![
+                Item::at_path(ItemKind::File, r"C:\data\Report.PDF".into()),
+                Item::at_path(ItemKind::File, r"C:\data\notes.pdf".into()),
+                Item::at_path(ItemKind::File, r"C:\data\main.rs".into()),
+                Item::at_path(ItemKind::File, r"C:\data\Makefile".into()),
+            ],
+        );
+
+        let pdf_hits = crate::ranking::search(&index, "ext:pdf", 1000, 20, &Default::default());
+        assert_eq!(pdf_hits.len(), 2);
+        assert!(index.extension_index.get().is_some());
+
+        let multi_hits =
+            crate::ranking::search(&index, "ext:PDF;rs;pdf", 1000, 20, &Default::default());
+        assert_eq!(multi_hits.len(), 3);
+
+        let none_hits = crate::ranking::search(&index, "ext:zzzz", 1000, 20, &Default::default());
+        assert!(none_hits.is_empty());
+
+        index.trim_idle();
+        assert!(index.extension_index.get().is_none());
+
+        // Rebuilds lazily after trim and invalidates on updates.
+        let rs_hits = crate::ranking::search(&index, "main ext:RS", 1000, 20, &Default::default());
+        assert_eq!(rs_hits.len(), 1);
+        assert_eq!(rs_hits[0].name, "main.rs");
+
+        index.replace_source(
+            "files",
+            vec![Item::at_path(ItemKind::File, r"C:\data\only.toml".into())],
+        );
+        assert!(index.extension_index.get().is_none());
+        assert!(
+            crate::ranking::search(&index, "ext:pdf", 1000, 20, &Default::default()).is_empty()
+        );
+        assert_eq!(
+            crate::ranking::search(&index, "ext:toml", 1000, 20, &Default::default()).len(),
+            1
+        );
     }
 
     #[test]

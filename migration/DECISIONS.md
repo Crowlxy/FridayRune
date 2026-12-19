@@ -512,3 +512,12 @@ C# `Shell/Paster.cs` と `MainWindow.Clipboard.cs`（`PerformClipAsync` / `Paste
   - `friday-app`: `#[non_exhaustive]` 化した `WindowOptions` を `glass_window_options(...)` ビルダーヘルパーに集約し、`OverlaySpec` もチェーンビルダーへ移行して将来のフィールド追加によるコンパイル破壊を防止。
 - **Windows GNU ツールチェーン固有の回避策**: 上流 `host_hooks_bootstrap.rs` が `all(target_os = "windows", not(target_env = "msvc"))` に対して `.CRT$XCU` ではなく `.init_array` を指定しており起動時自動登録が発火しないため、`main()` と UI テストハーネスで idempotent な `friday_ui::rune_compat::ensure_runtime_hooks()`（`rune::ensure_el_hooks()`）を明示呼び出ししてフォークなしで回避。
 - **有効化した上流最適化 feature**: 直接 DX12 `rune-gpu`、`retained-paint`、`partial-damage`、`uber-shaders`、`layer-effects`、`virtual-list`、`cpu-boot`、`wgsl-compiler`、`windows-system-material`（`embedded-fonts`・`devtools`・`media`・`web-browser`・`hunspell` 等の重い feature は引き続き無効）。
+
+## DEC-0041: WinShun（MIT License）の設計知見を取り込んだ検索高速化・Windows 地雷対策・安全設計（2026-12-19）
+
+- **参考元・ライセンス**: `LingCore/WinShun`（MIT License, `Copyright (c) 2026 LingCore`）のアーキテクチャおよび `docs/pitfalls/` の知見を参照し、標準ユーザー権限・登録フォルダ走査の既存方針を保ったまま Rust でクリーンルーム独自実装した。NTFS MFT 直接読み取り（要管理者権限/常駐サービス）は対象外とし、必要時に別設計で検討する。
+- **実装した改善**:
+  1. **遅延生成・アイドル時自動解放の拡張子転置インデックス（`friday-search/src/index.rs`, `ranking.rs`）**: WinShun `SearchAccel::extTable` に着想を得て、ASCII 小文字畳み込み済み拡張子 → エントリ位置スライスの CSR 転置インデックス（`ExtensionIndex`）を `OnceLock` で遅延生成し、`Index::trim_idle()` および索引更新時に自動解放する。`ext:`・種別マクロ（`pic:`/`doc:` 等）付きの検索で全件走査を回避し、単一拡張子ではゼロアロケーションで対象スライスのみ走査する。`memory_report()` にも計上。
+  2. **未知・異常タイムスタンプのガード（`friday-search/src/syntax.rs`）**: WinShun `kFirstKnownTime` / `knownTime` に着想を得て、`1980-01-02 00:00:00 UTC`（`315_619_200`）未満のタイムスタンプ（未設定 `FILETIME=0`、Unix エポック `1970-01-01`、DOS エポック `1980-01-01` 等）を「日時不明」として扱い、`dm:` / `dc:` / `da:` 述語に誤一致させない。
+  3. **削除済みアプリの壊れた `.lnk` 除外（`friday-backend/src/setup.rs`, `catalog.rs`）**: WinShun `AppCatalog::appTargetGone` に着想を得て、スタートメニュー／デスクトップ走査時に `IShellLinkW::GetPath`（`Resolve` なし）でターゲットを読み、固定ローカルドライブ（`DRIVE_FIXED`）上で Windows が明示的に `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` を返す場合のみ除外する。ネットワーク・リムーバブル・アクセス拒否・仮想/UWP ショートカットは安全側で保持し、HDD スピンアップや誤除外を避ける。
+  4. **危険システム操作の学習除外（`friday-backend/src/lib.rs`）**: `sys:shutdown` / `sys:restart` / `sys:sleep` / `sys:hibernate` / `sys:signout` は `record_launch` で使用実績・学習ランキングに記録しないようにし、短いクエリで電源操作が上位に浮上する誤爆リスクを防ぐ。

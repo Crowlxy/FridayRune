@@ -1,9 +1,9 @@
 //! Setup, shortcuts and uninstall (C# `AppInstaller`, `AppUninstaller`, `ShellLink`,
 //! `Updates/Uninstall.cs`; ADR-0031, ADR-0193, audit M22).
 
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fs;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -200,6 +200,76 @@ pub fn write_shortcut(link: &Path, target: &Path) -> Result<(), String> {
         return Err(format!("ショートカットを書けません（0x{:X}）", hr as u32));
     }
     Ok(())
+}
+
+/// Reads the target file path of a `.lnk` shortcut without resolving network/missing targets.
+/// Returns `None` when the shortcut has no file-system target (e.g. UWP / virtual targets) or
+/// cannot be opened.
+pub(crate) fn read_shortcut_target(link: &Path) -> Option<PathBuf> {
+    let _com = ComGuard::init();
+    let mut raw = ptr::null_mut();
+    // SAFETY: Creates the in-process ShellLink object; `raw` is a valid out pointer.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_SHELL_LINK,
+            ptr::null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ISHELL_LINK_W,
+            &mut raw,
+        )
+    };
+    if hr < 0 || raw.is_null() {
+        return None;
+    }
+    let shell_link = Com(raw);
+
+    let mut persist = ptr::null_mut();
+    // SAFETY: Slot 0 is `IUnknown::QueryInterface(REFIID, void**)`.
+    let query: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult =
+        unsafe { std::mem::transmute(shell_link.slot(0)) };
+    // SAFETY: `shell_link` is live; `persist` is a valid out pointer.
+    if unsafe { query(shell_link.0, &IID_IPERSIST_FILE, &mut persist) } < 0 || persist.is_null() {
+        return None;
+    }
+    let persist = Com(persist);
+
+    // SAFETY: IPersistFile slot 5 is `Load(LPCOLESTR, DWORD dwMode)`. `0` = `STGM_READ`.
+    let load: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HResult =
+        unsafe { std::mem::transmute(persist.slot(5)) };
+    let link_wide = wide(link);
+    // SAFETY: `persist` is live and `link_wide` is NUL-terminated.
+    if unsafe { load(persist.0, link_wide.as_ptr(), 0) } < 0 {
+        return None;
+    }
+
+    // SAFETY: IShellLinkW slot 3 is `GetPath(LPWSTR, int, WIN32_FIND_DATAW*, DWORD)`.
+    let get_path: unsafe extern "system" fn(
+        *mut c_void,
+        *mut u16,
+        i32,
+        *mut c_void,
+        u32,
+    ) -> HResult = unsafe { std::mem::transmute(shell_link.slot(3)) };
+    let mut buf = [0u16; 1024];
+    // SAFETY: `shell_link` is live and `buf` has space for 1024 UTF-16 units including NUL.
+    let hr = unsafe {
+        get_path(
+            shell_link.0,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    // S_OK (0) indicates a file-system target; S_FALSE (1) means no file path (e.g. virtual/UWP).
+    if hr != 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
 fn known_folder(id: &Guid) -> Option<PathBuf> {
@@ -469,6 +539,10 @@ mod tests {
         let bytes = fs::read(&link).unwrap();
         // Shell link header: HeaderSize 0x4C.
         assert_eq!(&bytes[..4], &[0x4C, 0, 0, 0]);
+        let resolved = read_shortcut_target(&link).expect("shortcut target should be readable");
+        assert!(resolved
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&target.to_string_lossy()));
         let _ = fs::remove_dir_all(&root);
     }
 }

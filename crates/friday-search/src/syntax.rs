@@ -150,6 +150,20 @@ impl Cond {
     }
 }
 
+/// 1980-01-02 00:00:00 UTC。これより前のタイムスタンプ（Unix エポック 1970-01-01、
+/// DOS エポック 1980-01-01、未設定 FILETIME=0 等）は「日時不明」として扱う。
+/// 設計着想: LingCore/WinShun (`kFirstKnownTime` / `knownTime`, MIT License)。
+pub const FIRST_KNOWN_TIME: i64 = 315_619_200;
+
+#[inline]
+pub const fn known_time(unix_secs: i64) -> Option<i64> {
+    if unix_secs < FIRST_KNOWN_TIME {
+        None
+    } else {
+        Some(unix_secs)
+    }
+}
+
 /// 項目のメタデータ。走査では持たず、評価のときに 1 件ずつ読む（ADR-0132）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Meta {
@@ -465,11 +479,12 @@ impl Pred {
             Pred::Date { field, cond, .. } => {
                 let Some(cond) = cond else { return false };
                 s.meta().is_some_and(|m| {
-                    cond.contains(match field {
+                    let ts = match field {
                         DateField::Modified => m.modified,
                         DateField::Created => m.created,
                         DateField::Accessed => m.accessed,
-                    })
+                    };
+                    known_time(ts).is_some_and(|t| cond.contains(t))
                 })
             }
             Pred::Attr(mask) => s.meta().is_some_and(|m| m.attrs & mask == *mask),
@@ -1366,5 +1381,46 @@ mod tests {
         assert!(size.eval(&mut subject_of("a.txt", &path, &meta)));
         assert_eq!(calls.get(), 1);
         assert!(size.needs_meta());
+    }
+
+    #[test]
+    fn unknown_timestamps_before_1980_never_match_date_predicates() {
+        let path = |buf: &mut String| buf.push_str(r"C:\work\epoch.txt");
+        let spec = parse_date("<2025").unwrap();
+        let mut expr = Expr::Pred(Pred::Date {
+            field: DateField::Modified,
+            spec,
+            cond: None,
+        });
+        expr.resolve(1_735_689_600, 0);
+
+        for bogus in [-11_644_473_600_i64, 0, 315_532_800, FIRST_KNOWN_TIME - 1] {
+            let meta = |_: &str| {
+                Some(Meta {
+                    size: 10,
+                    modified: bogus,
+                    created: bogus,
+                    accessed: bogus,
+                    attrs: 0x20,
+                    is_dir: false,
+                })
+            };
+            assert!(
+                !expr.eval(&mut subject_of("epoch.txt", &path, &meta)),
+                "bogus timestamp {bogus} must be treated as unknown"
+            );
+        }
+
+        let valid_meta = |_: &str| {
+            Some(Meta {
+                size: 10,
+                modified: FIRST_KNOWN_TIME,
+                created: FIRST_KNOWN_TIME,
+                accessed: FIRST_KNOWN_TIME,
+                attrs: 0x20,
+                is_dir: false,
+            })
+        };
+        assert!(expr.eval(&mut subject_of("epoch.txt", &path, &valid_meta)));
     }
 }

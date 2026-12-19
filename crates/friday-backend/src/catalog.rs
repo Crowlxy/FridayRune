@@ -73,6 +73,9 @@ pub fn discover_start_menu_apps() -> Vec<DiscoveredApp> {
             if trimmed.is_empty() || is_noise_shortcut(trimmed) {
                 continue;
             }
+            if ext.eq_ignore_ascii_case("lnk") && is_missing_fixed_drive_target(&path) {
+                continue;
+            }
             let key = trimmed.to_lowercase();
             if !seen_names.insert(key) {
                 continue;
@@ -89,6 +92,56 @@ pub fn discover_start_menu_apps() -> Vec<DiscoveredApp> {
 
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
+}
+
+/// Returns `true` only when `link` resolves to a local fixed-drive path that Windows explicitly
+/// reports as missing (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`). Removable/network drives,
+/// access-denied targets, and virtual/UWP shortcuts are conservatively kept.
+/// Design inspired by LingCore/WinShun (`AppCatalog::appTargetGone`, MIT License).
+fn is_missing_fixed_drive_target(link: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const DRIVE_FIXED: u32 = 3;
+        const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+        const ERROR_FILE_NOT_FOUND: u32 = 2;
+        const ERROR_PATH_NOT_FOUND: u32 = 3;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+            fn GetFileAttributesW(path: *const u16) -> u32;
+            fn GetLastError() -> u32;
+        }
+
+        let Some(target) = crate::setup::read_shortcut_target(link) else {
+            return false;
+        };
+        let raw = target.to_string_lossy();
+        let bytes = raw.as_bytes();
+        if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+            return false;
+        }
+        let drive = [u16::from(bytes[0]), b':' as u16, b'\\' as u16, 0];
+        // SAFETY: `drive` is a NUL-terminated UTF-16 drive root (`X:\`).
+        if unsafe { GetDriveTypeW(drive.as_ptr()) } != DRIVE_FIXED {
+            return false;
+        }
+        let wide: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is a NUL-terminated UTF-16 path.
+        let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+        if attrs != INVALID_FILE_ATTRIBUTES {
+            return false;
+        }
+        // SAFETY: Reads the thread-local error code from the failed `GetFileAttributesW` above.
+        let err = unsafe { GetLastError() };
+        matches!(err, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = link;
+        false
+    }
 }
 
 fn is_noise_shortcut(name: &str) -> bool {
@@ -839,6 +892,27 @@ pub fn icon_for_app(name: &str) -> IconHint {
 #[cfg(test)]
 mod argument_tests {
     use super::parse_placeholders;
+
+    #[test]
+    fn missing_fixed_drive_shortcut_target_is_detected() {
+        let dir = std::env::temp_dir().join(format!(
+            "friday-catalog-lnk-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let live_link = dir.join("live.lnk");
+        let dead_link = dir.join("dead.lnk");
+        let exe = std::env::current_exe().unwrap();
+        let missing = dir.join("definitely_removed_app_binary.exe");
+
+        crate::setup::write_shortcut(&live_link, &exe).unwrap();
+        crate::setup::write_shortcut(&dead_link, &missing).unwrap();
+
+        assert!(!super::is_missing_fixed_drive_target(&live_link));
+        assert!(super::is_missing_fixed_drive_target(&dead_link));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn choice_initial_value_prefers_a_valid_default_and_falls_back_to_the_first_choice() {
