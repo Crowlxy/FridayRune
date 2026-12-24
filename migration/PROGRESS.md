@@ -397,3 +397,17 @@
 ## 2026-12-24 — フルパス検索でフォルダ自身を表示
 
 - `C:\…\通常業務` のように末尾 `\` なしで実在フォルダを入力すると、そのフォルダ自身を先頭に、続けて中身を表示する（従来は中身だけで、フォルダ自身を開けなかった）。末尾 `\` 付きは中身だけのまま。
+
+## 2026-12-24 — Rune 最新 `dev` 統合（`fa30b63b` → `fe9b5cfd`・+1,222 コミット）＋ガラス先行コンパイル・共有・プロファイル最適化
+
+- **アップグレード**: `Cargo.toml` の `rune` / `rune-motion` / `rune-markdown` / `rune-highlights` を `fa30b63b` → `fe9b5cfd5409a32d66958d3ecad4645197ae2c75` へ更新（API 破壊なし）。
+- **追加最適化（Neon ↔ Opus 5.6 High の 2 ラウンド協議・相互監査で確定）**:
+  - `crates/friday-ui-glass/src/compositor.rs`（C1＋C3）: 不変パイプラインを `SharedPipelines` に分離し、ガラスなし初回フレーム後に `GpuHandle` ワーカースレッドで先行コンパイル（起動時トレイ常駐の windowless 0 VRAM は維持）、`(DeviceKey, TextureFormat)` の `Weak` レジストリでウィンドウ間共有。f16 パイプライン・ピラミッド・uniform はウィンドウ単位のまま維持し、`release_gpu` / `MemoryWarning { all: true }` で安全に解放・中止。未使用の `prewarm` を削除し、単体テスト 7 件追加（計 17 件合格）。
+  - `Cargo.toml`（C2＋B）: `rune-motion` / `rune-paint` / `rune-layout` / `rune-shape` / `rune-svg` を `"z"` からワークスペース既定の `3` に戻し、`rune-host` / `rune-shell` / `rune-runtime-a11y` を `"s"` に設定（`rune-cpu-boot` / `rune-markdown` / `rune-highlights` は `"z"` 維持）。
+- **検証**: `cargo test --workspace`（`friday-app` 12 / `friday-backend` 184 / `friday-ui` 204 / `friday-ui-glass` 17 他）全合格、`cargo clippy -p friday-ui-glass -p friday-ui -p friday-app --all-targets -- -D warnings` 0。
+- **実測ベンチマーク（`--release --features bench`・同一シナリオ・温シェーダーキャッシュ比較）**:
+  - `encode_ms`（130 フレーム総合）: max `246.40 → 207.95（Rune更新のみ）→ 6.56 ms（C1+C3+C2+B）`（**-97.3%**）、mean `2.885 → 2.221 → 0.530 ms`（**-81.6%**）、p50 `0.418 → 0.367 → 0.356 ms`（**-14.8%**）。
+  - 初回ガラス描画（`open-launcher` → 500 ms 待機 → `query 1+2*3`、5 回）: `6.60 / 6.82 / 7.14 / 25.28 / 98.69 ms`（中央値 `7.14 ms`、更新前 `193.5 ms`）。バックグラウンド完了時は `1.76 ms` だが、先行コンパイル中に当たると残り時間だけ待つ。待ちなし（0 ms）は `201.2〜201.8 ms` で改善なし（二重コンパイルは発生せず）。
+  - `update_ms`: p50 `1.809（旧）→ 1.928（Rune更新のみ）→ 1.813 ms（C2+B後）`、p95 `5.575 → 7.099 → 5.731 ms`。
+  - `Private Commit` / `Private WS`（プロセス外計測・`heap` コマンドなし）: パレット表示中 Commit `191.81 → 163.54 MiB`（**-28.3 MiB / -14.7%**）、トレイ待機 Commit `12.73〜12.80 MiB`（GPU デバイス未生成維持）。非表示 1.5 秒後は Commit `153.65〜153.95 MiB`（Rune 更新のみ時 `150.89 MiB` 比 +2.8〜+3.1 MiB）、19.5 秒後は `Private WS 4.92 MiB` / `Commit 146.61 MiB`（Rune 更新のみ時 `4.75 MiB` / `146.34 MiB` 比 +0.27 MiB）。
+  - バイナリサイズ（`bench` 付き）: `41.71（旧）→ 44.02（Rune更新のみ）→ 43.65 MiB（C2+B後、-0.37 MiB）`。

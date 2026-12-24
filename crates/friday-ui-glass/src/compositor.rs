@@ -1,12 +1,14 @@
 //! Rune `Compositor<S>` driving Friday's in-UI translucent Liquid Glass surfaces via
 //! `Renderer::draw_with_backdrop` (zero DXGI capture, zero second GPU device, zero idle overhead).
 
-#[cfg(windows)]
-use std::sync::mpsc::{Receiver, sync_channel};
-use std::{cell::RefCell, num::NonZeroU64, rc::Rc};
+use std::cell::RefCell;
+use std::num::NonZeroU64;
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 
 use bytemuck::{Pod, Zeroable};
-use rune::compose::{CacheTrim, Compositor, DeviceKey, Frame};
+use rune::compose::{CacheTrim, Compositor, DeviceKey, Frame, GpuHandle};
 use rune::render::{EffectPhase, EffectSite};
 use rune::wgpu;
 
@@ -24,6 +26,9 @@ const PYRAMID_MIPS: u32 = 4;
 const MAX_GLASS_SLOTS: usize = 32;
 const UNIFORM_STRIDE: u32 = 256;
 const SHADER_WGSL: &str = include_str!("glass.wgsl");
+/// Longest the UI thread waits for a pipeline build already running on the worker: for its result
+/// when a glass slot needs it, or for it to let go of the device when the last window releases it.
+const PIPELINE_WAIT: Duration = Duration::from_secs(2);
 
 /// Computes a tight device-pixel scissor rectangle `[x, y, w, h]` covering a glass element plus
 /// its drop-shadow extent, clipped to the active render pass target (`target_size`).
@@ -375,18 +380,286 @@ struct BackdropBindings {
     glass_bg: wgpu::BindGroup,
 }
 
-struct GpuResources {
+/// What a pipeline build needs the device for, one short borrow at a time, so a build on the worker
+/// can stop between two pipelines. `None` once the build must stop (cancelled, or device gone).
+trait BuildStages {
+    fn run<R>(&self, stage: impl FnOnce(&wgpu::Device) -> R) -> Option<R>;
+}
+
+/// Builds in place on the UI thread: never stops early.
+struct InPlace<'a>(&'a wgpu::Device);
+
+impl BuildStages for InPlace<'_> {
+    fn run<R>(&self, stage: impl FnOnce(&wgpu::Device) -> R) -> Option<R> {
+        Some(stage(self.0))
+    }
+}
+
+/// Builds on the warm-up worker, borrowing Rune's device for each stage only.
+struct OnWorker<'a> {
+    gpu: GpuHandle,
+    cell: &'a BuildCell<SharedPipelines>,
+}
+
+impl BuildStages for OnWorker<'_> {
+    fn run<R>(&self, stage: impl FnOnce(&wgpu::Device) -> R) -> Option<R> {
+        if self.cell.is_cancelled() {
+            return None;
+        }
+        self.gpu.with(|device, _| stage(device))
+    }
+}
+
+/// Everything immutable a glass draw needs, shared by every window on the same device and surface
+/// format. Compiling it takes ~190 ms (WGSL → HLSL → FXC), almost all of the first glass frame.
+struct SharedPipelines {
     format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
     sampler: wgpu::Sampler,
     copy_bgl: wgpu::BindGroupLayout,
     copy_pipe: wgpu::RenderPipeline,
     down_pipe: wgpu::RenderPipeline,
-    copy_params_srgb: wgpu::Buffer,
-    copy_params_linear: wgpu::Buffer,
     glass_bgl: wgpu::BindGroupLayout,
     glass_pl: wgpu::PipelineLayout,
     glass_pipe: wgpu::RenderPipeline,
+}
+
+impl SharedPipelines {
+    fn build(stages: &impl BuildStages, format: wgpu::TextureFormat) -> Option<Self> {
+        #[cfg(feature = "bench")]
+        friday_core::bench::record("glass_gpu_init_begin", friday_core::bench::Detail::None);
+        let built = Self::build_stages(stages, format);
+        #[cfg(feature = "bench")]
+        friday_core::bench::record("glass_gpu_init_end", friday_core::bench::Detail::None);
+        built
+    }
+
+    fn build_stages(stages: &impl BuildStages, format: wgpu::TextureFormat) -> Option<Self> {
+        let (shader, sampler) = stages.run(|device| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("friday-ui-glass"),
+                source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+            });
+            (shader, make_sampler(device))
+        })?;
+        let (copy_bgl, copy_pl) = stages.run(make_copy_layouts)?;
+        let (glass_bgl, glass_pl) = stages.run(make_glass_layouts)?;
+        let copy_pipe = stages.run(|device| {
+            make_copy_pipe(
+                device,
+                &shader,
+                &copy_pl,
+                "fs_copy_srgb",
+                "friday-ui-glass-copy-pipe",
+            )
+        })?;
+        let down_pipe = stages.run(|device| {
+            make_copy_pipe(
+                device,
+                &shader,
+                &copy_pl,
+                "fs_downsample",
+                "friday-ui-glass-down-pipe",
+            )
+        })?;
+        let glass_pipe = stages.run(|device| {
+            make_glass_pipe(device, &shader, &glass_pl, format, "friday-ui-glass-pipe")
+        })?;
+        Some(Self {
+            format,
+            shader,
+            sampler,
+            copy_bgl,
+            copy_pipe,
+            down_pipe,
+            glass_bgl,
+            glass_pl,
+            glass_pipe,
+        })
+    }
+}
+
+fn make_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+    device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("friday-ui-glass-sampler"),
+        address_mode_u: wgpu::AddressMode::ClampToEdge,
+        address_mode_v: wgpu::AddressMode::ClampToEdge,
+        address_mode_w: wgpu::AddressMode::ClampToEdge,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
+        ..Default::default()
+    })
+}
+
+fn make_copy_layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let copy_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("friday-ui-glass-copy-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: NonZeroU64::new(size_of::<CopyParams>() as u64),
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let copy_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("friday-ui-glass-copy-pl"),
+        bind_group_layouts: &[Some(&copy_bgl)],
+        immediate_size: 0,
+    });
+    (copy_bgl, copy_pl)
+}
+
+fn make_glass_layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
+    let glass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("friday-ui-glass-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: NonZeroU64::new(size_of::<GlassUniforms>() as u64),
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let glass_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("friday-ui-glass-pl"),
+        bind_group_layouts: &[Some(&glass_bgl)],
+        immediate_size: 0,
+    });
+    (glass_bgl, glass_pl)
+}
+
+fn make_copy_pipe(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    copy_pl: &wgpu::PipelineLayout,
+    entry: &'static str,
+    label: &'static str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(copy_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn make_glass_pipe(
+    device: &wgpu::Device,
+    shader: &wgpu::ShaderModule,
+    glass_pl: &wgpu::PipelineLayout,
+    target_format: wgpu::TextureFormat,
+    label: &'static str,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(glass_pl),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_fullscreen"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_glass"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: target_format,
+                // Shader composites drop shadow & translucent glass directly against the
+                // captured backdrop so translucent glass over Windows 11 Acrylic never
+                // bleeds unblurred rows back through.
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// One window's glass resources: the shared pipelines plus everything it writes to or sizes.
+struct GpuResources {
+    shared: Arc<SharedPipelines>,
+    copy_params_srgb: wgpu::Buffer,
+    copy_params_linear: wgpu::Buffer,
     /// Created lazily only when a glass slot actually draws inside an isolated `Rgba16Float` layer.
     glass_pipe_f16: Option<wgpu::RenderPipeline>,
     uniform_buf: wgpu::Buffer,
@@ -396,218 +669,27 @@ struct GpuResources {
 }
 
 impl GpuResources {
-    fn make_glass_pipe(
-        device: &wgpu::Device,
-        shader: &wgpu::ShaderModule,
-        glass_pl: &wgpu::PipelineLayout,
-        target_format: wgpu::TextureFormat,
-        label: &'static str,
-    ) -> wgpu::RenderPipeline {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(glass_pl),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs_fullscreen"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs_glass"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    // Shader composites drop shadow & translucent glass directly against the
-                    // captured backdrop so translucent glass over Windows 11 Acrylic never
-                    // bleeds unblurred rows back through.
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
-    }
-
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
-        #[cfg(feature = "bench")]
-        friday_core::bench::record("glass_gpu_init_begin", friday_core::bench::Detail::None);
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("friday-ui-glass"),
-            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
-        });
-
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("friday-ui-glass-sampler"),
-            address_mode_u: wgpu::AddressMode::ClampToEdge,
-            address_mode_v: wgpu::AddressMode::ClampToEdge,
-            address_mode_w: wgpu::AddressMode::ClampToEdge,
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            ..Default::default()
-        });
-
-        let copy_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("friday-ui-glass-copy-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: NonZeroU64::new(size_of::<CopyParams>() as u64),
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let copy_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("friday-ui-glass-copy-pl"),
-            bind_group_layouts: &[Some(&copy_bgl)],
-            immediate_size: 0,
-        });
-
-        let make_copy_pipe = |entry: &'static str, label: &'static str| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+    fn new(device: &wgpu::Device, shared: Arc<SharedPipelines>) -> Self {
+        let uniform = |label: &'static str, size: u64| {
+            device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
-                layout: Some(&copy_pl),
-                vertex: wgpu::VertexState {
-                    module: &shader,
-                    entry_point: Some("vs_fullscreen"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &shader,
-                    entry_point: Some(entry),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: wgpu::TextureFormat::Rgba8Unorm,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
+                size,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
             })
         };
-
-        let copy_pipe = make_copy_pipe("fs_copy_srgb", "friday-ui-glass-copy-pipe");
-        let down_pipe = make_copy_pipe("fs_downsample", "friday-ui-glass-down-pipe");
-
-        let copy_params_srgb = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("friday-ui-glass-copy-srgb"),
-            size: size_of::<CopyParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let copy_params_linear = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("friday-ui-glass-copy-linear"),
-            size: size_of::<CopyParams>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        let glass_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("friday-ui-glass-bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: NonZeroU64::new(size_of::<GlassUniforms>() as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let glass_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("friday-ui-glass-pl"),
-            bind_group_layouts: &[Some(&glass_bgl)],
-            immediate_size: 0,
-        });
-
-        let glass_pipe =
-            Self::make_glass_pipe(device, &shader, &glass_pl, format, "friday-ui-glass-pipe");
-
-        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("friday-ui-glass-uniform-ring"),
-            size: (MAX_GLASS_SLOTS as u64) * u64::from(UNIFORM_STRIDE),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        #[cfg(feature = "bench")]
-        friday_core::bench::record("glass_gpu_init_end", friday_core::bench::Detail::None);
         Self {
-            format,
-            shader,
-            sampler,
-            copy_bgl,
-            copy_pipe,
-            down_pipe,
-            copy_params_srgb,
-            copy_params_linear,
-            glass_bgl,
-            glass_pl,
-            glass_pipe,
+            shared,
+            copy_params_srgb: uniform("friday-ui-glass-copy-srgb", size_of::<CopyParams>() as u64),
+            copy_params_linear: uniform(
+                "friday-ui-glass-copy-linear",
+                size_of::<CopyParams>() as u64,
+            ),
             glass_pipe_f16: None,
-            uniform_buf,
+            uniform_buf: uniform(
+                "friday-ui-glass-uniform-ring",
+                (MAX_GLASS_SLOTS as u64) * u64::from(UNIFORM_STRIDE),
+            ),
             pyramid: None,
         }
     }
@@ -671,7 +753,7 @@ impl GpuResources {
         for mip in 1..max_mips as usize {
             down_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("friday-ui-glass-down-bg"),
-                layout: &self.copy_bgl,
+                layout: &self.shared.copy_bgl,
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
@@ -679,7 +761,7 @@ impl GpuResources {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        resource: wgpu::BindingResource::Sampler(&self.shared.sampler),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -716,15 +798,20 @@ impl GpuResources {
     }
 
     fn ensure_f16_pipe(&mut self, device: &wgpu::Device) {
-        if self.glass_pipe_f16.is_none() {
-            self.glass_pipe_f16 = Some(Self::make_glass_pipe(
-                device,
-                &self.shader,
-                &self.glass_pl,
-                wgpu::TextureFormat::Rgba16Float,
-                "friday-ui-glass-pipe-f16",
-            ));
+        if self.glass_pipe_f16.is_some() {
+            return;
         }
+        #[cfg(feature = "bench")]
+        friday_core::bench::record("glass_f16_init_begin", friday_core::bench::Detail::None);
+        self.glass_pipe_f16 = Some(make_glass_pipe(
+            device,
+            &self.shared.shader,
+            &self.shared.glass_pl,
+            wgpu::TextureFormat::Rgba16Float,
+            "friday-ui-glass-pipe-f16",
+        ));
+        #[cfg(feature = "bench")]
+        friday_core::bench::record("glass_f16_init_end", friday_core::bench::Detail::None);
     }
 
     fn bind_backdrop(
@@ -748,7 +835,7 @@ impl GpuResources {
         };
         let copy_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("friday-ui-glass-copy-bg"),
-            layout: &self.copy_bgl,
+            layout: &self.shared.copy_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -756,7 +843,7 @@ impl GpuResources {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.shared.sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -767,7 +854,7 @@ impl GpuResources {
 
         let glass_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("friday-ui-glass-bg"),
-            layout: &self.glass_bgl,
+            layout: &self.shared.glass_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -783,7 +870,7 @@ impl GpuResources {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.shared.sampler),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
@@ -825,7 +912,7 @@ impl GpuResources {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.copy_pipe);
+            pass.set_pipeline(&self.shared.copy_pipe);
             pass.set_bind_group(0, &bindings.copy_bg, &[]);
             pass.draw(0..3, 0..1);
         }
@@ -848,7 +935,7 @@ impl GpuResources {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.down_pipe);
+            pass.set_pipeline(&self.shared.down_pipe);
             pass.set_bind_group(0, &pyramid.down_bgs[idx], &[]);
             pass.draw(0..3, 0..1);
         }
@@ -966,13 +1053,240 @@ impl GpuResources {
     }
 }
 
+/// Where one pipeline build stands.
+enum BuildState<T> {
+    /// A worker is on it. `cancelled`: nobody wants the result any more.
+    Building {
+        cancelled: bool,
+    },
+    Ready(Arc<T>),
+    /// It panicked, was cancelled, lost its device, or its result was released.
+    Failed,
+}
+
+/// The hand-over point between the build worker and the UI thread. Leaving `Building` also means
+/// the worker holds nothing made on the device any more, except through `Ready`.
+struct BuildCell<T> {
+    state: Mutex<BuildState<T>>,
+    settled: Condvar,
+}
+
+impl<T> BuildCell<T> {
+    fn new(state: BuildState<T>) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(state),
+            settled: Condvar::new(),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, BuildState<T>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(*self.lock(), BuildState::Building { cancelled: true })
+    }
+
+    /// Whether the cell holds, or will hold, a result.
+    fn is_usable(&self) -> bool {
+        matches!(
+            *self.lock(),
+            BuildState::Building { cancelled: false } | BuildState::Ready(_)
+        )
+    }
+
+    /// Ends `Building` with the worker's result; does nothing after that. A result nobody wants is
+    /// dropped here, before anyone waiting for the worker to let go of the device is told it did.
+    fn settle(&self, built: Option<T>) {
+        let mut state = self.lock();
+        let BuildState::Building { cancelled } = *state else {
+            return;
+        };
+        *state = match built {
+            Some(built) if !cancelled => BuildState::Ready(Arc::new(built)),
+            unwanted => {
+                drop(unwanted);
+                BuildState::Failed
+            }
+        };
+        self.settled.notify_all();
+    }
+
+    fn wait_settled(&self, timeout: Duration) -> MutexGuard<'_, BuildState<T>> {
+        self.settled
+            .wait_timeout_while(self.lock(), timeout, |state| {
+                matches!(state, BuildState::Building { .. })
+            })
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+    }
+
+    /// The result, waiting for a build in flight. `None` when there will be none, or when it did
+    /// not come in time: the build is then cancelled, as the caller makes its own.
+    fn wait(&self, timeout: Duration) -> Option<Arc<T>> {
+        if !self.is_usable() {
+            return None;
+        }
+        #[cfg(feature = "bench")]
+        let building = matches!(*self.lock(), BuildState::Building { .. });
+        #[cfg(feature = "bench")]
+        if building {
+            friday_core::bench::record("glass_gpu_wait_begin", friday_core::bench::Detail::None);
+        }
+        let ready = match &mut *self.wait_settled(timeout) {
+            BuildState::Ready(built) => Some(Arc::clone(built)),
+            BuildState::Building { cancelled } => {
+                *cancelled = true;
+                None
+            }
+            BuildState::Failed => None,
+        };
+        #[cfg(feature = "bench")]
+        if building {
+            friday_core::bench::record("glass_gpu_wait_end", friday_core::bench::Detail::None);
+        }
+        ready
+    }
+
+    /// Nobody uses the cell any more: gives its result back, or stops the build in flight and
+    /// waits (bounded) for the worker to drop what it made. A removed D3D12 device blocks its own
+    /// replacement for as long as anything made on it lives. A build already given up on in
+    /// [`Self::wait`] had its time and is not waited for again.
+    fn retire(&self, timeout: Duration) {
+        let mut state = self.lock();
+        match &mut *state {
+            BuildState::Building { cancelled: true } | BuildState::Failed => {}
+            BuildState::Building { cancelled } => {
+                *cancelled = true;
+                drop(state);
+                drop(self.wait_settled(timeout));
+            }
+            BuildState::Ready(_) => {
+                let released = std::mem::replace(&mut *state, BuildState::Failed);
+                drop(state);
+                drop(released);
+            }
+        }
+    }
+}
+
+/// The worker's end of a cell. A panic, or a thread that never started, unwinds through here as a
+/// failed build, after the build's own locals (and the device resources among them) are gone.
+struct WorkerEnd<T>(Arc<BuildCell<T>>);
+
+impl<T> Drop for WorkerEnd<T> {
+    fn drop(&mut self) {
+        self.0.settle(None);
+    }
+}
+
+type PipelineKey = (DeviceKey, wgpu::TextureFormat);
+
+/// A compositor's claim on a build. Compositors live on the UI thread, so the last `Rc` going away
+/// is exactly "no window wants this any more", whatever the worker still holds.
+struct BuildHold<T> {
+    key: PipelineKey,
+    cell: Arc<BuildCell<T>>,
+}
+
+impl<T> Drop for BuildHold<T> {
+    fn drop(&mut self) {
+        self.cell.retire(PIPELINE_WAIT);
+    }
+}
+
+/// Builds the windows of one thread can share, finished or in flight. It only points at them:
+/// they go with the last compositor holding one, so it never keeps a device alive.
+struct BuildRegistry<T>(RefCell<Vec<Weak<BuildHold<T>>>>);
+
+impl<T> BuildRegistry<T> {
+    const fn new() -> Self {
+        Self(RefCell::new(Vec::new()))
+    }
+
+    fn find(&self, key: PipelineKey) -> Option<Rc<BuildHold<T>>> {
+        self.0
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|hold| hold.key == key && hold.cell.is_usable())
+    }
+
+    fn add(&self, key: PipelineKey, cell: Arc<BuildCell<T>>) -> Rc<BuildHold<T>> {
+        let hold = Rc::new(BuildHold { key, cell });
+        let mut holds = self.0.borrow_mut();
+        holds.retain(|hold| hold.strong_count() > 0);
+        holds.push(Rc::downgrade(&hold));
+        hold
+    }
+
+    /// Joins the build for `key`, or starts one on a worker thread.
+    fn warm(
+        &self,
+        key: PipelineKey,
+        build: impl FnOnce(&BuildCell<T>) -> Option<T> + Send + 'static,
+    ) -> Rc<BuildHold<T>>
+    where
+        T: Send + Sync + 'static,
+    {
+        if let Some(hold) = self.find(key) {
+            return hold;
+        }
+        let cell = BuildCell::new(BuildState::Building { cancelled: false });
+        let worker = WorkerEnd(Arc::clone(&cell));
+        // Normal priority: PSO creation holds a process-wide lock in Rune, so a slowed-down worker
+        // could keep the UI thread waiting for it. A failed spawn drops `worker`: `Failed`.
+        let _ = std::thread::Builder::new()
+            .name("friday-glass-warm".into())
+            .spawn(move || worker.0.settle(build(&worker.0)));
+        self.add(key, cell)
+    }
+
+    /// The result for `key`: the one `held` or another window has, the one being built (waiting up
+    /// to `timeout`), or else one built here. `held` keeps it for next time.
+    fn acquire(
+        &self,
+        held: &mut Option<Rc<BuildHold<T>>>,
+        key: PipelineKey,
+        timeout: Duration,
+        build: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        if held
+            .as_ref()
+            .is_none_or(|hold| hold.key != key || !hold.cell.is_usable())
+        {
+            *held = None;
+            *held = self.find(key);
+        }
+        if let Some(ready) = held.as_ref().and_then(|hold| hold.cell.wait(timeout)) {
+            return ready;
+        }
+        *held = None;
+        let built = Arc::new(build());
+        let cell = BuildCell::new(BuildState::Ready(Arc::clone(&built)));
+        *held = Some(self.add(key, cell));
+        built
+    }
+}
+
+thread_local! {
+    #[allow(
+        clippy::missing_const_for_thread_local,
+        reason = "false positive on rust-1.99: the initializer is already `const`"
+    )]
+    static PIPELINES: BuildRegistry<SharedPipelines> = const { BuildRegistry::new() };
+}
+
 /// Lightweight Rune compositor rendering `rust-glass`-grade in-UI translucent glass slots
 /// directly over Rune's own in-window backdrop (coexisting cleanly with Windows 11 Acrylic).
 #[derive(Default)]
 pub struct UiGlassCompositor {
     gpu: Rc<RefCell<Option<(DeviceKey, GpuResources)>>>,
-    #[cfg(windows)]
-    warmed: Option<Receiver<WarmedGlass>>,
+    /// Keeps the shared pipelines (or their build in flight) for this window.
+    pipelines: Option<Rc<BuildHold<SharedPipelines>>>,
+    /// The device this window already warmed up or built on: once each, so pipelines given back on
+    /// a memory warning come back only when a glass slot needs them.
+    warmed_for: Option<DeviceKey>,
 }
 
 impl UiGlassCompositor {
@@ -992,53 +1306,58 @@ impl UiGlassCompositor {
         })
     }
 
-    /// Compile the standard Windows surface pipelines on Rune's GPU warm-up thread.
-    #[cfg(windows)]
-    pub fn prewarm<S: 'static>(&mut self, app: &rune::AppHandle<S>) {
-        let (send, receive) = sync_channel(1);
-        self.warmed = Some(receive);
-        app.warm_gpu_with(wgpu::Features::empty(), move |device| {
-            let gpu = GpuResources::new(device, wgpu::TextureFormat::Bgra8Unorm);
-            let _ = send.send(WarmedGlass {
-                device_key: device.key(),
-                gpu,
-            });
-        });
-    }
-
-    fn take_warmed(
-        &mut self,
-        device: &wgpu::Device,
-        format: wgpu::TextureFormat,
-    ) -> Option<GpuResources> {
-        #[cfg(windows)]
-        {
-            let warm = self.warmed.take()?.try_recv().ok()?;
-            if warm.device_key == device.key() && warm.gpu.format == format {
-                #[cfg(feature = "bench")]
-                friday_core::bench::record("glass_gpu_warm_used", friday_core::bench::Detail::None);
-                return Some(warm.gpu);
-            }
+    /// Compiles the pipelines on a worker once this window has a device but no glass on screen yet,
+    /// so the first menu or card does not stall its frame. Nothing runs before the first frame:
+    /// a tray-only process still makes no GPU device.
+    fn warm_pipelines<S: 'static>(&mut self, f: &Frame<'_, S>) {
+        let device_key = f.device_key();
+        if self.warmed_for == Some(device_key) {
+            return;
         }
-        #[cfg(not(windows))]
-        let _ = (device, format);
-        None
+        let Some(gpu) = f.gpu_handle() else {
+            return;
+        };
+        self.warmed_for = Some(device_key);
+        let format = f.format;
+        // Anything still held is from an earlier device: let it go first.
+        self.pipelines = None;
+        self.pipelines = Some(PIPELINES.with(|pipelines| {
+            pipelines.warm((device_key, format), move |cell| {
+                SharedPipelines::build(&OnWorker { gpu, cell }, format)
+            })
+        }));
     }
-}
 
-#[cfg(windows)]
-struct WarmedGlass {
-    device_key: wgpu::DeviceKey,
-    gpu: GpuResources,
+    /// Makes this window's glass resources match the frame's device and format.
+    fn ensure_resources(
+        &mut self,
+        resources: &mut Option<(DeviceKey, GpuResources)>,
+        device: &wgpu::Device,
+        key: PipelineKey,
+    ) {
+        if resources
+            .as_ref()
+            .is_some_and(|(device_key, gpu)| (*device_key, gpu.shared.format) == key)
+        {
+            return;
+        }
+        *resources = None;
+        self.warmed_for = Some(key.0);
+        let shared = PIPELINES.with(|pipelines| {
+            pipelines.acquire(&mut self.pipelines, key, PIPELINE_WAIT, || {
+                SharedPipelines::build(&InPlace(device), key.1)
+                    .expect("an in-place build never stops early")
+            })
+        });
+        *resources = Some((key.0, GpuResources::new(device, shared)));
+    }
 }
 
 impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
     fn release_gpu(&mut self) {
         *self.gpu.borrow_mut() = None;
-        #[cfg(windows)]
-        {
-            self.warmed = None;
-        }
+        self.pipelines = None;
+        self.warmed_for = None;
     }
 
     fn trim_caches(&mut self, trim: CacheTrim) -> bool {
@@ -1052,11 +1371,8 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                 .as_mut()
                 .is_some_and(|(_, gpu)| gpu.drop_pyramid_and_optional()),
             CacheTrim::MemoryWarning { all: true } => {
-                #[cfg(windows)]
-                {
-                    self.warmed = None;
-                }
-                resources.take().is_some()
+                let dropped = resources.take().is_some();
+                self.pipelines.take().is_some() || dropped
             }
             _ => false,
         }
@@ -1080,21 +1396,14 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
             if let Some((_, gpu)) = resources.as_mut() {
                 gpu.pyramid = None;
             }
+            drop(resources);
             f.draw_ui();
+            self.warm_pipelines(f);
             return;
         }
 
-        let device_key = f.device_key();
-        let needs_rebuild = resources
-            .as_ref()
-            .is_none_or(|(key, gpu)| *key != device_key || gpu.format != f.format);
-        if needs_rebuild {
-            *resources = None;
-            let gpu = self
-                .take_warmed(f.device, f.format)
-                .unwrap_or_else(|| GpuResources::new(f.device, f.format));
-            *resources = Some((device_key, gpu));
-        }
+        let key = (f.device_key(), f.format);
+        self.ensure_resources(&mut resources, f.device, key);
 
         let (_, gpu) = resources.as_mut().expect("ui glass gpu initialized");
         gpu.ensure_pyramid(f.device, f.queue, f.size);
@@ -1152,7 +1461,7 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                     next_slot += 1;
                     queue.write_buffer(&gpu.uniform_buf, u64::from(offset), bytemuck::bytes_of(&u));
                     let isolated = site.format == wgpu::TextureFormat::Rgba16Float
-                        && site.format != gpu.format;
+                        && site.format != gpu.shared.format;
                     if isolated {
                         gpu.ensure_f16_pipe(device);
                     }
@@ -1161,7 +1470,7 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
                             .as_ref()
                             .expect("f16 glass pipe initialized")
                     } else {
-                        &gpu.glass_pipe
+                        &gpu.shared.glass_pipe
                     };
                     let glass_bg = &gpu.pyramid.as_ref().expect("pyramid initialized").backdrops
                         [index]
@@ -1189,6 +1498,12 @@ impl<S: GlassStateProvider + 'static> Compositor<S> for UiGlassCompositor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+
+    const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
+    /// Long enough that only a hang reaches it.
+    const LONG: Duration = Duration::from_secs(30);
 
     #[test]
     fn uniform_fits_inside_256_byte_dynamic_stride() {
@@ -1301,25 +1616,36 @@ mod tests {
         }
     }
 
+    /// Whatever adapter the machine offers; `None` (test skipped) when there is none.
+    fn test_gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let gpu = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+        .ok()
+        .and_then(|adapter| {
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
+        });
+        if gpu.is_none() {
+            eprintln!("no wgpu device available; skipping GPU test");
+        }
+        gpu
+    }
+
+    fn test_resources(device: &wgpu::Device) -> GpuResources {
+        let shared = SharedPipelines::build(&InPlace(device), FORMAT).unwrap();
+        GpuResources::new(device, Arc::new(shared))
+    }
+
     /// Compiles `glass.wgsl` and builds every pipeline on whatever adapter the machine offers
     /// (skipped when there is none): a WGSL or layout error panics here rather than at runtime.
     #[test]
     fn glass_shader_builds_pipelines_and_submits_the_half_resolution_pyramid() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            force_fallback_adapter: false,
-            ..Default::default()
-        })) else {
-            eprintln!("no wgpu adapter available; skipping shader compile test");
+        let Some((device, queue)) = test_gpu() else {
             return;
         };
-        let Ok((device, queue)) =
-            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        else {
-            eprintln!("no wgpu device available; skipping shader compile test");
-            return;
-        };
-        let mut gpu = GpuResources::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+        let mut gpu = test_resources(&device);
         gpu.ensure_f16_pipe(&device);
         gpu.ensure_pyramid(&device, &queue, (33, 35));
         let pyramid = gpu.pyramid.as_ref().unwrap();
@@ -1428,18 +1754,7 @@ mod tests {
 
     #[test]
     fn trim_caches_releases_tiered_gpu_resources() {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            force_fallback_adapter: false,
-            ..Default::default()
-        })) else {
-            eprintln!("no wgpu adapter available; skipping trim_caches GPU test");
-            return;
-        };
-        let Ok((device, queue)) =
-            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-        else {
-            eprintln!("no wgpu device available; skipping trim_caches GPU test");
+        let Some((device, queue)) = test_gpu() else {
             return;
         };
 
@@ -1463,7 +1778,7 @@ mod tests {
         };
 
         let mut comp = UiGlassCompositor::new();
-        let mut gpu = GpuResources::new(&device, wgpu::TextureFormat::Bgra8Unorm);
+        let mut gpu = test_resources(&device);
         gpu.ensure_f16_pipe(&device);
         gpu.ensure_pyramid(&device, &queue, (32, 32));
         gpu.bind_backdrop(&device, &make_backdrop(), 0, true);
@@ -1537,5 +1852,171 @@ mod tests {
             &mut comp,
             CacheTrim::MemoryWarning { all: true }
         ));
+    }
+
+    /// A build that runs until it is cancelled, then notes that it stopped.
+    fn until_cancelled<T>(
+        stopped: &Arc<AtomicBool>,
+    ) -> impl FnOnce(&BuildCell<T>) -> Option<T> + Send + 'static {
+        let stopped = Arc::clone(stopped);
+        move |cell| {
+            while !cell.is_cancelled() {
+                std::thread::yield_now();
+            }
+            stopped.store(true, Ordering::SeqCst);
+            None
+        }
+    }
+
+    #[test]
+    fn windows_join_the_build_in_flight_and_wait_for_it() {
+        let registry = BuildRegistry::new();
+        let key = (DeviceKey::next(), FORMAT);
+        let (go, gate) = channel();
+        let first = registry.warm(key, move |_| gate.recv().ok());
+        let second = registry.warm(key, |_| unreachable!("a second build started"));
+        assert!(Rc::ptr_eq(&first, &second));
+
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            go.send(7).unwrap();
+        });
+        let never = || unreachable!("built in place despite the build in flight");
+        let a = registry.acquire(&mut Some(first), key, LONG, never);
+        // A window that never warmed up finds it as well.
+        let mut third = None;
+        let b = registry.acquire(&mut third, key, LONG, never);
+        sender.join().unwrap();
+        assert_eq!(*a, 7);
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Rc::ptr_eq(&second, third.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn a_failed_or_panicking_worker_falls_back_to_one_build_in_place() {
+        type Build = fn(&BuildCell<i32>) -> Option<i32>;
+        let builds: [Build; 2] = [|_| None, |_| panic!("expected by this test")];
+        for build in builds {
+            let registry = BuildRegistry::new();
+            let key = (DeviceKey::next(), FORMAT);
+            let mut held = Some(registry.warm(key, build));
+            let built = registry.acquire(&mut held, key, LONG, || 1);
+            assert_eq!(*built, 1);
+            // Published: the next window shares it.
+            let shared = registry.acquire(&mut None, key, LONG, || 2);
+            assert!(Arc::ptr_eq(&built, &shared));
+        }
+    }
+
+    #[test]
+    fn a_build_that_takes_too_long_is_replaced_and_its_late_result_dropped() {
+        let registry = BuildRegistry::new();
+        let key = (DeviceKey::next(), FORMAT);
+        let (go, gate) = channel::<Arc<()>>();
+        let hold = registry.warm(key, move |_| gate.recv().ok());
+        let late_cell = Arc::clone(&hold.cell);
+        let mut held = Some(hold);
+        let built = registry.acquire(&mut held, key, Duration::from_millis(5), || Arc::new(()));
+        assert!(late_cell.is_cancelled());
+
+        let late = Arc::new(());
+        go.send(Arc::clone(&late)).unwrap();
+        assert!(matches!(*late_cell.wait_settled(LONG), BuildState::Failed));
+        assert_eq!(Arc::strong_count(&late), 1, "the late result is gone");
+        let again = registry.acquire(&mut held, key, LONG, || unreachable!());
+        assert!(Arc::ptr_eq(&built, &again));
+    }
+
+    #[test]
+    fn only_the_last_window_stops_the_build_and_it_waits_for_the_worker() {
+        let registry = BuildRegistry::<()>::new();
+        let key = (DeviceKey::next(), FORMAT);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let first = registry.warm(key, until_cancelled(&stopped));
+        let second = registry.warm(key, |_| unreachable!("a second build started"));
+        drop(first);
+        assert!(!second.cell.is_cancelled());
+        assert!(!stopped.load(Ordering::SeqCst));
+        drop(second);
+        assert!(stopped.load(Ordering::SeqCst));
+        assert!(registry.find(key).is_none());
+    }
+
+    #[test]
+    fn builds_are_shared_by_device_and_format_and_go_with_their_last_window() {
+        let registry = BuildRegistry::new();
+        let key = (DeviceKey::next(), FORMAT);
+        let mut held = None;
+        let built = Arc::downgrade(&registry.acquire(&mut held, key, LONG, || 1));
+        assert!(registry.find(key).is_some());
+        assert!(registry.find((DeviceKey::next(), FORMAT)).is_none());
+        let other_format = (key.0, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(registry.find(other_format).is_none());
+
+        // The window moves to another format: the old result goes with it.
+        assert_eq!(*registry.acquire(&mut held, other_format, LONG, || 2), 2);
+        assert!(
+            built.upgrade().is_none(),
+            "the registry kept a result alive"
+        );
+        assert!(registry.find(key).is_none());
+        assert_eq!(registry.0.borrow().len(), 1, "dead entries are pruned");
+    }
+
+    #[test]
+    fn releasing_the_gpu_or_a_full_memory_warning_stops_the_warm_up() {
+        for release in [true, false] {
+            let device_key = DeviceKey::next();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let mut comp = UiGlassCompositor {
+                pipelines: Some(PIPELINES.with(|pipelines| {
+                    pipelines.warm((device_key, FORMAT), until_cancelled(&stopped))
+                })),
+                warmed_for: Some(device_key),
+                ..Default::default()
+            };
+            if release {
+                <UiGlassCompositor as Compositor<DummyState>>::release_gpu(&mut comp);
+            } else {
+                assert!(<UiGlassCompositor as Compositor<DummyState>>::trim_caches(
+                    &mut comp,
+                    CacheTrim::MemoryWarning { all: true }
+                ));
+            }
+            assert!(stopped.load(Ordering::SeqCst));
+            assert!(comp.pipelines.is_none());
+            // Under memory pressure the same device is not warmed up again.
+            assert_eq!(comp.warmed_for.is_none(), release);
+        }
+    }
+
+    #[test]
+    fn two_windows_draw_with_the_pipelines_one_worker_built() {
+        let Some((device, _queue)) = test_gpu() else {
+            return;
+        };
+        let key = (DeviceKey::next(), FORMAT);
+        let on_worker = device.clone();
+        let mut first = UiGlassCompositor {
+            pipelines: Some(PIPELINES.with(|pipelines| {
+                pipelines.warm(key, move |_| {
+                    SharedPipelines::build(&InPlace(&on_worker), FORMAT)
+                })
+            })),
+            ..Default::default()
+        };
+        let mut second = UiGlassCompositor::new();
+        let (mut a, mut b) = (None, None);
+        first.ensure_resources(&mut a, &device, key);
+        second.ensure_resources(&mut b, &device, key);
+        let (a, b) = (a.unwrap().1, b.unwrap().1);
+        assert!(Arc::ptr_eq(&a.shared, &b.shared));
+        assert_ne!(a.uniform_buf, b.uniform_buf, "each window writes its own");
+
+        let built = Arc::downgrade(&a.shared);
+        drop((a, first));
+        assert!(built.upgrade().is_some());
+        drop((b, second));
+        assert!(built.upgrade().is_none(), "nothing keeps the device alive");
     }
 }

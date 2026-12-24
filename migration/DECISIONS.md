@@ -521,3 +521,14 @@ C# `Shell/Paster.cs` と `MainWindow.Clipboard.cs`（`PerformClipAsync` / `Paste
   2. **未知・異常タイムスタンプのガード（`friday-search/src/syntax.rs`）**: WinShun `kFirstKnownTime` / `knownTime` に着想を得て、`1980-01-02 00:00:00 UTC`（`315_619_200`）未満のタイムスタンプ（未設定 `FILETIME=0`、Unix エポック `1970-01-01`、DOS エポック `1980-01-01` 等）を「日時不明」として扱い、`dm:` / `dc:` / `da:` 述語に誤一致させない。
   3. **削除済みアプリの壊れた `.lnk` 除外（`friday-backend/src/setup.rs`, `catalog.rs`）**: WinShun `AppCatalog::appTargetGone` に着想を得て、スタートメニュー／デスクトップ走査時に `IShellLinkW::GetPath`（`Resolve` なし）でターゲットを読み、固定ローカルドライブ（`DRIVE_FIXED`）上で Windows が明示的に `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` を返す場合のみ除外する。ネットワーク・リムーバブル・アクセス拒否・仮想/UWP ショートカットは安全側で保持し、HDD スピンアップや誤除外を避ける。
   4. **危険システム操作の学習除外（`friday-backend/src/lib.rs`）**: `sys:shutdown` / `sys:restart` / `sys:sleep` / `sys:hibernate` / `sys:signout` は `record_launch` で使用実績・学習ランキングに記録しないようにし、短いクエリで電源操作が上位に浮上する誤爆リスクを防ぐ。
+
+## DEC-0042: Rune `fe9b5cfd` 追従、In-UI Glass パイプラインの先行コンパイル・ウィンドウ間共有、および Release `opt-level` 是正（2026-12-24）
+
+- **背景**:
+  - 上流 `anomalyco/rune` が `fa30b63b` → `fe9b5cfd` の 5 日間で +1,222 コミット（うち 941 件が `perf`）進み、DX12 placed heap 回収・upload slab 動的拡張・Win32 オクルージョン／セッションロック 0Hz 休止・TLS `rest hooks` 等が投入された。
+  - 一方、windowless 化（`5af1b92`）で `UiGlassCompositor::prewarm` の呼び出し元が消えていたため、ランチャー表示後の初回ガラス描画時に `GpuResources::new` が UI スレッド上で同期実行され約 190〜198 ms 停止していた。また `Cargo.toml` の `opt-level` 指定が上流 Rune の `release` プロファイルと逆転し、ホット経路 5 クレートが `"z"` に抑えられていた。
+- **決定**:
+  1. **ガラス不変パイプラインの先行コンパイル＋共有（`crates/friday-ui-glass/src/compositor.rs`）**: 不変のシェーダー・レイアウト・3 本のパイプラインを `SharedPipelines` へ分離し、ガラスなし初回フレームの `draw_ui()` 後に `Frame::gpu_handle()` でワーカースレッドから先行コンパイルする（トレイ待機時の windowless 0 VRAM は維持）。UI スレッドの `thread_local!` に `(DeviceKey, TextureFormat)` キーの `Weak` レジストリを置いてウィンドウ間で共有し、uniform・ピラミッド・f16 パイプラインはウィンドウ単位のまま維持する。最後の保持者が `release_gpu` / `MemoryWarning { all: true }` で解放すると進行中のコンパイルを段階の区切りで中止し最大 2 秒待機する（`MemoryWarning { all: true }` 後は同一デバイスで再 warm しない）。未使用の `prewarm` は削除。
+  2. **Release `opt-level` 是正（`Cargo.toml`）**: `rune-motion` / `rune-paint` / `rune-layout` / `rune-shape` / `rune-svg` を `"z"` からワークスペース既定の `3` に戻し、大型の `rune-host` / `rune-shell` / `rune-runtime-a11y` を `"s"` に設定。`rune-cpu-boot`（通知・トースト・フォールバック用途のため上流 `3` とは意図的に差別化）・`rune-markdown`・`rune-highlights` は `"z"` を維持。
+  3. **非表示後の 2 回目 `K32EmptyWorkingSet` は不採用**: プロセス外計測（`heap` コマンドなし）で非表示 19.5 秒後も Private WS 4.92 MiB / Commit 146.61 MiB に留まることを確認したため、余計なタイマーは追加しない。
+- **結果**: 130 フレーム総合 `encode_ms` max `246.40 → 6.56 ms`（-97.3%）、初回ガラス描画（500 ms 待機後・5 回中央値）`193.5 → 7.14 ms`（完了時 `1.76 ms`）、表示中 Private Commit `191.81 → 163.54 MiB`（-14.7%）、`update_ms` p50 `1.813 ms`、バイナリサイズ（`bench` 付き）`44.02 → 43.65 MiB`。

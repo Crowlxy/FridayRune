@@ -30,10 +30,10 @@ friday-ui = { path = "crates/friday-ui" }
 # - Enables cross-frame optimizations (`retained-paint`, `partial-damage`, `uber-shaders`, `layer-effects`)
 # - Enables `wgsl-compiler` for custom Liquid Glass WGSL shader (`friday-ui-glass`)
 # - `tooling` is opt-in via `friday-app/tooling` feature so release builds stay lean
-rune = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de", default-features = false, features = ["full-runtime", "desktop-shell", "accessibility", "cpu-boot", "text-full", "text-edit", "text-selection", "virtual-list", "png", "jpeg", "webp", "ico", "bmp", "svg", "svg-raster", "layer-effects", "partial-damage", "retained-paint", "uber-shaders", "wgsl-compiler", "windows-system-material"] }
-rune-motion = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de" }
-rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de" }
-rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "fa30b63b543c5e8cd92e43e9471b250b3b82e3de" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75", default-features = false, features = ["full-runtime", "desktop-shell", "accessibility", "cpu-boot", "text-full", "text-edit", "text-selection", "virtual-list", "png", "jpeg", "webp", "ico", "bmp", "svg", "svg-raster", "layer-effects", "partial-damage", "retained-paint", "uber-shaders", "wgsl-compiler", "windows-system-material"] }
+rune-motion = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-markdown = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
+rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }
 
 # Shared external crates
 bytemuck = { version = "1.25", features = ["derive"] }
@@ -46,19 +46,19 @@ codegen-units = 1
 strip = "symbols"
 opt-level = 3
 
-# Lean size tuning (matching upstream Rune `release-lean` for cold/leaf compute crates while
-# keeping hot search, text, and GPU paths at `opt-level = 3`).
+# Size/speed tuning for Rune crates:
+# - Hot frame/geometry/text/GPU crates (`rune-motion`, `rune-paint`, `rune-layout`, `rune-shape`,
+#   `rune-svg`, `rune-gpu`, `rune-render-*`, `rune-text`) stay at the workspace `opt-level = 3`.
+# - Large host/shell/a11y orchestration crates use `opt-level = "s"` (matching upstream Rune).
+# - Cold leaf crates (`rune-cpu-boot` used for notices/toasts/fallback, `rune-markdown`,
+#   `rune-highlights`) stay at `opt-level = "z"` (intentional divergence from upstream `rune-cpu-boot = 3`).
+[profile.release.package.rune-host]
+opt-level = "s"
+[profile.release.package.rune-shell]
+opt-level = "s"
+[profile.release.package.rune-runtime-a11y]
+opt-level = "s"
 [profile.release.package.rune-cpu-boot]
-opt-level = "z"
-[profile.release.package.rune-motion]
-opt-level = "z"
-[profile.release.package.rune-paint]
-opt-level = "z"
-[profile.release.package.rune-layout]
-opt-level = "z"
-[profile.release.package.rune-shape]
-opt-level = "z"
-[profile.release.package.rune-svg]
 opt-level = "z"
 [profile.release.package.rune-markdown]
 opt-level = "z"
