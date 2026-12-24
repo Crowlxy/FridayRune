@@ -1415,6 +1415,56 @@ fn notes_toolbar_buttons_apply_formats() {
 }
 
 #[test]
+fn notes_window_resizes_from_every_edge_and_corner() {
+    use rune::ResizeEdge::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+    let mut ui = Ui::new();
+    open_note(&mut ui, "メモ", "本文");
+    let [left, top, width, height] = ui.rect("notes-root");
+    let (right, bottom) = (left + width, top + height);
+    let (mid_x, mid_y) = (left + width / 2.0, top + height / 2.0);
+    for (x, y, edge) in [
+        (mid_x, top + 2.0, North),
+        (mid_x, bottom - 2.0, South),
+        (left + 2.0, mid_y, West),
+        (right - 2.0, mid_y, East),
+        (left + 2.0, top + 2.0, NorthWest),
+        (right - 2.0, top + 2.0, NorthEast),
+        (left + 2.0, bottom - 2.0, SouthWest),
+        (right - 2.0, bottom - 2.0, SouthEast),
+    ] {
+        ui.rt.pointer_move(x, y);
+        ui.rt.pointer_down(x, y);
+        assert_eq!(ui.rt.take_resize_action(), Some(edge), "at {x}, {y}");
+        ui.rt.pointer_up(x, y);
+    }
+    // The text, the header drag and the close button keep their own presses.
+    let close = ui.rect("note-close");
+    for (x, y) in [
+        (mid_x, mid_y),
+        (mid_x, top + 10.0),
+        (close[0] + close[2] - 1.0, close[1] + 1.0),
+    ] {
+        ui.rt.pointer_move(x, y);
+        ui.rt.pointer_down(x, y);
+        assert_eq!(ui.rt.take_resize_action(), None, "at {x}, {y}");
+        ui.rt.pointer_up(x, y);
+    }
+}
+
+#[test]
+fn notes_wheel_scrolls_over_the_resize_edge() {
+    let mut ui = Ui::new();
+    open_note(&mut ui, "長いノート", &"line\n".repeat(80));
+    let body = ui.rect("notes-body");
+    let before = ui.rect("note-editor")[1];
+    let (x, y) = (body[0] + body[2] - 2.0, body[1] + body[3] / 2.0);
+    ui.rt.pointer_move(x, y);
+    ui.rt.wheel(x, y, -120.0);
+    ui.settle();
+    assert!(ui.rect("note-editor")[1] < before - 50.0);
+}
+
+#[test]
 fn notes_find_uses_selection_and_wraps_in_both_directions() {
     let mut ui = Ui::new();
     open_note(&mut ui, "検索", "ｶﾞ ガ が");

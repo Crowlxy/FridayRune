@@ -4,8 +4,8 @@ use std::cell::RefCell;
 use std::ops::Range;
 
 use rune::{
-    Align, Color, Cx, El, KeyEvent, LineFill, ScrollFade, Shape, Span, Spring, TextHighlight,
-    TextStyle, Transition, Tx, canvas, col, el, row, spacer, text, text_input,
+    Align, Color, Cx, El, KeyEvent, LineFill, ResizeEdge, ScrollFade, Shape, Span, Spring,
+    TextHighlight, TextStyle, Transition, Tx, canvas, col, el, row, spacer, text, text_input,
 };
 use rune_highlights::{Highlighter, Lang, Token};
 use rune_markdown::{CodeBlockKind, Event, LinkType, Options, Parser, Tag, TagEnd};
@@ -88,6 +88,11 @@ const BAR_SPRING: Spring = Spring::new(0.42, 0.12);
 const WRAPPED_BAR_RISE: f32 = 24.0;
 /// Seconds between successive format buttons popping in or out.
 const BUTTON_STAGGER: f32 = 0.018;
+
+/// Thickness of the window's resize edges: thin enough to leave the text and the header drag
+/// alone, and the corners a little larger because they are harder to hit.
+const RESIZE_EDGE: f32 = 5.0;
+const RESIZE_CORNER: f32 = 12.0;
 
 const HEADINGS: [(u8, &str); 4] = [
     (1, "見出し 1"),
@@ -231,7 +236,39 @@ pub fn notes_view(s: &FridayUiState, t: &FridayTheme, cx: &mut Cx<FridayUiState>
     if let Some(h) = &s.hud {
         root = root.child(crate::palette::overlays::hud_toast_on(h, false, true, t));
     }
-    root
+    root.children(resize_edges())
+}
+
+/// Grab areas along the window's edges and corners. The window is borderless, so Windows reports
+/// its whole area as client and offers no sizing border of its own.
+fn resize_edges() -> [El; 8] {
+    const O: Option<f32> = Some(0.0);
+    let grab = |key: &'static str, edge| {
+        el().key(key)
+            .window_resize(edge)
+            // The wheel still scrolls the note under the edge.
+            .wheel_passes_below()
+    };
+    let corner = |key, edge| grab(key, edge).size(RESIZE_CORNER, RESIZE_CORNER);
+    [
+        grab("notes-resize-n", ResizeEdge::North)
+            .pin(O, O, O, None)
+            .h(RESIZE_EDGE),
+        grab("notes-resize-s", ResizeEdge::South)
+            .pin(O, None, O, O)
+            .h(RESIZE_EDGE),
+        grab("notes-resize-w", ResizeEdge::West)
+            .pin(O, O, None, O)
+            .w(RESIZE_EDGE),
+        grab("notes-resize-e", ResizeEdge::East)
+            .pin(None, O, O, O)
+            .w(RESIZE_EDGE),
+        // After the sides, so a corner wins where they meet.
+        corner("notes-resize-nw", ResizeEdge::NorthWest).pin(O, O, None, None),
+        corner("notes-resize-ne", ResizeEdge::NorthEast).pin(None, O, O, None),
+        corner("notes-resize-sw", ResizeEdge::SouthWest).pin(O, None, None, O),
+        corner("notes-resize-se", ResizeEdge::SouthEast).pin(None, None, O, O),
+    ]
 }
 
 /// Whether the open format bar is too wide for the window and wraps to two rows.
