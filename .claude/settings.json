@@ -16,7 +16,6 @@
       "Bash(git push -f *)",
       "Bash(gh pr merge *)",
       "Bash(gh api *merge*)",
-      "Bash(gh release create *)",
       "Bash(gh release delete *)"
     ]
   }
