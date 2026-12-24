@@ -576,7 +576,7 @@ pub fn confirm_dialog_overlay(dlg: &ConfirmDialog, t: &FridayTheme) -> El {
                                     text(dlg.message.as_str())
                                         .w_full()
                                         .wrap()
-                                        .font(typo::row_title())
+                                        .font(typo::ai_question())
                                         .color(t.text_secondary),
                                 ),
                         ),

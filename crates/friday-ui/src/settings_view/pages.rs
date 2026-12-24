@@ -1,16 +1,19 @@
-//! Settings right pane: page shell plus bespoke blocks — 「準備中」 banners (権限 / Extension),
-//! `WindowCommandIcon` vector grid (ウィンドウ管理), AI provider list, and the About lockup.
+//! Settings right pane: the page shell with its header, plus bespoke blocks — the notice of pages
+//! that are not available yet (権限 / Extension), the `WindowCommandIcon` shortcut lists
+//! (ウィンドウ管理) and the AI provider list.
 
 use friday_core::models::{AiProviderDetail, AiProviderSummary, TileTone};
 use rune::{Color, El, ScrollSpec, TextStyle, Transition, col, el, row, text};
 
 use super::catalog::info;
-use super::controls::{inset_divider, rows_section, settings_card};
-use super::sidebar_tile;
+use super::controls::{
+    SECTION_GAP, empty_state, inset_divider, master_row, master_switch, rows_section, section,
+    title_el,
+};
 use crate::state::{FridayUiState, HotkeyTarget, SettingsCategory};
 use crate::tokens::{FridayTheme, fixed, tile_tone_color, typo};
 use crate::widgets::{
-    badge, caption, form_field, settings_button, tinted_badge, toggle_switch, window_command_icon,
+    form_field, settings_button, tinted_badge, toggle_switch, window_command_icon,
 };
 
 pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -20,99 +23,97 @@ pub fn page(s: &FridayUiState, t: &FridayTheme) -> El {
         .key(format!("settings-page-{cat:?}"))
         .w_full()
         .max_w(640.0)
-        .gap(20.0)
+        .gap(SECTION_GAP)
         .transition(Transition::none())
-        .instant_changes();
-
-    // C# SettingsWindow.xaml has no per-page title block (the sidebar names the page) and no
-    // About lockup card: pages start with their first section.
-    if !i.available {
-        body = body.child(preparing_banner(cat, t));
-    }
-    let rows = rows_section(s, cat, t);
-    body = body.child(if cat == SettingsCategory::About {
-        // SettingsWindow.xaml:1755 `SettingsHint` right under the 「Friday」 card.
-        col().w_full().gap(6.0).child(rows).child(
-            text("変更はすぐに保存されます。設定ファイルを直接編集した場合も反映されます。")
-                .key("about-hint")
-                .w_full()
-                .wrap()
-                .px(6.0)
-                .font(typo::subtitle())
-                .color(t.text_tertiary),
-        )
+        .instant_changes()
+        .child(page_header(s, cat, t));
+    if i.available {
+        body = body.child(rows_section(s, cat, t));
     } else {
-        rows
-    });
+        body = body.child(
+            section("settings-unavailable-section".to_owned(), "", None, t).child(empty_state(
+                "settings-unavailable",
+                i.glyph,
+                "まだ使えません",
+                if cat == SettingsCategory::Permissions {
+                    "Extension に対応したときに、ここで許可を設定できるようになります。"
+                } else {
+                    "今後のバージョンで、社内配布の Extension を追加できるようになります。"
+                },
+                t,
+            )),
+        );
+    }
     match cat {
         SettingsCategory::WindowManagement => body = body.child(window_commands(s, t)),
         SettingsCategory::Ai => body = body.child(ai_providers(s, t)),
+        // SettingsWindow.xaml:1755 `SettingsHint` under the 「Friday」 rows.
+        SettingsCategory::About => {
+            body = body.child(
+                text("変更はすぐに保存されます。設定ファイルを直接編集した場合も反映されます。")
+                    .key("about-hint")
+                    .w_full()
+                    .wrap()
+                    .font(typo::subtitle())
+                    .color(t.text_tertiary),
+            );
+        }
         _ => {}
     }
 
+    // One scroller per page: going to another page starts at its top.
     col()
-        .key("settings-body")
+        .key(format!("settings-body-{cat:?}"))
         .role("main")
         .label(i.title)
         .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .px(28.0)
-        .pt(22.0)
-        .pb(28.0)
+        .w_full()
+        .min_h(0.0)
+        .px(32.0)
+        .pt(12.0)
+        .pb(40.0)
+        .items_center()
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(18.0)
         .child(body)
 }
 
-fn card(key: &str, t: &FridayTheme) -> El {
-    settings_card(key, t)
-}
-
-fn preparing_banner(cat: SettingsCategory, t: &FridayTheme) -> El {
+/// Name of the page, what it is for and, for a feature that can be turned off, its switch.
+fn page_header(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -> El {
     let i = info(cat);
-    let phase = if cat == SettingsCategory::Permissions {
-        "Phase 4: Extension の権限モデルと同時に提供します。"
-    } else {
-        "Phase 4: 社内配布の Extension の読み込みを提供します。"
-    };
-    card("preparing-banner", t).child(
-        row()
-            .w_full()
-            .padding(16.0)
-            .gap(14.0)
-            .items_start()
-            .child(sidebar_tile(cat, 34.0))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(i.title)
-                                    .font(typo::settings_feature_title())
-                                    .color(t.text_primary),
-                            )
-                            .child(badge("準備中", t)),
-                    )
-                    .child(
-                        text(i.summary)
-                            .w_full()
-                            .font(typo::subtitle())
-                            .color(t.text_secondary),
-                    )
-                    .child(
-                        text(phase)
-                            .w_full()
-                            .font(typo::subtitle())
-                            .color(t.text_tertiary),
-                    ),
-            ),
-    )
+    let master = master_row(cat);
+    let about = master.as_ref().map_or(i.summary, |(spec, _)| spec.subtitle);
+    let mut header = row()
+        .key("settings-page-header")
+        .w_full()
+        .gap(24.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    match master {
+                        Some((spec, _)) => title_el(spec, i.title, typo::settings_title(), s, t),
+                        None => text(i.title)
+                            .font(typo::settings_title())
+                            .color(t.text_primary),
+                    }
+                    .role("heading"),
+                )
+                .child(
+                    text(about)
+                        .w_full()
+                        .wrap()
+                        .font(typo::ai_question())
+                        .color(t.text_secondary),
+                ),
+        );
+    if let Some(switch) = master_switch(s, cat, t) {
+        header = header.child(switch);
+    }
+    header
 }
 
 fn window_commands(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -121,13 +122,13 @@ fn window_commands(s: &FridayUiState, t: &FridayTheme) -> El {
     let enabled = s.backend.settings().window_management_enabled;
     let mut groups = col()
         .w_full()
-        .gap(20.0)
+        .gap(SECTION_GAP)
         .opacity(if enabled { 1.0 } else { 0.5 });
     for (group, commands) in ALL_WINDOW_COMMANDS
         .chunk_by(|a, b| a.group == b.group)
         .map(|commands| (commands[0].group, commands))
     {
-        let mut rows = card(&format!("wm-commands-{group}"), t);
+        let mut rows = section(format!("wm-commands-{group}"), group, None, t);
         for (index, command) in commands.iter().enumerate() {
             if index > 0 {
                 rows = rows.child(inset_divider(t));
@@ -138,7 +139,6 @@ fn window_commands(s: &FridayUiState, t: &FridayTheme) -> El {
                 row()
                     .w_full()
                     .min_h(44.0)
-                    .px(14.0)
                     .gap(12.0)
                     .center_y()
                     .child(window_command_icon(command, t.text_secondary))
@@ -153,13 +153,7 @@ fn window_commands(s: &FridayUiState, t: &FridayTheme) -> El {
                     )),
             );
         }
-        groups = groups.child(
-            col()
-                .w_full()
-                .gap(7.0)
-                .child(caption(group, t).px(6.0))
-                .child(rows),
-        );
+        groups = groups.child(rows);
     }
     groups
 }
@@ -233,16 +227,11 @@ const PROVIDERS: [Provider; 6] = [
 
 fn ai_providers(s: &FridayUiState, t: &FridayTheme) -> El {
     let live = s.backend.ai_providers();
-    let list = if live.is_empty() {
+    if live.is_empty() {
         static_providers(s, t)
     } else {
         live_providers(s, &live, t)
-    };
-    col()
-        .w_full()
-        .gap(7.0)
-        .child(caption("プロバイダー", t).px(6.0))
-        .child(list)
+    }
 }
 
 /// Status badge tint: detected / local HTTP read as success, browser-only as secondary.
@@ -252,6 +241,10 @@ fn provider_status_color(status: &str, t: &FridayTheme) -> Color {
         "CLI 未検出" | "未設定" => t.text_tertiary,
         _ => t.text_secondary,
     }
+}
+
+fn provider_section(t: &FridayTheme) -> El {
+    section("ai-providers".to_owned(), "プロバイダー", None, t)
 }
 
 fn provider_tile(tone: TileTone, monogram: &str) -> El {
@@ -270,7 +263,7 @@ fn provider_tile(tone: TileTone, monogram: &str) -> El {
 /// Live providers (`FridayBackend::ai_providers`): status, 既定 selection and the enabled switch.
 fn live_providers(s: &FridayUiState, providers: &[AiProviderSummary], t: &FridayTheme) -> El {
     let default_id = s.default_ai_provider_in(providers).map(|p| p.id);
-    let mut list = card("ai-providers", t);
+    let mut list = provider_section(t);
     for (i, p) in providers.iter().enumerate() {
         if i > 0 {
             list = list.child(inset_divider(t));
@@ -295,15 +288,9 @@ fn live_providers(s: &FridayUiState, providers: &[AiProviderSummary], t: &Friday
                 .label(p.name.as_str())
                 .checked(is_default)
                 .w_full()
-                .px(14.0)
                 .py(10.0)
                 .gap(12.0)
                 .center_y()
-                .fill(if is_default {
-                    t.selection
-                } else {
-                    Color::TRANSPARENT
-                })
                 .child(provider_tile(p.tone, &p.monogram))
                 .child(
                     col()
@@ -361,8 +348,7 @@ fn provider_detail_rows(
             row()
                 .key(format!("ai-provider-{id}-location"))
                 .w_full()
-                .pl(50.0)
-                .pr(14.0)
+                .pl(36.0)
                 .pb(8.0)
                 .gap(10.0)
                 .center_y()
@@ -403,8 +389,7 @@ fn provider_detail_rows(
             row()
                 .key(format!("ai-model-{}-{model}", detail.id))
                 .w_full()
-                .pl(50.0)
-                .pr(14.0)
+                .pl(36.0)
                 .pb(6.0)
                 .gap(10.0)
                 .center_y()
@@ -430,7 +415,7 @@ fn provider_detail_rows(
 
 /// Static catalog shown only while the backend reports no providers (headless `MockBackend`).
 fn static_providers(s: &FridayUiState, t: &FridayTheme) -> El {
-    let mut list = card("ai-providers", t);
+    let mut list = provider_section(t);
     for (i, p) in PROVIDERS.iter().enumerate() {
         if i > 0 {
             list = list.child(inset_divider(t));
@@ -452,7 +437,6 @@ fn static_providers(s: &FridayUiState, t: &FridayTheme) -> El {
                 .role("group")
                 .label(p.name)
                 .w_full()
-                .px(14.0)
                 .py(10.0)
                 .gap(12.0)
                 .center_y()

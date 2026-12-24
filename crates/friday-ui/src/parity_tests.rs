@@ -1692,8 +1692,8 @@ fn general_card_copy_matches_csharp() {
 fn about_page_matches_csharp_rows_without_internal_tech_terms() {
     let mut ui = Ui::new();
     open_settings(&mut ui, crate::state::SettingsCategory::About);
-    // SettingsWindow.xaml:1672-1757: no lockup card, no page title, no framework / font rows.
-    assert!(!ui.has("about-header") && !ui.has("settings-page-header"));
+    // SettingsWindow.xaml:1672-1757: no lockup card, no framework / font rows.
+    assert!(!ui.has("about-header"));
     for e in ui.rt.elements().iter().filter(|e| !e.exiting) {
         let text = e.text.as_deref().unwrap_or("");
         for term in [
@@ -1722,18 +1722,25 @@ fn about_page_matches_csharp_rows_without_internal_tech_terms() {
 }
 
 #[test]
-fn settings_pages_have_no_per_page_heading() {
+fn settings_pages_open_with_their_name_and_master_switch() {
+    // DEC-0043: every page is headed by its name; a feature that can be turned off has its switch
+    // there instead of in a first row.
+    use crate::state::SettingsCategory;
     let mut ui = Ui::new();
-    for cat in [
-        crate::state::SettingsCategory::General,
-        crate::state::SettingsCategory::Clipboard,
-    ] {
+    for cat in SettingsCategory::ALL {
         open_settings(&mut ui, cat);
-        assert!(
-            !ui.has("settings-page-header"),
-            "{cat:?} shows a page heading"
-        );
+        assert!(ui.has("settings-page-header"), "{cat:?} has no heading");
+        assert!(ui.shows_text(crate::settings_view::catalog::info(cat).title));
     }
+    open_settings(&mut ui, SettingsCategory::Clipboard);
+    let (header, switch) = (
+        ui.rect("settings-page-header"),
+        ui.rect("setting-Clipboard-0-control"),
+    );
+    assert!(switch[1] >= header[1] && switch[1] + switch[3] <= header[1] + header[3]);
+    let was = ui.rt.state.backend.settings().clipboard_enabled;
+    ui.click("setting-Clipboard-0-control");
+    assert_ne!(ui.rt.state.backend.settings().clipboard_enabled, was);
 }
 
 // ---- UI/UX audit 2: `content:` preview match status (C# `PreviewMatchStatus`) ----

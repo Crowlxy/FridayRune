@@ -63,6 +63,27 @@ pub fn pick_shared_definition_file(owner: isize) -> Result<Option<String>, Strin
     }
 }
 
+/// Shows the 「開く」 dialog for the program, shortcut or document a Command runs.
+/// `Ok(None)` when cancelled.
+pub fn pick_command_file(owner: isize) -> Result<Option<String>, String> {
+    #[cfg(windows)]
+    {
+        imp::pick_one(
+            owner,
+            false,
+            "",
+            "プログラム (*.exe;*.lnk;*.bat;*.cmd)\0*.exe;*.lnk;*.bat;*.cmd\0すべてのファイル (*.*)\0*.*\0\0",
+            "実行するファイルを選ぶ",
+            "exe",
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = owner;
+        Err("選択画面はこの OS では使えません".to_owned())
+    }
+}
+
 /// Splits a `GetOpenFileNameW` result buffer: one full path, or (multi-select) the folder followed
 /// by file names, each NUL-terminated and ended by an empty string (C# `FileDialog.PickFiles`).
 pub fn split_open_file_buffer(buffer: &[u16]) -> Vec<String> {

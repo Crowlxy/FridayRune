@@ -1169,7 +1169,7 @@ impl RealBackend {
             title: web_search_fallback_title(engine),
             link: format_web_search_url(
                 engine,
-                self.loaded_settings.web_search_custom_url.as_deref(),
+                Some(self.loaded_settings.settings.web_search_custom_url.as_str()),
                 q,
             )
             .ok(),
@@ -2959,7 +2959,7 @@ impl ActionService for RealBackend {
         if let Some(q) = target.0.strip_prefix("fallback:web:") {
             let url = match format_web_search_url(
                 &self.loaded_settings.settings.web_search_engine,
-                self.loaded_settings.web_search_custom_url.as_deref(),
+                Some(self.loaded_settings.settings.web_search_custom_url.as_str()),
                 q,
             ) {
                 Ok(url) => url,
@@ -3978,6 +3978,32 @@ impl FridayBackend for RealBackend {
         Ok(format!("「{}」を検索フォルダから削除しました", path.trim()))
     }
 
+    fn set_registered_folder_depth(
+        &mut self,
+        path: &str,
+        max_depth: usize,
+    ) -> Result<String, String> {
+        let max_depth = max_depth.clamp(1, 20);
+        let mut next = self.loaded_settings.clone();
+        let Some(folder) = next
+            .registered_folders
+            .iter_mut()
+            .find(|f| f.path.eq_ignore_ascii_case(path.trim()))
+        else {
+            return Err("対象のフォルダが見つかりません".to_owned());
+        };
+        folder.max_depth = max_depth;
+        let snapshot = next.settings.clone();
+        next.save(&self.paths, &snapshot)
+            .map_err(|error| error.to_string())?;
+        self.loaded_settings = next;
+        self.registered_folders_changed(None)?;
+        Ok(format!(
+            "「{}」を {max_depth} 階層まで検索します",
+            path.trim()
+        ))
+    }
+
     fn ai_providers(&self) -> Vec<AiProviderSummary> {
         self.loaded_settings.ai.summaries()
     }
@@ -4745,6 +4771,13 @@ impl RealBackend {
         }
         true
     }
+}
+
+fn is_non_learning_system_action(id: &str) -> bool {
+    matches!(
+        id,
+        "sys:shutdown" | "sys:restart" | "sys:sleep" | "sys:hibernate" | "sys:signout"
+    )
 }
 
 #[cfg(test)]
@@ -6038,6 +6071,84 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn changing_a_folders_depth_persists_and_reindexes_it() {
+        let root = temp_root("folder-depth");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(&paths.settings_json(), b"{}").unwrap();
+        let folder = root.join("registered");
+        let deep = folder.join("a").join("b");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(folder.join("top.txt"), "").unwrap();
+        let hidden = deep.join("deep.txt");
+        fs::write(&hidden, "").unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        let folder = folder.to_str().unwrap();
+        backend.add_registered_folder(folder).unwrap();
+        wait_until(|| !backend.index_status().scanning);
+        let listed = |backend: &RealBackend| {
+            let index = backend.index();
+            let index = index.read().unwrap();
+            index.position_of(hidden.to_str().unwrap()).is_some()
+        };
+        assert!(listed(&backend));
+
+        backend
+            .set_registered_folder_depth(&folder.to_ascii_uppercase(), 1)
+            .unwrap();
+        wait_until(|| !backend.index_status().scanning);
+        assert!(!listed(&backend), "deeper files leave the index");
+        backend.set_registered_folder_depth(folder, 99).unwrap();
+        wait_until(|| !backend.index_status().scanning);
+        assert!(listed(&backend));
+        assert_eq!(backend.index_status().registered_folders[0].max_depth, 20);
+        assert_eq!(
+            read_json(paths.settings_json())["registeredFolders"][0]["maxDepth"],
+            20
+        );
+        assert!(
+            backend
+                .set_registered_folder_depth("Z:\\nowhere", 3)
+                .is_err()
+        );
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn custom_search_url_is_saved_next_to_the_engine() {
+        let root = temp_root("custom-url");
+        let paths = FridayPaths::from_root(&root);
+        write_atomic(&paths.settings_json(), b"{}").unwrap();
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        backend.settings_mut().web_search_engine = "Custom".to_owned();
+        backend.settings_mut().web_search_custom_url = "https://example.test/?q={query}".to_owned();
+        backend.notify_settings_changed().unwrap();
+        let web = read_json(paths.settings_json())["webSearch"].clone();
+        assert_eq!(web["engine"], "Custom");
+        assert_eq!(web["customUrl"], "https://example.test/?q={query}");
+        drop(backend);
+
+        let mut backend = RealBackend::start_in(paths.clone(), false);
+        assert_eq!(
+            backend.settings().web_search_custom_url,
+            "https://example.test/?q={query}"
+        );
+        assert_eq!(
+            backend.build_fallbacks("a b")[0].target_path,
+            "https://example.test/?q=a%20b"
+        );
+        backend.settings_mut().web_search_custom_url.clear();
+        backend.notify_settings_changed().unwrap();
+        assert!(
+            read_json(paths.settings_json())["webSearch"]
+                .get("customUrl")
+                .is_none()
+        );
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn changing_registered_folders_reconciles_live_watches() {
@@ -6958,13 +7069,8 @@ mod tests {
             assert!(is_non_learning_system_action(id));
         }
         assert!(!is_non_learning_system_action("sys:lock"));
-        assert!(!is_non_learning_system_action("app:C:\\Windows\\notepad.exe"));
+        assert!(!is_non_learning_system_action(
+            "app:C:\\Windows\\notepad.exe"
+        ));
     }
-}
-
-fn is_non_learning_system_action(id: &str) -> bool {
-    matches!(
-        id,
-        "sys:shutdown" | "sys:restart" | "sys:sleep" | "sys:hibernate" | "sys:signout"
-    )
 }

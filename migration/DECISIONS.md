@@ -532,3 +532,13 @@ C# `Shell/Paster.cs` と `MainWindow.Clipboard.cs`（`PerformClipAsync` / `Paste
   2. **Release `opt-level` 是正（`Cargo.toml`）**: `rune-motion` / `rune-paint` / `rune-layout` / `rune-shape` / `rune-svg` を `"z"` からワークスペース既定の `3` に戻し、大型の `rune-host` / `rune-shell` / `rune-runtime-a11y` を `"s"` に設定。`rune-cpu-boot`（通知・トースト・フォールバック用途のため上流 `3` とは意図的に差別化）・`rune-markdown`・`rune-highlights` は `"z"` を維持。
   3. **非表示後の 2 回目 `K32EmptyWorkingSet` は不採用**: プロセス外計測（`heap` コマンドなし）で非表示 19.5 秒後も Private WS 4.92 MiB / Commit 146.61 MiB に留まることを確認したため、余計なタイマーは追加しない。
 - **結果**: 130 フレーム総合 `encode_ms` max `246.40 → 6.56 ms`（-97.3%）、初回ガラス描画（500 ms 待機後・5 回中央値）`193.5 → 7.14 ms`（完了時 `1.76 ms`）、表示中 Private Commit `191.81 → 163.54 MiB`（-14.7%）、`update_ms` p50 `1.813 ms`、バイナリサイズ（`bench` 付き）`44.02 → 43.65 MiB`。
+
+## DEC-0043: 設定画面の再設計と、一覧の編集・ドロップダウン・削除確認の統一（2026-12-24）
+
+- **背景**: クイックリンク・コマンド・スニペットは追加と削除しかできず、選択式の設定は「押すたびに次の値へ回る」ボタンだった。項目ごとにカードで囲む構成も、階層が読み取りにくかった。
+- **決定**:
+  1. **一覧の編集**: 3 種の一覧（`settings_view/definitions.rs`）は、行ごとに編集・削除を持ち、編集フォームはその行の位置に開く。保存は既存 ID への上書き。無効なスニペットも一覧に出して編集できる。
+  2. **ドロップダウン**: 選択式は `SelectId` + `state/select.rs` + `settings_view/select.rs` の 1 部品に統一する。値を回すだけの `widgets::combo` は削除。開いている間のキー（↑↓・Home/End・Enter・Esc）はドロップダウンが先に受け取る。
+  3. **取り消せない操作は確認する**: 一覧の削除と履歴の消去は確認ダイアログを出し、最初のフォーカスは「キャンセル」に置く。
+  4. **見た目**: ページ見出し（名前・要約・機能全体のスイッチ）→ 節見出し → 罫線で区切った行、の 3 段にし、カード・グラデーション・ボタンの影をやめる。アクセントは無彩色（`accent_ink` / `on_accent_ink`）、入力欄とボタンの角丸は 7。サイドバーは単色アイコンの平面にする。
+- **WinUI 版との差**: 設定画面の配置は WinUI 版に合わせない。設定の保存形式は、追加した `webSearch.customUrl` を除き変えない。

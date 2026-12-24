@@ -632,6 +632,17 @@ impl FridayBackend for SharedBackendProxy {
         self.hub.backend.borrow_mut().remove_registered_folder(path)
     }
 
+    fn set_registered_folder_depth(
+        &mut self,
+        path: &str,
+        max_depth: usize,
+    ) -> Result<String, String> {
+        self.hub
+            .backend
+            .borrow_mut()
+            .set_registered_folder_depth(path, max_depth)
+    }
+
     fn ai_providers(&self) -> Vec<AiProviderSummary> {
         self.hub.backend.borrow().ai_providers()
     }

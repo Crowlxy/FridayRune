@@ -330,6 +330,16 @@ pub trait FridayBackend: SearchService + PreviewService + ActionService + Worksp
         Ok("検索フォルダを削除しました".to_owned())
     }
 
+    /// Changes how many levels below a registered folder are indexed (1 to 20), persists
+    /// `settings.json`, and triggers a rescan.
+    fn set_registered_folder_depth(
+        &mut self,
+        _path: &str,
+        _max_depth: usize,
+    ) -> Result<String, String> {
+        Ok("検索する深さを変更しました".to_owned())
+    }
+
     /// Returns real AI providers with local availability and enabled/default state.
     fn ai_providers(&self) -> Vec<AiProviderSummary> {
         Vec::new()

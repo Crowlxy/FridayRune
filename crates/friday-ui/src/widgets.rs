@@ -111,8 +111,8 @@ pub fn text_button(
 }
 
 /// Settings-row command button (C# Settings uses the WinUI `Button`: a filled, stroked face with
-/// primary text, e.g. 「更新を確認」 / 「開く」 in the guide's 情報 page). Same face as [`combo`]
-/// so a row's trailing controls read as one family.
+/// primary text, e.g. 「更新を確認」 / 「開く」 in the guide's 情報 page). Same face as the
+/// dropdowns, so a row's trailing controls read as one family.
 pub fn settings_button(
     key: impl Into<String>,
     label: &str,
@@ -160,21 +160,51 @@ pub fn settings_button_face(key: impl Into<String>, label: &str, t: &FridayTheme
         .h(28.0)
         .px(12.0)
         .center_y()
-        .radius(7.0)
+        .radius(dim::RADIUS_CONTROL_FIELD)
         .continuous_corners()
         .fill(tokens::raised_fill(t))
         .border(1.0, tokens::raised_stroke(t))
-        .shadow(
-            1.0,
-            2.0,
-            Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
-        )
         .no_window_drag()
         .child(text(label).font(typo::row_subtitle()).color(t.text_primary))
 }
 
-/// Tactile 38×22 pill switch with Friday's neutral-accent "on" track (ADR-0149 — never blue):
-/// a soft recessed track at rest, and a crisp 16px knob with a subtle drop shadow.
+/// The one main action of a form: filled with the ink accent. Dimmed and out of the focus order
+/// while `enabled` is false.
+pub fn primary_button(
+    key: impl Into<String>,
+    label: &str,
+    enabled: bool,
+    t: &FridayTheme,
+    action: impl Fn(&mut FridayUiState) + 'static,
+) -> El {
+    let face = row()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .px(14.0)
+        .center_y()
+        .radius(dim::RADIUS_CONTROL_FIELD)
+        .continuous_corners()
+        .fill(tokens::accent_ink(t))
+        .no_window_drag()
+        .child(
+            text(label)
+                .font(typo::sidebar_item_selected())
+                .color(tokens::on_accent_ink(t)),
+        );
+    if enabled {
+        face.focusable(true)
+            .hover_fill(tokens::accent_ink(t).alpha(0.88))
+            .press_scale(0.97)
+            .on_press(action)
+    } else {
+        face.disabled(true).opacity(0.35)
+    }
+}
+
+/// 36×20 switch with Friday's neutral "on" track (ADR-0149 — never blue): the ink accent, so on
+/// and off differ in lightness and not only in where the knob sits.
 pub fn toggle_switch(
     key: impl Into<String>,
     label: &str,
@@ -185,21 +215,20 @@ pub fn toggle_switch(
     let key = key.into();
     let knob = el()
         .key(format!("sw-knob-{key}"))
-        .size(16.0, 16.0)
-        .radius(8.0)
-        .fill(Color::WHITE)
-        .shadow(1.0, 3.0, Color::BLACK.alpha(0.28));
+        .size(14.0, 14.0)
+        .radius(7.0)
+        .fill(if on {
+            tokens::on_accent_ink(t)
+        } else {
+            Color::WHITE
+        })
+        .shadow(1.0, 2.0, Color::BLACK.alpha(if on { 0.0 } else { 0.24 }));
     let track = row()
-        .size(38.0, 22.0)
-        .radius(11.0)
+        .size(36.0, 20.0)
+        .radius(10.0)
         .px(3.0)
         .center_y()
-        .fill(if on {
-            t.neutral_accent
-        } else {
-            t.control_surface
-        })
-        .border(1.0, if on { t.neutral_accent } else { t.card_stroke });
+        .fill(if on { tokens::accent_ink(t) } else { t.outline });
     let track = if on {
         track.justify_end()
     } else {
@@ -348,40 +377,6 @@ pub(crate) fn window_command_glyph(name: &str) -> &'static str {
         "ArrowRight" => "\u{F182}",
         _ => "\u{EE5E}",
     }
-}
-
-/// Settings-style combo pill (`SettingsCombo`, height 28, radius 7) — a value and a crisp chevron.
-pub fn combo(
-    key: impl Into<String>,
-    value: &str,
-    t: &FridayTheme,
-    action: impl Fn(&mut FridayUiState) + 'static,
-) -> El {
-    row()
-        .key(key.into())
-        .role("combobox")
-        .label(value)
-        .focusable(true)
-        .h(28.0)
-        .pl(11.0)
-        .pr(9.0)
-        .gap(8.0)
-        .center_y()
-        .radius(7.0)
-        .continuous_corners()
-        .fill(tokens::raised_fill(t))
-        .border(1.0, tokens::raised_stroke(t))
-        .shadow(
-            1.0,
-            2.0,
-            Color::BLACK.alpha(if t.dark { 0.22 } else { 0.06 }),
-        )
-        .hover(t.row_hover)
-        .no_window_drag()
-        .press_scale(0.97)
-        .on_press(action)
-        .child(text(value).font(typo::row_subtitle()).color(t.text_primary))
-        .child(glyph(crate::glyphs::CHEVRON_DOWN, 12.0, t.text_secondary))
 }
 
 /// Upper bound for the Acrylic scrim alpha: at `alpha >= 1.0` Rune drops the material entirely.
@@ -613,13 +608,13 @@ pub fn form_field_tx(
         .h(28.0)
         .px(9.0)
         .center_y()
-        .radius(7.0)
+        .radius(dim::RADIUS_CONTROL_FIELD)
         .continuous_corners()
         .fill(tokens::recessed_fill(t))
         .border(
             1.0,
             if value.focused {
-                t.neutral_accent
+                tokens::accent_ink(t)
             } else {
                 t.card_stroke
             },

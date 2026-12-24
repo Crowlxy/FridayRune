@@ -1,88 +1,103 @@
-//! Settings cards (12px continuous corners, inset hairlines), rows (`SettingsRow` 14×11), Tinycast
-//! feature-head cards (34×34 tile), and every control: toggles, combos, Shortcut Recorder,
-//! WindowModePicker, unified segmented tracks (interface size / theme / 背景マテリアル), palette
-//! swatches and the Acrylic slider steppers.
+//! Settings sections: a heading, then rows split by hairlines on the page itself (no card around
+//! each), and every control: toggles, dropdowns, Shortcut Recorder, WindowModePicker, segmented
+//! tracks, palette swatches and the Acrylic slider steppers.
 
-use friday_core::models::{BackupCategory, HudNotice, IndexStatus};
+use friday_core::models::{BackupCategory, IndexStatus};
 use friday_core::settings::{
-    ClipboardAction, DarkPalette, EscapeKeyBehavior, InterfaceSize, LightPalette, SurfaceMaterial,
-    ThemeMode, WindowCycleMode, WindowMode,
+    DarkPalette, InterfaceSize, LightPalette, SurfaceMaterial, ThemeMode, WindowCycleMode,
+    WindowMode,
 };
 use rune::{
-    Beat, Color, Cursor, Drag, Easing, El, GrowthSpec, KeyEvent, LineCap, LoopSpec, Path, Phase,
+    Align, Beat, Color, Cursor, Drag, Easing, El, GrowthSpec, LineCap, LoopSpec, Path, Phase,
     Sequence, Shape, Span, TextStyle, Tx, canvas, col, el, rich, row, spacer, text, text_input,
 };
 
 use super::catalog::{self, Control, Custom, RowSpec};
-use super::sidebar_tile;
+use super::definitions::{definition_rows, pick_button};
+use super::select::select;
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap};
 use crate::state::{
-    AcrylicParam, FridayUiState, HotkeyTarget, SettingsCategory, SettingsFormKind, normalize_hotkey,
+    AcrylicParam, FridayUiState, HotkeyTarget, PathPick, SelectId, SettingsCategory,
+    SettingsFormKind, normalize_hotkey,
 };
 use crate::tokens::{
-    FridayTheme, dim, fixed, hex, raised_fill, raised_stroke, recessed_fill, settings_card_fill,
-    typo, window_mode_hues,
+    FridayTheme, accent_ink, dim, fixed, hex, on_accent_ink, raised_fill, raised_stroke,
+    recessed_fill, settings_card_fill, typo, window_mode_hues,
 };
 use crate::widgets::{
-    badge, caption, combo, form_field, glyph, segment, segmented_track, settings_button,
-    settings_button_disabled, settings_button_enabled, tinted_badge, toggle_switch,
+    badge, form_field, glyph, segment, segmented_track, settings_button, settings_button_disabled,
+    settings_button_enabled, tinted_badge, toggle_switch,
 };
 
-/// Renders every catalog row of `cat`, grouped into section cards. A feature head (first row with
-/// no section and a real toggle) leads; while it is off, the other sections dim to 50 % (DESIGN §7).
+/// The feature's master switch: the first row, when it has no section and is a real toggle. The
+/// page header draws it ([`master_switch`]).
+pub fn master_row(cat: SettingsCategory) -> Option<(&'static RowSpec, catalog::BoolField)> {
+    match catalog::rows(cat).first() {
+        Some(
+            spec @ RowSpec {
+                section: "",
+                control: Control::Bool(field),
+                ..
+            },
+        ) => Some((spec, *field)),
+        _ => None,
+    }
+}
+
+/// The master switch of `cat` as the page header's trailing control.
+pub fn master_switch(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -> Option<El> {
+    let (spec, _) = master_row(cat)?;
+    let key = format!("setting-{cat:?}-0");
+    Some(
+        row()
+            .key(key.clone())
+            .role("group")
+            .label(spec.title)
+            .child(control_el(s, &key, spec, t)),
+    )
+}
+
+/// Every catalog row of `cat` in its sections, below the page header. While the feature is off
+/// ([`master_row`]), they dim to 50 % (DESIGN §7).
 pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -> El {
     let rows = catalog::rows(cat);
-    let mut page = col().w_full().gap(18.0);
-    let head_off = match rows.first() {
-        Some(RowSpec {
-            section: "",
-            control: Control::Bool(f),
-            ..
-        }) => !read_bool(s, *f),
-        _ => false,
-    };
-    let mut i = 0;
+    let mut page = col().w_full().gap(SECTION_GAP);
+    let master = master_row(cat);
+    let off = master.is_some_and(|(_, field)| !read_bool(s, field));
+    let mut i = usize::from(master.is_some());
     while i < rows.len() {
-        let section = rows[i].section;
+        let name = rows[i].section;
         let start = i;
-        while i < rows.len() && rows[i].section == section {
+        while i < rows.len() && rows[i].section == name {
             i += 1;
         }
-        // C# Navigation page: each shortcut sits in its own card, 8 px apart
-        // (SettingsWindow.xaml:1297-1316), followed by the `SettingsHint` paragraph.
-        let split = cat == SettingsCategory::Navigation && !section.is_empty();
-        let mut cards = col().w_full().gap(8.0);
-        let mut card = settings_card(format!("settings-card-{cat:?}-{start}"), t);
-        for (n, spec) in rows[start..i].iter().enumerate() {
-            if n > 0 && split {
-                cards = cards.child(card);
-                card = settings_card(format!("settings-card-{cat:?}-{}", start + n), t);
-            } else if n > 0 {
-                card = card.child(inset_divider(t));
+        let add = (start..i).find(|&n| add_kind(&rows[n]).is_some());
+        let mut block = section(
+            format!("settings-section-{cat:?}-{start}"),
+            name,
+            add.map(|n| add_button(s, format!("setting-{cat:?}-{n}"), &rows[n], t)),
+            t,
+        );
+        let shown = (start..i).filter(|&n| Some(n) != add);
+        for (n, index) in shown.enumerate() {
+            if n > 0 {
+                block = block.child(inset_divider(t));
             }
-            let head = section.is_empty() && n == 0 && matches!(spec.control, Control::Bool(_));
-            card = card.child(setting_row(s, cat, start + n, spec, head, t));
+            block = block.child(setting_row(s, cat, index, &rows[index], t));
         }
-        cards = cards.child(card);
-        let mut block = col().w_full().gap(7.0);
-        if !section.is_empty() {
-            block = block.child(caption(section, t).px(6.0));
-        }
-        block = block.child(cards);
-        if split {
-            // `SettingsHint`: 12 px, TextSecondary, wrapping, margin 2,4,0,0 under the cards.
+        if cat == SettingsCategory::Navigation {
             block = block.child(
                 text(NAVIGATION_HINT)
                     .key("navigation-hint")
                     .w_full()
                     .wrap()
-                    .pl(2.0)
+                    .pt(8.0)
                     .font(typo::subtitle())
                     .color(t.text_secondary),
             );
         }
-        if head_off && !section.is_empty() {
+        if off {
             block = block.opacity(0.5);
             if cat == SettingsCategory::Notes {
                 block = block.inert();
@@ -93,30 +108,113 @@ pub fn rows_section(s: &FridayUiState, cat: SettingsCategory, t: &FridayTheme) -
     page
 }
 
-/// Grouped settings card: 12px continuous corners, calm plane and a crisp 1px hairline.
+/// Space between two sections of a page.
+pub const SECTION_GAP: f32 = 28.0;
+
+/// A section: its heading with an optional trailing action, a hairline, then the rows the caller
+/// adds. `name` "" leaves the heading out.
+pub fn section(key: String, name: &str, action: Option<El>, t: &FridayTheme) -> El {
+    let mut block = col().key(key).w_full();
+    if !name.is_empty() {
+        let mut head = row().w_full().min_h(28.0).pb(6.0).center_y().child(
+            text(name)
+                .role("heading")
+                .font(typo::settings_heading())
+                .color(t.text_primary),
+        );
+        if let Some(action) = action {
+            head = head.child(spacer()).child(action);
+        }
+        block = block.child(head);
+    }
+    block.child(inset_divider(t))
+}
+
+/// What an 「〜を追加…」 row opens: a definition form, or (`None`) the folder field.
+fn add_kind(spec: &RowSpec) -> Option<Option<SettingsFormKind>> {
+    match spec.control {
+        Control::Custom(Custom::AddQuicklink) => Some(Some(SettingsFormKind::Quicklink)),
+        Control::Custom(Custom::AddCommand) => Some(Some(SettingsFormKind::Command)),
+        Control::Custom(Custom::AddSnippet) => Some(Some(SettingsFormKind::Snippet)),
+        Control::Custom(Custom::AddFolder) => Some(None),
+        _ => None,
+    }
+}
+
+/// The 「追加」 button at the end of a list section's heading; pressing it again closes the form.
+fn add_button(s: &FridayUiState, key: String, spec: &RowSpec, t: &FridayTheme) -> El {
+    let kind = add_kind(spec).flatten();
+    let open = match kind {
+        Some(kind) => s.settings_form == Some(kind) && s.settings_form_edit.is_none(),
+        None => s.folder_input_open,
+    };
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(spec.title.trim_end_matches('…'))
+        .expanded(open)
+        .focusable(true)
+        .h(28.0)
+        .pl(8.0)
+        .pr(11.0)
+        .gap(5.0)
+        .center_y()
+        .radius(dim::RADIUS_CONTROL_FIELD)
+        .continuous_corners()
+        .fill(raised_fill(t))
+        .border(1.0, raised_stroke(t))
+        .hover(t.row_hover)
+        .press_scale(0.97)
+        .no_window_drag()
+        .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
+            match kind {
+                Some(kind) => {
+                    s.toggle_settings_form(kind);
+                    if s.settings_form == Some(kind) {
+                        s.pending_focus = Some("settings-form-field-0".to_owned());
+                    }
+                }
+                None => {
+                    s.toggle_folder_input();
+                    if s.folder_input_open {
+                        s.pending_focus = Some("fs-folder-input".to_owned());
+                    }
+                }
+            }
+            s.apply_pending_focus(tx);
+        })
+        .child(glyph(glyphs::ADD, 12.0, t.text_secondary))
+        .child(
+            text("追加")
+                .font(typo::row_subtitle())
+                .color(t.text_primary),
+        );
+    if open || s.settings_pulse == Some(spec.title) {
+        button = button.fill(t.selection);
+    }
+    button
+}
+
+/// Raised panel for the few blocks that are more than a list of rows.
 pub fn settings_card(key: impl Into<String>, t: &FridayTheme) -> El {
     col()
         .key(key.into())
         .w_full()
-        .radius(SETTINGS_CARD_RADIUS)
+        .radius(dim::RADIUS_CARD)
         .continuous_corners()
-        .clip_rounded(SETTINGS_CARD_RADIUS)
+        .clip_rounded(dim::RADIUS_CARD)
         .fill(settings_card_fill(t))
         .border(1.0, t.card_stroke)
 }
 
-pub const SETTINGS_CARD_RADIUS: f32 = 12.0;
-
 /// SettingsWindow.xaml:1317, under the Navigation shortcuts.
 pub const NAVIGATION_HINT: &str = "修飾キー（Alt など）を押したままキーを繰り返し押すと次のウィンドウへ進み、離すと切り替わります。開いたらそのまま文字を打つと、題名・アプリ名で絞り込めます（押したままでも打てます）。絞り込み欄が空のときは、数字キーでカードの番号の窓へ飛べます。Tab・矢印で選び、Enter で切り替え、Esc で閉じます。";
 
-/// Row divider inset 14px on both sides so it never collides with the card's rounded corners.
+/// Hairline between two rows.
 pub fn inset_divider(t: &FridayTheme) -> El {
-    row()
-        .w_full()
+    el().w_full()
         .h(1.0)
-        .px(14.0)
-        .child(el().grow(1.0).h(1.0).fill(t.separator))
+        .fill(t.separator.alpha(t.separator.a * 0.72))
 }
 
 fn read_bool(s: &FridayUiState, f: catalog::BoolField) -> bool {
@@ -133,15 +231,16 @@ fn is_wide(c: &Control) -> bool {
     )
 }
 
-fn title_el(spec: &RowSpec, shown: &str, s: &FridayUiState, head: bool, t: &FridayTheme) -> El {
-    let style = if head {
-        TextStyle::new(15.0, 600.0).lh(20.0)
-    } else {
-        typo::settings_row_title()
-    };
+pub(super) fn title_el(
+    spec: &RowSpec,
+    shown: &str,
+    style: TextStyle,
+    s: &FridayUiState,
+    t: &FridayTheme,
+) -> El {
     // One-shot pulse on the title range only after choosing a row search result (DESIGN §7).
     if s.settings_pulse == Some(spec.title) {
-        let span = Span::new(0, shown.len()).bg(t.neutral_accent.alpha(0.28), 3.0);
+        let span = Span::new(0, shown.len()).bg(accent_ink(t).alpha(0.24), 3.0);
         return rich(shown, vec![span]).font(style).color(t.text_primary);
     }
     text(shown).font(style).color(t.text_primary)
@@ -152,30 +251,23 @@ fn setting_row(
     cat: SettingsCategory,
     idx: usize,
     spec: &RowSpec,
-    head: bool,
     t: &FridayTheme,
 ) -> El {
-    // The feature head reads like a Tinycast module card: the feature's own name in bold, its
-    // one-line description, and the master switch (the row title stays the accessible label).
     let update = matches!(spec.control, Control::Custom(Custom::UpdateCheck))
         .then(|| s.backend.update_status());
-    let shown = if head
-        && !matches!(
-            cat,
-            SettingsCategory::WindowManagement | SettingsCategory::Navigation
-        ) {
-        catalog::info(cat).title.to_owned()
-    } else if update.is_some() {
+    let shown = if update.is_some() {
         // C# `VersionText.Text = $"バージョン {DisplayVersion}"`.
         format!("{} {}", spec.title, s.display_version())
     } else {
         spec.title.to_owned()
     };
-    let mut labels = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(if head { 3.0 } else { 2.0 })
-        .child(title_el(spec, &shown, s, head, t));
+    let mut labels = col().grow(1.0).min_w(0.0).gap(2.0).child(title_el(
+        spec,
+        &shown,
+        typo::settings_row_title(),
+        s,
+        t,
+    ));
     let subtitle = match spec.control {
         Control::Custom(Custom::IndexStatus) => index_summary(&s.backend.index_status()),
         Control::Custom(Custom::CycleMode) => match s.backend.settings().window_cycle_mode {
@@ -204,24 +296,17 @@ fn setting_row(
     }
     let key = format!("setting-{cat:?}-{idx}");
 
-    // 「〜を追加…」 rows are a left-aligned add button filling the row (`SettingsAddButton`).
-    if let Control::Button(msg) = spec.control
-        && spec.title.ends_with('…')
-        && spec.title.contains("追加")
-    {
-        return add_button_row(key, spec.title, t, move |s: &mut FridayUiState| {
-            s.hud = Some(HudNotice {
-                message: msg.into(),
-                is_error: false,
-            })
-        });
-    }
     match spec.control {
         Control::Custom(Custom::Folders) => return folder_rows(s, t),
-        Control::Custom(Custom::AddFolder) => return add_folder_row(s, key, spec.title, t),
-        Control::Custom(Custom::QuicklinkList) => return quicklink_rows(s, t),
-        Control::Custom(Custom::CommandList) => return command_rows(s, t),
-        Control::Custom(Custom::SnippetList) => return snippet_rows(s, t),
+        Control::Custom(Custom::QuicklinkList) => {
+            return definition_rows(s, SettingsFormKind::Quicklink, t);
+        }
+        Control::Custom(Custom::CommandList) => {
+            return definition_rows(s, SettingsFormKind::Command, t);
+        }
+        Control::Custom(Custom::SnippetList) => {
+            return definition_rows(s, SettingsFormKind::Snippet, t);
+        }
         Control::Custom(Custom::ExportBackup) => return backup_export_rows(s, t),
         Control::Custom(Custom::ClipExclusions) => return clip_exclusion_rows(s, t),
         Control::Custom(Custom::Uninstall) => return uninstall_rows(s, key, spec.title, labels, t),
@@ -230,25 +315,15 @@ fn setting_row(
         Control::Custom(Custom::SharedFiles) => return shared_file_rows(s, t),
         Control::Custom(Custom::SharedStatus) => return shared_status_rows(s, t),
         Control::Custom(Custom::ImportBackup) => return backup_import_rows(s, t),
-        Control::Custom(Custom::AddQuicklink) => {
-            return add_form_row(s, key, spec.title, SettingsFormKind::Quicklink, t);
-        }
-        Control::Custom(Custom::AddCommand) => {
-            return add_form_row(s, key, spec.title, SettingsFormKind::Command, t);
-        }
-        Control::Custom(Custom::AddSnippet) => {
-            return add_form_row(s, key, spec.title, SettingsFormKind::Snippet, t);
-        }
         _ => {}
     }
 
     let st = s.backend.settings();
-    let enabled = head
-        || match cat {
-            SettingsCategory::WindowManagement => st.window_management_enabled,
-            SettingsCategory::Navigation => st.navigation_enabled,
-            _ => true,
-        };
+    let enabled = match cat {
+        SettingsCategory::WindowManagement => st.window_management_enabled,
+        SettingsCategory::Navigation => st.navigation_enabled,
+        _ => true,
+    };
     let mut control = control_el(s, &key, spec, t).disabled(!enabled);
     if cat == SettingsCategory::Notes
         && spec.title == "書式バーを表示する"
@@ -259,34 +334,79 @@ fn setting_row(
     }
     if is_wide(&spec.control) {
         return col()
-            .key(key.clone())
+            .key(key)
             .role("group")
             .label(spec.title)
             .w_full()
-            .px(14.0)
-            .py(11.0)
-            .gap(10.0)
+            .py(14.0)
+            .gap(12.0)
             .child(labels)
             .child(control);
     }
-    let mut r = row()
-        .key(key.clone())
+    let line = row()
+        .key(key)
         .role("group")
         .label(spec.title)
         .w_full()
-        .px(14.0)
-        .py(if head { 16.0 } else { 11.0 })
-        .gap(if head { 14.0 } else { 12.0 })
-        .center_y();
-    if head {
-        r = r.pl(16.0).child(sidebar_tile(cat, 34.0));
+        .min_h(ROW_MIN_HEIGHT)
+        .py(10.0)
+        .gap(16.0)
+        .center_y()
+        .child(labels)
+        .child(control);
+    if matches!(spec.control, Control::Custom(Custom::SearchEngine))
+        && st
+            .web_search_engine
+            .eq_ignore_ascii_case(catalog::CUSTOM_ENGINE)
+    {
+        return col().w_full().child(line).child(search_url_row(s, t));
     }
-    // C# `WindowManagementLauncherRow.Opacity = 0.5` while the feature is off (rows in the
-    // other sections dim with their whole block).
-    if !enabled && spec.section.is_empty() {
-        r = r.opacity(0.5);
-    }
-    r.child(labels).child(control)
+    line
+}
+
+/// A one-line row and one with a subtitle keep the same rhythm.
+const ROW_MIN_HEIGHT: f32 = 52.0;
+
+/// Under 「検索エンジン」 while it is 「カスタム」: the URL searches go to.
+fn search_url_row(s: &FridayUiState, t: &FridayTheme) -> El {
+    col()
+        .key("search-url")
+        .w_full()
+        .pb(12.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(form_field(
+                    "search-url-input",
+                    "検索エンジンの URL",
+                    "https://example.com/search?q={query}",
+                    &s.search_url_input,
+                    t,
+                    |s: &mut FridayUiState| &mut s.search_url_input,
+                    |s: &mut FridayUiState| {
+                        s.save_search_url();
+                    },
+                ))
+                .child(settings_button_enabled(
+                    "search-url-save",
+                    "保存",
+                    s.search_url_input.text.trim() != s.backend.settings().web_search_custom_url,
+                    t,
+                    |s: &mut FridayUiState| {
+                        s.save_search_url();
+                    },
+                )),
+        )
+        .child(
+            text("検索する文字が入る位置に {query} を書きます。")
+                .w_full()
+                .wrap()
+                .font(typo::subtitle())
+                .color(t.text_secondary),
+        )
 }
 
 /// Settings › 情報 「アンインストール」 (C# `Uninstall_Click`): the button opens an inline
@@ -304,9 +424,9 @@ fn uninstall_rows(
         .role("group")
         .label(title)
         .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(12.0)
+        .min_h(ROW_MIN_HEIGHT)
+        .py(10.0)
+        .gap(16.0)
         .center_y()
         .child(labels)
         .child(settings_button_enabled(
@@ -319,17 +439,15 @@ fn uninstall_rows(
     if !(available && s.uninstall_open) {
         return head;
     }
-    let confirm = col()
-        .key("uninstall-confirm")
+    let confirm = settings_card("uninstall-confirm", t)
         .role("group")
         .label("Friday をアンインストールしますか？")
-        .w_full()
-        .px(14.0)
-        .pb(12.0)
-        .gap(10.0)
+        .mb(8.0)
+        .padding(16.0)
+        .gap(12.0)
         .child(
             text("Friday をアンインストールしますか？")
-                .font(typo::settings_row_title())
+                .font(typo::settings_feature_title())
                 .color(t.text_primary),
         )
         .child(
@@ -394,84 +512,66 @@ fn uninstall_rows(
     col().w_full().child(head).child(confirm)
 }
 
-/// Left-aligned `+ 〜を追加…` button filling a settings row (`SettingsAddButton`).
-fn add_button_row(
-    key: String,
-    title: &'static str,
+/// 28×28 icon button of a list row; the caller adds the action.
+pub(super) fn icon_button(
+    key: impl Into<String>,
+    icon: &str,
+    label: impl Into<String>,
     t: &FridayTheme,
-    action: impl Fn(&mut FridayUiState) + 'static,
 ) -> El {
-    row()
-        .key(key)
+    let label = label.into();
+    el().key(key.into())
         .role("button")
-        .label(title)
-        .w_full()
-        .px(14.0)
-        .py(11.0)
-        .gap(8.0)
-        .center_y()
+        .label(label.clone())
+        .help(label)
+        .focusable(true)
+        .size(28.0, 28.0)
+        .radius(dim::RADIUS_ROW)
         .hover(t.row_hover)
-        .press(t.row_hover)
-        .on_press(action)
-        .child(glyph(glyphs::ADD, 16.0, t.text_secondary))
-        .child(
-            text(title)
-                .font(typo::settings_row_title())
-                .color(t.text_primary),
-        )
+        .press_scale(0.95)
+        .no_window_drag()
+        .center()
+        .child(glyph(icon, 16.0, t.text_secondary))
 }
 
-/// 28×28 trash button (destructive glyph) used by every settings list row.
+/// The [`icon_button`] that takes an entry out of a list.
 fn trash_button(
     key: String,
     label: String,
     t: &FridayTheme,
     action: impl Fn(&mut FridayUiState) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .size(28.0, 28.0)
-        .radius(dim::RADIUS_ROW)
-        .hover(t.row_hover)
-        .no_window_drag()
-        .center()
-        .on_press(action)
-        .child(glyph(glyphs::TRASH, 16.0, fixed::DESTRUCTIVE))
+    icon_button(key, glyphs::TRASH, label, t).on_press(action)
 }
 
-/// One configured entry: title + subtitle, then the trailing controls.
-fn entry_row(key: String, title: &str, subtitle: &str, t: &FridayTheme) -> El {
+/// One configured entry: title and (unless empty) subtitle, then the trailing controls.
+pub(super) fn entry_row(key: String, title: &str, subtitle: &str, t: &FridayTheme) -> El {
+    let mut labels = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        text(title)
+            .w_full()
+            .truncate()
+            .font(typo::settings_row_title())
+            .color(t.text_primary),
+    );
+    if !subtitle.is_empty() {
+        labels = labels.child(
+            text(subtitle)
+                .w_full()
+                .truncate()
+                .font(typo::subtitle())
+                .color(t.text_secondary),
+        );
+    }
     row()
         .key(key)
         .role("group")
         .label(title)
         .w_full()
-        .px(14.0)
+        .min_h(ROW_MIN_HEIGHT)
         .py(10.0)
         .gap(12.0)
         .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text(title)
-                        .w_full()
-                        .truncate()
-                        .font(typo::settings_row_title())
-                        .color(t.text_primary),
-                )
-                .child(
-                    text(subtitle)
-                        .w_full()
-                        .truncate()
-                        .font(typo::subtitle())
-                        .color(t.text_secondary),
-                ),
-        )
+        .child(labels)
 }
 
 /// Message row shown when a settings list has no entries.
@@ -479,52 +579,77 @@ fn empty_list_row(key: &str, message: &str, t: &FridayTheme) -> El {
     row()
         .key(key.to_owned())
         .w_full()
-        .px(14.0)
-        .py(11.0)
+        .py(16.0)
         .child(text(message).font(typo::subtitle()).color(t.text_tertiary))
 }
 
-/// Settings › Quicklinks: every configured Quicklink with its enable switch and delete button.
-fn quicklink_rows(s: &FridayUiState, t: &FridayTheme) -> El {
-    let items = s.backend.quicklinks();
-    let mut list = col().key("ql-list").w_full();
-    if items.is_empty() {
-        return list.child(empty_list_row(
-            "ql-empty",
-            "登録された Quicklink はありません",
-            t,
-        ));
-    }
-    for (i, q) in items.into_iter().enumerate() {
-        if i > 0 {
-            list = list.child(inset_divider(t));
-        }
-        let (toggle_id, delete_id) = (q.id.clone(), q.id.clone());
-        list = list.child(
-            entry_row(format!("ql-{i}"), &q.name, &q.link, t)
-                .child(toggle_switch(
-                    format!("ql-{i}-switch"),
-                    &q.name,
-                    q.enabled,
-                    t,
-                    move |s: &mut FridayUiState| s.toggle_quicklink_enabled(&toggle_id),
-                ))
-                .child(trash_button(
-                    format!("ql-{i}-delete"),
-                    format!("{} を削除", q.name),
-                    t,
-                    move |s: &mut FridayUiState| s.delete_quicklink(&delete_id),
-                )),
-        );
-    }
-    list
+/// What a list shows before it has entries: what it is for, not only that it is empty.
+pub(super) fn empty_state(key: &str, icon: &str, title: &str, hint: &str, t: &FridayTheme) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .py(36.0)
+        .gap(4.0)
+        .items_center()
+        .child(glyph(icon, 24.0, t.text_tertiary).mb(8.0))
+        .child(
+            text(title)
+                .font(typo::settings_feature_title())
+                .color(t.text_primary),
+        )
+        .child(
+            text(hint)
+                .max_w(360.0)
+                .wrap()
+                .align(Align::Center)
+                .font(typo::subtitle())
+                .color(t.text_secondary),
+        )
 }
 
 /// Settings › クリップボード › 除外 (C# 「除外するアプリ」「除外するウィンドウ」): each entry with a
 /// delete button, then one field that adds an app (`*.exe`) or a window title pattern.
 fn clip_exclusion_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     let st = s.backend.settings();
-    let mut list = col().key("clip-excl").w_full();
+    let mut list = col().key("clip-excl").w_full().child(
+        col()
+            .key("clip-excl-add")
+            .w_full()
+            .pt(12.0)
+            .pb(12.0)
+            .gap(10.0)
+            .child(list_intro(
+                "除外するアプリとウィンドウ",
+                "ここに挙げたアプリやウィンドウでコピーしたものは記録しません。",
+                t,
+            ))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(form_field(
+                        "clip-excl-input",
+                        "除外するアプリまたはウィンドウの題名",
+                        "KeePass.exe または *パスワード*",
+                        &s.clip_exclusion_input,
+                        t,
+                        |s: &mut FridayUiState| &mut s.clip_exclusion_input,
+                        |s: &mut FridayUiState| {
+                            s.add_clip_exclusion();
+                        },
+                    ))
+                    .child(settings_button_enabled(
+                        "clip-excl-add-button",
+                        "追加",
+                        !s.clip_exclusion_input.text.trim().is_empty(),
+                        t,
+                        |s: &mut FridayUiState| {
+                            s.add_clip_exclusion();
+                        },
+                    )),
+            ),
+    );
     let entries = st
         .clipboard_excluded_apps
         .iter()
@@ -539,42 +664,34 @@ fn clip_exclusion_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     for (app, i, entry, kind) in entries {
         let key = format!("clip-excl-{}-{i}", if app { "app" } else { "title" });
         list = list
+            .child(inset_divider(t))
             .child(entry_row(key.clone(), entry, kind, t).child(trash_button(
                 format!("{key}-delete"),
                 format!("{entry} を除外から外す"),
                 t,
                 move |s: &mut FridayUiState| s.remove_clip_exclusion(app, i),
-            )))
-            .child(inset_divider(t));
+            )));
     }
-    list.child(
-        row()
-            .key("clip-excl-add")
-            .w_full()
-            .px(14.0)
-            .py(10.0)
-            .gap(8.0)
-            .center_y()
-            .child(form_field(
-                "clip-excl-input",
-                "除外するアプリまたはウィンドウの題名",
-                "KeePass.exe または *パスワード*",
-                &s.clip_exclusion_input,
-                t,
-                |s: &mut FridayUiState| &mut s.clip_exclusion_input,
-                |s: &mut FridayUiState| {
-                    s.add_clip_exclusion();
-                },
-            ))
-            .child(settings_button(
-                "clip-excl-add-button",
-                "追加",
-                t,
-                |s: &mut FridayUiState| {
-                    s.add_clip_exclusion();
-                },
-            )),
-    )
+    list
+}
+
+/// Title and explanation above a field that adds to a list.
+fn list_intro(title: &str, hint: &str, t: &FridayTheme) -> El {
+    col()
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(title)
+                .font(typo::settings_row_title())
+                .color(t.text_primary),
+        )
+        .child(
+            text(hint)
+                .w_full()
+                .wrap()
+                .font(typo::subtitle())
+                .color(t.text_secondary),
+        )
 }
 
 /// Settings › 検索アクション › 項目と順序 (C# `FallbackList`): each destination in the launcher's
@@ -595,16 +712,7 @@ fn fallback_rows(s: &FridayUiState, t: &FridayTheme) -> El {
         let key = format!("fallback-{i}");
         let on = !disabled.contains(&id);
         let (up_id, down_id, switch_id) = (id.clone(), id.clone(), id.clone());
-        let mut row = entry_row(
-            key.clone(),
-            &title,
-            if on {
-                "表示する"
-            } else {
-                "表示しない"
-            },
-            t,
-        );
+        let mut row = entry_row(key.clone(), &title, "", t);
         row = row
             .child(move_button(
                 format!("{key}-up"),
@@ -714,13 +822,11 @@ fn app_rows(s: &FridayUiState, t: &FridayTheme) -> El {
         );
         (cache.all.len(), cache.shown.len(), cache.generation)
     };
-    let mut list = col().key("apps").w_full().child(
-        row()
-            .key("apps-filter")
+    let mut list =
+        col()
+            .key("apps")
             .w_full()
-            .px(14.0)
-            .py(10.0)
-            .child(form_field(
+            .child(row().key("apps-filter").w_full().py(12.0).child(form_field(
                 "apps-filter-input",
                 "アプリを絞り込む",
                 "名前または別名で絞り込む",
@@ -728,8 +834,7 @@ fn app_rows(s: &FridayUiState, t: &FridayTheme) -> El {
                 t,
                 |s: &mut FridayUiState| &mut s.app_filter,
                 |_: &mut FridayUiState| {},
-            )),
-    );
+            )));
     if shown == 0 {
         let message = if total == 0 {
             "アプリはまだありません".to_owned()
@@ -796,12 +901,19 @@ fn app_row(s: &FridayUiState, index: usize, t: &FridayTheme) -> El {
     let mut line = entry_row(format!("{key}-line"), &name, &subtitle, t);
     if !editing {
         let edit_id = id.clone();
-        line = line.child(settings_button(
-            format!("{key}-alias"),
-            "別名…",
-            t,
-            move |s: &mut FridayUiState| s.begin_app_alias_edit(&edit_id),
-        ));
+        let focus_key = format!("{key}-alias-input");
+        line = line.child(
+            settings_button(
+                format!("{key}-alias"),
+                "別名…",
+                t,
+                |_: &mut FridayUiState| {},
+            )
+            .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
+                s.begin_app_alias_edit(&edit_id);
+                tx.focus(focus_key.clone(), false);
+            }),
+        );
     }
     let switch_id = id.clone();
     line = line.child(toggle_switch(
@@ -821,8 +933,7 @@ fn app_row(s: &FridayUiState, index: usize, t: &FridayTheme) -> El {
             row()
                 .key(format!("{key}-alias-edit"))
                 .w_full()
-                .px(14.0)
-                .pb(10.0)
+                .pb(12.0)
                 .gap(8.0)
                 .center_y()
                 .child(form_field(
@@ -833,6 +944,12 @@ fn app_row(s: &FridayUiState, index: usize, t: &FridayTheme) -> El {
                     t,
                     |s: &mut FridayUiState| &mut s.app_alias_input,
                     |s: &mut FridayUiState| s.commit_app_alias_edit(),
+                ))
+                .child(settings_button(
+                    format!("{key}-alias-cancel"),
+                    "キャンセル",
+                    t,
+                    FridayUiState::cancel_app_alias_edit,
                 ))
                 .child(settings_button(
                     format!("{key}-alias-save"),
@@ -860,22 +977,19 @@ fn shared_file_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     for (i, path) in files.iter().enumerate() {
         let key = format!("shared-file-{i}");
         list = list
-            .child(
-                entry_row(key.clone(), path, "ファイルのパス", t).child(trash_button(
-                    format!("{key}-delete"),
-                    format!("{path} を一覧から外す"),
-                    t,
-                    move |s: &mut FridayUiState| s.remove_shared_file(i),
-                )),
-            )
+            .child(entry_row(key.clone(), path, "", t).child(trash_button(
+                format!("{key}-delete"),
+                format!("{path} を一覧から外す"),
+                t,
+                move |s: &mut FridayUiState| s.remove_shared_file(i),
+            )))
             .child(inset_divider(t));
     }
     list.child(
         row()
             .key("shared-file-add")
             .w_full()
-            .px(14.0)
-            .py(10.0)
+            .py(12.0)
             .gap(8.0)
             .center_y()
             .child(form_field(
@@ -889,20 +1003,27 @@ fn shared_file_rows(s: &FridayUiState, t: &FridayTheme) -> El {
                     s.add_shared_file(None);
                 },
             ))
-            .child(settings_button(
+            .child(settings_button_enabled(
                 "shared-file-add-button",
                 "追加",
+                !s.shared_file_input.text.trim().is_empty(),
                 t,
                 |s: &mut FridayUiState| {
                     s.add_shared_file(None);
                 },
             ))
-            .child(settings_button(
-                "shared-file-pick-button",
-                "参照…",
-                t,
-                |s: &mut FridayUiState| s.shared_file_pick_requested = true,
-            )),
+            .child(
+                settings_button(
+                    "shared-file-pick-button",
+                    "参照…",
+                    t,
+                    |_: &mut FridayUiState| {},
+                )
+                .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
+                    s.shared_file_pick_requested = true;
+                    tx.request_poll();
+                }),
+            ),
     )
 }
 
@@ -936,7 +1057,6 @@ fn shared_status_rows(s: &FridayUiState, t: &FridayTheme) -> El {
             row()
                 .key(format!("shared-warning-{i}"))
                 .w_full()
-                .px(14.0)
                 .py(8.0)
                 .child(
                     text(warning)
@@ -1057,12 +1177,7 @@ fn backup_import_rows(s: &FridayUiState, t: &FridayTheme) -> El {
             )),
         );
         if !s.backup_result.is_empty() {
-            let mut lines = col()
-                .key("bk-im-result")
-                .w_full()
-                .px(14.0)
-                .py(10.0)
-                .gap(4.0);
+            let mut lines = col().key("bk-im-result").w_full().py(10.0).gap(4.0);
             for (i, line) in s.backup_result.iter().enumerate() {
                 lines = lines.child(
                     text(line.text.as_str())
@@ -1128,12 +1243,7 @@ fn backup_import_rows(s: &FridayUiState, t: &FridayTheme) -> El {
         );
     }
     if !s.backup_preview.is_empty() {
-        let mut preview = col()
-            .key("bk-im-preview")
-            .w_full()
-            .px(14.0)
-            .py(10.0)
-            .gap(8.0);
+        let mut preview = col().key("bk-im-preview").w_full().py(10.0).gap(8.0);
         for (i, section) in s.backup_preview.iter().enumerate() {
             let mut block = col()
                 .key(format!("bk-im-preview-{i}"))
@@ -1178,189 +1288,6 @@ fn backup_import_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     )
 }
 
-/// Settings › Commands: every configured Command (command line as subtitle) with delete.
-fn command_rows(s: &FridayUiState, t: &FridayTheme) -> El {
-    let items = s.backend.custom_commands();
-    let mut list = col().key("cmd-list").w_full();
-    if items.is_empty() {
-        return list.child(empty_list_row(
-            "cmd-empty",
-            "登録された Command はありません",
-            t,
-        ));
-    }
-    for (i, c) in items.into_iter().enumerate() {
-        if i > 0 {
-            list = list.child(inset_divider(t));
-        }
-        let line = if c.args.trim().is_empty() {
-            c.file.clone()
-        } else {
-            format!("{} {}", c.file, c.args)
-        };
-        let id = c.id.clone();
-        let mut r = entry_row(format!("cmd-{i}"), &c.name, &line, t);
-        if !c.enabled {
-            r = r.child(badge("無効", t));
-        }
-        list = list.child(r.child(trash_button(
-            format!("cmd-{i}-delete"),
-            format!("{} を削除", c.name),
-            t,
-            move |s: &mut FridayUiState| s.delete_custom_command(&id),
-        )));
-    }
-    list
-}
-
-/// Settings › スニペット: the snippet library with enable switches and delete buttons.
-fn snippet_rows(s: &FridayUiState, t: &FridayTheme) -> El {
-    let items = s.settings_snippets();
-    let mut list = col().key("snip-list").w_full();
-    if items.is_empty() {
-        return list.child(empty_list_row(
-            "snip-empty",
-            "登録されたスニペットはありません",
-            t,
-        ));
-    }
-    for (i, snip) in items.into_iter().enumerate() {
-        if i > 0 {
-            list = list.child(inset_divider(t));
-        }
-        let first_line = snip.template.lines().next().unwrap_or("").to_owned();
-        let subtitle = match &snip.keyword {
-            Some(k) if !k.is_empty() => format!("{k} ・ {first_line}"),
-            _ => first_line,
-        };
-        let (toggle_id, delete_id) = (snip.id.0.clone(), snip.id.0.clone());
-        let enabled = snip.enabled;
-        let mut r = entry_row(format!("snip-{i}"), &snip.name, &subtitle, t);
-        if snip.shared {
-            r = r.child(badge("共有", t));
-        }
-        list = list.child(
-            r.child(toggle_switch(
-                format!("snip-{i}-switch"),
-                &snip.name,
-                enabled,
-                t,
-                move |s: &mut FridayUiState| s.set_snippet_enabled(&toggle_id, !enabled),
-            ))
-            .child(trash_button(
-                format!("snip-{i}-delete"),
-                format!("{} を削除", snip.name),
-                t,
-                move |s: &mut FridayUiState| s.delete_snippet(&delete_id),
-            )),
-        );
-    }
-    list
-}
-
-/// 「〜を追加…」 row: the add button toggles an inline form (one field per
-/// [`SettingsFormKind::fields`]) with 追加 / キャンセル.
-fn add_form_row(
-    s: &FridayUiState,
-    key: String,
-    title: &'static str,
-    kind: SettingsFormKind,
-    t: &FridayTheme,
-) -> El {
-    let button = add_button_row(key, title, t, move |s: &mut FridayUiState| {
-        s.toggle_settings_form(kind)
-    });
-    if s.settings_form != Some(kind) {
-        return button;
-    }
-    let mut form = col()
-        .key(format!("settings-form-{kind:?}"))
-        .w_full()
-        .px(14.0)
-        .pb(11.0)
-        .gap(8.0);
-    for (i, (label, placeholder, required)) in kind.fields().iter().enumerate() {
-        let shown = if *required {
-            (*label).to_owned()
-        } else {
-            format!("{label}（任意）")
-        };
-        form = form.child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(shown)
-                        .w(110.0)
-                        .font(typo::subtitle())
-                        .color(t.text_secondary),
-                )
-                .child(form_field(
-                    format!("settings-form-field-{i}"),
-                    label,
-                    placeholder,
-                    &s.settings_form_fields[i],
-                    t,
-                    move |s: &mut FridayUiState| &mut s.settings_form_fields[i],
-                    |s: &mut FridayUiState| {
-                        s.submit_settings_form();
-                    },
-                )),
-        );
-    }
-    if kind == SettingsFormKind::Snippet {
-        form = form.child(
-            entry_row(
-                "settings-form-snippet-confirmation".to_owned(),
-                "挿入時に通知する",
-                "挿入後に短い通知を表示します。",
-                t,
-            )
-            .child(toggle_switch(
-                "settings-form-snippet-confirmation-switch",
-                "挿入時に通知する",
-                s.snippet_form_show_confirmation,
-                t,
-                |s| s.snippet_form_show_confirmation = !s.snippet_form_show_confirmation,
-            )),
-        );
-    }
-    form = form.child(
-        row()
-            .w_full()
-            .gap(6.0)
-            .child(spacer())
-            // C# add dialogs (SettingsWindow.Launchers.cs:117/155, Snippets.cs:254): real
-            // buttons, and 追加 stays disabled until every required field has text.
-            .child(settings_button(
-                "settings-form-cancel",
-                "キャンセル",
-                t,
-                |s: &mut FridayUiState| s.settings_form = None,
-            ))
-            .child(settings_button_enabled(
-                "settings-form-submit",
-                if s.settings_form_edit.is_some() {
-                    "保存"
-                } else {
-                    "追加"
-                },
-                kind.fields()
-                    .iter()
-                    .enumerate()
-                    .all(|(i, (_, _, required))| {
-                        !required || !s.settings_form_fields[i].text.trim().is_empty()
-                    }),
-                t,
-                |s: &mut FridayUiState| {
-                    s.submit_settings_form();
-                },
-            )),
-    );
-    col().w_full().child(button).child(form)
-}
-
 /// `307824` → `"307,824"`.
 pub fn group_thousands(n: usize) -> String {
     let digits = n.to_string();
@@ -1383,134 +1310,88 @@ pub fn index_summary(st: &IndexStatus) -> String {
     }
 }
 
-/// Registered search folders (`index_status().registered_folders`): path, 深さ N and a trash button.
+/// Registered search folders (`index_status().registered_folders`): path, how many levels are
+/// indexed and a delete button; while one is being added, its field leads the list.
 fn folder_rows(s: &FridayUiState, t: &FridayTheme) -> El {
     let folders = s.backend.index_status().registered_folders;
     let mut list = col().key("fs-folders").w_full();
+    if s.folder_input_open {
+        list = list
+            .child(
+                row()
+                    .key("fs-folder-add-row")
+                    .w_full()
+                    .py(12.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(form_field(
+                        "fs-folder-input",
+                        "追加するフォルダのパス",
+                        "C:\\Users\\…\\Documents",
+                        &s.folder_input,
+                        t,
+                        |s: &mut FridayUiState| &mut s.folder_input,
+                        FridayUiState::submit_folder_input,
+                    ))
+                    .child(pick_button(
+                        "fs-folder-pick".to_owned(),
+                        PathPick::SearchFolder,
+                        t,
+                    ))
+                    .child(settings_button(
+                        "fs-folder-cancel",
+                        "キャンセル",
+                        t,
+                        FridayUiState::toggle_folder_input,
+                    ))
+                    .child(settings_button_enabled(
+                        "fs-folder-submit",
+                        "追加",
+                        !s.folder_input.text.trim().is_empty(),
+                        t,
+                        FridayUiState::submit_folder_input,
+                    )),
+            )
+            .child(inset_divider(t));
+    }
     if folders.is_empty() {
-        return list.child(
-            row()
-                .key("fs-folders-empty")
-                .w_full()
-                .px(14.0)
-                .py(11.0)
-                .child(
-                    text("登録されたフォルダはありません")
-                        .font(typo::subtitle())
-                        .color(t.text_tertiary),
-                ),
-        );
+        return list.child(empty_state(
+            "fs-folders-empty",
+            glyphs::FOLDER,
+            "登録されたフォルダはありません",
+            "フォルダを追加すると、中のファイルをファイル検索から探せます。",
+            t,
+        ));
     }
     for (i, f) in folders.into_iter().enumerate() {
         if i > 0 {
             list = list.child(inset_divider(t));
         }
+        let key = format!("fs-folder-{i}");
         let path = f.path.clone();
         list = list.child(
-            row()
-                .key(format!("fs-folder-{i}"))
-                .role("group")
-                .label(f.path.as_str())
-                .w_full()
-                .px(14.0)
-                .py(11.0)
-                .gap(12.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(f.path.as_str())
-                                .w_full()
-                                .truncate()
-                                .font(typo::settings_row_title())
-                                .color(t.text_primary),
-                        )
-                        .child(
-                            text(format!("深さ {}", f.max_depth))
-                                .font(typo::subtitle())
-                                .color(t.text_secondary),
-                        ),
-                )
-                .child(
-                    el().key(format!("fs-folder-{i}-delete"))
-                        .role("button")
-                        .label(format!("{} を削除", f.path))
-                        .focusable(true)
-                        .size(28.0, 28.0)
-                        .radius(dim::RADIUS_ROW)
-                        .hover(t.row_hover)
-                        .no_window_drag()
-                        .center()
-                        .on_press(move |s: &mut FridayUiState| s.remove_registered_folder(&path))
-                        .child(glyph(glyphs::TRASH, 16.0, fixed::DESTRUCTIVE)),
-                ),
+            entry_row(
+                key.clone(),
+                &f.path,
+                &format!("{} 階層下まで検索します", f.max_depth),
+                t,
+            )
+            .child(select(
+                s,
+                &format!("{key}-depth"),
+                SelectId::FolderDepth(f.path.clone()),
+                &format!("{} を検索する深さ", f.path),
+                t,
+            ))
+            .child(trash_button(
+                format!("{key}-delete"),
+                format!("{} を一覧から外す", f.path),
+                t,
+                move |s: &mut FridayUiState| s.remove_registered_folder(&path),
+            )),
         );
     }
     list
-}
-
-/// 「フォルダを追加…」: the add button toggles an inline path field (Enter or 「追加」 submits).
-fn add_folder_row(s: &FridayUiState, key: String, title: &'static str, t: &FridayTheme) -> El {
-    let button = add_button_row(key, title, t, |s: &mut FridayUiState| {
-        s.toggle_folder_input()
-    });
-    if !s.folder_input_open {
-        return button;
-    }
-    let field = row()
-        .key("fs-folder-input-box")
-        .grow(1.0)
-        .min_w(0.0)
-        .h(28.0)
-        .px(9.0)
-        .center_y()
-        .radius(7.0)
-        .continuous_corners()
-        .fill(recessed_fill(t))
-        .border(
-            1.0,
-            if s.folder_input.focused {
-                t.neutral_accent
-            } else {
-                t.card_stroke
-            },
-        )
-        .no_window_drag()
-        .child(
-            text_input(&s.folder_input, typo::row_subtitle())
-                .key("fs-folder-input")
-                .label("追加するフォルダのパス")
-                .single_line()
-                .grow(1.0)
-                .min_w(0.0)
-                .color(t.text_primary)
-                .placeholder("C:\\Users\\…\\Documents", t.text_tertiary)
-                .on_edit(|s: &mut FridayUiState| &mut s.folder_input)
-                .on_submit(|s: &mut FridayUiState, _tx: &mut Tx| s.submit_folder_input())
-                .on_input_key(|s: &mut FridayUiState, ev: &KeyEvent, tx: &mut Tx| {
-                    s.handle_key(ev, tx)
-                }),
-        );
-    col().w_full().child(button).child(
-        row()
-            .key("fs-folder-add-row")
-            .w_full()
-            .px(14.0)
-            .pb(11.0)
-            .gap(8.0)
-            .center_y()
-            .child(field)
-            .child(settings_button_enabled(
-                "fs-folder-submit",
-                "追加",
-                !s.folder_input.text.trim().is_empty(),
-                t,
-                |s: &mut FridayUiState| s.submit_folder_input(),
-            )),
-    )
 }
 
 fn control_el(s: &FridayUiState, key: &str, spec: &RowSpec, t: &FridayTheme) -> El {
@@ -1537,98 +1418,27 @@ fn control_el(s: &FridayUiState, key: &str, spec: &RowSpec, t: &FridayTheme) -> 
                 s.mock_toggles.insert(id, v);
             },
         ),
-        Control::Choice(id, opts, d) => {
-            let cur = s.mock_choice(id, d).min(opts.len() - 1);
-            combo(ckey, opts[cur], t, move |s: &mut FridayUiState| {
-                let next = (s.mock_choice(id, d) + 1) % opts.len();
-                s.mock_choices.insert(id, next);
-            })
-        }
+        Control::Choice(id, options, default) => select(
+            s,
+            &ckey,
+            SelectId::Choice(id, options, default),
+            spec.title,
+            t,
+        ),
         Control::Value(v) => text(v).font(typo::row_subtitle()).color(t.text_secondary),
-        Control::Button(msg) => {
-            let editable = spec.section == "登録済み";
-            let mut r = row().gap(4.0).center_y().child(settings_button(
-                format!("{ckey}-run"),
-                if editable { "編集" } else { "開く" },
-                t,
-                move |s: &mut FridayUiState| {
-                    s.hud = Some(HudNotice {
-                        message: msg.into(),
-                        is_error: false,
-                    });
-                },
-            ));
-            if editable {
-                r = r.child(
-                    el().key(format!("{ckey}-delete"))
-                        .role("button")
-                        .label(format!("{} を削除", spec.title))
-                        .size(28.0, 28.0)
-                        .radius(dim::RADIUS_ROW)
-                        .hover(t.row_hover)
-                        .center()
-                        .on_press(|s: &mut FridayUiState| {
-                            s.hud = Some(HudNotice {
-                                message: "削除の確認ダイアログ（モック）".into(),
-                                is_error: false,
-                            })
-                        })
-                        .child(glyph(glyphs::TRASH, 16.0, fixed::DESTRUCTIVE)),
-                );
-            }
-            r
-        }
-        Control::Custom(c) => custom_control(s, &ckey, c, t),
+        // Only the audit's guard still names this kind; no catalog row uses it.
+        Control::Button(_) => el(),
+        Control::Custom(c) => custom_control(s, &ckey, spec.title, c, t),
     }
 }
 
-fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> El {
+fn custom_control(s: &FridayUiState, key: &str, title: &str, c: Custom, t: &FridayTheme) -> El {
     let st = s.backend.settings();
+    let dropdown = |id: SelectId| select(s, key, id, title, t);
     match c {
         Custom::Hotkey(target) => hotkey_recorder(s, key, target, true, t),
-        Custom::CycleMode => {
-            let mode = st.window_cycle_mode;
-            let control = combo(key, mode.label(), t, |s| {
-                s.window_cycle_menu_open = !s.window_cycle_menu_open;
-            });
-            if !s.window_cycle_menu_open || !st.window_management_enabled {
-                return control;
-            }
-            let mut options = col().gap(3.0).child(control);
-            for (i, option) in WindowCycleMode::ALL.into_iter().enumerate() {
-                options = options.child(
-                    settings_button(
-                        format!("{key}-{i}"),
-                        option.label(),
-                        t,
-                        move |s: &mut FridayUiState| {
-                            s.window_cycle_menu_open = false;
-                            s.backend.settings_mut().window_cycle_mode = option;
-                            s.notify_settings_changed();
-                        },
-                    )
-                    .checked(mode == option),
-                );
-            }
-            options
-        }
-        Custom::EscapeKeyBehavior => {
-            let behavior = st.escape_key_behavior;
-            combo(
-                key.to_owned(),
-                behavior.label(),
-                t,
-                move |s: &mut FridayUiState| {
-                    let all = EscapeKeyBehavior::ALL;
-                    let i = all
-                        .iter()
-                        .position(|b| *b == behavior)
-                        .map_or(0, |i| (i + 1) % all.len());
-                    s.backend.settings_mut().escape_key_behavior = all[i];
-                    s.notify_settings_changed();
-                },
-            )
-        }
+        Custom::CycleMode => dropdown(SelectId::CycleMode),
+        Custom::EscapeKeyBehavior => dropdown(SelectId::EscapeKey),
         Custom::WindowMode => row()
             .key(key.to_owned())
             .gap(14.0)
@@ -1690,55 +1500,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             r
         }
         Custom::Acrylic(p) => acrylic_stepper(s, key, p, t),
-        Custom::PopToRoot => {
-            let cur = catalog::POP_TO_ROOT
-                .iter()
-                .position(|(_, v)| *v == st.pop_to_root_seconds);
-            let label = match cur {
-                Some(i) => catalog::POP_TO_ROOT[i].0.to_owned(),
-                // A hand-edited value outside the steps is still shown (DESIGN §7).
-                None => format!("{} 秒後", st.pop_to_root_seconds),
-            };
-            combo(key.to_owned(), &label, t, move |s: &mut FridayUiState| {
-                let i = cur.map_or(0, |i| (i + 1) % catalog::POP_TO_ROOT.len());
-                s.backend.settings_mut().pop_to_root_seconds = catalog::POP_TO_ROOT[i].1;
-                s.notify_settings_changed();
-            })
-        }
-        Custom::AiModel => {
-            let choices = s.backend.ai_model_choices();
-            if !choices.is_empty() {
-                let label = choices
-                    .iter()
-                    .find(|c| c.selected)
-                    .map(|c| c.title.clone())
-                    .or_else(|| s.default_ai_provider().map(|p| p.name))
-                    .unwrap_or_else(|| "自動".to_owned());
-                return combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
-                    s.cycle_ai_model_choice()
-                });
-            }
-            let providers = s.backend.ai_providers();
-            if !providers.is_empty() {
-                let label = s
-                    .default_ai_provider_in(&providers)
-                    .map_or_else(|| "未設定".to_owned(), |p| p.name);
-                return combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
-                    s.cycle_ai_default_provider()
-                });
-            }
-            const MODELS: [&str; 4] = [
-                "Claude Sonnet",
-                "GPT-5",
-                "Gemini 2.5 Pro",
-                "llama3.1 (Ollama)",
-            ];
-            let cur = s.mock_choice("ai.model", 3) % MODELS.len();
-            combo(key.to_owned(), MODELS[cur], t, |s: &mut FridayUiState| {
-                let next = (s.mock_choice("ai.model", 3) + 1) % MODELS.len();
-                s.mock_choices.insert("ai.model", next);
-            })
-        }
+        Custom::PopToRoot => dropdown(SelectId::PopToRoot),
+        Custom::AiModel => dropdown(SelectId::AiModel),
         Custom::IndexStatus => {
             if s.backend.index_status().scanning {
                 badge("走査中…", t)
@@ -1756,15 +1519,17 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             let disable = !st.window_management_enabled;
             let mut stepper = row()
                 .key(key.to_owned())
-                .h(31.0)
-                .px(8.0)
-                .gap(9.0)
+                .h(28.0)
+                .pl(10.0)
+                .pr(3.0)
+                .gap(2.0)
                 .center_y()
-                .radius(7.0)
+                .radius(dim::RADIUS_CONTROL_FIELD)
+                .continuous_corners()
                 .fill(recessed_fill(t))
                 .border(1.0, t.card_stroke)
                 .child(
-                    text_input(&s.window_gap_input, typo::row_title())
+                    text_input(&s.window_gap_input, typo::row_subtitle())
                         .key(format!("{key}-value"))
                         .label("ウィンドウの間隔")
                         .w(30.0)
@@ -1794,107 +1559,41 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                             s.notify_settings_changed();
                         }),
                 );
-            for (label, suffix, delta, limit) in [("−", "down", -1, 0), ("+", "up", 1, 32)] {
+            for (icon, label, suffix, delta, limit) in [
+                (glyphs::CHEVRON_DOWN, "間隔を狭くする", "down", -1, 0),
+                (glyphs::CHEVRON_UP, "間隔を広くする", "up", 1, 32),
+            ] {
+                let off = disable || st.window_gap == limit;
                 stepper = stepper.child(
-                    settings_button(
-                        format!("{key}-{suffix}"),
-                        label,
-                        t,
-                        move |s: &mut FridayUiState| {
+                    icon_button(format!("{key}-{suffix}"), icon, label, t)
+                        .size(22.0, 22.0)
+                        .radius(RECORDER_INNER_RADIUS)
+                        .disabled(off)
+                        .opacity(if off { 0.35 } else { 1.0 })
+                        .on_press(move |s: &mut FridayUiState| {
                             let st = s.backend.settings_mut();
                             st.window_gap = (st.window_gap + delta).clamp(0, 32);
                             s.window_gap_input = rune::TextEdit::new(st.window_gap.to_string());
                             s.notify_settings_changed();
-                        },
-                    )
-                    .disabled(disable || st.window_gap == limit),
+                        }),
                 );
             }
             stepper
         }
-        Custom::ClipRetention => {
-            let label = catalog::CLIP_RETENTION
-                .iter()
-                .find(|(_, v)| *v == st.clipboard_retention_days)
-                .map_or_else(
-                    || format!("{} 日", st.clipboard_retention_days),
-                    |(l, _)| (*l).to_owned(),
-                );
-            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
-                let opts = &catalog::CLIP_RETENTION;
-                let cur = s.backend.settings().clipboard_retention_days;
-                let i = opts
-                    .iter()
-                    .position(|(_, v)| *v == cur)
-                    .map_or(0, |i| (i + 1) % opts.len());
-                s.backend.settings_mut().clipboard_retention_days = opts[i].1;
-                s.notify_settings_changed();
-            })
-        }
-        Custom::ClipDefaultAction => {
-            let action = st.clipboard_default_action;
-            combo(
-                key.to_owned(),
-                action.label(),
-                t,
-                move |s: &mut FridayUiState| {
-                    let all = ClipboardAction::ALL;
-                    let i = all
-                        .iter()
-                        .position(|a| *a == action)
-                        .map_or(0, |i| (i + 1) % all.len());
-                    s.backend.settings_mut().clipboard_default_action = all[i];
-                    s.notify_settings_changed();
-                },
-            )
-        }
-        Custom::ClipMaxItems => {
-            let max =
-                catalog::CLIP_MAX_ITEMS[catalog::nearest_clip_max_items(st.clipboard_max_items)];
-            combo(
-                key.to_owned(),
-                &format!("{} 件", fmt_thousands(max)),
-                t,
-                |s: &mut FridayUiState| {
-                    let opts = &catalog::CLIP_MAX_ITEMS;
-                    let cur = s.backend.settings().clipboard_max_items;
-                    let i = (catalog::nearest_clip_max_items(cur) + 1) % opts.len();
-                    s.backend.settings_mut().clipboard_max_items = opts[i];
-                    s.notify_settings_changed();
-                },
-            )
-        }
-        Custom::SearchEngine => {
-            let label = if st.web_search_engine.eq_ignore_ascii_case("Custom") {
-                "カスタム".to_owned()
-            } else {
-                catalog::SEARCH_ENGINES
-                    .iter()
-                    .find(|(id, _)| id.eq_ignore_ascii_case(&st.web_search_engine))
-                    .map_or_else(
-                        || st.web_search_engine.clone(),
-                        |(_, label)| (*label).to_owned(),
-                    )
-            };
-            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
-                let opts = &catalog::SEARCH_ENGINES;
-                let cur = s.backend.settings().web_search_engine.clone();
-                let i = opts
-                    .iter()
-                    .position(|(id, _)| id.eq_ignore_ascii_case(&cur))
-                    .map_or(0, |i| (i + 1) % opts.len());
-                s.backend.settings_mut().web_search_engine = opts[i].0.to_owned();
-                s.notify_settings_changed();
-            })
-        }
+        Custom::ClipRetention => dropdown(SelectId::ClipRetention),
+        Custom::ClipDefaultAction => dropdown(SelectId::ClipDefaultAction),
+        Custom::ClipMaxItems => dropdown(SelectId::ClipMaxItems),
+        Custom::SearchEngine => dropdown(SelectId::SearchEngine),
         Custom::ClearClipboard => settings_button(
             format!("{key}-run"),
-            "クリア",
+            "クリア…",
             t,
-            |s: &mut FridayUiState| {
-                s.clear_clipboard_history();
-            },
-        ),
+            |_: &mut FridayUiState| {},
+        )
+        .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
+            s.request_clear_clipboard_history();
+            tx.focus("dlg-cancel", true);
+        }),
         Custom::ResetPalettePositions => settings_button(
             format!("{key}-run"),
             "リセット",
@@ -1972,7 +1671,7 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                 .border(
                     1.0,
                     if s.notes_inbox_edit.focused {
-                        t.neutral_accent
+                        accent_ink(t)
                     } else {
                         t.card_stroke
                     },
@@ -2052,8 +1751,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             }
         }
         Custom::Changelog => {
-            settings_button(format!("{key}-run"), "開く", t, |_: &mut FridayUiState| {})
-                .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
+            settings_button(format!("{key}-run"), "開く", t, |_: &mut FridayUiState| {}).on_press(
+                |s: &mut FridayUiState, tx: &mut Tx| {
                     // The release page of the newest known version (the Rust backend has no bundled
                     // CHANGELOG.md; C# rendered that into a local HTML page).
                     let opened = s
@@ -2064,7 +1763,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
                     if !opened {
                         s.set_hud("変更履歴を開けません", true);
                     }
-                })
+                },
+            )
         }
         // Rendered as whole rows by `setting_row`.
         Custom::Folders
@@ -2089,33 +1789,8 @@ fn custom_control(s: &FridayUiState, key: &str, c: Custom, t: &FridayTheme) -> E
             t,
             |s: &mut FridayUiState| s.reload_apps(),
         ),
-        Custom::Browser => {
-            let current = st.browser.as_deref();
-            let label = crate::state::browser_choices(current, s.backend.registered_browsers())
-                .into_iter()
-                .find(|(k, _)| {
-                    k.as_deref().map(str::to_ascii_lowercase)
-                        == current.map(str::to_ascii_lowercase)
-                })
-                .map_or_else(|| "Windows の既定".to_owned(), |(_, name)| name);
-            combo(key.to_owned(), &label, t, |s: &mut FridayUiState| {
-                s.cycle_browser();
-            })
-        }
+        Custom::Browser => dropdown(SelectId::Browser),
     }
-}
-
-/// `1000` → `1,000`.
-fn fmt_thousands(n: u32) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// Update status under 「バージョン x.y.z」: the brand loader (three blocks stepping, C#
@@ -2184,7 +1859,7 @@ fn held_modifier_names(m: rune::Mods) -> Vec<&'static str> {
 }
 
 /// Crisp vector checkmark (never a blurry font glyph) for selection badges.
-fn check_mark(px: f32, color: Color) -> El {
+pub(super) fn check_mark(px: f32, color: Color) -> El {
     let path = Path::new()
         .move_to([3.0, 6.8])
         .line_to([5.6, 9.2])
@@ -2209,18 +1884,19 @@ fn check_badge(t: &FridayTheme) -> El {
     el().pin(None, Some(6.0), Some(6.0), None)
         .size(18.0, 18.0)
         .radius(9.0)
-        .fill(t.neutral_accent)
+        .fill(accent_ink(t))
         .border(1.0, Color::WHITE.alpha(if t.dark { 0.20 } else { 0.70 }))
         .shadow(1.0, 3.0, Color::BLACK.alpha(0.25))
         .center()
-        .child(check_mark(13.0, t.on_neutral_accent))
+        .child(check_mark(13.0, on_accent_ink(t)))
 }
 
-/// Shell of the Shortcut Recorder: a 28 px capsule with a 3 px inset, so the 22 px field inside is
-/// 11 round within the 14 round shell (outer = inner + inset).
+/// Shell of the Shortcut Recorder: a 28 px field like the other controls, with a 3 px inset, so the
+/// 22 px field inside is 4 round within the 7 round shell (outer = inner + inset).
 const RECORDER_HEIGHT: f32 = 28.0;
 const RECORDER_INSET: f32 = 3.0;
-/// Inline action buttons (✕ unbind / cancel, ↺ default) are circles filling the shell's inner height.
+const RECORDER_INNER_RADIUS: f32 = dim::RADIUS_CONTROL_FIELD - RECORDER_INSET;
+/// Inline action buttons (✕ unbind / cancel, ↺ default) fill the shell's inner height.
 const RECORDER_ACTION: f32 = RECORDER_HEIGHT - 2.0 * RECORDER_INSET;
 
 /// The red dot announces "listening" with one pop and two slow breaths, then rests solid. The
@@ -2234,8 +1910,8 @@ const RECORDING_DOT_BEATS: &[Beat] = &[
     Beat::new(1.4).easing(Easing::EASE_IN_OUT),
 ];
 
-/// Round borderless icon button inside the recorder capsule. It rests at 78 % (>= 3:1 contrast
-/// in both Light and Dark) and brightens to 100 % with the capsule's hover or keyboard focus.
+/// Borderless icon button inside the recorder. It rests at 78 % (>= 3:1 contrast
+/// in both Light and Dark) and brightens to 100 % with the recorder's hover or keyboard focus.
 fn recorder_icon_button(
     key: String,
     return_focus_to: String,
@@ -2253,7 +1929,7 @@ fn recorder_icon_button(
         .focusable(enabled)
         .disabled(!enabled)
         .size(RECORDER_ACTION, RECORDER_ACTION)
-        .radius(RECORDER_ACTION / 2.0)
+        .radius(RECORDER_INNER_RADIUS)
         .continuous_corners()
         .center()
         .child(icon);
@@ -2273,12 +1949,12 @@ fn recorder_icon_button(
 }
 
 /// Shortcut Recorder (`Ui/ShortcutRecorder`), modelled on macOS System Settings: one compact
-/// capsule that is the whole control.
+/// field that is the whole control.
 ///
 /// - Set: the chord as keycaps; ↺ (only when it differs from Friday's default) and ✕ sit inside
-///   the capsule and brighten on hover or keyboard focus.
+///   the field and brighten on hover or keyboard focus.
 /// - Unset: a quiet 「クリックして記録」 placeholder.
-/// - Recording: the capsule takes an accent ring, a pulsing red dot and the modifiers held so far
+/// - Recording: the field takes an accent ring, a pulsing red dot and the modifiers held so far
 ///   (「キーを押してください」 until one is down); an inline ✕ cancels (Esc and a press elsewhere
 ///   do too). Nothing opens underneath, so the row keeps its height.
 pub(super) fn hotkey_recorder(
@@ -2349,7 +2025,7 @@ pub(super) fn hotkey_recorder(
         .min_w(124.0)
         .h(inner_height)
         .px(8.0)
-        .radius(inner_height / 2.0)
+        .radius(RECORDER_INNER_RADIUS)
         .continuous_corners()
         .center()
         .child(keys);
@@ -2366,7 +2042,7 @@ pub(super) fn hotkey_recorder(
         .px(RECORDER_INSET)
         .gap(2.0)
         .center_y()
-        .radius(RECORDER_HEIGHT / 2.0)
+        .radius(dim::RADIUS_CONTROL_FIELD)
         .continuous_corners()
         .fill(if recording {
             t.selection
@@ -2376,7 +2052,7 @@ pub(super) fn hotkey_recorder(
         .border(
             if recording { 1.5 } else { 1.0 },
             if recording {
-                t.neutral_accent
+                accent_ink(t)
             } else {
                 t.card_stroke
             },
@@ -2384,11 +2060,7 @@ pub(super) fn hotkey_recorder(
         .child(field);
     if enabled {
         wrap = wrap
-            .hover_border(if recording {
-                t.neutral_accent
-            } else {
-                t.outline
-            })
+            .hover_border(if recording { accent_ink(t) } else { t.outline })
             .hover_group();
     }
     if recording {
@@ -2430,8 +2102,13 @@ pub(super) fn hotkey_recorder(
     wrap
 }
 
-/// WindowModePicker thumbnail (148×88): a smooth layered ambient wallpaper (no hard stripes), a
-/// crisp mini palette with a soft drop shadow, concentric 10/13px frame and a 2px neutral ring.
+/// Desktop behind the miniature windows of the 「ウィンドウモード」 and 「テーマ」 cards.
+fn thumb_wall(dark: bool) -> Color {
+    hex(if dark { 0x343842 } else { 0xDDE2EA })
+}
+
+/// WindowModePicker thumbnail (148×88): a plain desktop with a mini palette on it, concentric
+/// 10/13px frame and a 2px ring around the chosen one.
 fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El {
     let st = s.backend.settings();
     let selected = st.window_mode == mode;
@@ -2524,34 +2201,7 @@ fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El 
         .radius(10.0)
         .continuous_corners()
         .clip_rounded(10.0)
-        .linear_gradient(2.356, [(0.0, a), (0.55, b), (1.0, c)])
-        // Layered ambient glows instead of hard horizontal stripes.
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radial_gradient(
-                    [0.18, 0.22],
-                    [96.0, 70.0],
-                    [(0.0, c.alpha(0.55)), (1.0, c.alpha(0.0))],
-                ),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .radial_gradient(
-                    [0.88, 0.92],
-                    [90.0, 64.0],
-                    [(0.0, a.alpha(0.50)), (1.0, a.alpha(0.0))],
-                ),
-        )
-        .child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .linear_gradient(
-                    std::f32::consts::PI,
-                    [
-                        (0.0, Color::WHITE.alpha(if t.dark { 0.06 } else { 0.14 })),
-                        (1.0, Color::BLACK.alpha(if t.dark { 0.18 } else { 0.04 })),
-                    ],
-                ),
-        )
+        .fill(thumb_wall(t.dark))
         .child(
             col()
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -2577,16 +2227,12 @@ fn window_mode_card(s: &FridayUiState, mode: WindowMode, t: &FridayTheme) -> El 
         .border(
             2.0,
             if selected {
-                t.neutral_accent
+                accent_ink(t)
             } else {
                 Color::TRANSPARENT
             },
         )
-        .hover_border(if selected {
-            t.neutral_accent
-        } else {
-            t.outline
-        })
+        .hover_border(if selected { accent_ink(t) } else { t.outline })
         .child(thumb);
     col()
         .key(format!("window-mode-{mode:?}"))
@@ -2666,19 +2312,11 @@ fn theme_card(s: &FridayUiState, key: &str, mode: ThemeMode, t: &FridayTheme) ->
     let selected = st.theme == mode;
     let dark_th = FridayTheme::resolve(true, st.dark_palette, st.light_palette);
     let light_th = FridayTheme::resolve(false, st.dark_palette, st.light_palette);
-    let wall = |dark: bool| {
-        if dark {
-            [hex(0x23262E), hex(0x3A3F4B)]
-        } else {
-            [hex(0xD9E0EA), hex(0xF3F5F8)]
-        }
-    };
     let half = |dark: bool, th: &FridayTheme, w: f32| {
-        let [a, b] = wall(dark);
         col()
             .w(w)
             .h_full()
-            .linear_gradient(2.356, [(0.0, a), (1.0, b)])
+            .fill(thumb_wall(dark))
             .items_center()
             .pt(14.0)
             .child(mini_window(th, w - 22.0, 56.0))
@@ -2722,16 +2360,12 @@ fn theme_card(s: &FridayUiState, key: &str, mode: ThemeMode, t: &FridayTheme) ->
         .border(
             2.0,
             if selected {
-                t.neutral_accent
+                accent_ink(t)
             } else {
                 Color::TRANSPARENT
             },
         )
-        .hover_border(if selected {
-            t.neutral_accent
-        } else {
-            t.outline
-        })
+        .hover_border(if selected { accent_ink(t) } else { t.outline })
         .child(thumb);
     col()
         .key(format!("{key}-{mode:?}"))
@@ -2798,9 +2432,9 @@ fn palette_card(
             el().pin(None, Some(4.0), Some(4.0), None)
                 .size(14.0, 14.0)
                 .radius(7.0)
-                .fill(t.neutral_accent)
+                .fill(accent_ink(t))
                 .center()
-                .child(check_mark(10.0, t.on_neutral_accent)),
+                .child(check_mark(10.0, on_accent_ink(t))),
         );
     }
     col()
@@ -2821,16 +2455,12 @@ fn palette_card(
                 .border(
                     2.0,
                     if selected {
-                        t.neutral_accent
+                        accent_ink(t)
                     } else {
                         Color::TRANSPARENT
                     },
                 )
-                .hover_border(if selected {
-                    t.neutral_accent
-                } else {
-                    t.outline
-                })
+                .hover_border(if selected { accent_ink(t) } else { t.outline })
                 .child(preview),
         )
         .child(
@@ -2849,7 +2479,7 @@ fn palette_card(
 }
 
 /// Palette picker: a ダーク row and a ライト row of visual cards. The row the window is drawn
-/// with right now carries 「適用中」 on a recessed band, so it is always clear which choice is
+/// with right now carries 「適用中」, so it is always clear which choice is
 /// visible; picking a palette of the other appearance still saves it and says when it applies.
 fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
     let st = s.backend.settings();
@@ -2865,21 +2495,10 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
                 t.text_secondary
             }));
         if applied {
-            head = head.child(
-                row()
-                    .key(format!(
-                        "{key}-{}-applied",
-                        if dark { "dark" } else { "light" }
-                    ))
-                    .h(18.0)
-                    .px(7.0)
-                    .gap(4.0)
-                    .center_y()
-                    .radius(6.0)
-                    .fill(t.neutral_accent.alpha(0.16))
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(t.neutral_accent))
-                    .child(text("適用中").font(typo::badge()).color(t.text_primary)),
-            );
+            head = head.child(badge("適用中", t).key(format!(
+                "{key}-{}-applied",
+                if dark { "dark" } else { "light" }
+            )));
         } else {
             head = head.child(
                 text(if dark {
@@ -2897,23 +2516,7 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
                 if dark { "dark" } else { "light" }
             ))
             .w_full()
-            .padding(10.0)
             .gap(10.0)
-            .radius(10.0)
-            .continuous_corners()
-            .fill(if applied {
-                recessed_fill(t)
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if applied {
-                    t.card_stroke
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
             .child(head)
             .child(cards)
     };
@@ -2961,7 +2564,7 @@ fn palette_picker(s: &FridayUiState, key: &str, t: &FridayTheme) -> El {
     }
     // Only the palettes the chosen theme can ever draw with are offered: 「ダーク」 hides the light
     // set, 「ライト」 hides the dark set, 「システム」 shows both (it switches between them).
-    let mut picker = col().key(key.to_owned()).w_full().gap(6.0);
+    let mut picker = col().key(key.to_owned()).w_full().gap(20.0);
     if st.theme != ThemeMode::Light {
         picker = picker.child(group(true, dark_row));
     }
@@ -3057,7 +2660,7 @@ fn acrylic_stepper(s: &FridayUiState, key: &str, p: AcrylicParam, t: &FridayThem
                     el().pin(Some(0.0), Some(0.0), None, Some(0.0))
                         .w(tip)
                         .radius(3.0)
-                        .fill(t.neutral_accent),
+                        .fill(accent_ink(t)),
                 ),
         )
         // Hover / drag halo behind the thumb.
@@ -3065,7 +2668,7 @@ fn acrylic_stepper(s: &FridayUiState, key: &str, p: AcrylicParam, t: &FridayThem
             el().pin(Some(tip - 12.0), Some(SLIDER_HIT / 2.0 - 12.0), None, None)
                 .size(24.0, 24.0)
                 .radius(12.0)
-                .fill(t.neutral_accent.alpha(0.18))
+                .fill(accent_ink(t).alpha(0.18))
                 .group_opacity(if dragging { 1.0 } else { 0.0 }, 1.0),
         )
         .child(
@@ -3082,7 +2685,7 @@ fn acrylic_stepper(s: &FridayUiState, key: &str, p: AcrylicParam, t: &FridayThem
                 .border(
                     if dragging { 1.5 } else { 0.5 },
                     if dragging {
-                        t.neutral_accent
+                        accent_ink(t)
                     } else {
                         Color::BLACK.alpha(0.14)
                     },

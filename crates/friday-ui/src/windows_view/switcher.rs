@@ -70,6 +70,8 @@ pub struct SwitcherSession {
     monitor_only: bool,
     app: Option<String>,
     reload_at: Option<Instant>,
+    /// Where the pointer last was over a card; `None` until it reports once.
+    pointer: Option<(f32, f32)>,
 }
 
 impl FridayUiState {
@@ -126,7 +128,19 @@ impl FridayUiState {
         self.switcher_selected = 0;
     }
 
+    /// Only a pointer that really moves picks a card. The window opens (and resizes while
+    /// filtering) under a resting mouse, which reports a position without anyone touching it.
+    fn switcher_pointer(&mut self, idx: usize, at: (f32, f32)) -> bool {
+        let moved = self.switcher.pointer.replace(at).is_some_and(|p| p != at);
+        let picks = moved && self.switcher_selected != idx;
+        if picks {
+            self.switcher_selected = idx;
+        }
+        picks
+    }
+
     fn switcher_input_changed(&mut self) {
+        self.switcher.pointer = None;
         let query = &self.switcher.query.text;
         if self.switcher.last_query.is_empty()
             && query.len() == 1
@@ -158,6 +172,7 @@ impl FridayUiState {
     }
 
     pub fn switcher_toggle_filter(&mut self, monitor: bool) {
+        self.switcher.pointer = None;
         let wins = self.switcher_matches();
         let id = wins.get(self.switcher_selected).map(|w| w.id.clone());
         if monitor {
@@ -588,7 +603,11 @@ fn card(
         .clip_rounded(dim::RADIUS_CONTROL)
         .fill(if selected { t.selection } else { t.card_fill })
         .border(1.0, t.card_stroke)
-        .on_hover(move |s: &mut FridayUiState| s.switcher_selected = idx)
+        .on_pointer_move_local(move |s: &mut FridayUiState, p, tx| {
+            if !s.switcher_pointer(idx, (p.window_x, p.window_y)) {
+                tx.live_only();
+            }
+        })
         .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
             s.activate_switcher_window(idx);
             tx.wake_after(Duration::ZERO);

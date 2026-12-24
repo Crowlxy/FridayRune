@@ -955,19 +955,10 @@ pub const POP_TO_ROOT: [(&str, u32); 6] = [
     ("90 秒後", 90),
 ];
 
-/// 「保存期間」 options and their `clipboard_retention_days` (0 = 無期限).
 /// 「最大件数」 choices (C# `ClipboardMaxItemsChoices`; the file accepts 100 to 10,000, 1,000 by default).
 pub const CLIP_MAX_ITEMS: [u32; 4] = [100, 500, 1000, 5000];
 
-/// Index of the [`CLIP_MAX_ITEMS`] choice nearest to `value` (C# `NearestMaxItems`).
-pub fn nearest_clip_max_items(value: u32) -> usize {
-    CLIP_MAX_ITEMS
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, choice)| choice.abs_diff(value))
-        .map_or(0, |(i, _)| i)
-}
-
+/// 「保存期間」 options and their `clipboard_retention_days` (0 = 無期限).
 pub const CLIP_RETENTION: [(&str, u32); 5] = [
     ("1 日", 1),
     ("7 日", 7),
@@ -977,14 +968,16 @@ pub const CLIP_RETENTION: [(&str, u32); 5] = [
 ];
 
 /// 「検索エンジン」 options: the C# `SearchEngine` name stored in `web_search_engine`, and its label
-/// (audit M26: C# cannot read any other name). `Custom` is shown when set, but the cycle skips it:
-/// its URL is edited in settings.json.
-pub const SEARCH_ENGINES: [(&str, &str); 4] = [
+/// (audit M26: C# cannot read any other name). [`CUSTOM_ENGINE`] adds a URL field below it.
+pub const SEARCH_ENGINES: [(&str, &str); 5] = [
     ("Google", "Google"),
     ("Bing", "Bing"),
     ("DuckDuckGo", "DuckDuckGo"),
     ("YahooJapan", "Yahoo! JAPAN"),
+    (CUSTOM_ENGINE, "カスタム"),
 ];
+
+pub const CUSTOM_ENGINE: &str = "Custom";
 
 // ── Search ──────────────────────────────────────────────────────────────────
 

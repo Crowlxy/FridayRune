@@ -27,7 +27,7 @@ pub mod dim {
     pub const MENU_ROW_HEIGHT: f32 = 36.0;
     pub const SETTINGS_WIDTH: f32 = 900.0;
     pub const SETTINGS_HEIGHT: f32 = 700.0;
-    pub const SETTINGS_SIDEBAR_WIDTH: f32 = 236.0;
+    pub const SETTINGS_SIDEBAR_WIDTH: f32 = 224.0;
     pub const SETTINGS_TITLEBAR_HEIGHT: f32 = 48.0;
     pub const NOTES_WIDTH: f32 = 560.0;
     pub const NOTES_HEIGHT: f32 = 400.0;
@@ -37,6 +37,8 @@ pub mod dim {
     pub const RADIUS_WINDOW: f32 = 10.0;
     pub const RADIUS_DIALOG: f32 = 8.0;
     pub const RADIUS_CONTROL: f32 = 8.0;
+    /// Fields, buttons and dropdowns on one line (28 px high).
+    pub const RADIUS_CONTROL_FIELD: f32 = 7.0;
     pub const RADIUS_ROW: f32 = 6.0;
     pub const RADIUS_CARD: f32 = 10.0;
     pub const RADIUS_MENU: f32 = 10.0;
@@ -72,12 +74,18 @@ pub mod typo {
     pub fn settings_section() -> TextStyle {
         TextStyle::new(12.0, 600.0).lh(16.0)
     }
+    /// Name of the page at the top of its content.
     pub fn settings_title() -> TextStyle {
-        TextStyle::new(15.0, 700.0).lh(20.0)
+        TextStyle::new(22.0, 600.0).lh(30.0)
     }
-    /// Settings sidebar row label.
+    /// Heading of one section of a Settings page.
+    pub fn settings_heading() -> TextStyle {
+        TextStyle::new(13.0, 600.0).lh(18.0)
+    }
+    /// Settings sidebar row label (400: at 500, Japanese falls to the semibold face while Latin
+    /// stays medium, and the two no longer match).
     pub fn sidebar_item() -> TextStyle {
-        TextStyle::new(13.0, 500.0).lh(17.0)
+        TextStyle::new(13.0, 400.0).lh(17.0)
     }
     pub fn sidebar_item_selected() -> TextStyle {
         TextStyle::new(13.0, 600.0).lh(17.0)
@@ -489,14 +497,33 @@ fn mix(a: Color, b: Color, k: f32) -> Color {
     }
 }
 
-/// Recessed sidebar plane of the opaque Settings window, derived from the palette's
-/// `surface_solid` so all 4 Dark + 4 Light palettes keep their hue (#202020 → ≈#18181A,
-/// #F3F3F3 → ≈#EAEAEC).
-pub fn sidebar_surface(t: &FridayTheme) -> Color {
+/// Tone laid over the Settings window under its sidebar; the window's own material (Acrylic or the
+/// palette's solid surface) stays the colour, so all 4 Dark + 4 Light palettes keep their hue.
+pub fn sidebar_veil(t: &FridayTheme) -> Color {
     if t.dark {
-        mix(t.surface_solid, Color::BLACK, 0.34)
+        Color::BLACK.alpha(0.18)
     } else {
-        mix(t.surface_solid, hex(0x8E8EA0), 0.085)
+        Color::BLACK.alpha(0.03)
+    }
+}
+
+/// The accent where it has to carry a state on its own (a switch that is on, the main button, the
+/// ring of a chosen card): the palette's neutral accent pushed towards the ink. Never blue
+/// (ADR-0149).
+pub fn accent_ink(t: &FridayTheme) -> Color {
+    if t.dark {
+        mix(t.neutral_accent, Color::WHITE, 0.68)
+    } else {
+        mix(t.neutral_accent, Color::BLACK, 0.82)
+    }
+}
+
+/// Text and marks on [`accent_ink`].
+pub fn on_accent_ink(t: &FridayTheme) -> Color {
+    if t.dark {
+        mix(t.surface_solid, Color::BLACK, 0.4)
+    } else {
+        Color::WHITE
     }
 }
 

@@ -69,7 +69,6 @@ pub struct LoadedSettings {
     pub quicklinks: Vec<QuicklinkConfig>,
     pub commands: Vec<CommandConfig>,
     pub web_search_engine: String,
-    pub web_search_custom_url: Option<String>,
     pub window_gap: i32,
     pub ai: AiConfig,
 }
@@ -478,6 +477,7 @@ impl LoadedSettings {
             .clamp(0, 32) as i32;
         s.window_gap = window_gap;
         s.web_search_engine = web_search_engine.clone();
+        s.web_search_custom_url = nested_str(&raw, "webSearch", "customUrl").unwrap_or_default();
         s.fallbacks_order = nested_str_list(&raw, "fallbacks", "order");
         s.fallbacks_disabled = nested_str_list(&raw, "fallbacks", "disabled");
 
@@ -527,7 +527,6 @@ impl LoadedSettings {
 
         Self {
             settings: s,
-            web_search_custom_url: nested_str(&raw, "webSearch", "customUrl"),
             raw,
             parse_failed,
             path: PathBuf::new(),
@@ -893,6 +892,15 @@ impl LoadedSettings {
             i64::from(s.window_gap.clamp(0, 32)),
         );
         set_nested_str(&mut self.raw, "webSearch", "engine", &s.web_search_engine);
+        // C# serializes with `WhenWritingNull`: no custom URL leaves no key.
+        match s.web_search_custom_url.trim() {
+            "" => {
+                if let Some(web) = self.raw.get_mut("webSearch").and_then(Value::as_object_mut) {
+                    web.remove("customUrl");
+                }
+            }
+            url => set_nested_str(&mut self.raw, "webSearch", "customUrl", url),
+        }
         let aliases_present = self
             .raw
             .get("applications")

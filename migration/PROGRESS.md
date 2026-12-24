@@ -422,3 +422,13 @@
   - `%SystemRoot%\System32`（および `%SystemRoot%\explorer.exe`）の標準管理ツール（`taskmgr.exe`, `control.exe`, `explorer.exe`, `devmgmt.msc`, `diskmgmt.msc`, `taskschd.msc`, `msconfig.exe`, `msinfo32.exe`, `mstsc.exe`, `SystemPropertiesAdvanced.exe`, `appwiz.cpl`, `ncpa.cpl`, `powercfg.cpl`, `mmsys.cpl`, `wf.msc`, `certmgr.msc`, `dxdiag.exe`、存在時のみ `gpedit.msc`）を実在確認・重複照合（表示名・英語名・`.lnk` リンク先ファイル名）のうえ登録または既存項目へエイリアスマージ。
   - `win32::shell_open_with` で `.cpl` 拡張子時は verb を null にし、`cplfile` 既定の `cplopen` で正常起動するよう修正。
   - Store アプリを含む主要アプリ（電卓・ペイント・Snipping Tool・Office・ブラウザ等）の日英エイリアスとスペース除去エイリアスを拡充。
+
+## 2026-12-24 — 設定画面の再設計と基本操作の抜けの修正（v0.4.5）
+
+- **設定の再設計（DEC-0043）**: ページ見出しとスイッチ、カードなしの行、ドロップダウン、確認ダイアログ、検索結果から該当行への移動。
+- **できなかった操作の追加**: クイックリンク・コマンド・スニペットの編集、コマンドの有効/無効、作業フォルダーの編集とファイル選択、登録フォルダーの深さ変更（1〜20、変更後に索引し直す）、独自の検索エンジン URL（`webSearch.customUrl`）、アプリの別名編集の取り消し。
+- **不具合の修正**:
+  - スニペット本文で Enter を押しても改行できない、前後の空白が消える。
+  - 戻る/進むで入力欄が前のページの値のまま残る。Esc が見えていないフォームを閉じる。
+  - ウィンドウ切り替えを開いた位置にマウスが止まっていると、そのカードが選ばれ切り替え先が変わる。実際に動かしたときだけ選ぶようにした（絞り込みで窓の大きさが変わるときも同じ）。
+- **テスト**: `settings_tests.rs` を新設（実際のポインターとキーの経路で操作する 13 件）。

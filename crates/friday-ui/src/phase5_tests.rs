@@ -343,6 +343,15 @@ impl Ui {
     }
 
     /// Scrolls the element into view, then clicks its centre.
+    /// Opens the dropdown `key` and picks its entry `index`.
+    fn choose(&mut self, key: &str, index: usize) {
+        self.settle();
+        self.click(key);
+        self.settle();
+        self.click(&format!("{key}-{index}"));
+        self.settle();
+    }
+
     fn click(&mut self, key: &str) {
         self.settle();
         // Settings draws its 48px titlebar over the scrolled page: a row under it is hidden.
@@ -420,8 +429,8 @@ fn file_search_renders_live_index_and_manages_folders() {
     assert!(ui.shows_text("最新"));
     assert!(!ui.shows_text("モック"), "no mock copy on the page");
     assert!(ui.has("fs-folder-0") && ui.has("fs-folder-1"));
-    assert!(ui.shows_text("C:\\Work") && ui.shows_text("深さ 8"));
-    assert!(ui.shows_text("W:\\Share") && ui.shows_text("深さ 3"));
+    assert!(ui.shows_text("C:\\Work") && ui.shows_text("8 階層"));
+    assert!(ui.shows_text("W:\\Share") && ui.shows_text("3 階層"));
 
     // 今すぐ再走査する → trigger_index_rescan, notice in the HUD, live 走査中… badge.
     ui.click(&format!("{}-control-run", row_key(cat, "今すぐ再走査する")));
@@ -505,12 +514,12 @@ fn ai_settings_render_live_providers_toggle_and_default() {
     ui.settle();
     assert!(ui.shows_text("既定にする"));
 
-    // 既定のモデル combo shows and cycles the enabled providers (codex, ollama now enabled).
+    // 既定のモデル lists the enabled providers (codex, ollama now enabled).
     let model = format!("{}-control", row_key(SettingsCategory::Ai, "既定のモデル"));
     assert!(ui.shows_text("Ollama"));
-    ui.click(&model);
+    ui.choose(&model, 0);
     assert_eq!(ui.take_log(), ["default codex"]);
-    ui.click(&model);
+    ui.choose(&model, 1);
     assert_eq!(ui.take_log(), ["default ollama"]);
 }
 
@@ -612,10 +621,14 @@ fn clipboard_search_backup_and_about_hooks() {
     let cat = SettingsCategory::Clipboard;
     ui.settings(cat);
     assert!(ui.shows_text("7 日"), "default retention from settings");
-    ui.click(&format!("{}-control", row_key(cat, "保存期間")));
+    ui.choose(&format!("{}-control", row_key(cat, "保存期間")), 2);
     assert_eq!(ui.state().backend.settings().clipboard_retention_days, 30);
     assert_eq!(ui.take_log(), ["settings gap=0 keep=30 engine=Google"]);
+    // Clearing cannot be undone, so it asks first.
     ui.click(&format!("{}-control-run", row_key(cat, "履歴をクリア")));
+    assert!(ui.take_log().is_empty());
+    ui.settle();
+    ui.click("dlg-confirm");
     assert_eq!(ui.take_log(), ["clear-clipboard"]);
     assert_eq!(
         ui.hud(),
@@ -625,8 +638,13 @@ fn clipboard_search_backup_and_about_hooks() {
     let cat = SettingsCategory::Fallbacks;
     ui.settings(cat);
     let engine = format!("{}-control", row_key(cat, "検索エンジン"));
-    for want in ["Bing", "DuckDuckGo", "YahooJapan", "Google"] {
-        ui.click(&engine);
+    for (index, want) in [
+        (1, "Bing"),
+        (2, "DuckDuckGo"),
+        (3, "YahooJapan"),
+        (0, "Google"),
+    ] {
+        ui.choose(&engine, index);
         assert_eq!(ui.state().backend.settings().web_search_engine, want);
     }
     assert_eq!(ui.take_log().len(), 4);

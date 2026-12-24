@@ -40,7 +40,9 @@ use friday_core::services::FridayBackend;
 use friday_core::settings::{
     DarkPalette, FridaySettings, LightPalette, SurfaceMaterial, ThemeMode, WindowMode,
 };
-use friday_ui::state::{SettingsCategory, SettingsEditor, window_shortcut};
+use friday_ui::state::{
+    SelectId, SettingsCategory, SettingsEditor, SettingsFormKind, window_shortcut,
+};
 use friday_ui::tokens::dim;
 use friday_ui::{FridayUiState, notes_view, palette_view, root_view, settings_view};
 use friday_ui_glass::UiGlassCompositor;
@@ -1328,6 +1330,47 @@ fn poll_shared_file_pick(s: &mut FridayUiState) -> bool {
     true
 }
 
+/// 「参照…」 of Settings › ファイル検索 and of the Command form: the folder or file picker on a
+/// worker thread, owned by the settings window.
+fn poll_path_pick(s: &mut FridayUiState) -> bool {
+    let Some(pick) = s.path_pick_requested.take() else {
+        return false;
+    };
+    let handles = UI_WINDOWS.with(|cell| {
+        let reg = cell.borrow();
+        let (settings, window) = reg.settings.as_ref()?;
+        #[cfg(windows)]
+        let owner = activation::raw_hwnd(window).unwrap_or(0);
+        #[cfg(not(windows))]
+        let owner = {
+            let _ = window;
+            0
+        };
+        Some((settings.clone(), owner))
+    });
+    let Some((settings, owner)) = handles else {
+        return false;
+    };
+    if let Err(error) = std::thread::Builder::new()
+        .name("friday-path-picker".into())
+        .spawn(move || {
+            let picked = if pick.is_folder() {
+                friday_backend::file_picker::pick_folder(owner)
+            } else {
+                friday_backend::file_picker::pick_command_file(owner)
+            };
+            match picked {
+                Ok(Some(path)) => settings.update(move |s, _| s.apply_picked_path(pick, &path)),
+                Ok(None) => {}
+                Err(error) => settings.update(move |s, _| s.set_hud(error, true)),
+            }
+        })
+    {
+        s.set_hud(error.to_string(), true);
+    }
+    true
+}
+
 fn make_settings_window(
     hub: &Rc<SharedBackendHub>,
     seq: u64,
@@ -1343,7 +1386,8 @@ fn make_settings_window(
             let dirty = s.poll_backend()
                 | notes_window::poll_folder_settings(s)
                 | poll_backup_pick(s)
-                | poll_shared_file_pick(s);
+                | poll_shared_file_pick(s)
+                | poll_path_pick(s);
             sync_hotkey_recording(s);
             // 「アンインストール」 began from Settings › 情報: quit like 「Friday を終了」.
             quit_if_requested(s);
@@ -2831,6 +2875,67 @@ fn main() {
             ("notes-trash", |s| {
                 s.open_window(FridayWindowKind::Notes);
                 s.note_trash = s.backend.notes().first().map(|note| note.id.clone());
+            }),
+            ("settings-quicklinks", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Quicklinks);
+            }),
+            ("settings-quicklinks-edit", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Quicklinks);
+                if let Some(q) = s.backend.quicklinks().first() {
+                    s.edit_quicklink(&q.id);
+                }
+            }),
+            ("settings-quicklinks-delete", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Quicklinks);
+                if let Some(q) = s.backend.quicklinks().first() {
+                    s.request_delete_definition(SettingsFormKind::Quicklink, &q.id, &q.name);
+                }
+            }),
+            ("settings-commands", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Commands);
+            }),
+            ("settings-commands-add", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Commands);
+                s.toggle_settings_form(SettingsFormKind::Command);
+            }),
+            ("settings-snippets", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Snippets);
+            }),
+            ("settings-snippets-edit-light", |s| {
+                s.backend.settings_mut().theme = ThemeMode::Light;
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Snippets);
+                if let Some(snippet) = s.settings_snippets().first() {
+                    s.open_snippet_editor(Some(&snippet.id), false);
+                }
+            }),
+            ("settings-select", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Fallbacks);
+                s.open_select(
+                    SelectId::SearchEngine,
+                    "setting-Fallbacks-1-control",
+                    "検索エンジン",
+                );
+            }),
+            ("settings-files", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::FileSearch);
+            }),
+            ("settings-notes-light", |s| {
+                s.backend.settings_mut().theme = ThemeMode::Light;
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Notes);
+            }),
+            ("settings-extensions", |s| {
+                s.open_window(FridayWindowKind::Settings);
+                s.navigate_settings(SettingsCategory::Extensions);
             }),
             ("settings-hotkey-record", |s| {
                 s.open_window(FridayWindowKind::Settings);

@@ -32,6 +32,8 @@ mod preview_tests;
 #[cfg(test)]
 mod scroll_tests;
 #[cfg(test)]
+mod settings_tests;
+#[cfg(test)]
 mod tests;
 
 pub use state::FridayUiState;

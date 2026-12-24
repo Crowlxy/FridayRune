@@ -1659,7 +1659,20 @@ fn quicklinks_list_toggle_add_and_delete() {
     ui.settle();
     assert!(ui.has("ql-1"));
 
+    // Deleting asks first; キャンセル and Esc keep the entry.
     ui.click("ql-0-delete");
+    ui.settle();
+    ui.click("dlg-cancel");
+    ui.settle();
+    ui.click("ql-0-delete");
+    ui.settle();
+    ui.key(Key::Escape);
+    ui.settle();
+    assert!(!ui.has("confirm-dialog") && ui.has("ql-1"));
+    assert!(!ui.logged("delete-quicklink ql:portal"));
+    ui.click("ql-0-delete");
+    ui.settle();
+    ui.click("dlg-confirm");
     assert!(ui.logged("delete-quicklink ql:portal"));
 }
 
@@ -1678,7 +1691,12 @@ fn commands_and_snippets_are_managed_through_the_backend() {
     assert!(ui.logged("save-command cmd:user-1 ログ notepad.exe app.log"));
     ui.settle();
     assert!(ui.has("cmd-0"));
+    ui.click("cmd-0-switch");
+    assert!(!ui.state().backend.custom_commands()[0].enabled);
+    ui.settle();
     ui.click("cmd-0-delete");
+    ui.settle();
+    ui.click("dlg-confirm");
     assert!(ui.logged("delete-command cmd:user-1"));
 
     open_settings(&mut ui, SettingsCategory::Snippets);
@@ -1832,20 +1850,19 @@ fn fallbacks_reorder_hide_and_pick_a_browser() {
     assert_eq!(ui.state().backend.settings().fallbacks_disabled, ["ai"]);
     ui.click("fallback-2-switch");
     assert!(ui.state().backend.settings().fallbacks_disabled.is_empty());
-    ui.run(|s| {
-        s.cycle_browser();
-        assert_eq!(
-            s.backend.settings().browser.as_deref(),
-            Some("Google Chrome")
-        );
-        s.cycle_browser();
-        s.cycle_browser();
-        assert_eq!(
-            s.backend.settings().browser,
-            None,
-            "wraps to Windows' default"
-        );
-    });
+    // The dropdown lists Windows' default first, then the registered browsers.
+    ui.click("setting-Fallbacks-2-control");
+    ui.settle();
+    ui.click("setting-Fallbacks-2-control-1");
+    assert_eq!(
+        ui.state().backend.settings().browser.as_deref(),
+        Some("Google Chrome")
+    );
+    ui.settle();
+    ui.click("setting-Fallbacks-2-control");
+    ui.settle();
+    ui.click("setting-Fallbacks-2-control-0");
+    assert_eq!(ui.state().backend.settings().browser, None);
 }
 
 #[test]
@@ -2986,11 +3003,16 @@ fn ai_settings_choose_models_edit_locations_and_hide_models() {
     assert!(ui.has("ai-provider-claude-location-input-box"));
     assert!(ui.has("ai-model-claude-opus-switch"));
 
-    // 自動 → Claude · 既定 → Claude · opus → 自動.
-    ui.run(|s| s.cycle_ai_model_choice());
-    ui.run(|s| s.cycle_ai_model_choice());
+    // 自動 / Claude · 既定 / Claude · opus.
+    let choose = |ui: &mut Ui, index: usize| {
+        ui.run(move |s| {
+            s.open_select(crate::state::SelectId::AiModel, "model", "既定のモデル");
+            s.choose_select(index);
+        });
+    };
+    choose(&mut ui, 2);
     assert!(ui.log.borrow().iter().any(|e| e == "ai-model claude opus"));
-    ui.run(|s| s.cycle_ai_model_choice());
+    choose(&mut ui, 0);
     assert_eq!(
         ui.log.borrow().last().map(String::as_str),
         Some("ai-model  ")

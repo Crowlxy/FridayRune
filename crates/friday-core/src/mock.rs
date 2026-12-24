@@ -7,9 +7,10 @@
 
 use crate::models::{
     ActionEntry, AiTurn, AiTurnStatus, ArgumentSpec, ClipboardEntry, ClipboardTypeFilter,
-    FileTypeFilter, FolderChildPreview, FridayWindowKind, IconHint, InfoRow, ItemId, ItemKind,
-    MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData, SearchItem, SearchPage,
-    SearchStatus, SnippetEntry, SwitcherWindowItem, TaskEntry, TileTone,
+    CustomCommandEntry, FileTypeFilter, FolderChildPreview, FridayWindowKind, IconHint, InfoRow,
+    ItemId, ItemKind, MatchRange, NoteDocument, PaletteMode, PreviewContent, PreviewData,
+    QuicklinkEntry, SearchItem, SearchPage, SearchStatus, SnippetEntry, SwitcherWindowItem,
+    TaskEntry, TileTone,
 };
 use crate::services::{
     ActionResult, ActionService, FridayBackend, PreviewService, SearchService, WorkspaceService,
@@ -27,6 +28,8 @@ pub struct MockBackend {
     pub notes: Vec<NoteDocument>,
     pub switcher_windows: Vec<SwitcherWindowItem>,
     pub ai_turns: Vec<AiTurn>,
+    pub quicklinks: Vec<QuicklinkEntry>,
+    pub custom_commands: Vec<CustomCommandEntry>,
     pub simulate_content_loading: bool,
     pub simulate_share_disconnected: bool,
 }
@@ -762,6 +765,30 @@ impl MockBackend {
             notes,
             switcher_windows,
             ai_turns,
+            quicklinks: [
+                ("ql:portal", "社内ポータル", "https://portal.example.co.jp"),
+                (
+                    "ql:search",
+                    "社内ポータルで検索",
+                    "https://portal.example.co.jp/search?q={query}",
+                ),
+                ("ql:share", "営業部の共有フォルダ", "W:\\営業部\\見積"),
+            ]
+            .map(|(id, name, link)| QuicklinkEntry {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                link: link.to_owned(),
+                enabled: true,
+            })
+            .into(),
+            custom_commands: vec![CustomCommandEntry {
+                id: "cmd:log".to_owned(),
+                name: "ログを開く".to_owned(),
+                file: "notepad.exe".to_owned(),
+                args: "%LOCALAPPDATA%\\Friday\\friday.log".to_owned(),
+                working_directory: String::new(),
+                enabled: true,
+            }],
             simulate_content_loading: false,
             simulate_share_disconnected: false,
         }
@@ -1736,7 +1763,67 @@ impl WorkspaceService for MockBackend {
     }
 }
 
+/// Replaces the entry with the same id, or adds a new one under a fresh `{prefix}:{n}` id.
+fn upsert<T>(list: &mut Vec<T>, mut entry: T, prefix: &str, id: fn(&mut T) -> &mut String) {
+    if id(&mut entry).is_empty() {
+        *id(&mut entry) = format!("{prefix}:{}", list.len() + 1);
+    }
+    let key = id(&mut entry).clone();
+    match list.iter_mut().position(|e| *id(e) == key) {
+        Some(at) => list[at] = entry,
+        None => list.push(entry),
+    }
+}
+
 impl FridayBackend for MockBackend {
+    fn quicklinks(&self) -> Vec<QuicklinkEntry> {
+        self.quicklinks.clone()
+    }
+
+    fn save_quicklink(&mut self, entry: QuicklinkEntry) -> Result<(), String> {
+        upsert(&mut self.quicklinks, entry, "ql", |q| &mut q.id);
+        Ok(())
+    }
+
+    fn delete_quicklink(&mut self, id: &str) -> Result<(), String> {
+        self.quicklinks.retain(|q| q.id != id);
+        Ok(())
+    }
+
+    fn save_snippet(&mut self, entry: SnippetEntry) -> Result<(), String> {
+        upsert(&mut self.snippets, entry, "snip", |s| &mut s.id.0);
+        Ok(())
+    }
+
+    fn delete_snippet(&mut self, id: &str) -> Result<(), String> {
+        self.snippets.retain(|s| s.id.0 != id);
+        Ok(())
+    }
+
+    fn set_snippet_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        match self.snippets.iter_mut().find(|s| s.id.0 == id) {
+            Some(snippet) => {
+                snippet.enabled = enabled;
+                Ok(())
+            }
+            None => Err("スニペットが見つかりません".to_owned()),
+        }
+    }
+
+    fn custom_commands(&self) -> Vec<CustomCommandEntry> {
+        self.custom_commands.clone()
+    }
+
+    fn save_custom_command(&mut self, entry: CustomCommandEntry) -> Result<(), String> {
+        upsert(&mut self.custom_commands, entry, "cmd", |c| &mut c.id);
+        Ok(())
+    }
+
+    fn delete_custom_command(&mut self, id: &str) -> Result<(), String> {
+        self.custom_commands.retain(|c| c.id != id);
+        Ok(())
+    }
+
     fn fallback_destinations(&self) -> Vec<(String, String)> {
         use crate::palette::{FallbackEntry, FallbackKind, order_and_filter_fallbacks};
         let entries = [

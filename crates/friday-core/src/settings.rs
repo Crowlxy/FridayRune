@@ -382,6 +382,10 @@ pub struct FridaySettings {
     pub ai_default_provider: String,
     #[serde(default = "default_web_search_engine")]
     pub web_search_engine: String,
+    /// URL template of the `Custom` engine, with `{query}` or `{argument}` (C#
+    /// `webSearch.customUrl`). Empty while none is set.
+    #[serde(default)]
+    pub web_search_custom_url: String,
     #[serde(default)]
     pub fallbacks_order: Vec<String>,
     #[serde(default)]
@@ -484,6 +488,7 @@ impl Default for FridaySettings {
             ai_quick_ask_tab: false,
             ai_default_provider: String::new(),
             web_search_engine: default_web_search_engine(),
+            web_search_custom_url: String::new(),
             fallbacks_order: Vec::new(),
             fallbacks_disabled: Vec::new(),
             browser: None,

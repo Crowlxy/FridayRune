@@ -34,8 +34,10 @@ use crate::tokens::dim;
 
 mod ai_actions;
 mod notes;
+mod select;
 
 pub use ai_actions::AiActionState;
+pub use select::{SelectId, SelectOption, SelectValue, SettingsSelect};
 
 /// Settings tab enum matching `SettingsCatalog.cs` (all 20 categories across 4 sections).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -289,7 +291,10 @@ pub struct FridayUiState {
     pub settings_tab: SettingsCategory,
     pub settings_search: TextEdit,
     pub window_gap_input: TextEdit,
-    pub window_cycle_menu_open: bool,
+    /// The open dropdown (`None` = all closed).
+    pub settings_select: Option<SettingsSelect>,
+    /// Settings › 検索アクション: URL of the 「カスタム」 search engine.
+    pub search_url_input: TextEdit,
     pub settings_history: Vec<SettingsCategory>,
     pub settings_history_pos: usize,
     pub recording_hotkey: bool,
@@ -314,7 +319,9 @@ pub struct FridayUiState {
     pub settings_form_edit: Option<ItemId>,
     pub snippet_form_show_confirmation: bool,
     /// Field drafts of `settings_form` (meaning per kind, see [`SettingsFormKind::fields`]).
-    pub settings_form_fields: [TextEdit; 3],
+    pub settings_form_fields: [TextEdit; SETTINGS_FORM_FIELDS],
+    /// What the app shell's file or folder picker is asked for on its next poll.
+    pub path_pick_requested: Option<PathPick>,
     /// Settings › クリップボード 「除外」 add field (`KeePass.exe` or a title pattern).
     pub clip_exclusion_input: TextEdit,
     /// Settings › 共有定義: path field for 「追加」.
@@ -544,7 +551,8 @@ impl FridayUiState {
             settings_tab: SettingsCategory::General,
             settings_search: TextEdit::new(""),
             window_gap_input,
-            window_cycle_menu_open: false,
+            settings_select: None,
+            search_url_input: TextEdit::new(""),
             settings_history: vec![SettingsCategory::General],
             settings_history_pos: 0,
             recording_hotkey: false,
@@ -560,7 +568,8 @@ impl FridayUiState {
             pending_settings_editor: None,
             settings_form_edit: None,
             snippet_form_show_confirmation: false,
-            settings_form_fields: [TextEdit::new(""), TextEdit::new(""), TextEdit::new("")],
+            settings_form_fields: std::array::from_fn(|_| TextEdit::new("")),
+            path_pick_requested: None,
             backup_export: BackupCategory::ALL
                 .into_iter()
                 .filter(|c| c.included_by_default())
@@ -3109,6 +3118,9 @@ impl FridayUiState {
             }
             _ => {}
         }
+        if confirmed && let Some(done) = self.delete_definition(action_id, target) {
+            return done;
+        }
         if action_id == CLIPBOARD_CLEAR_ALL {
             if !confirmed {
                 self.request_clear_clipboard_history();
@@ -3193,14 +3205,7 @@ impl FridayUiState {
     // ── Settings ───────────────────────────────────────────────────────────────
 
     pub fn navigate_settings(&mut self, tab: SettingsCategory) {
-        self.window_cycle_menu_open = false;
-        if tab == SettingsCategory::WindowManagement {
-            self.window_gap_input = TextEdit::new(self.backend.settings().window_gap.to_string());
-        }
-        if tab == SettingsCategory::Ai {
-            self.show_ai_settings();
-        }
-        self.recording_hotkey = false;
+        self.enter_settings_tab(tab);
         if self.settings_tab == tab {
             return;
         }
@@ -3212,14 +3217,31 @@ impl FridayUiState {
         self.settings_tab = tab;
     }
 
+    /// What every way of reaching `tab` (sidebar, back / forward, the palette) does: closes
+    /// what belongs to the page being left and re-reads the fields that mirror a setting.
+    fn enter_settings_tab(&mut self, tab: SettingsCategory) {
+        self.settings_select = None;
+        self.cancel_hotkey_recording();
+        match tab {
+            SettingsCategory::WindowManagement => {
+                self.window_gap_input =
+                    TextEdit::new(self.backend.settings().window_gap.to_string());
+            }
+            SettingsCategory::Fallbacks => {
+                self.search_url_input =
+                    TextEdit::new(self.backend.settings().web_search_custom_url.clone());
+            }
+            SettingsCategory::Ai => self.show_ai_settings(),
+            _ => {}
+        }
+    }
+
     pub fn settings_back(&mut self) {
         if self.settings_history_pos > 0 {
             self.settings_history_pos -= 1;
             self.settings_tab = self.settings_history[self.settings_history_pos];
             self.settings_pulse = None;
-            if self.settings_tab == SettingsCategory::Ai {
-                self.show_ai_settings();
-            }
+            self.enter_settings_tab(self.settings_tab);
         }
     }
 
@@ -3228,9 +3250,7 @@ impl FridayUiState {
             self.settings_history_pos += 1;
             self.settings_tab = self.settings_history[self.settings_history_pos];
             self.settings_pulse = None;
-            if self.settings_tab == SettingsCategory::Ai {
-                self.show_ai_settings();
-            }
+            self.enter_settings_tab(self.settings_tab);
         }
     }
 
@@ -3267,22 +3287,6 @@ impl FridayUiState {
             }
             Err(error) => self.set_hud(error, true),
         }
-    }
-
-    /// 「既定のモデル」 combo: steps through the model choices (C# `AiModelChoices`).
-    pub fn cycle_ai_model_choice(&mut self) {
-        let choices = self.backend.ai_model_choices();
-        if choices.is_empty() {
-            return;
-        }
-        let next = choices
-            .iter()
-            .position(|c| c.selected)
-            .map_or(0, |i| (i + 1) % choices.len());
-        let choice = &choices[next];
-        self.backend
-            .set_ai_model_choice(&choice.provider, &choice.model);
-        self.set_hud(format!("既定のモデルを {} にしました", choice.title), false);
     }
 
     pub fn mock_toggle(&self, id: &'static str, default: bool) -> bool {
@@ -3338,6 +3342,23 @@ impl FridayUiState {
             self.folder_input_open = false;
         }
         self.show_result(r);
+    }
+
+    /// A path chosen in the app shell's picker goes where it was asked for.
+    pub fn apply_picked_path(&mut self, pick: PathPick, path: &str) {
+        match pick {
+            PathPick::SearchFolder => {
+                self.folder_input = TextEdit::new(path);
+                self.submit_folder_input();
+            }
+            PathPick::CommandFile | PathPick::CommandFolder => {
+                // The form may have been closed or replaced while the dialog was up.
+                if self.settings_form == Some(SettingsFormKind::Command) {
+                    let field = if pick == PathPick::CommandFile { 1 } else { 3 };
+                    self.settings_form_fields[field] = TextEdit::new(path);
+                }
+            }
+        }
     }
 
     pub fn remove_registered_folder(&mut self, path: &str) {
@@ -3584,6 +3605,12 @@ impl FridayUiState {
         self.app_alias_input.focused = true;
     }
 
+    /// Closes the alias field without saving it.
+    pub fn cancel_app_alias_edit(&mut self) {
+        self.app_alias_id = None;
+        self.app_alias_input = TextEdit::new("");
+    }
+
     /// Saves the alias field (C# `ApplicationPreferences.Update`); empty removes the aliases.
     pub fn commit_app_alias_edit(&mut self) {
         let Some(id) = self.app_alias_id.take() else {
@@ -3634,23 +3661,21 @@ impl FridayUiState {
         }
     }
 
-    /// Settings › 検索アクション › ブラウザ: the next of Windows' default and the registered
-    /// browsers (a configured browser that is no longer installed stays in the cycle).
-    pub fn cycle_browser(&mut self) {
-        let keys = browser_choices(
-            self.backend.settings().browser.as_deref(),
-            self.backend.registered_browsers(),
-        );
-        let current = self.backend.settings().browser.clone();
-        let i = keys
-            .iter()
-            .position(|(k, _)| {
-                k.as_deref().map(str::to_ascii_lowercase)
-                    == current.as_deref().map(str::to_ascii_lowercase)
-            })
-            .map_or(0, |i| (i + 1) % keys.len());
-        self.backend.settings_mut().browser = keys[i].0.clone();
-        self.notify_settings_changed();
+    /// Saves the 「カスタム」 search URL; one that Web 検索 could not fill shows why instead.
+    pub fn save_search_url(&mut self) -> bool {
+        let url = self.search_url_input.text.trim().to_owned();
+        if let Some(problem) = search_url_problem(&url) {
+            self.set_hud(problem, true);
+            return false;
+        }
+        if url != self.backend.settings().web_search_custom_url {
+            self.backend.settings_mut().web_search_custom_url = url;
+            if !self.notify_settings_changed() {
+                return false;
+            }
+        }
+        self.set_hud("検索エンジンの URL を保存しました", false);
+        true
     }
 
     /// Removes entry `index` of the excluded apps (`app`) or window titles.
@@ -3768,17 +3793,40 @@ impl FridayUiState {
 
     /// Opens (or closes, when already open) the inline 「〜を追加…」 form of `kind`.
     pub fn toggle_settings_form(&mut self, kind: SettingsFormKind) {
-        self.settings_form_edit = None;
-        self.snippet_form_show_confirmation = false;
-        if self.settings_form == Some(kind) {
-            self.settings_form = None;
+        // Asking to add while a definition is being edited switches to an empty form.
+        let close = self.settings_form == Some(kind) && self.settings_form_edit.is_none();
+        self.close_settings_form();
+        if close {
             return;
         }
         self.settings_form = Some(kind);
-        for f in &mut self.settings_form_fields {
-            f.clear();
-        }
         self.settings_form_fields[0].focused = true;
+    }
+
+    /// Closes the add / edit form and forgets its drafts.
+    pub fn close_settings_form(&mut self) {
+        self.settings_form = None;
+        self.settings_form_edit = None;
+        self.snippet_form_show_confirmation = false;
+        for f in &mut self.settings_form_fields {
+            *f = TextEdit::new("");
+        }
+    }
+
+    /// Whether every required field of the open form has text.
+    pub fn settings_form_complete(&self) -> bool {
+        self.settings_form.is_some_and(|kind| {
+            kind.fields()
+                .iter()
+                .zip(&self.settings_form_fields)
+                .all(|(spec, field)| !spec.required || !field.text.trim().is_empty())
+        })
+    }
+
+    /// Inserts `token` (`{date}`, …) at the caret of the snippet body being edited.
+    pub fn insert_snippet_token(&mut self, token: &str) {
+        self.settings_form_fields[2].insert(token);
+        self.settings_form_fields[2].focused = true;
     }
 
     /// Saves the open form through the backend (`save_quicklink` / `save_custom_command` /
@@ -3792,9 +3840,13 @@ impl FridayUiState {
             .iter()
             .map(|f| f.text.trim().to_owned())
             .collect();
-        let required = kind.fields();
-        if let Some(missing) = (0..required.len()).find(|&i| required[i].2 && v[i].is_empty()) {
-            self.set_hud(format!("{}を入力してください", required[missing].0), true);
+        if let Some(missing) = kind
+            .fields()
+            .iter()
+            .zip(&v)
+            .find(|(spec, value)| spec.required && value.is_empty())
+        {
+            self.set_hud(format!("{}を入力してください", missing.0.label), true);
             return false;
         }
         let r = match kind {
@@ -3841,21 +3893,29 @@ impl FridayUiState {
                 entry.name.clone_from(&v[0]);
                 entry.file.clone_from(&v[1]);
                 entry.args.clone_from(&v[2]);
+                entry.working_directory.clone_from(&v[3]);
                 self.backend.save_custom_command(entry)
             }
             SettingsFormKind::Snippet => {
-                let snippets = self.backend.search_snippets("");
-                let edited = self
-                    .settings_form_edit
-                    .as_ref()
-                    .and_then(|id| snippets.iter().find(|s| &s.id == id && !s.shared));
+                let snippets = self.settings_snippets();
+                let edited = match &self.settings_form_edit {
+                    Some(id) => match snippets.iter().find(|s| &s.id == id && !s.shared) {
+                        Some(entry) => Some(entry),
+                        None => {
+                            self.set_hud("スニペットが見つかりません", true);
+                            return false;
+                        }
+                    },
+                    None => None,
+                };
                 let taken: Vec<String> = snippets.iter().map(|s| s.id.0.clone()).collect();
                 self.backend.save_snippet(SnippetEntry {
                     id: edited
                         .map_or_else(|| ItemId(unique_id("snip:user-", &taken)), |s| s.id.clone()),
                     name: v[0].clone(),
                     keyword: (!v[1].is_empty()).then(|| v[1].clone()),
-                    template: v[2].clone(),
+                    // As typed: line breaks and spaces around the text belong to it.
+                    template: self.settings_form_fields[2].text.clone(),
                     shared: false,
                     enabled: edited.is_none_or(|s| s.enabled),
                     show_confirmation: self.snippet_form_show_confirmation,
@@ -3865,15 +3925,12 @@ impl FridayUiState {
         };
         match r {
             Ok(()) => {
-                self.settings_form = None;
-                for f in &mut self.settings_form_fields {
-                    f.clear();
-                }
-                let verb = if self.settings_form_edit.take().is_some() {
+                let verb = if self.settings_form_edit.is_some() {
                     "保存"
                 } else {
                     "追加"
                 };
+                self.close_settings_form();
                 self.set_hud(format!("「{}」を{verb}しました", v[0]), false);
                 self.refresh_results();
                 true
@@ -3921,7 +3978,7 @@ impl FridayUiState {
                     SettingsCategory::Quicklinks,
                     SettingsFormKind::Quicklink,
                     q.id,
-                    [q.name, q.link, String::new()],
+                    [q.name, q.link, String::new(), String::new()],
                 )
             }
             Some(item) if item.kind == ItemKind::Command => {
@@ -3935,7 +3992,7 @@ impl FridayUiState {
                     SettingsCategory::Commands,
                     SettingsFormKind::Command,
                     c.id,
-                    [c.name, c.file, c.args],
+                    [c.name, c.file, c.args, c.working_directory],
                 )
             }
             _ => return false,
@@ -3985,6 +4042,7 @@ impl FridayUiState {
                     *field = TextEdit::new(value);
                 }
                 self.settings_form_fields[0].focused = true;
+                self.settings_select = None;
                 self.pending_focus = Some("settings-form-field-0".to_owned());
             }
         }
@@ -3994,10 +4052,11 @@ impl FridayUiState {
     /// `DuplicateSnippet`): editing keeps its ID; a duplicate of a shared one becomes a new
     /// personal snippet 「名前（コピー）」; `None` starts an empty one. The palette hides.
     pub fn open_snippet_editor(&mut self, id: Option<&ItemId>, duplicate: bool) -> bool {
+        // Search leaves out switched-off snippets, and the Settings list leaves out shared ones.
         let snippet = id.and_then(|id| {
-            self.backend
-                .search_snippets("")
+            self.settings_snippets()
                 .into_iter()
+                .chain(self.backend.search_snippets(""))
                 .find(|s| &s.id == id)
         });
         match (&snippet, duplicate) {
@@ -4007,20 +4066,18 @@ impl FridayUiState {
             _ => {}
         }
         let show_confirmation = snippet.as_ref().is_some_and(|s| s.show_confirmation);
-        let values = snippet.as_ref().map_or_else(
-            || [String::new(), String::new(), String::new()],
-            |s| {
-                [
-                    if duplicate {
-                        format!("{}（コピー）", s.name)
-                    } else {
-                        s.name.clone()
-                    },
-                    s.keyword.clone().unwrap_or_default(),
-                    s.template.clone(),
-                ]
-            },
-        );
+        let values = snippet.as_ref().map_or_else(Default::default, |s| {
+            [
+                if duplicate {
+                    format!("{}（コピー）", s.name)
+                } else {
+                    s.name.clone()
+                },
+                s.keyword.clone().unwrap_or_default(),
+                s.template.clone(),
+                String::new(),
+            ]
+        });
         let id = if duplicate {
             None
         } else {
@@ -4035,6 +4092,75 @@ impl FridayUiState {
                 show_confirmation,
             },
         )
+    }
+
+    /// Settings › Quicklinks 「編集」: opens the form filled from Quicklink `id`.
+    pub fn edit_quicklink(&mut self, id: &str) {
+        if let Some(q) = self.backend.quicklinks().into_iter().find(|q| q.id == id) {
+            self.apply_settings_editor(SettingsEditor::Form {
+                kind: SettingsFormKind::Quicklink,
+                id: Some(ItemId(q.id)),
+                values: [q.name, q.link, String::new(), String::new()],
+                show_confirmation: false,
+            });
+        }
+    }
+
+    /// Settings › Commands 「編集」: opens the form filled from Command `id`.
+    pub fn edit_custom_command(&mut self, id: &str) {
+        let commands = self.backend.custom_commands();
+        if let Some(c) = commands.into_iter().find(|c| c.id == id) {
+            self.apply_settings_editor(SettingsEditor::Form {
+                kind: SettingsFormKind::Command,
+                id: Some(ItemId(c.id)),
+                values: [c.name, c.file, c.args, c.working_directory],
+                show_confirmation: false,
+            });
+        }
+    }
+
+    /// Settings › Commands: enables / disables a Command (persisted with `save_custom_command`).
+    pub fn toggle_custom_command_enabled(&mut self, id: &str) {
+        let commands = self.backend.custom_commands();
+        let Some(mut c) = commands.into_iter().find(|c| c.id == id) else {
+            return;
+        };
+        c.enabled = !c.enabled;
+        let r = self.backend.save_custom_command(c);
+        self.report_unit(r, None);
+    }
+
+    /// Asks before deleting definition `id`: there is no undo.
+    pub fn request_delete_definition(&mut self, kind: SettingsFormKind, id: &str, name: &str) {
+        self.settings_select = None;
+        self.cancel_hotkey_recording();
+        self.confirm_dialog = Some(ConfirmDialog {
+            title: format!("「{name}」を削除しますか？"),
+            message: "この操作は取り消せません。".to_owned(),
+            confirm_label: "削除".to_owned(),
+            cancel_label: "キャンセル".to_owned(),
+            destructive: true,
+            default_confirm: false,
+            pending_action_id: kind.delete_action().to_owned(),
+            pending_target_id: ItemId::from(id),
+        });
+    }
+
+    /// Runs a confirmed [`Self::request_delete_definition`]. `None`: `action` is something else.
+    fn delete_definition(&mut self, action: &str, id: &ItemId) -> Option<bool> {
+        let kind = SettingsFormKind::ALL
+            .into_iter()
+            .find(|k| k.delete_action() == action)?;
+        self.confirm_dialog = None;
+        if self.settings_form == Some(kind) && self.settings_form_edit.as_ref() == Some(id) {
+            self.close_settings_form();
+        }
+        match kind {
+            SettingsFormKind::Quicklink => self.delete_quicklink(&id.0),
+            SettingsFormKind::Command => self.delete_custom_command(&id.0),
+            SettingsFormKind::Snippet => self.delete_snippet(&id.0),
+        }
+        Some(true)
     }
 
     /// Settings › Quicklinks: enables / disables a Quicklink (persisted with `save_quicklink`).
@@ -4200,26 +4326,6 @@ impl FridayUiState {
             message: format!("既定の AI を {name} にしました"),
             is_error: false,
         });
-    }
-
-    /// 「既定のモデル」 combo: steps through the enabled providers (all of them when none is on).
-    pub fn cycle_ai_default_provider(&mut self) {
-        let providers = self.backend.ai_providers();
-        let enabled: Vec<&AiProviderSummary> = providers.iter().filter(|p| p.enabled).collect();
-        let pool = if enabled.is_empty() {
-            providers.iter().collect()
-        } else {
-            enabled
-        };
-        if pool.is_empty() {
-            return;
-        }
-        let cur = self.default_ai_provider().map(|p| p.id);
-        let next = cur
-            .and_then(|c| pool.iter().position(|p| p.id == c))
-            .map_or(0, |i| (i + 1) % pool.len());
-        let id = pool[next].id.clone();
-        self.set_ai_default_provider(&id);
     }
 
     pub fn toggle_ai_provider(&mut self, id: &str) {
@@ -4480,30 +4586,132 @@ pub enum SettingsEditor {
     Form {
         kind: SettingsFormKind,
         id: Option<ItemId>,
-        values: [String; 3],
+        values: [String; SETTINGS_FORM_FIELDS],
         show_confirmation: bool,
     },
 }
 
+/// One text field of a [`SettingsFormKind`] form.
+pub struct FormField {
+    pub label: &'static str,
+    pub placeholder: &'static str,
+    /// Shown under the field ("" = none).
+    pub hint: &'static str,
+    pub required: bool,
+}
+
+const fn form_field(
+    label: &'static str,
+    placeholder: &'static str,
+    hint: &'static str,
+    required: bool,
+) -> FormField {
+    FormField {
+        label,
+        placeholder,
+        hint,
+        required,
+    }
+}
+
+/// Most fields any form has.
+pub const SETTINGS_FORM_FIELDS: usize = 4;
+
 impl SettingsFormKind {
-    /// Field (label, placeholder, required) triples in `settings_form_fields` order.
-    pub fn fields(self) -> &'static [(&'static str, &'static str, bool)] {
+    pub const ALL: [Self; 3] = [Self::Quicklink, Self::Command, Self::Snippet];
+
+    /// Fields in `settings_form_fields` order.
+    pub fn fields(self) -> &'static [FormField] {
+        const QUICKLINK: &[FormField] = &[
+            form_field("名前", "社内ポータルで検索", "", true),
+            form_field(
+                "リンク",
+                "https://example.com/search?q={query}",
+                "URL、ファイル、フォルダを指定できます。{query} を入れると、開くときに文字を入力できます。",
+                true,
+            ),
+        ];
+        const COMMAND: &[FormField] = &[
+            form_field("名前", "ログを開く", "", true),
+            form_field("実行ファイル", "notepad.exe", "", true),
+            form_field("引数", "%LOCALAPPDATA%\\Friday\\friday.log", "", false),
+            form_field("作業フォルダ", "C:\\Projects", "", false),
+        ];
+        const SNIPPET: &[FormField] = &[
+            form_field("名前", "署名", "", true),
+            form_field(
+                "キーワード",
+                ";sig",
+                "入力すると、定型文に置き換わります。",
+                false,
+            ),
+            form_field("定型文", "よろしくお願いいたします。", "", true),
+        ];
         match self {
-            Self::Quicklink => &[
-                ("名前", "社内ポータルで検索", true),
-                ("リンク", "https://example.com/search?q={引数}", true),
-            ],
-            Self::Command => &[
-                ("名前", "ログを開く", true),
-                ("実行ファイル", "notepad.exe", true),
-                ("引数", "%LOCALAPPDATA%\\Friday\\logs", false),
-            ],
-            Self::Snippet => &[
-                ("名前", "署名", true),
-                ("キーワード", ";sig", false),
-                ("定型文", "よろしくお願いいたします。", true),
-            ],
+            Self::Quicklink => QUICKLINK,
+            Self::Command => COMMAND,
+            Self::Snippet => SNIPPET,
         }
+    }
+
+    /// What one definition is called.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Self::Quicklink => "Quicklink",
+            Self::Command => "Command",
+            Self::Snippet => "スニペット",
+        }
+    }
+
+    /// The Settings page the form lives on.
+    pub fn category(self) -> SettingsCategory {
+        match self {
+            Self::Quicklink => SettingsCategory::Quicklinks,
+            Self::Command => SettingsCategory::Commands,
+            Self::Snippet => SettingsCategory::Snippets,
+        }
+    }
+
+    /// `ConfirmDialog::pending_action_id` of its deletion.
+    fn delete_action(self) -> &'static str {
+        match self {
+            Self::Quicklink => "settings:delete-quicklink",
+            Self::Command => "settings:delete-command",
+            Self::Snippet => "settings:delete-snippet",
+        }
+    }
+}
+
+/// What a 「参照…」 button fills in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathPick {
+    /// Settings › ファイル検索 「フォルダを追加」.
+    SearchFolder,
+    /// The program of the Command form.
+    CommandFile,
+    /// The working folder of the Command form.
+    CommandFolder,
+}
+
+impl PathPick {
+    pub fn is_folder(self) -> bool {
+        self != Self::CommandFile
+    }
+}
+
+/// Why Web 検索 could not use `url` (`None`: it can), in the backend's order of checks.
+pub fn search_url_problem(url: &str) -> Option<&'static str> {
+    let scheme = url.split_once("://").map(|(scheme, _)| scheme);
+    if url.is_empty() {
+        Some("検索エンジンの URL を入力してください")
+    } else if !scheme
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    {
+        Some("URL は http:// か https:// で始めてください")
+    } else if !friday_core::template::quicklink_has_arguments(url) {
+        Some("URL に {query} を入れてください")
+    } else {
+        None
     }
 }
 

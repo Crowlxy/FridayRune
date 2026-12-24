@@ -11,7 +11,7 @@ use friday_core::window_layout::window_switch_index_of_number;
 use rune::{Key, KeyEvent, PhysicalKeyCode, Tx};
 
 use crate::palette::overlays::LEFT_MENU_ITEMS;
-use crate::state::{FridayUiState, NoteFormat};
+use crate::state::{FridayUiState, NoteFormat, SettingsCategory};
 
 /// The character of a Ctrl/Cmd chord (`Ctrl+K` → `'k'`), in either form Rune delivers it.
 pub fn command_char(ev: &KeyEvent) -> Option<char> {
@@ -786,9 +786,16 @@ pub fn reveal_selection(s: &FridayUiState, tx: &mut Tx) {
 }
 
 fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mut Tx) -> bool {
-    if s.window_cycle_menu_open && ev.key == Key::Escape {
-        s.window_cycle_menu_open = false;
+    // The dialog and the open dropdown hear their keys first through the element tree; this
+    // keeps the page's own shortcuts out while either shows.
+    if s.confirm_dialog.is_some() {
+        if ev.key == Key::Escape {
+            s.confirm_dialog = None;
+        }
         return true;
+    }
+    if s.settings_select.is_some() {
+        return s.select_key(ev, tx);
     }
     if s.recording_hotkey {
         match ev.key {
@@ -882,10 +889,16 @@ fn settings_key(s: &mut FridayUiState, ev: &KeyEvent, cmd: Option<char>, tx: &mu
         }
     }
     if ev.key == Key::Escape {
-        if s.settings_form.is_some() {
-            s.settings_form = None;
-        } else if s.folder_input_open {
+        // Only what the page on screen shows is closed: a draft left open on another page stays.
+        let tab = s.settings_tab;
+        if s.settings_form.is_some_and(|kind| kind.category() == tab) {
+            s.close_settings_form();
+        } else if s.folder_input_open && tab == SettingsCategory::FileSearch {
             s.toggle_folder_input();
+        } else if s.app_alias_id.is_some() && tab == SettingsCategory::Applications {
+            s.cancel_app_alias_edit();
+        } else if s.uninstall_open && tab == SettingsCategory::About {
+            s.toggle_uninstall_confirm();
         } else if !s.settings_search.text.is_empty() {
             s.settings_search.clear();
         } else {
