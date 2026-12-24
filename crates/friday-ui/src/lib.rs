@@ -61,7 +61,7 @@ pub fn window_theme(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> tokens
 
 /// Main palette window view (a native window hosting only the palette).
 pub fn palette_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
-    let theme = window_theme(state, cx);
+    let theme = window_theme(state, cx).with_legible_inks();
     palette::view(state, &theme, cx)
 }
 
@@ -73,7 +73,7 @@ pub fn settings_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
 
 /// Notes window view.
 pub fn notes_view(state: &FridayUiState, cx: &mut Cx<FridayUiState>) -> El {
-    let theme = window_theme(state, cx);
+    let theme = window_theme(state, cx).with_legible_inks();
     windows_view::notes_view(state, &theme, cx)
 }
 

@@ -9,7 +9,6 @@ use rune::{
     el, rich, row, spacer, text,
 };
 
-use crate::glass::{Glass, glass_layer};
 use crate::glyphs;
 use crate::keycap::{KeycapKind, keycap_row};
 use crate::state::{FridayUiState, SettingsCategory};
@@ -256,8 +255,8 @@ pub fn section_header(title: &str, first: bool, t: &FridayTheme) -> El {
         .items_end()
         .child(
             text(title)
-                .font(typo::section_header())
-                .color(t.text_secondary),
+                .font(typo::list_section())
+                .color(t.text_tertiary),
         )
 }
 
@@ -268,6 +267,8 @@ fn fallback_header(title: &str, first: bool, t: &FridayTheme) -> El {
             .role("button")
             .label("検索アクションの設定")
             .size(22.0, 22.0)
+            // Centred on the 16 px heading line, not on its bottom edge.
+            .offset(0.0, 3.0)
             .radius(dim::RADIUS_ROW)
             .hover(t.row_hover)
             .center()
@@ -292,15 +293,15 @@ pub fn hint_row(key: &str, g: &str, label: &str, keys: &[String], t: &FridayThem
                 .radius(dim::RADIUS_THUMB)
                 .fill(t.control_surface)
                 .center()
-                .child(glyph(g, 12.0, t.text_secondary)),
+                .child(glyph(g, 16.0, t.text_secondary)),
         )
         .child(
             text(label)
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(typo::row_title())
-                .color(t.text_tertiary),
+                .font(typo::list_title())
+                .color(t.text_secondary),
         );
     if keys.len() == 1 && !keys[0].chars().all(|c| c.is_ascii_alphabetic()) {
         // An example expression rather than a key: subtitle size, no keycap (DESIGN §8).
@@ -344,11 +345,11 @@ pub fn empty_row(face: &str, message: &str, t: &FridayTheme) -> El {
         )
 }
 
-/// Title with bold match ranges (ADR-0151: Medium title, matches SemiBold + full contrast).
+/// Title with bold match ranges (regular title, matches semibold + full contrast).
 pub fn highlighted_title(title: &str, ranges: &[MatchRange], t: &FridayTheme) -> El {
     if ranges.is_empty() {
         return text(title)
-            .font(typo::row_title())
+            .font(typo::list_title())
             .color(t.text_primary)
             .truncate();
     }
@@ -368,7 +369,7 @@ pub fn highlighted_title(title: &str, ranges: &[MatchRange], t: &FridayTheme) ->
     if cursor < len {
         spans.push(Span::new(cursor, len).color(t.text_match_rest));
     }
-    rich(title, spans).font(typo::row_title()).truncate()
+    rich(title, spans).font(typo::list_title()).truncate()
 }
 
 /// Split-pane list row shell: single click selects (so preview updates), double click executes,
@@ -486,7 +487,7 @@ pub fn ai_ask_row(s: &FridayUiState, ask: &AiAsk, selected: bool, t: &FridayThem
                 .child(
                     text(title)
                         .truncate()
-                        .font(typo::row_title())
+                        .font(typo::list_title())
                         .color(t.text_primary),
                 )
                 .child(
@@ -545,8 +546,8 @@ pub fn item_row(
     .child(main)
     .child(
         text(item.kind.label())
-            .font(typo::row_trailing())
-            .color(t.text_secondary),
+            .font(typo::list_meta())
+            .color(t.text_tertiary),
     )
 }
 
@@ -723,16 +724,14 @@ pub fn clip_thumb(pixels: &Pixels, size: f32) -> El {
         )
 }
 
-/// REGULAR glass behind a calculator / color card; the selected card lifts with a brighter face.
-fn card_glass(key: &str, selected: bool, t: &FridayTheme) -> El {
-    glass_layer(
-        key,
-        Glass::Regular,
-        dim::RADIUS_CARD,
-        t,
-        if selected { 0.03 } else { 0.0 },
-    )
+/// Fill of a calculator / color card: list content, so it takes the same flat selection as the rows
+/// around it (glass stays on the controls that float above the list).
+fn card_fill(selected: bool, t: &FridayTheme) -> Color {
+    if selected { t.selection } else { t.card_fill }
 }
+
+/// Answers up to this many characters are set large; longer ones step down before truncating.
+const LARGE_ANSWER_CHARS: usize = 14;
 
 /// Calculator / unit conversion card (式 → 答え, C# `CalculatorRowTemplate`, `MainWindow.xaml:198-230`).
 pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
@@ -746,12 +745,18 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
             .gap(8.0)
             .child(
                 text(value)
-                    .font(if emphasize {
-                        typo::calc_value()
+                    .font(if !emphasize {
+                        TextStyle::new(20.0, 400.0).lh(32.0)
+                    } else if value.chars().count() <= LARGE_ANSWER_CHARS {
+                        TextStyle::new(26.0, 600.0).lh(32.0)
                     } else {
-                        TextStyle::new(22.0, 500.0).lh(28.0)
+                        typo::calc_value().lh(32.0)
                     })
-                    .color(t.text_primary)
+                    .color(if emphasize {
+                        t.text_primary
+                    } else {
+                        t.text_secondary
+                    })
                     .truncate(),
             )
             .child(badge(b, t))
@@ -765,6 +770,7 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
         .mt(2.0)
         .mb(4.0)
         .radius(dim::RADIUS_CARD)
+        .fill(card_fill(selected, t))
         .hover(t.row_hover)
         .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
             s.select(0);
@@ -778,12 +784,11 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
             s.select(0);
             s.open_popover();
         })
-        .child(card_glass("calc-card-glass", selected, t))
         .child(
             row()
                 .w_full()
                 .px(12.0)
-                .py(28.0)
+                .py(22.0)
                 .center_y()
                 .child(side(&card.expression, &card.left_badge, false))
                 .child(glyph(glyphs::ARROW_RIGHT, 16.0, t.text_tertiary))
@@ -791,8 +796,8 @@ pub fn calc_card_el(card: &CalcCard, selected: bool, t: &FridayTheme) -> El {
         )
 }
 
-/// Color card: 64-wide swatch (checkerboard for alpha) + centered value in 22pt SemiBold + format badge
-/// (C# `ColorCardRowTemplate`, `MainWindow.xaml:326-357`).
+/// Color card: 64-wide swatch (checkerboard for alpha), the value with its RGB / HSL readings under
+/// it, and the recognised format as a trailing badge.
 pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
     let idx_self = |s: &FridayUiState| usize::from(s.calc_card.is_some());
     row()
@@ -804,10 +809,11 @@ pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
         .mt(2.0)
         .mb(4.0)
         .px(12.0)
-        .py(16.0)
+        .py(12.0)
         .gap(16.0)
         .center_y()
         .radius(dim::RADIUS_CARD)
+        .fill(card_fill(selected, t))
         .hover(t.row_hover)
         .on_press(move |s: &mut FridayUiState, tx: &mut Tx| {
             let i = idx_self(s);
@@ -819,22 +825,26 @@ pub fn color_card_el(card: &ColorCard, selected: bool, t: &FridayTheme) -> El {
             s.select(i);
             s.open_popover();
         })
-        .child(card_glass("color-card-glass", selected, t))
         .child(color_swatch(card.rgba, 64.0, 56.0, dim::RADIUS_THUMB, t))
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .center()
-                .gap(8.0)
+                .gap(4.0)
                 .child(
                     text(card.hex.as_str())
                         .font(typo::calc_value())
                         .color(t.text_primary)
                         .truncate(),
                 )
-                .child(badge(&card.format_label, t)),
+                .child(
+                    text(format!("{}   {}", card.rgb, card.hsl))
+                        .font(typo::list_meta())
+                        .color(t.text_secondary)
+                        .truncate(),
+                ),
         )
+        .child(badge(&card.format_label, t))
 }
 
 /// Realistic Launcher skeleton matching exact row geometry (24×24 icon, title + location bars,

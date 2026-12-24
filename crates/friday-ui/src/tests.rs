@@ -612,7 +612,7 @@ fn popovers_and_dialogs_are_thick_liquid_glass() {
 }
 
 #[test]
-fn cards_pills_and_toolbars_are_regular_glass() {
+fn floating_controls_are_regular_glass_and_content_is_flat() {
     use friday_ui_glass::MARK_GLASS_REGULAR;
     let mut ui = Ui::new();
     ui.with(|s| {
@@ -621,7 +621,8 @@ fn cards_pills_and_toolbars_are_regular_glass() {
         s.refresh_results();
     });
     ui.settle();
-    assert!(glass_marks_inside(&ui, "calc-card").contains(&MARK_GLASS_REGULAR));
+    // Cards are list content: flat, like the rows around them.
+    assert!(glass_marks_inside(&ui, "calc-card").is_empty());
     assert!(glass_marks_inside(&ui, "quick-ai").contains(&MARK_GLASS_REGULAR));
 
     ui.with(|s| {
@@ -629,7 +630,7 @@ fn cards_pills_and_toolbars_are_regular_glass() {
         s.refresh_results();
     });
     ui.settle();
-    assert!(glass_marks_inside(&ui, "color-card").contains(&MARK_GLASS_REGULAR));
+    assert!(glass_marks_inside(&ui, "color-card").is_empty());
 
     ui.with(|s| {
         s.hud = Some(friday_core::models::HudNotice {
@@ -647,9 +648,9 @@ fn cards_pills_and_toolbars_are_regular_glass() {
         s.note_find_open = true;
     });
     ui.settle();
-    // Notes uses GPU UiGlassCompositor: floating toolbars and find bar use Regular Liquid Glass,
-    // while popovers/switcher/dialogs use Thick/Menu Liquid Glass.
-    assert!(glass_marks_inside(&ui, "notes-toolbar").contains(&MARK_GLASS_REGULAR));
+    // Notes uses GPU UiGlassCompositor: the floating format and find bars use Regular Liquid Glass,
+    // popovers/switcher/dialogs use Thick/Menu, and the fixed header toolbar is plain.
+    assert!(glass_marks_inside(&ui, "notes-toolbar").is_empty());
     assert!(glass_marks_inside(&ui, "notes-format-bar").contains(&MARK_GLASS_REGULAR));
     assert!(glass_marks_inside(&ui, "note-find-bar").contains(&MARK_GLASS_REGULAR));
     ui.with(|s| s.note_switcher_open = true);
@@ -1420,8 +1421,87 @@ fn window_boards_wear_a_thinner_veil_than_the_palette() {
     }
 }
 
+/// Left edges line up down the palette (header glyph, row icon, menu button; query and titles).
 #[test]
-fn notes_pill_buttons_are_concentric_with_their_pills() {
+fn header_rows_and_footer_share_their_left_edges() {
+    let mut ui = Ui::new();
+    ui.with(|s| {
+        s.set_query("見積");
+        s.refresh_results();
+    });
+    ui.settle();
+    let row = ui.rect("launcher-rows");
+    let input = ui.rect("search-input");
+    let menu = ui.rect("footer-menu-btn");
+    let icon_centre = row[0] + 8.0 + 12.0;
+    assert!(
+        (input[0] - (row[0] + 8.0 + 24.0 + 10.0)).abs() < 0.5,
+        "{input:?} {row:?}"
+    );
+    assert!(
+        (menu[0] + menu[2] / 2.0 - icon_centre).abs() < 0.5,
+        "{menu:?} {row:?}"
+    );
+}
+
+/// In a narrow window the format bar takes two rows; the heading menu opens above both.
+#[test]
+fn notes_heading_menu_clears_the_wrapped_format_bar() {
+    for size in [(750.0, 475.0), (420.0, 475.0)] {
+        crate::rune_compat::ensure_runtime_hooks();
+        let rt = Runtime::new(FridayUiState::new(), root_view, size, Env::new(true, 1.0));
+        let mut ui = Ui { rt, t: 0.0 };
+        ui.frame();
+        ui.with(|s| {
+            s.open_window(FridayWindowKind::Notes);
+            s.note_toolbar_open = true;
+            s.note_heading_open = true;
+        });
+        ui.settle();
+        let menu = ui.rect("note-heading-menu");
+        let bar = ui.rect("notes-format-bar");
+        assert!(
+            menu[1] + menu[3] <= bar[1],
+            "{size:?}: {menu:?} over {bar:?}"
+        );
+    }
+}
+
+/// The header's back button climbs one level at a time and is gone at the root.
+#[test]
+fn header_back_button_climbs_out_of_folders_and_screens() {
+    let mut ui = Ui::new();
+    ui.settle();
+    assert!(!ui.has("header-back") && !ui.has("footer-mode"), "root");
+    ui.with(|s| {
+        s.push_mode(PaletteMode::FileSearch);
+        let folder = s
+            .search_page
+            .items
+            .iter()
+            .position(|i| i.kind == friday_core::models::ItemKind::Folder)
+            .expect("a folder row");
+        s.select(folder);
+        s.enter_selected_folder();
+    });
+    ui.settle();
+    assert!(ui.state().folder_drilldown.is_some());
+    ui.click("header-back");
+    ui.settle();
+    assert_eq!(ui.state().mode, PaletteMode::FileSearch);
+    assert!(
+        ui.state().folder_drilldown.is_none(),
+        "left the folder only"
+    );
+    assert!(ui.has("footer-mode"));
+    ui.click("header-back");
+    ui.settle();
+    assert_eq!(ui.state().mode, PaletteMode::Launcher);
+    assert!(!ui.has("header-back"));
+}
+
+#[test]
+fn notes_buttons_are_concentric_with_the_format_bar() {
     let mut ui = Ui::new();
     ui.with(|s| {
         s.open_window(FridayWindowKind::Notes);
@@ -1436,12 +1516,19 @@ fn notes_pill_buttons_are_concentric_with_their_pills() {
             .map(|e| e.radius)
             .unwrap_or_else(|| panic!("{key}"))
     };
-    // Outer 18 - inset 4 = 14: every 28 px button inside a pill is a full circle / capsule.
-    for key in ["note-new", "note-browse", "note-folder", "note-format"] {
-        assert_eq!(radius(&ui, key), 14.0, "{key}");
+    // Bar 10 - inset 4 = the 6 px control radius, shared with the header buttons.
+    assert_eq!(radius(&ui, "notes-format-bar-glass"), 10.0);
+    for key in ["note-new", "note-browse", "note-folder", "note-close"] {
+        assert_eq!(radius(&ui, key), 6.0, "{key}");
     }
-    for key in ["fmt-heading", "fmt-bold", "fmt-quote", "fmt-list"] {
-        assert_eq!(radius(&ui, key), 14.0, "{key} (expanded format bar)");
+    for key in [
+        "note-format",
+        "fmt-heading",
+        "fmt-bold",
+        "fmt-quote",
+        "fmt-list",
+    ] {
+        assert_eq!(radius(&ui, key), 6.0, "{key} (format bar)");
     }
 }
 

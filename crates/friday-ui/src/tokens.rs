@@ -62,6 +62,23 @@ pub mod typo {
     pub fn row_title() -> TextStyle {
         TextStyle::new(14.0, 500.0).lh(18.0)
     }
+    /// Launcher / palette row and menu label. Regular weight: at 500, Japanese falls to the semibold
+    /// face, every title reads bold, and the 600 search matches no longer stand out.
+    pub fn list_title() -> TextStyle {
+        TextStyle::new(14.0, 400.0).lh(18.0)
+    }
+    /// Group heading above palette rows and inside its menus.
+    pub fn list_section() -> TextStyle {
+        TextStyle::new(12.0, 600.0).lh(16.0)
+    }
+    /// Quiet metadata at the end of a palette row (kind, source note, snippet keyword).
+    pub fn list_meta() -> TextStyle {
+        TextStyle::new(12.0, 400.0).lh(16.0)
+    }
+    /// Previewed prose (see `palette::split::is_prose`).
+    pub fn prose_preview() -> TextStyle {
+        TextStyle::new(13.0, 400.0).lh(21.0)
+    }
     pub fn row_title_bold() -> TextStyle {
         TextStyle::new(14.0, 600.0).lh(18.0)
     }
@@ -109,7 +126,7 @@ pub mod typo {
         TextStyle::new(12.0, 400.0).family(Family::Mono).lh(18.0)
     }
     pub fn note_body() -> TextStyle {
-        TextStyle::new(15.0, 400.0).lh(22.0)
+        TextStyle::new(15.0, 400.0).lh(24.0)
     }
     pub fn note_h1() -> TextStyle {
         TextStyle::new(24.0, 700.0).lh(30.0)
@@ -460,6 +477,22 @@ impl FridayTheme {
                 increase_contrast: false,
             }
         }
+    }
+}
+
+impl FridayTheme {
+    /// Inks for the palette and Notes, where the quieter two steps carry information (kinds,
+    /// property names, placeholders, counts): lifted until the tertiary step reaches about 4.5:1
+    /// on the window surface.
+    pub fn with_legible_inks(mut self) -> Self {
+        if self.dark {
+            self.text_secondary = Color::WHITE.alpha(0.66);
+            self.text_tertiary = Color::WHITE.alpha(0.48);
+        } else {
+            self.text_secondary = Color::BLACK.alpha(0.68);
+            self.text_tertiary = Color::BLACK.alpha(0.56);
+        }
+        self
     }
 }
 

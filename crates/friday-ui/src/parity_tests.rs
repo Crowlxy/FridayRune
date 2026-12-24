@@ -1229,7 +1229,7 @@ fn tasks_tab_opens_the_source_note() {
 
 // ---- Right preview pane: one size in every File Search state (C# `FilePane`, ADR-0019) ----
 
-/// Asserts the split's list column is `FILE_LIST_WIDTH` and the preview column / 16:9 stage
+/// Asserts the split's list column is `FILE_LIST_WIDTH` and the preview column / fixed-aspect stage
 /// match `want` (the first state measured).
 fn assert_same_pane(ui: &Ui, what: &str, want: &mut Option<([f32; 4], [f32; 4])>) {
     let left = ui.rect("split-left");
@@ -1240,8 +1240,8 @@ fn assert_same_pane(ui: &Ui, what: &str, want: &mut Option<([f32; 4], [f32; 4])>
     );
     let (pane, stage) = ui.pane_and_stage();
     assert!(
-        (stage[3] - stage[2] * 9.0 / 16.0).abs() < 1.0,
-        "{what}: stage {stage:?} is not 16:9"
+        (stage[3] - stage[2] / crate::palette::split::PREVIEW_ASPECT).abs() < 1.0,
+        "{what}: stage {stage:?} lost its aspect"
     );
     match want {
         None => *want = Some((pane, stage)),

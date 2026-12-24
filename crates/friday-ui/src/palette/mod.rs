@@ -7,7 +7,7 @@ pub mod overlays;
 pub mod rows;
 pub mod split;
 
-use friday_core::models::{PaletteMode, SearchStatus};
+use friday_core::models::{ClipboardTypeFilter, FileTypeFilter, PaletteMode, SearchStatus};
 use friday_core::navigation::argument_field_width;
 use rune::{
     Color, Cx, El, KeyEvent, TextStyle, Transition, Tx, col, el, row, spacer, text, text_input,
@@ -151,6 +151,86 @@ fn body_reveal(s: &FridayUiState, t: &FridayTheme, progress: f32) -> El {
     wrap
 }
 
+/// Header metrics. The leading glyph is centred on the 24 px row icons below it (8 list + 8 row +
+/// 12) and the query starts on their titles (8 + 8 + 24 + 10 = 50).
+pub(crate) const HEADER_PAD: f32 = 14.0;
+pub(crate) const HEADER_LEAD: f32 = 28.0;
+pub(crate) const HEADER_GAP: f32 = 8.0;
+/// Extra width of an argument chip that offers choices (its chevron).
+pub(crate) const ARG_CHEVRON: f32 = 18.0;
+
+/// Glyph naming a palette screen (header, footer).
+fn mode_glyph(mode: PaletteMode) -> &'static str {
+    match mode {
+        PaletteMode::Launcher => glyphs::SEARCH,
+        PaletteMode::FileSearch => glyphs::FILE_SEARCH,
+        PaletteMode::Clipboard => glyphs::CLIPBOARD,
+        PaletteMode::Snippets => glyphs::SNIPPET,
+        PaletteMode::Tasks => glyphs::CHECKBOX_ON,
+        PaletteMode::Ai => glyphs::AI,
+    }
+}
+
+/// Glyph of a file type, on the filter button and in its menu.
+pub(crate) fn file_filter_glyph(filter: FileTypeFilter) -> &'static str {
+    match filter {
+        FileTypeFilter::All => glyphs::ALL_TYPES,
+        FileTypeFilter::Folder => glyphs::FOLDER,
+        FileTypeFilter::Document => glyphs::DOCUMENT,
+        FileTypeFilter::Image => glyphs::IMAGE,
+        FileTypeFilter::Audio => glyphs::AUDIO,
+        FileTypeFilter::Video => glyphs::VIDEO,
+        FileTypeFilter::Archive => glyphs::FILE,
+    }
+}
+
+/// Glyph of a clip type, on the filter button and in its menu.
+pub(crate) fn clipboard_filter_glyph(filter: ClipboardTypeFilter) -> &'static str {
+    match filter {
+        ClipboardTypeFilter::All => glyphs::ALL_TYPES,
+        ClipboardTypeFilter::Text => glyphs::TEXT,
+        ClipboardTypeFilter::Link => glyphs::QUICKLINK,
+        ClipboardTypeFilter::Image => glyphs::IMAGE,
+        ClipboardTypeFilter::Color => glyphs::COLOR,
+        ClipboardTypeFilter::File => glyphs::FILE,
+        ClipboardTypeFilter::Email => glyphs::EMAIL,
+    }
+}
+
+/// Leading slot of the header: a back button wherever Esc would climb out of a folder or a pushed
+/// screen, else the search (or AI) glyph.
+fn header_lead(s: &FridayUiState, t: &FridayTheme) -> El {
+    if !s.can_go_back() {
+        let g = if s.mode == PaletteMode::Ai {
+            glyphs::AI
+        } else {
+            glyphs::SEARCH
+        };
+        return el().size(HEADER_LEAD, HEADER_LEAD).center().child(glyph(
+            g,
+            20.0,
+            t.text_secondary,
+        ));
+    }
+    el().key("header-back")
+        .role("button")
+        .label("戻る")
+        .help("戻る")
+        .focusable(true)
+        .size(HEADER_LEAD, HEADER_LEAD)
+        .radius(dim::RADIUS_ROW)
+        .center()
+        .hover(t.row_hover)
+        .press_scale(0.95)
+        .no_window_drag()
+        .on_press(|s: &mut FridayUiState, tx: &mut Tx| {
+            s.go_back();
+            crate::keys::reveal_selection(s, tx);
+            tx.focus("search-input", false);
+        })
+        .child(glyph(glyphs::BACK, 20.0, t.text_secondary))
+}
+
 /// Approximate rendered width of `s` at the 20px search font (CJK ≈ 1em, ASCII ≈ 0.55em).
 pub(crate) fn text_width(s: &str, px: f32) -> f32 {
     s.chars()
@@ -169,12 +249,11 @@ fn draggable(e: El, s: &FridayUiState) -> El {
 }
 
 fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
-    let icon_glyph = match s.mode {
-        PaletteMode::Ai => glyphs::AI,
-        _ => glyphs::SEARCH,
-    };
     let has_args = !s.active_args.is_empty();
     let placeholder = match (&s.folder_drilldown, s.mode) {
+        // The field shrinks to the typed text beside the argument chips: a placeholder would show
+        // its first letters only.
+        _ if has_args => String::new(),
         (Some(folder), PaletteMode::FileSearch) => {
             friday_core::file_search::folder_placeholder(folder)
         }
@@ -225,10 +304,11 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .key("palette-header")
         .w_full()
         .h(dim::HEADER_HEIGHT)
-        .px(18.0)
-        .gap(12.0)
+        .pl(HEADER_PAD)
+        .pr(16.0)
+        .gap(HEADER_GAP)
         .center_y()
-        .child(glyph(icon_glyph, 24.0, t.text_secondary));
+        .child(header_lead(s, t));
     bar = draggable(bar, s);
     bar = bar.child(field);
 
@@ -285,29 +365,12 @@ fn header_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         }
         PaletteMode::FileSearch | PaletteMode::Clipboard => {
             let (filter_glyph, label) = if s.mode == PaletteMode::FileSearch {
-                use friday_core::models::FileTypeFilter;
-                let g = match s.file_filter {
-                    FileTypeFilter::All => glyphs::ALL_TYPES,
-                    FileTypeFilter::Folder => glyphs::FOLDER,
-                    FileTypeFilter::Document => glyphs::DOCUMENT,
-                    FileTypeFilter::Image => glyphs::IMAGE,
-                    FileTypeFilter::Audio => glyphs::AUDIO,
-                    FileTypeFilter::Video => glyphs::VIDEO,
-                    FileTypeFilter::Archive => glyphs::FILE,
-                };
-                (g, s.file_filter.label())
+                (file_filter_glyph(s.file_filter), s.file_filter.label())
             } else {
-                use friday_core::models::ClipboardTypeFilter;
-                let g = match s.clipboard_filter {
-                    ClipboardTypeFilter::All => glyphs::ALL_TYPES,
-                    ClipboardTypeFilter::Text => glyphs::TEXT,
-                    ClipboardTypeFilter::Link => glyphs::QUICKLINK,
-                    ClipboardTypeFilter::Image => glyphs::IMAGE,
-                    ClipboardTypeFilter::Color => glyphs::COLOR,
-                    ClipboardTypeFilter::File => glyphs::FILE,
-                    ClipboardTypeFilter::Email => glyphs::EMAIL,
-                };
-                (g, s.clipboard_filter.label())
+                (
+                    clipboard_filter_glyph(s.clipboard_filter),
+                    s.clipboard_filter.label(),
+                )
             };
             bar = bar.child(crate::glass::glass_surface(
                 el().key("filter-button")
@@ -362,7 +425,7 @@ fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayThe
     } else {
         t.card_stroke
     };
-    let w = argument_field_width(name) + if has_choices { 18.0 } else { 0.0 };
+    let w = argument_field_width(name) + if has_choices { ARG_CHEVRON } else { 0.0 };
     let edit = s
         .active_args
         .get(i)
@@ -396,7 +459,7 @@ fn arg_field(s: &FridayUiState, i: usize, name: &str, empty: bool, t: &FridayThe
         .px(10.0)
         .gap(4.0)
         .center_y()
-        .radius(10.0)
+        .radius(dim::RADIUS_CONTROL_FIELD)
         .fill(if focused { t.selection } else { t.card_fill })
         .border(1.0, border)
         .hover(t.row_hover)
@@ -440,7 +503,9 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
         .key("palette-footer")
         .w_full()
         .h(dim::FOOTER_HEIGHT)
-        .px(12.0)
+        // The menu glyph sits under the row icons; the last keycap ends with the row metadata.
+        .pl(HEADER_PAD)
+        .pr(8.0)
         .gap(4.0)
         .center_y()
         .child(
@@ -467,6 +532,23 @@ fn footer_bar(s: &FridayUiState, t: &FridayTheme) -> El {
                 .child(el().size(13.0, 1.6).radius(1.0).fill(t.text_secondary))
                 .child(el().size(8.0, 1.6).radius(1.0).fill(t.text_secondary)),
         );
+    // Names the screen: the query field alone (or its placeholder, once typed over) does not.
+    if s.mode != PaletteMode::Launcher {
+        bar = bar.child(
+            row()
+                .key("footer-mode")
+                .role("status")
+                .label(s.mode.title())
+                .gap(6.0)
+                .center_y()
+                .child(glyph(mode_glyph(s.mode), 16.0, t.text_tertiary))
+                .child(
+                    text(s.mode.title())
+                        .font(typo::list_meta())
+                        .color(t.text_secondary),
+                ),
+        );
+    }
     // C# MainWindow.Drag.cs: only the header drags the palette; the footer is never a drag handle.
     bar = bar.child(spacer());
 

@@ -28,8 +28,17 @@ pub const SEARCHING_CONTENT_TITLE: &str = "本文を検索しています…";
 /// Right preview column padding (C# `PreviewColumn Padding="12,12,12,0"`).
 const PREVIEW_PAD: f32 = 12.0;
 
-/// File-preview stage aspect (C# `PreviewAspectRatio`: `PreviewStage.Height = width / 16:9`).
-pub const PREVIEW_ASPECT: f32 = 16.0 / 9.0;
+/// File-preview stage aspect: 2:1 leaves room for all five file properties under it, where 16:9
+/// cut the list off after the third.
+pub const PREVIEW_ASPECT: f32 = 2.0;
+
+/// Height of the Quick Look stage: the space between its padding and the title bar, so a whole
+/// picture shows without scrolling and the properties start below the fold.
+const QUICKLOOK_STAGE_HEIGHT: f32 = 276.0;
+
+/// Property table under a preview: one compact line per property, names in a fixed column.
+const INFO_ROW_HEIGHT: f32 = 24.0;
+const INFO_LABEL_WIDTH: f32 = 84.0;
 
 pub fn split_body(s: &FridayUiState, t: &FridayTheme) -> El {
     // File Search and a Launcher `content:` search share one layout (C# `HasFilePreview`).
@@ -375,7 +384,7 @@ fn snippet_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
             text(k)
                 .max_w(90.0)
                 .truncate()
-                .font(typo::row_trailing())
+                .font(typo::list_meta())
                 .color(t.text_tertiary)
         })
     };
@@ -491,7 +500,7 @@ fn skeleton_stage_card(t: &FridayTheme, large: bool) -> El {
     let mut card = el()
         .key("skel-stage")
         .w_full()
-        .aspect_ratio(16.0 / 9.0)
+        .aspect_ratio(PREVIEW_ASPECT)
         .radius(dim::RADIUS_CARD)
         .continuous_corners()
         .fill(t.skeleton_stage)
@@ -503,33 +512,24 @@ fn skeleton_stage_card(t: &FridayTheme, large: bool) -> El {
 }
 
 fn skeleton_info_rows(t: &FridayTheme) -> El {
-    let mut info = col().key("skel-info-group").w_full().gap(0.0).child(
-        row().w_full().pb(6.0).center_y().child(
-            // MainWindow.xaml:563: `SectionHeaderFontSize` 12, Medium, TextSecondary.
-            text("情報")
-                .font(typo::section_header())
-                .color(t.text_secondary),
-        ),
-    );
+    let mut info = col().key("skel-info-group").w_full().gap(0.0);
     const VAL_WIDTHS: [f32; 4] = [110.0, 74.0, 136.0, 162.0];
     for (i, &vw) in VAL_WIDTHS.iter().enumerate() {
-        let y = 290.0 + i as f32 * 28.0;
-        if i > 0 {
-            info = info.child(el().w_full().h(1.0).fill(t.separator));
-        }
+        let y = 290.0 + i as f32 * INFO_ROW_HEIGHT;
         info = info.child(
             row()
                 .key(format!("skel-info-{i}"))
                 .w_full()
-                .h(26.0)
+                .h(INFO_ROW_HEIGHT)
                 .center_y()
-                .justify_between()
                 .child(
-                    el().w(52.0)
-                        .h(9.0)
-                        .radius(4.0)
-                        .fill(t.skeleton_bar.alpha(t.skeleton_bar.a * 0.75))
-                        .looping(skeleton_wave(320.0, y)),
+                    el().w(INFO_LABEL_WIDTH).child(
+                        el().w(52.0)
+                            .h(9.0)
+                            .radius(4.0)
+                            .fill(t.skeleton_bar.alpha(t.skeleton_bar.a * 0.75))
+                            .looping(skeleton_wave(320.0, y)),
+                    ),
                 )
                 .child(
                     el().w(vw)
@@ -662,37 +662,27 @@ pub fn preview_pane(p: &PreviewData, s: &FridayUiState, t: &FridayTheme, large: 
                     .color(t.text_secondary),
             );
         }
-        info = info.child(
-            row().w_full().pb(6.0).center_y().child(
-                // MainWindow.xaml:563: `SectionHeaderFontSize` 12, Medium, TextSecondary.
-                text("情報")
-                    .font(typo::section_header())
-                    .color(t.text_secondary),
-            ),
-        );
-        for (i, r) in p.info.iter().enumerate() {
-            if i > 0 {
-                info = info.child(el().w_full().h(1.0).fill(t.separator));
-            }
+        for r in &p.info {
             info = info.child(
                 row()
                     .key(format!("info-{}", r.label))
                     .w_full()
-                    .h(26.0)
-                    .gap(12.0)
+                    .h(INFO_ROW_HEIGHT)
                     .center_y()
                     .child(
                         text(r.label.as_str())
-                            .font(typo::preview_info())
+                            .w(INFO_LABEL_WIDTH)
+                            .min_w(INFO_LABEL_WIDTH)
+                            .truncate()
+                            .font(typo::list_meta())
                             .color(t.text_tertiary),
                     )
-                    .child(spacer())
                     .child(
                         text(r.value.as_str())
-                            .shrink()
+                            .grow(1.0)
                             .min_w(0.0)
                             .truncate()
-                            .font(typo::preview_info())
+                            .font(typo::list_meta())
                             .color(t.text_primary),
                     ),
             );
@@ -778,7 +768,7 @@ pub(crate) fn folder_child_icon(
     s.resolve_icon_pixels(ItemKind::File, &format!("file.{ext}"), 16.0)
 }
 
-/// The fixed 16:9 file-preview stage (C# `PreviewStage`) holding text or a folder's contents at
+/// The fixed 2:1 file-preview stage (C# `PreviewStage`) holding text or a folder's contents at
 /// the top-left, clipped to its corners, so a file and a folder preview share one frame.
 fn file_stage(key: &'static str, t: &FridayTheme) -> El {
     el().key(key)
@@ -795,14 +785,16 @@ fn stage_card(t: &FridayTheme, large: bool) -> El {
     let stage = el()
         .key("preview-stage")
         .w_full()
-        .aspect_ratio(16.0 / 9.0)
         .radius(dim::RADIUS_CARD)
         .continuous_corners()
         .center();
     if large {
-        stage
+        stage.h(QUICKLOOK_STAGE_HEIGHT)
     } else {
-        stage.fill(t.card_fill).border(1.0, t.card_stroke)
+        stage
+            .aspect_ratio(PREVIEW_ASPECT)
+            .fill(t.card_fill)
+            .border(1.0, t.card_stroke)
     }
 }
 
@@ -814,19 +806,20 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
             active_match,
             ..
         } => {
-            let mono = if large {
-                typo::mono13()
-            } else {
-                typo::mono_preview()
-            };
             let win = text_window(content, matches, *active_match, large);
+            let face = match (is_prose(win.text), large) {
+                (true, true) => typo::ai_answer(),
+                (true, false) => typo::prose_preview(),
+                (false, true) => typo::mono13(),
+                (false, false) => typo::mono_preview(),
+            };
             let body = if win.matches.is_empty() {
                 text(win.text)
                     .w_full()
                     .min_w(0.0)
                     .wrap()
                     .selectable(true)
-                    .font(mono)
+                    .font(face)
                     .color(t.text_primary)
             } else {
                 rich(win.text, match_spans(win.text, &win.matches, win.active, t))
@@ -834,11 +827,11 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                     .min_w(0.0)
                     .wrap()
                     .selectable(true)
-                    .font(mono)
+                    .font(face)
                     .color(t.text_primary)
             };
             let body = if win.cut_before || win.cut_after {
-                let ellipsis = || text("…").font(mono).color(t.text_tertiary);
+                let ellipsis = || text("…").font(face).color(t.text_tertiary);
                 let mut col_body = col().w_full().min_w(0.0);
                 if win.cut_before {
                     col_body = col_body.child(ellipsis());
@@ -865,7 +858,7 @@ fn preview_stage(content: &PreviewContent, s: &FridayUiState, t: &FridayTheme, l
                 .role("document")
                 .w_full()
                 .min_w(0.0)
-                .min_h(if large { 240.0 } else { 150.0 })
+                .min_h(if large { QUICKLOOK_STAGE_HEIGHT } else { 150.0 })
                 .padding(12.0)
                 .radius(dim::RADIUS_CARD)
                 .continuous_corners()
@@ -1185,6 +1178,22 @@ pub fn text_window<'a>(
     }
 }
 
+/// Whether a text preview reads as Japanese / CJK prose rather than code or data. The monospaced
+/// face puts every full-width character in a two-column cell, which spaces such prose apart;
+/// source files with a few Japanese comments stay under the threshold and keep their columns.
+fn is_prose(text: &str) -> bool {
+    let (mut wide, mut total) = (0usize, 0usize);
+    for c in text.chars().filter(|c| !c.is_whitespace()) {
+        total += 1;
+        wide += usize::from(matches!(
+            c,
+            '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7AF}'
+                | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}'
+        ));
+    }
+    wide * 3 > total
+}
+
 fn match_spans(text: &str, matches: &[MatchRange], active: usize, t: &FridayTheme) -> Vec<Span> {
     matches
         .iter()
@@ -1210,7 +1219,7 @@ fn match_spans(text: &str, matches: &[MatchRange], active: usize, t: &FridayThem
 fn chart_image(caption: &str, bars: &[f32], large: bool) -> El {
     let ink = hex(0x1F4E79);
     let grid = Color::BLACK.alpha(0.07);
-    let plot_h = if large { 200.0 } else { 120.0 };
+    let plot_h = if large { 170.0 } else { 120.0 };
     let bar_w = if large { 34.0 } else { 22.0 };
     let mut chart = row()
         .w_full()
@@ -1269,4 +1278,21 @@ fn chart_image(caption: &str, bars: &[f32], large: bool) -> El {
         .child(spacer())
         .child(el().w_full().h(plot_h).child(lines).child(chart))
         .child(axis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_prose;
+
+    #[test]
+    fn japanese_text_is_prose_and_commented_code_is_not() {
+        assert!(is_prose(
+            "お世話になっております。\n見積書 v3 を送付します。"
+        ));
+        assert!(!is_prose(
+            "let total = price * 1.1; // 税込\nprintln!(\"{total}\");"
+        ));
+        assert!(!is_prose("Plain English text."));
+        assert!(!is_prose(""));
+    }
 }

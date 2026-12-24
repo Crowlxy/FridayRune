@@ -80,10 +80,16 @@ fn menu_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(typo::row_title())
+                .font(typo::list_title())
                 .color(fg),
         )
         .child(r.trailing)
+}
+
+/// Rule between menu groups, inset to the row labels' edges on both sides (a full-width element
+/// with margins would run past the right one).
+fn menu_separator(t: &FridayTheme) -> El {
+    el().w_full().px(10.0).py(4.0).child(hairline(t))
 }
 
 pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
@@ -104,15 +110,15 @@ pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
             .key("left-menu-header")
             .h(16.0)
             .mx(10.0)
-            .mt(4.0)
-            .mb(2.0)
+            .mt(6.0)
+            .mb(5.0)
             .truncate()
-            .font(typo::section_header())
-            .color(t.text_secondary),
+            .font(typo::list_section())
+            .color(t.text_tertiary),
     );
     for (i, (g, label, trailing, sep, danger)) in entries.into_iter().enumerate() {
         if sep {
-            items = items.child(el().w_full().h(1.0).my(4.0).mx(8.0).fill(t.separator));
+            items = items.child(menu_separator(t));
         }
         items = items.child(menu_row(
             MenuRow {
@@ -136,37 +142,30 @@ pub fn left_menu(s: &FridayUiState, t: &FridayTheme) -> El {
 }
 
 pub fn filter_dropdown(s: &FridayUiState, t: &FridayTheme) -> El {
-    let (width, options): (f32, Vec<(&str, bool)>) = match s.mode {
+    let (width, options): (f32, Vec<(&str, &str, bool)>) = match s.mode {
         PaletteMode::FileSearch => (
             200.0,
             FileTypeFilter::ALL
                 .iter()
-                .map(|f| (f.label(), *f == s.file_filter))
+                .map(|f| (super::file_filter_glyph(*f), f.label(), *f == s.file_filter))
                 .collect(),
         ),
         _ => (
             220.0,
             ClipboardTypeFilter::ALL
                 .iter()
-                .map(|f| (f.label(), *f == s.clipboard_filter))
+                .map(|f| {
+                    (
+                        super::clipboard_filter_glyph(*f),
+                        f.label(),
+                        *f == s.clipboard_filter,
+                    )
+                })
                 .collect(),
         ),
     };
-    let glyph_for = |i: usize| match (s.mode, i) {
-        (_, 0) => glyphs::ALL_TYPES,
-        (PaletteMode::FileSearch, 1) => glyphs::DOCUMENT,
-        (PaletteMode::FileSearch, 2) => glyphs::IMAGE,
-        (PaletteMode::FileSearch, 3) => glyphs::AUDIO,
-        (PaletteMode::FileSearch, 4) => glyphs::VIDEO,
-        (PaletteMode::FileSearch, _) => glyphs::FOLDER,
-        (_, 1) => glyphs::TEXT,
-        (_, 2) => glyphs::QUICKLINK,
-        (_, 3) => glyphs::IMAGE,
-        (_, 4) => glyphs::COLOR,
-        _ => glyphs::FILE,
-    };
     let mut items = col().w_full().padding(dim::POPOVER_INSET).gap(1.0);
-    for (i, (label, current)) in options.into_iter().enumerate() {
+    for (i, (icon, label, current)) in options.into_iter().enumerate() {
         let trailing = if current {
             glyph(glyphs::SUCCESS, 16.0, t.text_secondary)
         } else {
@@ -175,7 +174,7 @@ pub fn filter_dropdown(s: &FridayUiState, t: &FridayTheme) -> El {
         items = items.child(menu_row(
             MenuRow {
                 key: format!("filter-opt-{i}"),
-                glyph: glyph_for(i),
+                glyph: icon,
                 label: label.to_owned(),
                 trailing,
                 selected: i == s.filter_menu_selected,
@@ -206,18 +205,21 @@ pub fn arg_choices(s: &FridayUiState, i: usize, t: &FridayTheme) -> El {
         .map(|(n, _)| n.clone())
         .unwrap_or_default();
     // x of the chip: header padding + glyph + gap + field + gap + icon + gap + earlier chips.
-    let mut left = 18.0
-        + 24.0
-        + 12.0
+    let mut left = super::HEADER_PAD
+        + super::HEADER_LEAD
+        + super::HEADER_GAP
         + super::text_width(&s.query.text, 20.0).max(24.0)
         + 6.0
-        + 12.0
+        + super::HEADER_GAP
         + 26.0
-        + 12.0;
-    for (n, _) in s.active_args.iter().take(i) {
-        left += friday_core::navigation::argument_field_width(n) + 12.0;
+        + super::HEADER_GAP;
+    for (j, (n, _)) in s.active_args.iter().take(i).enumerate() {
+        left += friday_core::navigation::argument_field_width(n) + super::HEADER_GAP;
+        if s.active_arg_choices.get(j).is_some_and(|c| !c.is_empty()) {
+            left += super::ARG_CHEVRON;
+        }
     }
-    let width = friday_core::navigation::argument_field_width(&name) + 18.0;
+    let width = friday_core::navigation::argument_field_width(&name) + super::ARG_CHEVRON;
     let mut list = col()
         .key("arg-choices")
         .role("listbox")
@@ -263,6 +265,10 @@ pub fn arg_choices(s: &FridayUiState, i: usize, t: &FridayTheme) -> El {
     )
 }
 
+/// Tallest action list before it scrolls. With its heading (37), rule and filter (37) the popover
+/// still opens below the 64 px header.
+const POPOVER_LIST_HEIGHT: f32 = 284.0;
+
 pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
     let actions = s.filtered_popover_actions();
     let width = if s.mode == PaletteMode::Clipboard {
@@ -281,29 +287,28 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
         )
     });
 
-    // C# PopoverMenu.xaml: compact 16px secondary header inside RowsPanel (NO 44px icon banner).
     let header = text(title)
         .key("popover-header")
         .h(16.0)
         .mx(10.0)
-        .mt(4.0)
-        .mb(2.0)
+        .mt(6.0)
+        .mb(5.0)
         .truncate()
-        .font(typo::section_header())
-        .color(t.text_secondary);
+        .font(typo::list_section())
+        .color(t.text_tertiary);
 
     let mut list = col()
         .key("popover-actions")
         .w_full()
         .gap(1.0)
-        .max_h(204.0)
+        .max_h(POPOVER_LIST_HEIGHT)
         .scroll(ScrollSpec::default())
         .scroll_fade(ScrollFade::strength(12.0));
     if actions.is_empty() {
         list = list.child(
             el().w_full().h(36.0).center().child(
                 text("該当なし")
-                    .font(typo::row_title())
+                    .font(typo::list_title())
                     .color(t.text_tertiary),
             ),
         );
@@ -321,7 +326,7 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
                 continue;
             }
             if pending_sep && visible_idx > 0 {
-                list = list.child(el().w_full().h(1.0).mx(8.0).my(6.0).fill(t.separator));
+                list = list.child(menu_separator(t));
             }
             pending_sep = false;
             let idx = visible_idx;
@@ -361,7 +366,6 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
         .child(header)
         .child(list);
 
-    // C# PopoverMenu.xaml: 36px search bar, Padding 18,0, no magnifying glass icon.
     let has_filter = !s.popover_filter.text.is_empty();
     let filter = row()
         .key("popover-filter")
@@ -369,8 +373,11 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
         .label("アクションを検索")
         .w_full()
         .h(36.0)
-        .px(18.0)
+        // The glyph and text line up with the rows' icons and labels (inset + row padding).
+        .px(dim::POPOVER_INSET + 10.0)
+        .gap(10.0)
         .center_y()
+        .child(glyph(glyphs::SEARCH, 16.0, t.text_tertiary))
         .child(
             text(if has_filter {
                 s.popover_filter.text.clone()
@@ -380,7 +387,7 @@ pub fn action_popover(s: &FridayUiState, t: &FridayTheme) -> El {
             .grow(1.0)
             .min_w(0.0)
             .truncate()
-            .font(typo::row_title())
+            .font(typo::list_title())
             .color(if has_filter {
                 t.text_primary
             } else {
@@ -437,6 +444,9 @@ pub fn quick_look(s: &FridayUiState, t: &FridayTheme) -> El {
         .min_w(0.0)
         .h_full()
         .clip_rounded(dim::RADIUS_POPOVER)
+        // Reading surface: the list behind must not show through a document or picture.
+        .fill(crate::widgets::surface_color(s, t).alpha(0.97))
+        .border(1.0, t.popover_border)
         .child(preview_pane(&s.preview, s, t, true))
         .child(hairline(t))
         .child(

@@ -1666,6 +1666,21 @@ impl FridayUiState {
         true
     }
 
+    /// Whether [`Self::go_back`] has a folder level or a previous screen to return to.
+    pub fn can_go_back(&self) -> bool {
+        self.folder_drilldown.is_some() || !self.nav.is_root()
+    }
+
+    /// One step back, as Esc does with an empty query: out of the folder, else to the previous
+    /// screen.
+    pub fn go_back(&mut self) {
+        if self.folder_drilldown.is_some() {
+            self.leave_folder();
+        } else {
+            self.pop_mode();
+        }
+    }
+
     fn apply_mode_entry(&mut self, mode: PaletteMode) {
         if mode != PaletteMode::Ai {
             self.ai_action = None;

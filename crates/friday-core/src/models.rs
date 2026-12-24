@@ -28,7 +28,7 @@ pub enum PaletteMode {
 impl PaletteMode {
     pub fn placeholder(self) -> &'static str {
         match self {
-            Self::Launcher => "Search anything...",
+            Self::Launcher => "アプリ、ファイル、コマンドを検索…",
             Self::FileSearch => "ファイルやフォルダを検索…",
             Self::Clipboard => "クリップボードの履歴を検索…",
             Self::Snippets => "スニペットを検索…",

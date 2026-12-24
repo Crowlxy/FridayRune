@@ -79,7 +79,7 @@ fn task_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
         .grow(1.0)
         .min_w(0.0)
         .truncate()
-        .font(typo::row_title())
+        .font(typo::list_title())
         .color(if task.completed {
             t.text_tertiary
         } else {
@@ -93,7 +93,7 @@ fn task_row(s: &FridayUiState, idx: usize, t: &FridayTheme) -> El {
         text(task.note_title.as_str())
             .max_w(160.0)
             .truncate()
-            .font(typo::row_trailing())
+            .font(typo::list_meta())
             .color(t.text_tertiary),
     );
     row()
@@ -244,7 +244,7 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(20.0)
+        .px(16.0)
         .py(14.0)
         .gap(22.0)
         .scroll(ScrollSpec::default())
@@ -318,6 +318,10 @@ pub fn ai_pane(s: &FridayUiState, t: &FridayTheme) -> El {
                 ))
                 .w_full()
                 .wrap()
+                .px(12.0)
+                .py(9.0)
+                .radius(dim::RADIUS_CONTROL)
+                .fill(t.card_fill)
                 .font(typo::ai_question())
                 .color(t.text_secondary),
             )
@@ -417,14 +421,21 @@ fn ai_action_pane(mut pane: El, action: &crate::state::AiActionState, t: &Friday
             )
             .child(keys);
     }
-    pane = pane.gap(6.0).child(status(format!(
-        "AI Actions · {} 文字",
-        thousands(ai_actions::utf16_len(&action.text))
-    )));
+    // The operation list shares the launcher rows' insets and rhythm.
+    pane = pane.px(8.0).py(0.0).gap(0.0).child(section_header(
+        &format!(
+            "AI Actions · {} 文字",
+            thousands(ai_actions::utf16_len(&action.text))
+        ),
+        true,
+        t,
+    ));
     if action.kind == Some(AiActionKind::Ask) {
-        return pane.child(status(
-            "入力欄に質問を入れ、Enter で送る文を確認してください".to_owned(),
-        ));
+        return pane.child(
+            status("入力欄に質問を入れ、Enter で送る文を確認してください".to_owned())
+                .px(8.0)
+                .pt(4.0),
+        );
     }
     for (i, (kind, name)) in ai_actions::ALL.iter().copied().enumerate() {
         let selected = i == action.index;
@@ -446,7 +457,7 @@ fn ai_action_pane(mut pane: El, action: &crate::state::AiActionState, t: &Friday
                 })
                 .hover(t.row_hover)
                 .on_press(move |s: &mut FridayUiState| s.confirm_ai_action(kind))
-                .child(text(name).font(typo::row_title()).color(t.text_primary)),
+                .child(text(name).font(typo::list_title()).color(t.text_primary)),
         );
     }
     pane
