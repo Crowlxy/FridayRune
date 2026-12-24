@@ -79,7 +79,18 @@ impl DirectPath {
                 return vec![hit(&self.path, name.to_string_lossy().into_owned(), false)];
             }
             if metadata.is_dir() {
-                return list(&self.path, "", filter);
+                let mut hits = list(&self.path, "", filter);
+                // `C:\dir` names the folder, so it comes first and can be opened itself;
+                // `C:\dir\` asks only for its contents.
+                if !self.list_only {
+                    let name = self.path.file_name().unwrap_or(self.path.as_os_str());
+                    let folder = hit(&self.path, name.to_string_lossy().into_owned(), true);
+                    if matches_file_type_filter(&folder, filter) {
+                        hits.insert(0, folder);
+                        hits.truncate(LIMIT);
+                    }
+                }
+                return hits;
             }
         }
         if !self.list_only

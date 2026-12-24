@@ -5584,6 +5584,43 @@ mod tests {
     }
 
     #[test]
+    fn direct_folder_path_lists_the_folder_itself_before_its_contents() {
+        let root = temp_root("direct-path-self");
+        let folder = root.join("通常業務");
+        fs::create_dir_all(folder.join("Nested")).unwrap();
+        fs::create_dir(folder.join("Empty")).unwrap();
+        fs::write(folder.join("memo.txt"), "").unwrap();
+        let backend = RealBackend::start_in(FridayPaths::from_root(&root), false);
+        let titles = |page: &SearchPage| -> Vec<String> {
+            page.items.iter().map(|item| item.title.clone()).collect()
+        };
+
+        let query = folder.display().to_string();
+        for page in [
+            backend.search_launcher(1, &query, false),
+            backend.search_files(1, &query, FileTypeFilter::All, None),
+        ] {
+            assert_eq!(titles(&page), ["通常業務", "Empty", "Nested", "memo.txt"]);
+            assert_eq!(page.items[0].kind, ItemKind::Folder);
+            assert_eq!(page.items[0].target_path, query);
+        }
+        // A trailing separator asks for the contents only.
+        let page = backend.search_launcher(2, &format!("{query}\\"), false);
+        assert_eq!(titles(&page), ["Empty", "Nested", "memo.txt"]);
+
+        let page = backend.search_files(3, &query, FileTypeFilter::Folder, None);
+        assert_eq!(titles(&page), ["通常業務", "Empty", "Nested"]);
+        let page = backend.search_files(4, &query, FileTypeFilter::Image, None);
+        assert!(page.items.is_empty());
+
+        let page = backend.search_launcher(5, "~/通常業務/Empty", false);
+        assert_eq!(page.status, SearchStatus::Ready);
+        assert_eq!(titles(&page), ["Empty"]);
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn direct_path_results_are_capped_and_sorted_before_truncation() {
         let root = temp_root("direct-path-cap");
         let files = root.join("files");
@@ -5598,6 +5635,10 @@ mod tests {
         assert_eq!(page.items[0].title, "Zulu");
         assert_eq!(page.items[1].title, "000.txt");
         assert_eq!(page.items[199].title, "198.txt");
+        let page = backend.search_files(2, "~/files", FileTypeFilter::All, None);
+        assert_eq!(page.items.len(), 200);
+        assert_eq!(page.items[0].title, "files");
+        assert_eq!(page.items[1].title, "Zulu");
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }

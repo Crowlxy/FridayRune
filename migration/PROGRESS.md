@@ -393,3 +393,7 @@
   - `friday-ui`: 全 `.on_press_tx` → `.on_press` 移行、`rune_compat.rs` 新設（`ensure_runtime_hooks`）。
   - `friday-app`: `ConfiguredOverlay` 廃止に伴う `OverlaySpec` ビルダー移行、`WindowOptions` の `glass_window_options` 集約、`windows-gnu` の `ensure_runtime_hooks()` 適用。
 - **実機 QA**: 隔離起動した `release/friday.exe` にて全モード・Action Popover・Settings・`CacheTrim`（非表示 15 秒後 WS 179.4 MB → 16.7 MB、アイドル CPU 増分 +0.06s/10s）→再表示まで目視確認済み。
+
+## 2026-12-24 — フルパス検索でフォルダ自身を表示
+
+- `C:\…\通常業務` のように末尾 `\` なしで実在フォルダを入力すると、そのフォルダ自身を先頭に、続けて中身を表示する（従来は中身だけで、フォルダ自身を開けなかった）。末尾 `\` 付きは中身だけのまま。
