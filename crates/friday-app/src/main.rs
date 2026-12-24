@@ -47,7 +47,7 @@ use friday_ui_glass::UiGlassCompositor;
 use rune::{
     App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, Key, KeyEvent, Mods, Shortcut,
     ShortcutId, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, WindowHandle, WindowOptions,
-    WindowSpec, WindowsWindowOptions,
+    WindowSpec,
 };
 use window_switcher::{hide_switcher_on_ui, open_switcher};
 
@@ -1382,8 +1382,7 @@ fn make_settings_window(
         })
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .compositor(UiGlassCompositor::new())
-        .windows_window(WindowsWindowOptions::default().tool_window(false))
-        .window_options(glass_window_options(true, false, (680.0, 480.0)))
+        .window_options(glass_window_options(true, false, false, (680.0, 480.0)))
         // Borderless + resizable: drop the OS caption again on every native (re)creation.
         .on_window(|_window| {
             ensure_raw_input_registered();
@@ -1421,6 +1420,7 @@ fn make_settings_window(
 pub(crate) fn glass_window_options(
     resizable: bool,
     always_on_top: bool,
+    tool_window: bool,
     min_size: (f32, f32),
 ) -> WindowOptions {
     WindowOptions::default()
@@ -1429,6 +1429,7 @@ pub(crate) fn glass_window_options(
         .resizable(resizable)
         .always_on_top(always_on_top)
         .min_size(min_size)
+        .windows(|w| w.tool_window(tool_window))
 }
 
 /// Ctrl+, or Alt+1..4: the in-window chords that switch to another Friday window.
@@ -2861,7 +2862,7 @@ fn main() {
         )
     };
 
-    let mut options = glass_window_options(true, !headless, (440.0, 64.0));
+    let mut options = glass_window_options(true, !headless, !headless, (440.0, 64.0));
 
     let glass = UiGlassCompositor::new();
     UI_WINDOWS.with(|cell| {
@@ -2870,7 +2871,6 @@ fn main() {
     let mut app = App::new(spec)
         // Window management and switcher shortcuts accept Shift as the sole modifier.
         .allow_unmodified_shortcuts()
-        .windows_window(WindowsWindowOptions::default().tool_window(!headless))
         .gpu_memory_policy(GpuMemoryPolicy::Manual {
             block_size: (2 * 1024 * 1024)..(4 * 1024 * 1024),
         })

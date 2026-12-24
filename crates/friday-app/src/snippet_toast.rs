@@ -82,6 +82,10 @@ pub fn show(name: &str, settings: &FridaySettings) {
         // Resolve the cursor's display again even when replacing a visible toast.
         timer.set_display(DisplayTarget::UnderPointer);
         timer.show();
+        timer.after_committed(|_, _, _| {
+            #[cfg(windows)]
+            crate::activation::strip_overlay_appwindow("Friday スニペット");
+        });
         HIDE_TIMER.schedule(Duration::from_millis(1500), generation);
     });
 }

@@ -293,8 +293,7 @@ fn build(
         })
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .compositor(UiGlassCompositor::new())
-        .windows_window(WindowsWindowOptions::default().tool_window(false))
-        .window_options(glass_window_options(true, true, (440.0, 180.0)))
+        .window_options(glass_window_options(true, true, false, (440.0, 180.0)))
         .on_window(|window| {
             crate::ensure_raw_input_registered();
             restore_bounds(window, true);

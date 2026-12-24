@@ -1,7 +1,7 @@
 //! Native Windows Start Menu discovery, Built-in Friday features, Windows Settings (`ms-settings:`),
 //! System Actions, and Window Management command catalog.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::path::PathBuf;
 
@@ -42,6 +42,8 @@ pub fn discover_start_menu_apps() -> Vec<DiscoveredApp> {
 
     let mut seen_names = HashSet::new();
     let mut apps = Vec::new();
+    let mut lnk_targets: HashMap<String, usize> = HashMap::new();
+    let mut dir_localized_cache: HashMap<PathBuf, HashMap<String, String>> = HashMap::new();
 
     for (root, depth) in roots {
         if !root.exists() {
@@ -73,32 +75,434 @@ pub fn discover_start_menu_apps() -> Vec<DiscoveredApp> {
             if trimmed.is_empty() || is_noise_shortcut(trimmed) {
                 continue;
             }
-            if ext.eq_ignore_ascii_case("lnk") && is_missing_fixed_drive_target(&path) {
+            let target_path = if ext.eq_ignore_ascii_case("lnk") {
+                crate::setup::read_shortcut_target(&path)
+            } else {
+                None
+            };
+            if target_path
+                .as_deref()
+                .is_some_and(is_missing_fixed_drive_path)
+            {
                 continue;
             }
-            let key = trimmed.to_lowercase();
+            let display_name = localized_shortcut_display_name(&path, &mut dir_localized_cache)
+                .filter(|s| !s.is_empty() && !is_noise_shortcut(s))
+                .unwrap_or_else(|| trimmed.to_owned());
+            let key = display_name.to_lowercase();
+            let stem_key = trimmed.to_lowercase();
             if !seen_names.insert(key) {
                 continue;
             }
+            if stem_key != display_name.to_lowercase() {
+                seen_names.insert(stem_key);
+            }
+            let mut aliases = app_aliases(&display_name);
+            if !display_name.eq_ignore_ascii_case(trimmed) {
+                push_unique_alias(&mut aliases, trimmed);
+                for extra in app_aliases(trimmed) {
+                    push_unique_alias(&mut aliases, &extra);
+                }
+            }
             let full = path.to_string_lossy().into_owned();
+            let idx = apps.len();
+            if let Some(target_file) = target_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            {
+                lnk_targets
+                    .entry(target_file.to_ascii_lowercase())
+                    .or_insert(idx);
+            }
             apps.push(DiscoveredApp {
                 id: format!("app:{full}"),
-                name: trimmed.to_owned(),
+                name: display_name,
                 path: full,
-                aliases: app_aliases(trimmed),
+                aliases,
             });
         }
     }
 
+    append_builtin_windows_tools(&mut apps, &mut seen_names, &lnk_targets);
+
     apps.sort_by_key(|a| a.name.to_lowercase());
     apps
+}
+
+/// Resolves Windows' localized shell display name for a Start Menu / Desktop shortcut
+/// (e.g. `Control Panel.lnk` -> `"コントロール パネル"`) by reading each directory's `desktop.ini`
+/// `[LocalizedFileNames]` once and resolving `@module,-id` strings via `SHLoadIndirectString`.
+/// This avoids `SHGetLocalizedName`'s ~700 ms per-file shell lookup overhead on startup.
+fn localized_shortcut_display_name(
+    path: &std::path::Path,
+    cache: &mut HashMap<PathBuf, HashMap<String, String>>,
+) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let parent = path.parent()?.to_path_buf();
+        let file_name = path.file_name()?.to_str()?.to_ascii_lowercase();
+        let table = cache
+            .entry(parent)
+            .or_insert_with_key(|dir| read_desktop_ini_localized_names(dir));
+        let indirect = table.get(&file_name)?;
+        load_indirect_string(indirect)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (path, cache);
+        None
+    }
+}
+
+#[cfg(windows)]
+fn read_desktop_ini_localized_names(dir: &std::path::Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Ok(bytes) = std::fs::read(dir.join("desktop.ini")) else {
+        return map;
+    };
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+
+    let mut in_section = false;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_section = line[1..line.len() - 1]
+                .trim()
+                .eq_ignore_ascii_case("LocalizedFileNames");
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() {
+                map.insert(key, val.to_owned());
+            }
+        }
+    }
+    map
+}
+
+#[cfg(windows)]
+fn load_indirect_string(source: &str) -> Option<String> {
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn SHLoadIndirectString(
+            psz_source: *const u16,
+            psz_out_buf: *mut u16,
+            cch_out_buf: u32,
+            ppv_reserved: *mut *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    let indirect: Vec<u16> = source.encode_utf16().chain([0]).collect();
+    let mut out = [0u16; 260];
+    // SAFETY: `indirect` is NUL-terminated UTF-16; `out` has capacity `out.len()` UTF-16 units
+    // and `ppv_reserved` is null as documented by Microsoft.
+    let hr = unsafe {
+        SHLoadIndirectString(
+            indirect.as_ptr(),
+            out.as_mut_ptr(),
+            out.len() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if hr < 0 {
+        return None;
+    }
+    let end = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    let raw = String::from_utf16_lossy(&out[..end]);
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_suffix(".lnk")
+        .or_else(|| trimmed.strip_suffix(".LNK"))
+        .or_else(|| trimmed.strip_suffix(".url"))
+        .or_else(|| trimmed.strip_suffix(".URL"))
+        .or_else(|| trimmed.strip_suffix(".appref-ms"))
+        .unwrap_or(trimmed)
+        .trim();
+    (!stripped.is_empty()).then(|| stripped.to_owned())
+}
+
+/// Appends essential built-in Windows system utilities from `%SystemRoot%\System32` (and
+/// `%SystemRoot%` for `explorer.exe`) that users expect from Windows Search when present on disk.
+/// When a Start Menu shortcut already represents the same tool (matched by display name, English
+/// alias, or `.lnk` target filename), merges `extra_aliases` into the existing entry instead of
+/// duplicating or dropping the aliases.
+fn append_builtin_windows_tools(
+    apps: &mut Vec<DiscoveredApp>,
+    seen_names: &mut HashSet<String>,
+    lnk_targets: &HashMap<String, usize>,
+) {
+    #[cfg(windows)]
+    {
+        let win_root = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let sys32 = win_root.join("System32");
+        if !sys32.exists() {
+            return;
+        }
+
+        const TOOLS: &[(&str, &str, &[&str])] = &[
+            (
+                "taskmgr.exe",
+                "タスク マネージャー",
+                &[
+                    "taskmgr",
+                    "task manager",
+                    "タスクマネージャー",
+                    "タスクマネージャ",
+                ],
+            ),
+            (
+                "control.exe",
+                "コントロール パネル",
+                &[
+                    "control",
+                    "control panel",
+                    "cp",
+                    "コンパネ",
+                    "コントロールパネル",
+                ],
+            ),
+            (
+                "explorer.exe",
+                "エクスプローラー",
+                &[
+                    "explorer",
+                    "file explorer",
+                    "エクスプローラ",
+                    "ファイルエクスプローラー",
+                    "フォルダ",
+                ],
+            ),
+            (
+                "devmgmt.msc",
+                "デバイス マネージャー",
+                &[
+                    "devmgmt",
+                    "device manager",
+                    "デバイスマネージャー",
+                    "デバイスマネージャ",
+                ],
+            ),
+            (
+                "diskmgmt.msc",
+                "ディスクの管理",
+                &["diskmgmt", "disk management", "パーティション"],
+            ),
+            (
+                "taskschd.msc",
+                "タスク スケジューラ",
+                &[
+                    "taskschd",
+                    "task scheduler",
+                    "タスクスケジューラ",
+                    "タスクスケジューラー",
+                ],
+            ),
+            (
+                "msconfig.exe",
+                "システム構成",
+                &["msconfig", "system configuration"],
+            ),
+            (
+                "msinfo32.exe",
+                "システム情報",
+                &["msinfo32", "system information"],
+            ),
+            (
+                "mstsc.exe",
+                "リモート デスクトップ接続",
+                &["mstsc", "rdp", "remote desktop", "リモートデスクトップ"],
+            ),
+            (
+                "SystemPropertiesAdvanced.exe",
+                "システムの詳細設定（環境変数）",
+                &[
+                    "env",
+                    "environment variables",
+                    "path",
+                    "sysdm",
+                    "環境変数",
+                    "システムの詳細設定",
+                ],
+            ),
+            (
+                "appwiz.cpl",
+                "プログラムと機能",
+                &[
+                    "appwiz",
+                    "programs and features",
+                    "プログラムのアンインストール",
+                ],
+            ),
+            (
+                "ncpa.cpl",
+                "ネットワーク接続",
+                &["ncpa", "network connections", "ネットワークアダプター"],
+            ),
+            (
+                "powercfg.cpl",
+                "電源オプション",
+                &["powercfg", "power options", "電源プラン"],
+            ),
+            (
+                "mmsys.cpl",
+                "サウンド（従来の設定）",
+                &[
+                    "mmsys",
+                    "sound",
+                    "サウンド設定",
+                    "再生デバイス",
+                    "録音デバイス",
+                ],
+            ),
+            (
+                "gpedit.msc",
+                "ローカル グループ ポリシー エディター",
+                &["gpedit", "group policy", "グループポリシー"],
+            ),
+            (
+                "wf.msc",
+                "Windows Defender ファイアウォール",
+                &["wf", "firewall", "ファイアウォール"],
+            ),
+            (
+                "certmgr.msc",
+                "証明書マネージャー",
+                &["certmgr", "certificates", "証明書"],
+            ),
+            (
+                "dxdiag.exe",
+                "DirectX 診断ツール",
+                &["dxdiag", "directx", "DirectX診断"],
+            ),
+        ];
+
+        for &(file, name, extra_aliases) in TOOLS {
+            let full_path = [sys32.join(file), win_root.join(file)]
+                .into_iter()
+                .find(|p| p.is_file());
+            let Some(full_path) = full_path else {
+                continue;
+            };
+            let file_key = file.to_ascii_lowercase();
+            let name_key = name.to_lowercase();
+            let compact = compact_whitespace(name);
+            let compact_key = compact.as_deref().map(str::to_lowercase);
+
+            // Match an existing Start Menu entry by `.lnk` target filename, localized/English name,
+            // or known alias so we merge aliases instead of duplicating or dropping them.
+            let existing_idx = lnk_targets.get(&file_key).copied().or_else(|| {
+                apps.iter().position(|app| {
+                    let app_name = app.name.to_lowercase();
+                    app_name == name_key
+                        || compact_key.as_deref() == Some(app_name.as_str())
+                        || extra_aliases
+                            .iter()
+                            .any(|a| app.name.eq_ignore_ascii_case(a))
+                        || app.aliases.iter().any(|a| {
+                            a.eq_ignore_ascii_case(name)
+                                || compact
+                                    .as_deref()
+                                    .is_some_and(|c| a.eq_ignore_ascii_case(c))
+                        })
+                })
+            });
+
+            if let Some(idx) = existing_idx {
+                let existing = &mut apps[idx];
+                for &alias in extra_aliases {
+                    push_unique_alias(&mut existing.aliases, alias);
+                }
+                if let Some(c) = compact.as_deref() {
+                    push_unique_alias(&mut existing.aliases, c);
+                }
+                continue;
+            }
+
+            if seen_names.contains(&name_key)
+                || compact_key.as_ref().is_some_and(|k| seen_names.contains(k))
+            {
+                continue;
+            }
+            seen_names.insert(name_key);
+            if let Some(k) = compact_key {
+                seen_names.insert(k);
+            }
+            let mut aliases = app_aliases(name);
+            for &alias in extra_aliases {
+                push_unique_alias(&mut aliases, alias);
+            }
+            let full = full_path.to_string_lossy().into_owned();
+            apps.push(DiscoveredApp {
+                id: format!("app:{full}"),
+                name: name.to_owned(),
+                path: full,
+                aliases,
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (apps, seen_names, lnk_targets);
+    }
+}
+
+fn push_unique_alias(aliases: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !aliases
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+    {
+        aliases.push(trimmed.to_owned());
+    }
+}
+
+fn compact_whitespace(name: &str) -> Option<String> {
+    if !name.contains([' ', '\u{3000}']) {
+        return None;
+    }
+    let compact: String = name
+        .chars()
+        .filter(|&c| c != ' ' && c != '\u{3000}')
+        .collect();
+    (!compact.is_empty() && compact != name).then_some(compact)
 }
 
 /// Returns `true` only when `link` resolves to a local fixed-drive path that Windows explicitly
 /// reports as missing (`ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND`). Removable/network drives,
 /// access-denied targets, and virtual/UWP shortcuts are conservatively kept.
 /// Design inspired by LingCore/WinShun (`AppCatalog::appTargetGone`, MIT License).
+#[cfg(test)]
 fn is_missing_fixed_drive_target(link: &std::path::Path) -> bool {
+    crate::setup::read_shortcut_target(link)
+        .as_deref()
+        .is_some_and(is_missing_fixed_drive_path)
+}
+
+fn is_missing_fixed_drive_path(target: &std::path::Path) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -114,12 +518,13 @@ fn is_missing_fixed_drive_target(link: &std::path::Path) -> bool {
             fn GetLastError() -> u32;
         }
 
-        let Some(target) = crate::setup::read_shortcut_target(link) else {
-            return false;
-        };
         let raw = target.to_string_lossy();
         let bytes = raw.as_bytes();
-        if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        if bytes.len() < 3
+            || !bytes[0].is_ascii_alphabetic()
+            || bytes[1] != b':'
+            || bytes[2] != b'\\'
+        {
             return false;
         }
         let drive = [u16::from(bytes[0]), b':' as u16, b'\\' as u16, 0];
@@ -139,7 +544,7 @@ fn is_missing_fixed_drive_target(link: &std::path::Path) -> bool {
     }
     #[cfg(not(windows))]
     {
-        let _ = link;
+        let _ = target;
         false
     }
 }
@@ -159,20 +564,112 @@ fn is_noise_shortcut(name: &str) -> bool {
 pub(crate) fn app_aliases(name: &str) -> Vec<String> {
     let lower = name.to_ascii_lowercase();
     let mut out = Vec::new();
+    if let Some(compact) = compact_whitespace(name) {
+        out.push(compact);
+    }
+    let add = |out: &mut Vec<String>, items: &[&str]| {
+        for &item in items {
+            push_unique_alias(out, item);
+        }
+    };
     if lower.contains("visual studio code") {
-        out.extend(["vscode".to_owned(), "code".to_owned()]);
-    } else if lower.contains("windows terminal") || lower == "terminal" {
-        out.extend(["wt".to_owned(), "term".to_owned(), "ターミナル".to_owned()]);
+        add(&mut out, &["vscode", "code"]);
+    } else if lower.contains("windows terminal") || lower == "terminal" || name == "ターミナル"
+    {
+        add(&mut out, &["wt", "term", "terminal", "ターミナル"]);
     } else if lower.contains("notepad") || name.contains("メモ帳") {
-        out.extend(["notepad".to_owned(), "メモ帳".to_owned()]);
+        add(&mut out, &["notepad", "メモ帳"]);
     } else if lower.contains("google chrome") {
-        out.extend(["chrome".to_owned(), "browser".to_owned()]);
+        add(&mut out, &["chrome", "browser", "ブラウザ"]);
     } else if lower.contains("microsoft edge") {
-        out.extend(["edge".to_owned(), "browser".to_owned()]);
+        add(&mut out, &["edge", "browser", "ブラウザ"]);
+    } else if lower.contains("firefox") || lower.contains("brave") || lower.contains("vivaldi") {
+        add(&mut out, &["browser", "ブラウザ"]);
     } else if lower.contains("powershell") {
-        out.extend(["pwsh".to_owned(), "ps".to_owned()]);
+        add(&mut out, &["pwsh", "ps"]);
     } else if lower.contains("command prompt") || name.contains("コマンド プロンプト") {
-        out.extend(["cmd".to_owned(), "コマンド".to_owned()]);
+        add(
+            &mut out,
+            &["cmd", "command prompt", "コマンド", "コマンドプロンプト"],
+        );
+    } else if lower.contains("control panel") || name.contains("コントロール パネル") {
+        add(
+            &mut out,
+            &[
+                "control",
+                "control panel",
+                "cp",
+                "コンパネ",
+                "コントロールパネル",
+            ],
+        );
+    } else if lower.contains("registry editor") || name.contains("レジストリ エディター")
+    {
+        add(
+            &mut out,
+            &[
+                "regedit",
+                "レジストリ",
+                "レジストリエディター",
+                "レジストリエディタ",
+            ],
+        );
+    } else if lower.contains("event viewer") || name.contains("イベント ビューアー") {
+        add(
+            &mut out,
+            &[
+                "eventvwr",
+                "イベントビューアー",
+                "イベントビューア",
+                "イベントログ",
+            ],
+        );
+    } else if lower == "services" || name == "サービス" {
+        add(&mut out, &["services.msc", "services", "サービス"]);
+    } else if lower.contains("resource monitor") || name.contains("リソース モニター") {
+        add(&mut out, &["resmon", "リソースモニター", "リソースモニタ"]);
+    } else if lower.contains("performance monitor") || name.contains("パフォーマンス モニター")
+    {
+        add(&mut out, &["perfmon", "パフォーマンスモニター"]);
+    } else if lower.contains("disk cleanup") || name.contains("ディスク クリーンアップ")
+    {
+        add(&mut out, &["cleanmgr", "ディスククリーンアップ"]);
+    } else if lower.contains("computer management") || name.contains("コンピューターの管理")
+    {
+        add(&mut out, &["compmgmt", "コンピューターの管理"]);
+    } else if lower == "run" || name.contains("ファイル名を指定して実行") {
+        add(&mut out, &["run", "ファイル名を指定して実行"]);
+    } else if lower.contains("task manager") || name.contains("タスク マネージャー") {
+        add(
+            &mut out,
+            &[
+                "taskmgr",
+                "task manager",
+                "タスクマネージャー",
+                "タスクマネージャ",
+            ],
+        );
+    } else if lower == "calculator" || name == "電卓" {
+        add(&mut out, &["calc", "calculator", "電卓", "計算機"]);
+    } else if lower == "paint" || name == "ペイント" {
+        add(&mut out, &["mspaint", "paint", "ペイント"]);
+    } else if lower.contains("snipping") || name.contains("切り取り") {
+        add(
+            &mut out,
+            &["snip", "snipping", "スクショ", "スクリーンショット"],
+        );
+    } else if lower.contains("microsoft store") {
+        add(&mut out, &["store", "ストア"]);
+    } else if lower == "settings" || name == "設定" {
+        add(&mut out, &["settings", "設定"]);
+    } else if lower.contains("excel") {
+        add(&mut out, &["excel", "エクセル"]);
+    } else if lower.contains("powerpoint") {
+        add(&mut out, &["ppt", "powerpoint", "パワポ"]);
+    } else if lower == "word" || lower.contains("microsoft word") {
+        add(&mut out, &["word", "ワード"]);
+    } else if lower.contains("outlook") {
+        add(&mut out, &["outlook", "アウトルック", "メール"]);
     }
     out
 }
@@ -895,10 +1392,7 @@ mod argument_tests {
 
     #[test]
     fn missing_fixed_drive_shortcut_target_is_detected() {
-        let dir = std::env::temp_dir().join(format!(
-            "friday-catalog-lnk-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("friday-catalog-lnk-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let live_link = dir.join("live.lnk");
         let dead_link = dir.join("dead.lnk");
@@ -921,5 +1415,74 @@ mod argument_tests {
         );
         assert_eq!(args[0].initial_value, "B");
         assert_eq!(args[1].initial_value, "AM");
+    }
+
+    #[test]
+    fn app_aliases_include_compact_and_bilingual_system_tool_names() {
+        let cp = super::app_aliases("コントロール パネル");
+        assert!(cp.iter().any(|a| a == "コントロールパネル"));
+        assert!(cp.iter().any(|a| a == "コンパネ"));
+        assert!(cp.iter().any(|a| a == "control"));
+
+        let reg = super::app_aliases("レジストリ エディター");
+        assert!(reg.iter().any(|a| a == "regedit"));
+        assert!(reg.iter().any(|a| a == "レジストリエディター"));
+
+        let calc = super::app_aliases("電卓");
+        assert!(calc.iter().any(|a| a == "calc"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn start_menu_discovery_finds_control_panel_and_builtin_system_tools() {
+        let apps = super::discover_start_menu_apps();
+        let has_cp = apps.iter().any(|a| {
+            a.name.contains("コントロール")
+                || a.aliases
+                    .iter()
+                    .any(|al| al == "コントロールパネル" || al == "control")
+        });
+        assert!(
+            has_cp,
+            "Control Panel should be discovered with Japanese/English aliases"
+        );
+
+        let has_taskmgr = apps.iter().any(|a| {
+            a.path.to_ascii_lowercase().ends_with("taskmgr.exe")
+                || a.aliases.iter().any(|al| al == "taskmgr")
+        });
+        assert!(has_taskmgr, "Task Manager should be discovered");
+
+        let has_devmgmt = apps.iter().any(|a| {
+            a.path.to_ascii_lowercase().ends_with("devmgmt.msc")
+                || a.aliases.iter().any(|al| al == "devmgmt")
+        });
+        assert!(has_devmgmt, "Device Manager should be discovered");
+
+        let has_explorer = apps.iter().any(|a| {
+            a.path.to_ascii_lowercase().ends_with("explorer.exe")
+                || a.aliases.iter().any(|al| al == "explorer")
+        });
+        assert!(
+            has_explorer,
+            "Explorer should be discovered from %SystemRoot%"
+        );
+
+        for expected in ["mstsc", "taskschd", "msconfig", "msinfo32"] {
+            assert!(
+                apps.iter()
+                    .any(|a| a.aliases.iter().any(|al| al.eq_ignore_ascii_case(expected))),
+                "Expected merged alias `{expected}` on a discovered system tool"
+            );
+        }
+
+        assert_eq!(
+            crate::win32::shell_open_verb(r"C:\Windows\System32\appwiz.cpl"),
+            None
+        );
+        assert_eq!(
+            crate::win32::shell_open_verb(r"C:\Windows\System32\devmgmt.msc"),
+            Some("open")
+        );
     }
 }

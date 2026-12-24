@@ -411,3 +411,14 @@
   - `update_ms`: p50 `1.809（旧）→ 1.928（Rune更新のみ）→ 1.813 ms（C2+B後）`、p95 `5.575 → 7.099 → 5.731 ms`。
   - `Private Commit` / `Private WS`（プロセス外計測・`heap` コマンドなし）: パレット表示中 Commit `191.81 → 163.54 MiB`（**-28.3 MiB / -14.7%**）、トレイ待機 Commit `12.73〜12.80 MiB`（GPU デバイス未生成維持）。非表示 1.5 秒後は Commit `153.65〜153.95 MiB`（Rune 更新のみ時 `150.89 MiB` 比 +2.8〜+3.1 MiB）、19.5 秒後は `Private WS 4.92 MiB` / `Commit 146.61 MiB`（Rune 更新のみ時 `4.75 MiB` / `146.34 MiB` 比 +0.27 MiB）。
   - バイナリサイズ（`bench` 付き）: `41.71（旧）→ 44.02（Rune更新のみ）→ 43.65 MiB（C2+B後、-0.37 MiB）`。
+
+## 2026-12-24 — タスクバー誤表示修正と Windows システムツール・日本語ローカライズ検索強化（v0.4.4）
+
+- **タスクバー誤表示修正（`friday-app`）**:
+  - `main.rs` / `window_switcher.rs` で `.windows_window(...tool_window(true))` の後に `.window_options(options)` を呼ぶことで `tool_window` が上書きされていた不具合を解消（`glass_window_options` 内で `.windows(|w| w.tool_window(...))` を直接設定）。
+  - `notice.rs` / `snippet_toast.rs` のオーバーレイ表示後に `activation::strip_overlay_appwindow`（`EnumThreadWindows`）で `WS_EX_APPWINDOW` を念のため解除（Rune の `DeleteTab` に加えた多層防御）。実機 HWND 検証でパレット・通知とも `TOOLWINDOW` 有効・`APPWINDOW` 0 を確認。
+- **検索強化（`friday-backend/src/catalog.rs`, `win32.rs`）**:
+  - スタートメニュー／デスクトップの各フォルダの `desktop.ini`（`[LocalizedFileNames]`）を 1 回ずつ読み込み、`SHLoadIndirectString` で Windows ローカライズ表示名（`コントロール パネル`、`コマンド プロンプト`、`レジストリ エディター` 等）を高速解決。元の英語名・スペース除去形（`コントロールパネル` 等）・日英略称（`コンパネ`、`control`、`regedit`、`cmd` 等）をエイリアスに自動付与。
+  - `%SystemRoot%\System32`（および `%SystemRoot%\explorer.exe`）の標準管理ツール（`taskmgr.exe`, `control.exe`, `explorer.exe`, `devmgmt.msc`, `diskmgmt.msc`, `taskschd.msc`, `msconfig.exe`, `msinfo32.exe`, `mstsc.exe`, `SystemPropertiesAdvanced.exe`, `appwiz.cpl`, `ncpa.cpl`, `powercfg.cpl`, `mmsys.cpl`, `wf.msc`, `certmgr.msc`, `dxdiag.exe`、存在時のみ `gpedit.msc`）を実在確認・重複照合（表示名・英語名・`.lnk` リンク先ファイル名）のうえ登録または既存項目へエイリアスマージ。
+  - `win32::shell_open_with` で `.cpl` 拡張子時は verb を null にし、`cplfile` 既定の `cplopen` で正常起動するよう修正。
+  - Store アプリを含む主要アプリ（電卓・ペイント・Snipping Tool・Office・ブラウザ等）の日英エイリアスとスペース除去エイリアスを拡充。

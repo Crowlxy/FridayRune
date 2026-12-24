@@ -129,6 +129,10 @@ pub fn show(title: &str, message: &str, kind: NoticeKind, action: Option<(&str, 
         schedule_hide(s.generation, duration);
     });
     handle.show();
+    handle.after_committed(|_, _, _| {
+        #[cfg(windows)]
+        crate::activation::strip_overlay_appwindow("Friday 通知");
+    });
 }
 
 /// The notice's one timer thread (audit M03): every show moves its deadline.

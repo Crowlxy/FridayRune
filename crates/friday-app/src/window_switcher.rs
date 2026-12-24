@@ -9,10 +9,7 @@ use friday_backend::{switcher_thumbnails, win32};
 use friday_core::{models::FridayWindowKind, settings::FridaySettings};
 use friday_ui::{FridayUiState, switcher_view};
 use friday_ui_glass::UiGlassCompositor;
-use rune::{
-    App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, Shortcut, WindowSpec,
-    WindowsWindowOptions,
-};
+use rune::{App, AppHandle, AppSpec, FontSmoothing, GpuMemoryPolicy, Shortcut, WindowSpec};
 
 #[cfg(windows)]
 use crate::activation;
@@ -292,7 +289,7 @@ fn make_switcher_window(
     };
     // Rune's release_gpu_when_closed also destroys the HWND, which delays the next Alt+key.
     // Keep the window as WinUI does. DWM thumbnails, item data, and image caches clear on hide.
-    let mut options = glass_window_options(false, true, (0.0, 0.0));
+    let mut options = glass_window_options(false, true, true, (0.0, 0.0));
     if let Some(pos) = position {
         options = options.position(pos);
     }
@@ -305,7 +302,6 @@ fn make_switcher_window(
         })
         .font_smoothing(FontSmoothing::WindfoilChromium)
         .compositor(glass)
-        .windows_window(WindowsWindowOptions::default().tool_window(true))
         .window_options(options)
         .init(move || state)
         .on_window(|_| crate::ensure_raw_input_registered())

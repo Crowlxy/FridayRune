@@ -888,12 +888,25 @@ mod imp {
         None
     }
 
+    pub(crate) fn shell_open_verb(target: &str) -> Option<&'static str> {
+        // Control Panel applets (`cplfile`) register `cplopen`/`runas`, not `open`. Passing a null
+        // verb lets Windows invoke the default verb (`cplopen`).
+        if std::path::Path::new(target)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("cpl"))
+        {
+            None
+        } else {
+            Some("open")
+        }
+    }
+
     pub fn shell_open_with(
         target: &str,
         args: Option<&str>,
         working_directory: Option<&str>,
     ) -> Result<(), String> {
-        let verb = to_wide_null("open");
+        let verb = shell_open_verb(target).map(to_wide_null);
         let file = to_wide_null(target);
         let args = args.map(to_wide_null);
         let directory = working_directory.map(to_wide_null);
@@ -901,7 +914,7 @@ mod imp {
         let rc = unsafe {
             ShellExecuteW(
                 0,
-                verb.as_ptr(),
+                verb.as_ref().map_or(ptr::null(), Vec::as_ptr),
                 file.as_ptr(),
                 args.as_ref().map_or(ptr::null(), Vec::as_ptr),
                 directory.as_ref().map_or(ptr::null(), Vec::as_ptr),

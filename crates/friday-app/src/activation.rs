@@ -512,6 +512,70 @@ pub(super) fn bring_to_front(window: &WindowHandle) {
     });
 }
 
+/// Defense-in-depth: clears `WS_EX_APPWINDOW` from any top-level tool-window overlay on the UI
+/// thread whose title matches `title`. Rune's CPU overlays already call `ITaskbarList::DeleteTab`,
+/// and clearing `WS_EX_APPWINDOW` keeps the extended style consistent with `WS_EX_TOOLWINDOW`.
+pub fn strip_overlay_appwindow(title: &str) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumThreadWindows(
+            thread_id: u32,
+            cb: unsafe extern "system" fn(isize, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn GetWindowTextW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
+    }
+
+    unsafe extern "system" fn visit(hwnd: isize, lparam: isize) -> i32 {
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
+        const WS_EX_APPWINDOW: isize = 0x0004_0000;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        // SAFETY: `lparam` points to `&[u16]` living on the caller's stack for the duration of
+        // `EnumThreadWindows`.
+        let target = unsafe { &*(lparam as *const &[u16]) };
+        let mut buf = [0u16; 128];
+        // SAFETY: `buf` has capacity `buf.len()` UTF-16 code units, and `hwnd` belongs to the
+        // current UI thread (no cross-thread `WM_GETTEXT` wait).
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 || &buf[..len as usize] != *target {
+            return 1;
+        }
+        // SAFETY: `hwnd` belongs to the current UI thread; clearing `WS_EX_APPWINDOW` on a tool
+        // window only aligns its extended style without moving, sizing, or activating it.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            if (ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) != 0 {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !WS_EX_APPWINDOW);
+                SetWindowPos(
+                    hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        1
+    }
+
+    let target: Vec<u16> = title.encode_utf16().collect();
+    let slice: &[u16] = &target;
+    // SAFETY: `GetCurrentThreadId` always returns this thread's ID, and `slice` outlives the
+    // synchronous `EnumThreadWindows` call.
+    unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            visit,
+            (&slice as *const &[u16]) as isize,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use rune::{PhysicalKeyCode, Shortcut};
